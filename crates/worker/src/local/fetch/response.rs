@@ -133,18 +133,18 @@ impl PendingDownload {
         }
     }
 
-    /// How writing the download's file fails with `error`.
-    fn failed(&self, error: std::io::Error) -> Failure {
-        match self.place {
-            Place::Named { .. } => os(error).into(),
+    fn failed(&self, operation: Operation, error: std::io::Error) -> Failure {
+        match &self.place {
+            Place::Named { staging, .. } => Failure::unchanged(operation, staging, os(error)),
             Place::Spill(_) => unkept(error),
         }
     }
 
-    async fn write(&mut self, chunk: &[u8], events: &Events<FetchEvent>) -> Result<(), Failure> {
-        self.step(events, DownloadStep::Write).await;
+    /// Writing what arrives is part of receiving it, not a step told on its own, so a
+    /// fetch stopped while its body arrives was receiving at whichever instant.
+    async fn write(&mut self, chunk: &[u8]) -> Result<(), Failure> {
         let written = self.staged.write(chunk).await;
-        written.map_err(|error| self.failed(error))
+        written.map_err(|error| self.failed(Operation::WriteCapture, error))
     }
 
     /// Sync before publishing; the spill file a returned body was kept in. Once the
@@ -152,7 +152,7 @@ impl PendingDownload {
     async fn finish(mut self, events: &Events<FetchEvent>) -> Result<Option<SpillFile>, Failure> {
         self.step(events, DownloadStep::Sync).await;
         let synced = self.staged.sync().await;
-        synced.map_err(|error| self.failed(error))?;
+        synced.map_err(|error| self.failed(Operation::SyncFile, error))?;
         let Self {
             staged,
             place,
@@ -209,12 +209,12 @@ pub(super) async fn read_body(
             Body::File(PendingDownload::save(path, overwrite, events).await?)
         }
     };
+    if let Body::File(download) = &body {
+        download.step(events, DownloadStep::Receive).await;
+    }
     let mut stream = response.bytes_stream();
     let mut received = 0;
     loop {
-        if let Body::File(download) = &body {
-            download.step(events, DownloadStep::Receive).await;
-        }
         let Some(chunk) = stream.next().await else {
             break;
         };
@@ -234,11 +234,11 @@ pub(super) async fn read_body(
                 continue;
             }
             let mut download = PendingDownload::spill(local, spill.clone()).await?;
-            download.write(bytes, events).await?;
+            download.write(bytes).await?;
             body = Body::File(download);
         }
         if let Body::File(download) = &mut body {
-            download.write(&chunk, events).await?;
+            download.write(&chunk).await?;
         }
     }
     match body {

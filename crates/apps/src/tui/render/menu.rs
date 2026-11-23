@@ -312,13 +312,10 @@ mod tests {
         }
         observe_until(&mut app, |app| count(&app.journal, job_ended) == 2).await;
         let children: Vec<_> = (agents.iter())
-            .map(skyhook::identity::AgentId::default_name)
+            .map(skyhook_display::identity::AgentId::default_name)
             .collect();
         // An open palette's rows follow agents and their live status, which is searchable.
-        app.menu
-            .as_mut()
-            .unwrap()
-            .filter(|input| input.set("completed".into()));
+        app.event(crossterm::event::Event::Paste("completed".into()));
         assert_eq!(app.menu.as_ref().unwrap().filtered().len(), 2);
         app.menu
             .as_mut()

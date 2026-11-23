@@ -161,7 +161,7 @@ mod tests {
             assert_eq!(error, expected);
         }
         let unset = read(Credential::Env("SKYHOOK_TEST_UNSET_PW".into())).await;
-        let expected = "target `db` password from env SKYHOOK_TEST_UNSET_PW: not set";
+        let expected = "target `db`: its credential could not be read";
         assert_eq!(unset.unwrap_err().to_string(), expected);
     }
 

@@ -1,16 +1,16 @@
 //! Read-only session reporting: aligned or Markdown tables, a `tree`-style listing, or JSON.
 
 use crate::args::StatsFormat;
+use crate::tether::{self, Mode};
 use crate::text::{brief, duration, grouped};
 use chrono::{DateTime, Utc};
-use skyhook::identity::SessionId;
-use skyhook::product::text::Table;
-use skyhook::{
+use skyhook::product::{Product, text::Table};
+use skyhook::session::{Schema, SessionError, SessionStore};
+use skyhook_display::identity::{HostName, SessionId};
+use skyhook_display::{Stats, StatsList};
+use skyhook_display::{
     provider::protocol::UsageTotals,
-    session::{
-        SessionError, SessionStore,
-        stats::{AgentStats, RequestStats, SessionStats},
-    },
+    session::stats::{AgentStats, RequestStats, SessionStats},
 };
 use skyhook_tools::diagnostic::escape_controls;
 use std::{
@@ -36,23 +36,46 @@ pub struct StatsRequest {
     pub workspace: PathBuf,
 }
 
+/// Report on the sessions kept in the request's workspace; tethered, on those the server
+/// keeps of a terminal serving it, as its session list shows them.
 pub async fn run(
+    product: &impl Product,
     request: StatsRequest,
-    identity: &skyhook::product::Identity,
+    mode: &Mode,
     output: &mut impl Write,
 ) -> Result<(), Error> {
-    let workspace = tokio::fs::canonicalize(&request.workspace)
-        .await
-        .map_err(|error| format!("workspace {}: {error}", request.workspace.display()))?;
-    let sessions = skyhook::config::workspace_session_root(&workspace);
-    let (session, format) = match request.target {
+    let (profile, schema) = (product.profile(), product.schema());
+    let StatsRequest { target, workspace } = request;
+    if let Mode::Tethered(tethering) = mode {
+        let tethered =
+            tether::through(
+                tethering,
+                &profile,
+                schema,
+                &workspace,
+                async |sessions| match target {
+                    StatsTarget::List => {
+                        let listed = sessions.call(StatsList).await?;
+                        Ok(output.write_all(listing(listed).as_bytes())?)
+                    }
+                    StatsTarget::Session(session, format) => {
+                        let stats = sessions.call(Stats { session }).await?;
+                        report(&stats, format, output)
+                    }
+                },
+            );
+        return tethered.await;
+    }
+    let workspace = crate::workspace::resolve(&workspace).await?;
+    let sessions = crate::workspace::sessions(&workspace);
+    let (session, format) = match target {
         StatsTarget::List => {
-            let listed = list(&sessions, identity.name()).await?;
-            return Ok(output.write_all(listing(&listed).as_bytes())?);
+            let listed = list(&sessions, &profile.host, schema).await?;
+            return Ok(output.write_all(listing(listed).as_bytes())?);
         }
         StatsTarget::Session(session, format) => (session, format),
     };
-    let stats = SessionStore::stats(&sessions, session)
+    let stats = SessionStore::stats(&sessions, session, &profile.host, schema)
         .await
         .map_err(|error| match error {
             SessionError::NotFound(_) => {
@@ -60,35 +83,52 @@ pub async fn run(
             }
             error => error.to_string(),
         })?;
+    report(&stats, format, output)
+}
+
+/// `stats` as `format` lays it out, or as the tables for reading where it names none.
+fn report(
+    stats: &SessionStats,
+    format: Option<StatsFormat>,
+    output: &mut impl Write,
+) -> Result<(), Error> {
     match format {
-        None => output.write_all(tables(&stats, false).as_bytes())?,
-        Some(StatsFormat::Markdown) => output.write_all(tables(&stats, true).as_bytes())?,
-        Some(StatsFormat::Tree) => output.write_all(tree(&stats).as_bytes())?,
+        None => output.write_all(tables(stats, false).as_bytes())?,
+        Some(StatsFormat::Markdown) => output.write_all(tables(stats, true).as_bytes())?,
+        Some(StatsFormat::Tree) => output.write_all(tree(stats).as_bytes())?,
         Some(StatsFormat::Json) => {
-            serde_json::to_writer(&mut *output, &stats)?;
+            serde_json::to_writer(&mut *output, stats)?;
             output.write_all(b"\n")?;
         }
     }
     Ok(())
 }
 
-/// Every session of the current format in the history, newest first. Earlier formats
-/// are left out; a session that should be readable but is not is reported.
-async fn list(sessions: &Path, name: &str) -> Result<Vec<SessionStats>, Error> {
-    let read =
-        |session: SessionId| async move { (session, SessionStore::stats(sessions, session).await) };
-    let reads = skyhook::session::SessionStore::read_each(sessions, read).await;
-    let reads = reads.map_err(|error| format!("{}: {error}", sessions.display()))?;
+/// Every session the product `host` made, of its `schema`, in the history. Other
+/// products' sessions and other formats are left out; a session that should be readable
+/// but is not is reported.
+async fn list(
+    sessions: &Path,
+    host: &HostName,
+    schema: Schema,
+) -> Result<Vec<SessionStats>, Error> {
+    let read = |session: SessionId| async move {
+        (
+            session,
+            SessionStore::stats(sessions, session, host, schema).await,
+        )
+    };
+    let ids = SessionStore::ids(sessions).await;
+    let ids = ids.map_err(|error| format!("{}: {error}", sessions.display()))?;
     let mut listed = Vec::new();
-    for (session, result) in reads {
+    for (session, result) in SessionStore::read_each(ids, read).await {
         match result {
             Ok(stats) => listed.push(stats),
-            Err(SessionError::UnsupportedVersion(_)) => {}
+            Err(SessionError::Unsupported(_)) => {}
             Err(SessionError::NotFound(_)) => {}
-            Err(error) => eprintln!("{name} stats: {session}: {}", escape_controls(error)),
+            Err(error) => eprintln!("{host} stats: {session}: {}", escape_controls(error)),
         }
     }
-    listed.sort_by_key(|stats| std::cmp::Reverse(stats.started));
     Ok(listed)
 }
 
@@ -271,7 +311,9 @@ fn describe(agent: &AgentStats) -> String {
     )
 }
 
-fn listing(sessions: &[SessionStats]) -> String {
+/// `sessions` as a table, newest first.
+fn listing(mut sessions: Vec<SessionStats>) -> String {
+    sessions.sort_by_key(|stats| std::cmp::Reverse(stats.started));
     let table = Table {
         header: &[
             "Session", "Host", "Started", "Prompt", "Agents", "Calls", "Tools", "Input", "Cached",
@@ -359,7 +401,7 @@ mod tests {
             model: None,
             parent: None,
             owner_job: None,
-            outcome: skyhook::session::stats::AgentOutcome::Running,
+            outcome: skyhook_display::session::stats::AgentOutcome::Running,
             started: Default::default(),
             usage: Default::default(),
             requests: Default::default(),
@@ -370,7 +412,7 @@ mod tests {
         };
         let stats = SessionStats {
             host: "other-host".parse().unwrap(),
-            session: skyhook::identity::SessionId::from_bytes([1; 16]),
+            session: skyhook_display::identity::SessionId::from_bytes([1; 16]),
             initial_prompt: None,
             started: Default::default(),
             finished: Default::default(),
@@ -414,14 +456,19 @@ mod tests {
         let workspace = workspace.path();
         let config = skyhook::config::Config::from_yaml(crate::tests::CONFIG).unwrap();
         let config = config.into_runtime().unwrap();
-        let builder = skyhook::agent::HarnessBuilder::configured(
+        let harness = skyhook::agent::HarnessConfig::configured(
             &config.default_model(),
-            workspace,
+            skyhook::agent::Root::Local(workspace.into()),
+            crate::workspace::sessions(workspace),
             "skyhook".parse().unwrap(),
         );
-        let builder = builder.unwrap();
-        let builder = builder.session_root(skyhook::config::workspace_session_root(workspace));
-        let session = builder.build().await.unwrap().new_session().await.unwrap();
+        let harness = skyhook::agent::Harness::new(harness.unwrap())
+            .await
+            .unwrap();
+        let session = harness
+            .new_session(SessionId::generate().unwrap())
+            .await
+            .unwrap();
         session.run_script("return 7;".to_owned()).await.unwrap();
         session.shutdown().await.unwrap();
         let id = session.id();
@@ -431,8 +478,8 @@ mod tests {
                 workspace: workspace.to_owned(),
             };
             let mut output = Vec::new();
-            let identity = skyhook::product::Product::identity(&skyhook::product::Skyhook);
-            let result = run(request, &identity, &mut output).await;
+            let product = &skyhook::product::Skyhook;
+            let result = run(product, request, &Mode::Local, &mut output).await;
             result.map(|()| String::from_utf8(output).unwrap())
         };
         let session = |format| StatsTarget::Session(id, format);

@@ -28,51 +28,37 @@ pub(super) enum Unclaimed {
 }
 
 impl JobManager {
-    pub async fn create(&self, spec: JobSpec) -> Result<JobLease, JobError> {
-        let mut leases = self.create_all(vec![spec]).await?;
-        Ok(leases.pop().expect("a lease per created job"))
-    }
-
-    /// Create every job `specs` describes in one commit, in order, with
+    /// Create a job for each of `specs`' agents, in one commit, in order, with
     /// contiguous ids: all of them, each with its lease, or none.
-    pub(crate) async fn create_all(&self, specs: Vec<JobSpec>) -> Result<Vec<JobLease>, JobError> {
-        let session = self.inner.store.id();
-        if specs.iter().any(|spec| spec.agent.session() != session) {
-            return Err(SessionError::WrongSession.into());
-        }
+    pub(crate) async fn create_all(
+        &self,
+        specs: Vec<(AgentId, JobSpec)>,
+    ) -> Result<Vec<JobLease>, JobError> {
         let manager = self.clone();
-        let parents: Vec<_> = specs.iter().filter_map(|spec| spec.parent).collect();
+        let parents: Vec<_> = specs.iter().filter_map(|(_, spec)| spec.parent).collect();
         self.inner
             .store
             .commit_on::<_, JobError>(parents, Command::Start, move |state| {
-                for spec in &specs {
+                for (agent, spec) in &specs {
                     if let Some(parent) = spec.parent
                         && !state.jobs.contains(parent)
                     {
                         return Err(JobError::Unknown(parent));
                     }
                     // Only a busy turn makes calls.
-                    if spec.origin.is_some() && !state.agents.busy(&spec.agent) {
+                    if spec.origin.is_some() && !state.agents.busy(agent) {
                         return Err(JobError::Interrupted);
                     }
                 }
                 let ids = state.jobs.next_ids(specs.len());
                 let (created, journaled): (Vec<_>, Vec<_>) = (ids.into_iter().zip(specs))
-                    .map(|(job, spec)| {
-                        let created = SessionEvent::JobCreated {
-                            origin: spec.origin,
-                            job,
-                            parent: spec.parent,
-                            tool: spec.tool,
-                            role: spec.role,
-                            name: spec.name,
-                            arguments: spec.arguments,
-                            output_schema: spec.output_schema.map(Arc::new),
-                            accepts_input: spec.accepts_input,
-                            background: spec.background,
-                            location: spec.location,
-                        };
-                        ((job, spec.parent), (spec.agent, created))
+                    .map(|(job, (agent, spec))| {
+                        let parent = spec.parent;
+                        let spec = Arc::new(spec);
+                        (
+                            (job, parent),
+                            (agent, SessionEvent::JobCreated { job, spec }),
+                        )
                     })
                     .unzip();
                 // A caller that gives up drops a lease wherever it lands, which
@@ -98,9 +84,12 @@ impl JobManager {
             .await
     }
 
-    /// A new token under `parent`'s while it can still run, or the session root's.
+    /// A new token under `parent`'s while it can still run and is not cancelled,
+    /// or the session root's: a cancellation ends work under it, not what a
+    /// restart runs later.
     pub(super) fn token_under(&self, jobs: &Jobs, parent: Option<JobId>) -> CancellationToken {
         let parent = parent.and_then(|parent| jobs.get(parent)?.live.handles.as_ref());
+        let parent = parent.filter(|parent| !parent.cancellation.is_cancelled());
         match parent {
             Some(parent) => parent.cancellation.child_token(),
             None => self.inner.supervisor.token(),
@@ -256,6 +245,7 @@ impl JobManager {
         let (previous, schema) = self
             .entry(id, |entry| {
                 let schema = entry
+                    .spec
                     .output_schema
                     .clone()
                     .unwrap_or_else(|| Arc::new(Value::Bool(true)));
@@ -383,19 +373,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_refuses_an_unknown_parent_and_another_sessions_agent() {
+    async fn create_refuses_an_unknown_parent() {
         let (_root, jobs, agent) = super::super::tests::runtime().await;
         let unknown = JobId::new(99).unwrap();
         let spec = JobSpec {
             parent: Some(unknown),
-            ..JobSpec::test(agent, "invalid-parent")
+            ..crate::tests::job_spec("invalid-parent")
         };
-        assert!(matches!(jobs.create(spec).await, Err(JobError::Unknown(id)) if id == unknown));
-        let other = AgentId::root(crate::identity::SessionId::generate().unwrap());
-        assert!(matches!(
-            jobs.create(JobSpec::test(other, "wrong-session")).await,
-            Err(JobError::Session(SessionError::WrongSession))
-        ));
+        assert!(
+            matches!(jobs.create(&agent, spec).await, Err(JobError::Unknown(id)) if id == unknown)
+        );
     }
 
     /// A capture that cannot be admitted (invalid UTF-8 or unreadable) is
@@ -404,16 +391,17 @@ mod tests {
     #[tokio::test]
     async fn invalid_or_unreadable_text_captures_still_journal_completion() {
         use skyhook_tools::output::CaptureKind;
-        use std::io::Write as _;
         for unreadable in [false, true] {
             let (_root, jobs, agent) = super::super::tests::runtime().await;
-            let id = jobs.test_create(JobSpec::test(agent, "capture")).await;
+            let id = jobs
+                .test_create(&agent, crate::tests::job_spec("capture"))
+                .await;
             let output = jobs.output(id).await;
             let field = "/result/stdout".parse().unwrap();
-            let mut writer = crate::job::output::create_capture(&output, &field, CaptureKind::Text)
-                .unwrap()
-                .open();
-            writer.write_all(b"partial \xff output").unwrap();
+            let kind = CaptureKind::Text;
+            let mut writer =
+                crate::job::output::StoredCapture::reserve(&output, &field, kind).unwrap();
+            writer.append(b"partial \xff output").unwrap();
             let capture = writer.finish().unwrap();
             if unreadable {
                 output.test_delete_capture(&capture);
@@ -445,7 +433,9 @@ mod tests {
     #[tokio::test]
     async fn a_finish_prepared_again_publishes_over_an_abandoned_preparation() {
         let (_root, jobs, agent) = super::super::tests::runtime().await;
-        let id = jobs.test_create(JobSpec::test(agent, "large")).await;
+        let id = jobs
+            .test_create(&agent, crate::tests::job_spec("large"))
+            .await;
         let large = serde_json::json!({"text": "x".repeat(64 * 1024)});
         let outcome = || JobOutcome::Completed(crate::tool::ToolOutput::new(large.clone()).into());
         let (_, abandoned) = jobs
@@ -465,7 +455,7 @@ mod tests {
     async fn racing_finishes_keep_the_output_of_the_outcome_that_commits() {
         let (_root, jobs, agent) = super::super::tests::runtime().await;
         let lease = jobs
-            .test_running(JobSpec::test(agent.clone(), "raced"))
+            .test_running(&agent, crate::tests::job_spec("raced"))
             .await;
         let (id, run) = (lease.id(), jobs.run(lease.id()).await);
         let (_input, _worker) = lease.split();
@@ -496,7 +486,9 @@ mod tests {
     #[tokio::test]
     async fn a_cancellation_behind_an_in_flight_interruption_settles_after_it() {
         let (_root, jobs, agent) = super::super::tests::runtime().await;
-        let lease = jobs.test_running(JobSpec::test(agent, "interrupted")).await;
+        let lease = jobs
+            .test_running(&agent, crate::tests::job_spec("interrupted"))
+            .await;
         let id = lease.id();
         let (_input, _worker) = lease.split();
         let claim = jobs.claim(jobs.run(id).await, JobEnd::Interrupted).await;
@@ -534,9 +526,9 @@ mod tests {
         let spec = JobSpec {
             accepts_input: true,
             role: JobRole::Agent,
-            ..JobSpec::test(agent, "resumed")
+            ..crate::tests::job_spec("resumed")
         };
-        let lease = jobs.test_running(spec).await;
+        let lease = jobs.test_running(&agent, spec).await;
         let (id, run) = (lease.id(), jobs.run(lease.id()).await);
         let (_input, _worker) = lease.split();
         let handler: ResumeHandler = Arc::new(|_, mut input| {
@@ -595,7 +587,7 @@ mod tests {
     async fn creation_inherits_concurrent_parent_cancellation() {
         let (_root, jobs, agent) = crate::job::tests::runtime().await;
         let parent = jobs
-            .test_create(JobSpec::test(agent.clone(), "parent"))
+            .test_create(&agent, crate::tests::job_spec("parent"))
             .await;
         jobs.test_finish(parent, serde_json::json!("done")).await;
         // Cancellation is ordered behind the creation's commit, and reaches it.
@@ -609,11 +601,12 @@ mod tests {
         let cancelled = cancelled.await;
         let spec = JobSpec {
             parent: Some(parent),
-            ..JobSpec::test(agent, "child")
+            ..crate::tests::job_spec("child")
         };
-        let child = jobs.create(spec).await.unwrap();
+        let child = jobs.create(&agent, spec).await.unwrap();
         bounded(cancelled).await.unwrap();
         assert!(child.cancellation_token().is_cancelled());
+        crate::tests::elapse(crate::job::cancellation::CANCELLATION_GRACE).await;
         let settled = bounded(jobs.wait(child.id(), false)).await;
         assert_eq!(settled.unwrap().state, JobState::Cancelled);
         assert_eq!(creation_count(&jobs), 2);
@@ -627,13 +620,13 @@ mod tests {
     async fn creation_under_a_parent_let_go_inherits_its_ancestry_cancellation() {
         let (_root, jobs, agent) = crate::job::tests::runtime().await;
         let grandparent = jobs
-            .test_create(JobSpec::test(agent.clone(), "grandparent"))
+            .test_create(&agent, crate::tests::job_spec("grandparent"))
             .await;
         let spec = JobSpec {
             parent: Some(grandparent),
-            ..JobSpec::test(agent.clone(), "parent")
+            ..crate::tests::job_spec("parent")
         };
-        let parent = jobs.test_create(spec).await;
+        let parent = jobs.test_create(&agent, spec).await;
         jobs.test_finish(parent, serde_json::json!("done")).await;
         bounded(jobs.wait(parent, true)).await.unwrap();
         jobs.cancel(grandparent).await.unwrap();
@@ -643,21 +636,21 @@ mod tests {
         assert!(jobs.facts(let_go), "let go");
         let spec = JobSpec {
             parent: Some(parent),
-            ..JobSpec::test(agent.clone(), "child")
+            ..crate::tests::job_spec("child")
         };
-        let child = jobs.create(spec).await.unwrap();
+        let child = jobs.create(&agent, spec).await.unwrap();
         assert!(child.cancellation_token().is_cancelled());
         let finished = jobs
-            .test_create(JobSpec::test(agent.clone(), "finished"))
+            .test_create(&agent, crate::tests::job_spec("finished"))
             .await;
         jobs.test_finish(finished, serde_json::json!("done")).await;
         jobs.cancel(finished).await.unwrap();
         bounded(jobs.wait(finished, true)).await.unwrap();
         let spec = JobSpec {
             parent: Some(finished),
-            ..JobSpec::test(agent, "child")
+            ..crate::tests::job_spec("child")
         };
-        let child = jobs.create(spec).await.unwrap();
+        let child = jobs.create(&agent, spec).await.unwrap();
         assert!(child.cancellation_token().is_cancelled());
     }
 
@@ -678,21 +671,21 @@ mod tests {
         let spec = JobSpec {
             accepts_input: true,
             role: JobRole::Agent,
-            ..JobSpec::test(agent.clone(), "owned")
+            ..crate::tests::job_spec("owned")
         };
         let lease: Box<dyn Send> = match op {
             Op::Create => Box::new(()),
-            Op::Transition => Box::new(jobs.test_approving(spec).await),
+            Op::Transition => Box::new(jobs.test_pending(&agent, spec).await),
             Op::Claim | Op::Send => {
                 let handler: ResumeHandler = Arc::new(|value, _| {
                     Box::pin(async move { Ok(ToolOutput::new(value.unwrap()).into()) })
                 });
-                let (lease, _) = jobs.test_agent(spec, handler).await;
+                let (lease, _) = jobs.test_agent(&agent, spec, handler).await;
                 assert_eq!(lease.id(), id);
                 jobs.test_finish(id, serde_json::json!("previous")).await;
                 Box::new(lease)
             }
-            Op::RequestInput => Box::new(jobs.test_running(spec).await),
+            Op::RequestInput => Box::new(jobs.test_running(&agent, spec).await),
         };
         (root, jobs, agent, id, lease)
     }
@@ -700,7 +693,7 @@ mod tests {
     async fn run(op: Op, jobs: JobManager, agent: AgentId, id: JobId) -> Result<(), JobError> {
         match op {
             Op::Create => jobs
-                .create(JobSpec::test(agent, "abandoned"))
+                .create(&agent, crate::tests::job_spec("abandoned"))
                 .await
                 .map(drop),
             Op::Transition => jobs.advance(id, JobTransition::Running).await,
@@ -769,7 +762,7 @@ mod tests {
             bounded(async {
                 while published < total {
                     let update = updates.recv().await.unwrap();
-                    if let crate::session::RuntimeEvent::Record(record) = update.event
+                    if let skyhook_display::session::RuntimeEvent::Record(record) = update.event
                         && record.sequence.get() > journaled as u64
                         && last(&record.event)
                     {

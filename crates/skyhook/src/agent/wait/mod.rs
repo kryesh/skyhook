@@ -1,11 +1,10 @@
 //! Agent-facing event waiting, separate from saved-output inspection.
 
-use super::{HarnessError, SessionRuntime};
+use super::SessionRuntime;
 
 mod delivery;
-use crate::identity::AgentId;
 use crate::{
-    job::{CancellationToken, WaitFloor, Waiting},
+    job::{WaitFloor, Waiting},
     session::{CoreState, Key, Wait},
     tool::{ToolContext, ToolError, ToolOutput},
 };
@@ -57,45 +56,6 @@ enum Unwoken {
 }
 
 impl SessionRuntime {
-    /// Wait for the window open now, if any, to release; the request it precedes
-    /// then counts the input it released as seen. A turn cancelled meanwhile may
-    /// abandon that count, but makes no request, and every later one flushes again.
-    pub(super) async fn flush_events(
-        &self,
-        agent: &AgentId,
-        cancellation: &CancellationToken,
-    ) -> Result<(), HarnessError> {
-        let agent = agent.clone();
-        let scheduled = {
-            let agent = agent.clone();
-            move |state: &mut CoreState| {
-                state.agents.get(&agent).map(|facts| facts.window.scheduled)
-            }
-        };
-        let released = move |requested: Option<u64>| {
-            let (key, decided) = (Key::Agent(agent.clone()), agent.clone());
-            // Without the agent there is nothing to wait out: it was gone when
-            // this registered, in the change that first decides it.
-            let decide = move |state: &CoreState| match (state.agents.get(&decided), requested) {
-                (Some(facts), Some(requested)) => {
-                    (facts.window.released >= requested).then_some(())
-                }
-                _ => Some(()),
-            };
-            let take = move |state: &mut CoreState, ()| {
-                if let Some(facts) = state.agents.get_mut(&agent) {
-                    facts.window.observed_inputs = facts.window.ready_inputs;
-                }
-            };
-            Wait::taking([key], decide, take)
-        };
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => Err(HarnessError::Interrupted),
-            released = self.store.until_after(scheduled, released) => Ok(released?),
-        }
-    }
-
     pub(super) async fn wait_for_event(
         &self,
         context: &ToolContext,
@@ -111,8 +71,9 @@ impl SessionRuntime {
             ));
         }
         // The agent cannot act while its foreground work is outstanding, so that
-        // takes precedence; the next request carries every event together. Waiting
-        // for any open batch to release keeps a burst in one report.
+        // takes precedence; the next request carries every event together. Input
+        // wakes it at once; deliveries once their window releases, which keeps a
+        // burst in one report.
         let keys = [Key::Agent(agent.clone()), Key::Job(caller)];
         let decided = move |state: &CoreState| {
             let waiting = state.jobs.waiting(&agent, caller);
@@ -120,18 +81,19 @@ impl SessionRuntime {
                 return Some(None);
             };
             let window = &facts.window;
-            let (unseen, seen_input, stamp) = match waiting {
+            let (answered, unseen, seen_input, stamp) = match waiting {
                 Waiting::Cancelled => return Some(None),
                 Waiting::Deferred => return None,
                 Waiting::Open {
+                    answered,
                     unseen,
                     seen_input,
                     stamp,
-                } => (unseen, seen_input, stamp),
+                } => (answered, unseen, seen_input, stamp),
             };
-            let input = window.ready_inputs;
-            let ready = input != window.observed_inputs && seen_input != Some(input);
-            ((unseen || ready) && window.settled()).then_some(Some(WaitFloor { stamp, input }))
+            let input = window.inputs;
+            let ready = answered || (state.agents.has_input(&agent) && seen_input != Some(input));
+            (ready || (unseen && window.settled())).then_some(Some(WaitFloor { stamp, input }))
         };
         let timeout = tokio::time::sleep_until(deadline);
         // Parked in the change that first decides, so a concurrent wait that
@@ -176,14 +138,12 @@ pub(super) mod tests {
     use crate::agent::inbox::Coalescing;
     pub(super) use crate::agent::tests::{
         AssistantItem, Script, Step, activity_is, bounded, enqueue_prompts, ephemeral_session,
-        found, job_found, jobs_found, models, provider_name, rendered, response, spawn_prompt,
-        until,
+        found, job_found, jobs_found, models, rendered, response, spawn_prompt, until,
     };
     pub(super) use crate::agent::tests::{Sent, SentPart};
-    use crate::{
-        job::{JobEnvelope, JobOutcome, JobSpec, JobState},
-        tool::ToolOutput,
-    };
+    use crate::{job::JobOutcome, tool::ToolOutput};
+    use skyhook_display::job::{JobEnvelope, JobSpec, JobState};
+    use skyhook_display::session::UserPart;
 
     /// Gated steps, each served to the named model profile's next request.
     pub(in crate::agent) fn tracking_all(
@@ -232,24 +192,23 @@ pub(super) mod tests {
             hint: Some(model.parse().unwrap()),
             ..crate::tests::profile(model, true)
         };
-        let harness = HarnessBuilder::new(root.path(), "test".parse().unwrap())
-            .session_root(root.path().join("sessions"))
-            .coalescing(window)
-            .provider(
-                provider_name("wait-test"),
-                tracking.clone(),
-                models([("root", profile("root")), ("child", profile("child"))]),
-            )
-            .default_model("wait-test/root".parse().unwrap())
-            .build()
-            .await
-            .unwrap();
+        let sessions = root.path().join("sessions");
+        let workspace = crate::agent::Root::Local(root.path().into());
+        let profiles = [("root", profile("root")), ("child", profile("child"))];
+        let models = models("wait-test", tracking.clone(), profiles);
+        let (host, root_model) = ("test".parse().unwrap(), "wait-test/root".parse().unwrap());
+        let config = HarnessConfig {
+            coalescing: window,
+            ..HarnessConfig::new(workspace, sessions, host, models, root_model)
+        };
+        let harness = Harness::new(config).await.unwrap();
         (root, Arc::new(ephemeral_session(&harness).await))
     }
 
     pub(super) async fn running_job(session: &SessionHandle, owner: &AgentId, tool: &str) -> JobId {
         let tool = tool.to_owned();
-        let running = move |job: &JobEnvelope| job.tool == tool && job.state == JobState::Running;
+        let running =
+            move |job: &JobEnvelope| job.spec.tool == tool && job.state == JobState::Running;
         job_found(session, owner, running).await
     }
 
@@ -264,7 +223,7 @@ pub(super) mod tests {
         seconds: u64,
     ) {
         jobs_found(session, owner, [], move |state, jobs| {
-            let mut waits = jobs.into_iter().filter(|job| job.tool == "wait");
+            let mut waits = jobs.into_iter().filter(|job| job.spec.tool == "wait");
             waits
                 .nth(nth - 1)
                 .filter(|job| state.jobs.parked(job.id))
@@ -289,9 +248,9 @@ pub(super) mod tests {
         let jobs = &session.runtime.jobs;
         let spec = JobSpec {
             background: true,
-            ..JobSpec::test(owner.clone(), "wait-fixture")
+            ..crate::tests::job_spec("wait-fixture")
         };
-        let id = jobs.test_running(spec).await.into_test_id();
+        let id = jobs.test_running(owner, spec).await.into_test_id();
         let outcome = JobOutcome::Completed(ToolOutput::new(json!({"value":value})).into());
         jobs.finish(id, outcome).await.unwrap();
         id
@@ -312,9 +271,11 @@ pub(super) mod tests {
             _ => &[],
         });
         let entries = blocks.flat_map(|block| match block {
-            SentPart::Runtime { text } => (crate::session::JOB_EVENTS.body(text))
-                .map(|json| serde_json::from_str::<Vec<Value>>(json).unwrap())
-                .unwrap_or_default(),
+            SentPart::Runtime { text } => {
+                (crate::tests::tag_body(&skyhook_display::session::JOB_EVENTS, text))
+                    .map(|json| serde_json::from_str::<Vec<Value>>(json).unwrap())
+                    .unwrap_or_default()
+            }
             _ => Vec::new(),
         });
         entries
@@ -422,6 +383,75 @@ pub(super) mod tests {
         session.shutdown().await.unwrap();
     }
 
+    /// Input and a turn's own tool results go at once, with what is pending, while
+    /// a delivery from elsewhere alone waits out its window: at a wait, after a tool
+    /// batch, and at an answer, where a direct prompt begins its turn and queued input
+    /// joins the one that answered.
+    #[tokio::test]
+    async fn input_and_tool_results_do_not_wait_out_a_burst_from_elsewhere() {
+        let tracking = tracking(vec![
+            ("root", call("waiting", "wait", json!({}))),
+            ("root", call("update", "todo", json!({"items": []}))),
+            ("root", answer()),
+            ("root", answer()),
+            ("root", answer()),
+        ]);
+        // No permit is ever added: the burst's window stays open throughout.
+        let (window, _gate) = Coalescing::held();
+        let (_root, session) = start_coalescing(&tracking, window).await;
+        let root = &session.root;
+        let turn = spawn_prompt(&session, "start");
+        tracking.pass(0).await;
+        let wait = running_job(&session, root, "wait").await;
+        let job = complete_background(&session, root, "burst-output").await;
+        // A parked job alone is insufficient: its event decision could already
+        // have resolved while the tool still finishes. Observe both the tool's
+        // undecided event wait and its caller's foreground-result wait in the core.
+        bounded(async {
+            loop {
+                let pending = session.runtime.store.read(|state| {
+                    state.jobs.parked(wait) && state.waits_reading(&Key::Job(wait)) == 2
+                });
+                if pending {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(!tracking.requested_from(1));
+        bounded(enqueue_prompts(&session, vec![queued("input-marker")]))
+            .await
+            .unwrap();
+        let request = tracking.pass(1).await;
+        assert_reason(&request, "waiting", "event");
+        assert_eq!(rendered(&request).matches("input-marker").count(), 1);
+        assert_notifications(&events(&request), &[(job, "burst-output")]);
+        assert!(!call_view(&tracking.request(2).await, "update").0);
+        complete_background(&session, root, "late-output").await;
+        let direct = {
+            let session = session.clone();
+            tokio::spawn(async move { session.prompt("direct-marker").await })
+        };
+        tracking.release(2);
+        let request = tracking.request(3).await;
+        assert!(rendered(&request).contains("direct-marker"));
+        assert!(rendered(&request).contains("late-output"));
+        complete_background(&session, root, "later-output").await;
+        bounded(enqueue_prompts(&session, vec![queued("queued-marker")]))
+            .await
+            .unwrap();
+        tracking.release(3);
+        let request = tracking.pass(4).await;
+        assert!(rendered(&request).contains("queued-marker"));
+        assert!(rendered(&request).contains("later-output"));
+        let open = |state: &CoreState| !state.agents.get(root).unwrap().window.settled();
+        assert!(session.runtime.store.read(open));
+        bounded(turn).await.unwrap().unwrap();
+        bounded(direct).await.unwrap().unwrap();
+        session.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn completion_before_wait_registration_is_not_lost() {
         let tracking = tracking(vec![
@@ -463,17 +493,10 @@ pub(super) mod tests {
         let exec = running_job(&session, &session.root, "exec").await;
         tracking.pass(1).await;
         running_job(&session, &session.root, "wait").await;
-        let queued = tokio::spawn({
-            let session = session.clone();
-            async move {
-                enqueue_prompts(&session, vec![queued("bg-marker")])
-                    .await
-                    .pop()
-                    .unwrap()
-            }
-        });
+        bounded(enqueue_prompts(&session, vec![queued("bg-marker")]))
+            .await
+            .unwrap();
         let request = tracking.request(2).await;
-        bounded(queued).await.unwrap().unwrap();
         assert_reason(&request, "hold", "event");
         let state = session.runtime.jobs.snapshot(exec).await.unwrap().state;
         assert_eq!(state, JobState::Running);
@@ -510,26 +533,21 @@ pub(super) mod tests {
         let scripts = async || {
             let jobs = session.runtime.jobs.list(&session.root).await.unwrap();
             jobs.into_iter()
-                .filter(|job| job.tool == "script")
+                .filter(|job| job.spec.tool == "script")
                 .collect::<Vec<_>>()
         };
         let wait = running_job(&session, &session.root, "wait").await;
-        let deferring = session.runtime.jobs.snapshot(wait).await.unwrap().parent;
-        let queued = tokio::spawn({
-            let session = session.clone();
-            async move {
-                enqueue_prompts(&session, vec![queued("park-marker")])
-                    .await
-                    .pop()
-                    .unwrap()
-            }
-        });
-        // The input's batch releases, yet the wait defers to the sleeping script.
+        let deferring = session.runtime.jobs.snapshot(wait).await.unwrap();
+        let deferring = deferring.spec.parent;
+        bounded(enqueue_prompts(&session, vec![queued("park-marker")]))
+            .await
+            .unwrap();
+        // The input is ready, yet the wait defers to the sleeping script.
         let root = session.root.clone();
         let key = Key::Agent(root.clone());
         let released = Wait::on([key], move |state| {
             let window = &state.agents.get(&root)?.window;
-            (window.ready_inputs != window.observed_inputs).then_some(())
+            (window.inputs != window.observed_inputs).then_some(())
         });
         bounded(session.runtime.store.until(released))
             .await
@@ -541,7 +559,9 @@ pub(super) mod tests {
                 .all(|job| job.state == JobState::Running)
         );
         crate::tests::elapse(std::time::Duration::from_secs(1)).await;
-        let done = |job: &crate::job::JobEnvelope| job.tool == "script" && job.state.is_terminal();
+        let done = |job: &skyhook_display::job::JobEnvelope| {
+            job.spec.tool == "script" && job.state.is_terminal()
+        };
         let finished = job_found(&session, &session.root, done).await;
         assert_eq!(Some(finished), deferring);
         // The first to finish is the deferring script, told about the input while
@@ -559,7 +579,6 @@ pub(super) mod tests {
         assert_eq!(value, Some(&json!("event")), "{output:?}");
         time_out(&session, &session.root, 3, 1).await;
         tracking.request(1).await;
-        bounded(queued).await.unwrap().unwrap();
         tracking.release(1);
         bounded(turn).await.unwrap().unwrap();
         session.shutdown().await.unwrap();
@@ -592,17 +611,16 @@ pub(super) mod tests {
                 .views()
                 .into_values()
                 .filter(|job| job.agent == root);
-            let running = waits.filter(|job| job.tool == "wait" && job.state == JobState::Running);
+            let running =
+                waits.filter(|job| job.spec.tool == "wait" && job.state == JobState::Running);
             (running.count() >= 2).then_some(())
         })
         .await;
         let prompt = queued("concurrent-wake-marker");
-        let queued = tokio::spawn({
-            let session = session.clone();
-            async move { enqueue_prompts(&session, vec![prompt]).await.pop().unwrap() }
-        });
+        bounded(enqueue_prompts(&session, vec![prompt]))
+            .await
+            .unwrap();
         let request = tracking.request(1).await;
-        bounded(queued).await.unwrap().unwrap();
         assert_reason(&request, "first", "event");
         assert_reason(&request, "second", "event");
         assert!(rendered(&request).contains("concurrent-wake-marker"));
@@ -610,6 +628,40 @@ pub(super) mod tests {
         time_out(&session, &session.root, 3, 1).await;
         assert_reason(&tracking.pass(2).await, "again", "timeout");
         bounded(turn).await.unwrap().unwrap();
+        session.shutdown().await.unwrap();
+    }
+
+    /// A command, such as a direct prompt, wakes a wait so the turn can end, though
+    /// no request of that turn carries it; the request seen, it wakes no later wait,
+    /// and it runs once the turn ends.
+    #[tokio::test]
+    async fn a_command_that_woke_a_wait_does_not_wake_the_next() {
+        let tracking = tracking(vec![
+            ("root", call("first", "wait", json!({"timeout": 1}))),
+            ("root", call("second", "wait", json!({"timeout": 1}))),
+            ("root", answer()),
+            ("root", answer()),
+        ]);
+        let (_root, session) = start(&tracking).await;
+        let turn = spawn_prompt(&session, "start");
+        tracking.pass(0).await;
+        let wait = running_job(&session, &session.root, "wait").await;
+        found(&session, [Key::Job(wait)], move |state| {
+            state.jobs.parked(wait).then_some(())
+        })
+        .await;
+        let direct = {
+            let session = session.clone();
+            tokio::spawn(async move { session.prompt("direct-marker").await })
+        };
+        let first = tracking.pass(1).await;
+        assert_reason(&first, "first", "event");
+        assert!(!rendered(&first).contains("direct-marker"));
+        time_out(&session, &session.root, 2, 1).await;
+        assert_reason(&tracking.pass(2).await, "second", "timeout");
+        bounded(turn).await.unwrap().unwrap();
+        assert!(rendered(&tracking.pass(3).await).contains("direct-marker"));
+        bounded(direct).await.unwrap().unwrap();
         session.shutdown().await.unwrap();
     }
 
@@ -629,13 +681,11 @@ pub(super) mod tests {
         let script = running_job(&session, &session.root, "script").await;
         running_job(&session, &session.root, "wait").await;
         let prompt = queued("queued-respin-marker");
-        let queued = tokio::spawn({
-            let session = session.clone();
-            async move { enqueue_prompts(&session, vec![prompt]).await.pop().unwrap() }
-        });
+        bounded(enqueue_prompts(&session, vec![prompt]))
+            .await
+            .unwrap();
         time_out(&session, &session.root, 2, 1).await;
         let request = tracking.request(1).await;
-        bounded(queued).await.unwrap().unwrap();
         let output = session
             .runtime
             .jobs
@@ -692,19 +742,14 @@ pub(super) mod tests {
             arrives.await;
             let (applied, decided) = std::sync::mpsc::channel();
             store.enqueue(move |state| {
-                let input = super::super::queue::QueuedInput {
+                let input = super::super::queue::Input {
                     content: vec![UserPart::Text {
                         text: "racing input".into(),
                     }],
                     attachments: Vec::new(),
                     options: Default::default(),
-                    cancellation: Default::default(),
-                    committed: tokio::sync::oneshot::channel().0,
                 };
-                state
-                    .agents
-                    .send(&owner, AgentCommand::QueuedInputs(vec![input]));
-                state.agents.get_mut(&owner).unwrap().window.release();
+                state.agents.queue(&owner, vec![input]);
                 state.defer(move || applied.send(()).unwrap());
             });
             // Holding this runtime's only thread until the wait has decided.
@@ -716,12 +761,12 @@ pub(super) mod tests {
         // Whichever wait reported it, the other only times out.
         let mut elapsed = false;
         loop {
-            let settled = move |state: &CoreState, jobs: Vec<crate::job::JobEnvelope>| {
+            let settled = move |state: &CoreState, jobs: Vec<skyhook_display::job::JobEnvelope>| {
                 let script = crate::job::tests::job_snapshot(state, script)?;
                 if script.state.is_terminal() {
                     return Some(true);
                 }
-                let mut waits = jobs.iter().filter(|job| job.tool == "wait");
+                let mut waits = jobs.iter().filter(|job| job.spec.tool == "wait");
                 // Parked, its deadline is set: time let pass sooner would not count.
                 let second = waits.nth(1)?.id;
                 (!elapsed && state.jobs.parked(second)).then_some(false)
@@ -779,7 +824,7 @@ pub(super) mod tests {
 
     /// Interrupting before `agent` runs tools races the guard.
     async fn running_tools(session: &SessionHandle, agent: &AgentId) {
-        let tools = |state: &_| matches!(state, crate::session::AgentActivity::Tools);
+        let tools = |state: &_| matches!(state, skyhook_display::session::AgentActivity::Tools);
         activity_is(session, agent, tools).await;
     }
 
@@ -861,9 +906,11 @@ pub(super) mod tests {
         session.shutdown().await.unwrap();
     }
 
+    /// Deliveries wait out their window for an idle agent, and for a turn that
+    /// answered while they arrived: it goes on for them only once the window releases.
     #[tokio::test]
     async fn idle_agent_batches_background_notifications_without_a_wait_call() {
-        let tracking = tracking(vec![("root", answer()); 3]);
+        let tracking = tracking(vec![("root", answer()); 4]);
         let (window, gate) = Coalescing::held();
         let (_root, session) = start_coalescing(&tracking, window).await;
         let root = &session.root;
@@ -873,6 +920,8 @@ pub(super) mod tests {
 
         let first = complete_background(&session, root, "idle-first-output").await;
         let second = complete_background(&session, root, "idle-second-output").await;
+        // Taken in the change that makes it pending, a delivery would have begun a turn.
+        assert_eq!(crate::agent::tests::turn(&session, root), Turn::Idle);
         gate.add_permits(1);
         let next = tracking.request(1).await;
         let notifications = events(&next);
@@ -881,23 +930,161 @@ pub(super) mod tests {
 
         let barrier = spawn_prompt(&session, "idle-batch-barrier");
         tracking.release(1);
-        let final_request = tracking.pass(2).await;
+        let final_request = tracking.request(2).await;
         let messages = rendered(&final_request);
         assert!(messages.contains("idle-batch-barrier"));
         // completed output must not be injected twice
         assert_eq!(events(&final_request), notifications);
+
+        let late = complete_background(&session, root, "late-output").await;
+        let pending = || crate::agent::tests::pending(&session, root);
+        let reading = || {
+            let reading = |state: &CoreState| state.waits_reading(&Key::Agent(root.clone()));
+            session.runtime.store.read(reading)
+        };
+        let until = async |done: &dyn Fn() -> bool| {
+            bounded(async {
+                while !done() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+        };
+        // The window task reads the agent while it holds the burst open.
+        until(&|| reading() == 1).await;
+        tracking.release(2);
+        // Waiting out the window, the answered turn reads its agent too; gone on at
+        // once, it would take the delivery.
+        until(&|| reading() > 1 || !pending()).await;
+        assert!(pending());
+        gate.add_permits(1);
+        let late_request = tracking.pass(3).await;
+        let late = [(late, "late-output")];
+        assert_notifications(&events(&late_request)[notifications.len()..], &late);
         bounded(barrier).await.unwrap().unwrap();
         session.shutdown().await.unwrap();
     }
-    /// A sibling call that fails before it has a job is answered with the same batch.
+
+    /// Previously delivered work and the script's background children leave no
+    /// event behind. Every child is held at its provider so none can report yet.
     #[tokio::test]
-    async fn a_jobless_sibling_answer_resolves_its_responses_wait() {
+    async fn delivered_input_and_script_background_children_do_not_wake_wait() {
+        let source = "const ids = []; for (let i = 0; i < 8; i++) { \
+            const child = await tool.agent({bg:true, name:'child-'+i, \
+            model:'wait-test/child', prompt:'work'}); ids.push(child.id); } return ids;";
+        let mut steps = vec![("root", call("launch", "script", json!({"source":source})))];
+        steps.extend((0..8).map(|_| ("child", answer())));
+        steps.extend([
+            ("root", call("waiting", "wait", json!({"timeout":1}))),
+            ("root", answer()),
+        ]);
+        let tracking = tracking(steps);
+        let (_root, session) = start(&tracking).await;
+        let turn = spawn_prompt(&session, "start");
+        tracking.request(0).await;
+        complete_background(&session, &session.root, "delivered-background-marker").await;
+        enqueue_prompts(&session, vec![queued("delivered-input-marker")])
+            .await
+            .unwrap();
+        tracking.release(0);
+        for child in 1..=8 {
+            tracking.request(child).await;
+        }
+        let delivered = tracking.pass(9).await;
+        assert_eq!(events(&delivered).len(), 1);
+        assert_eq!(
+            rendered(&delivered)
+                .matches("delivered-input-marker")
+                .count(),
+            1
+        );
+        let (failed, launched) = call_view(&delivered, "launch");
+        assert!(!failed, "{launched}");
+        assert_eq!(launched["result"]["value"].as_array().unwrap().len(), 8);
+        time_out(&session, &session.root, 1, 1).await;
+        let next = tracking.pass(10).await;
+        assert_reason(&next, "waiting", "timeout");
+        assert_eq!(events(&next), events(&delivered));
+        assert!(agent_messages(&next).is_empty());
+        assert_eq!(rendered(&next).matches("delivered-input-marker").count(), 1);
+        bounded(turn).await.unwrap().unwrap();
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn withdrawn_input_does_not_wake_wait() {
+        let tracking = tracking(vec![
+            ("root", call("waiting", "wait", json!({"timeout":1}))),
+            ("root", answer()),
+        ]);
+        let (_root, session) = start(&tracking).await;
+        let turn = spawn_prompt(&session, "start");
+        tracking.request(0).await;
+        let rows = enqueue_prompts(&session, vec![queued("withdrawn-marker")])
+            .await
+            .unwrap();
+        let owner = session.root.clone();
+        let released = Wait::on([Key::Agent(owner.clone())], move |state| {
+            let window = &state.agents.get(&owner)?.window;
+            (window.inputs != window.observed_inputs).then_some(())
+        });
+        bounded(session.runtime.store.until(released))
+            .await
+            .unwrap();
+        assert!(session.withdraw(rows[0]).await.is_some());
+        tracking.release(0);
+        time_out(&session, &session.root, 1, 1).await;
+        let request = tracking.pass(1).await;
+        assert!(!rendered(&request).contains("withdrawn-marker"));
+        assert_reason(&request, "waiting", "timeout");
+        bounded(turn).await.unwrap().unwrap();
+        session.shutdown().await.unwrap();
+    }
+
+    /// A model's `wait` returns as an event once another call of its own response has
+    /// its result, whether that call ran as a job or ended without one.
+    #[tokio::test]
+    async fn a_wait_beside_an_ended_sibling_resolves_as_an_event() {
+        for sibling in [
+            call_at(0, "update", "todo", json!({"items":[]})),
+            call_at(0, "unknown", "no_such_tool", json!({})),
+        ] {
+            let tracking = tracking_all(vec![
+                (
+                    "root",
+                    vec![sibling, call_at(1, "waiting", "wait", json!({}))],
+                ),
+                ("root", vec![answer()]),
+            ]);
+            let (_root, session) = start(&tracking).await;
+            let turn = spawn_prompt(&session, "start");
+            tracking.pass(0).await;
+            assert_reason(&tracking.pass(1).await, "waiting", "event");
+            assert_eq!(bounded(turn).await.unwrap().unwrap(), "done");
+            session.shutdown().await.unwrap();
+        }
+    }
+
+    /// A sibling is the call of the wait's own response: one whose id a live background
+    /// job of an earlier response also carries wakes the wait all the same.
+    #[tokio::test]
+    async fn a_reused_call_id_still_wakes_the_wait() {
         let tracking = tracking_all(vec![
             (
                 "root",
+                vec![call_at(
+                    0,
+                    "dup",
+                    "agent",
+                    json!({"prompt":"work", "model":"wait-test/child", "bg":true}),
+                )],
+            ),
+            ("child", vec![answer()]),
+            (
+                "root",
                 vec![
-                    call_at(0, "unknown", "no_such_tool", json!({})),
-                    call_at(1, "waiting", "wait", json!({})),
+                    call_at(0, "dup", "todo", json!({"items":[]})),
+                    call_at(1, "waiting", "wait", json!({"timeout":30})),
                 ],
             ),
             ("root", vec![answer()]),
@@ -905,8 +1092,11 @@ pub(super) mod tests {
         let (_root, session) = start(&tracking).await;
         let turn = spawn_prompt(&session, "start");
         tracking.pass(0).await;
-        assert_reason(&tracking.pass(1).await, "waiting", "event");
-        assert_eq!(bounded(turn).await.unwrap().unwrap(), "done");
+        tracking.request(1).await;
+        tracking.pass(2).await;
+        assert_reason(&tracking.pass(3).await, "waiting", "event");
+        tracking.release(1);
+        drop(turn);
         session.shutdown().await.unwrap();
     }
 }

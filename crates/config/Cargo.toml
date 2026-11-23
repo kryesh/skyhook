@@ -1,0 +1,23 @@
+[package]
+name = "skyhook-config"
+description = "What a Skyhook configuration file's text says of its targets: the YAML reader, the targets a file defines, their own checks, the rules of their routes, and where a user's configuration is kept"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+skyhook-base.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+serde_with.workspace = true
+skyhook-worker.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

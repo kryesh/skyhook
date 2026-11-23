@@ -3,7 +3,6 @@
 use super::columns::RequestColumns;
 use super::document::update_entry_rows;
 use super::rows::{Laid, RowBlocks};
-use super::sidebar::{Grants, GrantsKey};
 use crate::tui::app::App;
 use crate::tui::model;
 use crate::tui::model::Tab;
@@ -20,7 +19,7 @@ pub struct RenderState {
     pub reset: bool,
     pub rows: RowBlocks,
     pub width: u16,
-    pub agent: skyhook::identity::AgentId,
+    pub agent: skyhook_display::identity::AgentId,
     /// The window the rows were laid out from.
     pub window: Option<u64>,
     /// Where the view's top resolved to in these rows.
@@ -30,8 +29,6 @@ pub struct RenderState {
     pub highlights: super::super::tool_view::HighlightCache,
     pub(super) request_columns: RequestColumns,
     prepared: Prepared,
-    /// The sidebar's grants, and what they were read for.
-    pub(super) grants: Option<(GrantsKey, Grants)>,
     /// What the last frame drew where, for hit testing and page geometry.
     pub hits: Vec<(Rect, super::super::app::Hit)>,
     pub content_rect: Rect,
@@ -47,7 +44,7 @@ pub struct RenderState {
 
 impl RenderState {
     pub fn new(
-        agent: skyhook::identity::AgentId,
+        agent: skyhook_display::identity::AgentId,
         notify: tokio::sync::mpsc::UnboundedSender<super::super::app::Work>,
     ) -> Self {
         Self {
@@ -61,7 +58,6 @@ impl RenderState {
             highlights: super::super::tool_view::HighlightCache::with_notify(notify),
             request_columns: RequestColumns::default(),
             prepared: Prepared::default(),
-            grants: None,
             hits: Vec::new(),
             content_rect: Rect::default(),
             tree_rect: Rect::default(),
@@ -77,7 +73,6 @@ impl RenderState {
     pub fn reset_session(&mut self) {
         self.reset = true;
         self.highlights.clear();
-        self.grants = None;
     }
 
     /// Let go of every laid-out row, as a session out of view keeps none.
@@ -412,26 +407,31 @@ pub(super) mod tests {
         played::{
             answered, ask, call, count, exchange, observe_record, observe_until, played_fixture,
         },
-        tests::{capture_work, draw, draw_sized, fixture, recv, viewing, viewing_within},
+        tests::{
+            capture_work, draw, draw_sized, fixture, record_status, recv, viewing, viewing_within,
+        },
     };
     use super::*;
     use crate::tests::bounded;
     use crate::tui::render::row::Row;
     use serde_json::json;
-    use skyhook::agent::SessionHandle;
-    use skyhook::provider::protocol::AssistantItem;
-    use skyhook::session::SessionEvent;
+    use skyhook::display::Viewer;
+    use skyhook_display::Rename;
+    use skyhook_display::provider::protocol::AssistantItem;
+    use skyhook_display::session::SessionEvent;
 
     /// A session whose root journaled `count` statuses, one line each.
-    pub(crate) async fn statuses(count: usize) -> (tempfile::TempDir, App, SessionHandle) {
+    pub(crate) async fn statuses(count: usize) -> (tempfile::TempDir, App, Viewer) {
         let (root, app) = fixture().await;
-        let session = app.session().unwrap().clone();
-        let agent = session.root_agent().clone();
+        let viewer = app.viewer().unwrap().clone();
+        let agent = viewer.facts().root.clone();
         for status in 0..count {
             let message = format!("status {status}");
-            session.record_status(agent.clone(), message).await.unwrap();
+            record_status(&viewer, agent.clone(), message)
+                .await
+                .unwrap();
         }
-        (root, app, session)
+        (root, app, viewer)
     }
 
     /// A session whose root journaled statuses of mixed heights, more than a window of
@@ -439,10 +439,10 @@ pub(super) mod tests {
     /// beside the view, after the first of them.
     pub(in crate::tui::render) async fn mixed_history(
         budget: model::Budget,
-    ) -> (tempfile::TempDir, App, SessionHandle) {
+    ) -> (tempfile::TempDir, App, Viewer) {
         let (root, app) = fixture().await;
-        let session = app.session().unwrap().clone();
-        let agent = session.root_agent().clone();
+        let viewer = app.viewer().unwrap().clone();
+        let agent = viewer.facts().root.clone();
         let long = "word ".repeat(60);
         for status in 0..budget.kept + 2 * budget.page {
             // Runs of alternating heights, a hundred statuses long at the terminal's
@@ -453,17 +453,17 @@ pub(super) mod tests {
                 ""
             };
             let message = format!("status {status} {tail}");
-            session.record_status(agent.clone(), message).await.unwrap();
+            record_status(&viewer, agent.clone(), message)
+                .await
+                .unwrap();
             if status == budget.kept / 2 {
                 for title in 0..budget.kept / 2 + budget.page {
-                    session
-                        .rename(Some(format!("title {title}")))
-                        .await
-                        .unwrap();
+                    let title = Some(format!("title {title}"));
+                    viewer.call(Rename { title }).await.unwrap();
                 }
             }
         }
-        (root, app, session)
+        (root, app, viewer)
     }
 
     /// Draw until the window has nothing in flight, landing what it reads.
@@ -495,8 +495,8 @@ pub(super) mod tests {
     async fn a_fling_stops_at_what_is_not_loaded() {
         const PAGE: usize = model::Budget::DEFAULT.page;
         const STATUSES: usize = 5 * PAGE / 2;
-        let (_root, _app, session) = statuses(STATUSES).await;
-        let (_viewer, mut app) = viewing(&session, Tab::Conversation).await;
+        let (_root, _app, viewer) = statuses(STATUSES).await;
+        let (_viewer, mut app) = viewing(&viewer, Tab::Conversation).await;
         let mut work = capture_work(&mut app);
         let anchored = |app: &App| match app.focus_of_view() {
             model::Edge::At(model::Focus::Ordinal(ordinal)) => ordinal,
@@ -538,26 +538,26 @@ pub(super) mod tests {
     async fn the_view_crosses_records_that_show_nothing_holding_none() {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
         let (_root, app) = fixture().await;
-        let session = app.session().unwrap().clone();
-        let agent = session.root_agent().clone();
+        let viewer = app.viewer().unwrap().clone();
+        let agent = viewer.facts().root.clone();
         let budget = model::Budget::SMALL;
         for side in 0..2 {
             for status in 0..20 {
                 let message = format!("side {side} status {status}");
-                session.record_status(agent.clone(), message).await.unwrap();
+                record_status(&viewer, agent.clone(), message)
+                    .await
+                    .unwrap();
             }
             for title in (side == 0)
                 .then_some(0..budget.kept + budget.page)
                 .into_iter()
                 .flatten()
             {
-                session
-                    .rename(Some(format!("title {title}")))
-                    .await
-                    .unwrap();
+                let title = Some(format!("title {title}"));
+                viewer.call(Rename { title }).await.unwrap();
             }
         }
-        let (_viewer, mut app) = viewing_within(&session, Tab::Conversation, budget).await;
+        let (_viewer, mut app) = viewing_within(&viewer, Tab::Conversation, budget).await;
         let mut work = capture_work(&mut app);
         let kept = |app: &App| {
             let transcript = app.window.as_ref().and_then(model::Window::transcript);
@@ -586,11 +586,16 @@ pub(super) mod tests {
     /// them, draws a view scrolled to its top.
     #[tokio::test]
     async fn a_frame_with_no_conversation_rows_draws_a_scrolled_view() {
-        let (_root, _app, session) = statuses(8).await;
-        let (_viewer, mut app) = viewing(&session, Tab::Conversation).await;
+        use crate::tui::app::tests::{asking_fixture, option, question};
+        let (_root, mut app, asks) = asking_fixture().await;
+        let viewer = app.viewer().unwrap().clone();
+        for status in 0..8 {
+            let (agent, message) = (viewer.facts().root.clone(), format!("status {status}"));
+            record_status(&viewer, agent, message).await.unwrap();
+        }
         // A question's prompt takes the composer's place and every row above it.
-        let option = crate::tui::app::tests::option("Yes", "Go ahead");
-        let _asked = crate::tui::app::tests::question(&mut app, "A question".into(), vec![option]);
+        let option = option("Yes", "Go ahead");
+        let _asked = question(&mut app, &asks, "A question".into(), vec![option]).await;
         app.toast("notice");
         app.scroll_to(Some(0));
         draw_sized(&mut app, 80, 9);
@@ -603,8 +608,8 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_scrolled_view_keeps_its_entry_across_layouts() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let (_root, _app, session) = statuses(400).await;
-        let (_viewer, mut app) = viewing(&session, Tab::Conversation).await;
+        let (_root, _app, viewer) = statuses(400).await;
+        let (_viewer, mut app) = viewing(&viewer, Tab::Conversation).await;
         let mut work = capture_work(&mut app);
         let fill =
             async |app: &mut App, work: &mut tokio::sync::mpsc::UnboundedReceiver<Work>, width| {
@@ -642,10 +647,14 @@ pub(super) mod tests {
         // and pages on past what the updates reported while it reads them.
         let ahead = app.entry_count() + 10;
         for status in 0..60 {
-            let agent = session.root_agent().clone();
-            bounded(session.record_status(agent, format!("unobserved {status}")))
-                .await
-                .unwrap();
+            let agent = viewer.facts().root.clone();
+            bounded(record_status(
+                &viewer,
+                agent,
+                format!("unobserved {status}"),
+            ))
+            .await
+            .unwrap();
         }
         app.view().top = Some(model::Anchor::ordinal(ahead));
         app.release();
@@ -668,7 +677,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_child_under_an_old_parent_moves_the_rows_after_it() {
         let (_root, mut app, mut model, session) = played_fixture().await;
-        let asked = ask(&session, "start");
+        let asked = ask(app.viewer().unwrap(), "start");
         let source = "await receive(); return await tool.exec({command: ['true']});";
         let script = call("script", "script", json!({"source": source, "bg": true}), 1);
         model.turn().await.end(vec![script]);
@@ -677,7 +686,11 @@ pub(super) mod tests {
         observe_until(&mut app, |app| count(&app.journal, answered) == 1).await;
         let later = vec![AssistantItem::text("text", 0, "later answer")];
         exchange(&mut app, &mut model, "more", later).await;
-        let parent = app.snapshot.jobs.values().find(|job| job.tool == "script");
+        let parent = app
+            .snapshot
+            .jobs
+            .values()
+            .find(|job| job.spec.tool == "script");
         let parent = parent.unwrap().id;
         draw(&mut app);
         let position = |app: &App, text: &str| {
@@ -706,7 +719,7 @@ pub(super) mod tests {
             let session = session.clone();
             async move { session.run_script(send).await }
         });
-        let child = |event: &SessionEvent| matches!(event, SessionEvent::JobCreated { parent: Some(owner), .. } if *owner == parent);
+        let child = |event: &SessionEvent| matches!(event, SessionEvent::JobCreated { spec, .. } if spec.parent == Some(parent));
         observe_record(&mut app, child).await;
         // The child's card arrives above the view, which keeps its place.
         let (shown, moved) = at_first(&mut app);
@@ -716,7 +729,7 @@ pub(super) mod tests {
         let card = app.entries().iter().position(|entry| {
             entry
                 .job_id()
-                .is_some_and(|job| app.snapshot.jobs[&job].parent == Some(parent))
+                .is_some_and(|job| app.snapshot.jobs[&job].spec.parent == Some(parent))
         });
         assert!(card.unwrap() < position(&app, "later answer"));
         let texts = |app: &App| app.render.rows.iter().map(Row::text).collect::<Vec<_>>();

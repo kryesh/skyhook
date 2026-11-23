@@ -2,20 +2,21 @@
 //! profile, grants and todos come from, where its last turn stands, how its work last
 //! ended, the occupancy it reported and its usage, and what the fold decided of its
 //! answers, retried failures and failed turns. The core folds it as records commit and
-//! writes each agent's row in their transaction; hosts fold [`Turns`] alone.
+//! writes each agent's row in their transaction; hosts fold [`Turns`](skyhook_display::session::Turns) alone.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::identity::AgentId;
-use crate::tool::policy::CapabilitySet;
-use crate::{
+use skyhook_base::enums::Kinds;
+use skyhook_display::identity::AgentId;
+use skyhook_display::session::agent_state::{Outcome, TurnStep, gauged, turn_step};
+use skyhook_display::tool::policy::CapabilitySet;
+use skyhook_display::{
     provider::protocol::{Usage, UsageTotals},
     session::{
-        AttemptFailure, CompletedOutcome, EventRecord, Fact, HostCursor, ModelPurpose, RecordSeq,
-        RequestPhase, RequestRecord, RequestSeq, ResidentLedger, SessionEvent, requests::Folded,
+        AttemptFailure, EventRecord, Fact, Failure, HostCursor, ModelPurpose, RecordSeq,
+        RequestPhase, RequestRecord, RequestSeq, ResidentLedger, SessionEvent, TurnFailure,
+        requests::Folded,
     },
-    session::{Failure, TurnFailure},
 };
-use skyhook_base::enums::Kinds;
 
 /// Where an agent's journal leaves its last turn: its newest message awaits the model
 /// or answers it, a failure since stopped it, or one was reported with nothing open to
@@ -27,16 +28,6 @@ pub(crate) enum Last {
     Answered,
     Failed(Failure),
     Refused(Failure),
-}
-
-/// How an agent's work last ended since its latest request: an idle root that was
-/// interrupted completed.
-#[derive(Clone, Debug, PartialEq, Kinds)]
-#[kinds(name = OutcomeKind, serde(rename_all = "snake_case"))]
-pub(crate) enum Outcome {
-    Completed,
-    Interrupted,
-    Failed(Failure),
 }
 
 /// A fact, and the record that left it with when it was journaled.
@@ -374,96 +365,13 @@ pub(crate) struct Rows<'a> {
     pub(crate) decided: Vec<Decided>,
 }
 
-/// How a record moves its agent's turn.
-enum TurnStep {
-    Begins,
-    Ends,
-}
-
-/// How `record`, which `ledger` has folded, moves its agent's turn: the first agent
-/// request after the last turn ended begins one, and a response that calls no tools
-/// or the agent stopping ends it.
-fn turn_step(record: &EventRecord, ledger: &ResidentLedger) -> Option<TurnStep> {
-    match &record.event {
-        SessionEvent::ModelRequested { .. } => ledger
-            .get(record.sequence.request())
-            .filter(|request| request.purpose == ModelPurpose::Agent)
-            .map(|_| TurnStep::Begins),
-        SessionEvent::ResponseCompleted { outcome, .. }
-            if *outcome != CompletedOutcome::ToolUse =>
-        {
-            Some(TurnStep::Ends)
-        }
-        SessionEvent::AgentCompleted
-        | SessionEvent::AgentInterrupted
-        | SessionEvent::AgentFailed { .. } => Some(TurnStep::Ends),
-        _ => None,
-    }
-}
-
-/// What `record`, which `ledger` has folded, makes its agent's context gauge show:
-/// the completed request whose response reported its occupancy, with that occupancy,
-/// or nothing once a checkpoint replaced the history it measured.
-pub(crate) fn gauged<'a>(
-    ledger: &'a ResidentLedger,
-    record: &EventRecord,
-) -> Option<Option<(RequestSeq, &'a crate::session::RequestRecord, u64)>> {
-    match &record.event {
-        SessionEvent::Compaction { .. } => Some(None),
-        // Only an agent's own requests complete responses; a summary installs a checkpoint.
-        SessionEvent::ResponseCompleted { attempt, .. } => {
-            let request = ledger.get(attempt.request)?;
-            let tokens = request.phase.completed_usage()?.occupancy()?;
-            Some(Some((attempt.request, request, tokens)))
-        }
-        _ => None,
-    }
-}
-
-/// Agents inside a turn, with when it began (epoch milliseconds): from the first
-/// model request after the last turn ended, until a response ends it without
-/// calling tools or the agent stops.
-#[derive(Clone, Debug, Default)]
-pub struct Turns(HashMap<AgentId, i64>);
-
-impl Turns {
-    /// Fold one record after `ledger` has, returning when the turn it ended began.
-    pub fn observe(&mut self, record: &EventRecord, ledger: &ResidentLedger) -> Option<i64> {
-        match turn_step(record, ledger)? {
-            TurnStep::Begins => {
-                (self.0)
-                    .entry(record.agent.clone())
-                    .or_insert(record.timestamp_millis);
-                None
-            }
-            TurnStep::Ends => self.0.remove(&record.agent),
-        }
-    }
-
-    /// When the agent's open turn began.
-    pub fn started(&self, agent: &AgentId) -> Option<i64> {
-        self.0.get(agent).copied()
-    }
-}
-
-/// Agents inside a turn, with when it began.
-impl FromIterator<(AgentId, i64)> for Turns {
-    fn from_iter<I: IntoIterator<Item = (AgentId, i64)>>(turns: I) -> Self {
-        Self(turns.into_iter().collect())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::SessionId;
-    use crate::{
-        session::CompactionFault,
-        session::{
-            AttemptRef, CompactionFailure, ModelContext,
-            tests::{self, attempt, profile, record, requested},
-        },
-    };
+    use crate::session::tests::{self, attempt, profile, record, requested};
+    use skyhook_display::identity::SessionId;
+    use skyhook_display::session::*;
+    use skyhook_display::session::{AttemptRef, CompactionFailure, CompactionFault};
     use std::sync::Arc;
 
     /// One agent's records folded into a ledger, its turns and its state, each
@@ -502,7 +410,7 @@ mod tests {
 
         /// A request for `purpose`, and when it was made.
         fn request(&mut self, purpose: ModelPurpose) -> (RequestSeq, i64) {
-            let context = ModelContext::test(purpose, profile());
+            let context = crate::tests::model_context(purpose, profile());
             let (context, _) = self.observe(SessionEvent::ModelContext { context });
             let (request, _) = self.observe(requested(context));
             (request.request(), request.get() as i64)
@@ -514,7 +422,7 @@ mod tests {
                     request,
                     attempt: 1,
                 },
-                message: RecordSeq::from(self.next).message(),
+                message: RecordSeq::new(self.next).message(),
                 outcome,
             };
             self.observe(completed).1
@@ -536,7 +444,7 @@ mod tests {
         assert_eq!(fold.complete(first, CompletedOutcome::ToolUse), None);
         let (second, _) = fold.request(ModelPurpose::Agent);
         assert_eq!(fold.turns.started(&fold.agent), Some(start));
-        let answer = RecordSeq::from(fold.next);
+        let answer = RecordSeq::new(fold.next);
         assert_eq!(fold.complete(second, CompletedOutcome::Answer), Some(start));
         assert_eq!(fold.turns.started(&fold.agent), None);
         // Stopping with no turn open, as an idle root does at shutdown, finishes none.
@@ -577,5 +485,339 @@ mod tests {
             fold.observe(failed(error.clone()));
             assert_eq!(fold.state().reported.is_some(), keeps, "{error:?}");
         }
+    }
+}
+
+/// The ledger's fold, as the core's fold of each agent drives it.
+#[cfg(test)]
+mod ledger {
+    use super::*;
+    use crate::session::{
+        agent_state::AgentStates,
+        tests::{self, usage},
+    };
+    use skyhook_display::identity::SessionId;
+    use skyhook_display::session::*;
+    use skyhook_display::{
+        provider::{ProviderErrorKind, protocol::AssistantItem},
+        session::{AttemptRef, CompactionCheckpoint, CompletedOutcome},
+    };
+
+    /// Appends records for one agent, stamped `at(sequence)`, keeping every request
+    /// as the rows do and what the fold decided of each record.
+    struct Journal {
+        agent: AgentId,
+        ledger: ResidentLedger,
+        states: AgentStates,
+        requests: BTreeMap<RequestSeq, RequestRecord>,
+        facts: HashMap<RecordSeq, Fact>,
+        /// What the last record changed.
+        changed: Vec<RequestSeq>,
+        next: u64,
+    }
+
+    impl Journal {
+        fn new() -> Self {
+            Self {
+                agent: AgentId::root(SessionId::from_bytes([7; 16])),
+                ledger: ResidentLedger::default(),
+                states: AgentStates::default(),
+                requests: BTreeMap::new(),
+                facts: HashMap::new(),
+                changed: Vec::new(),
+                next: 1,
+            }
+        }
+
+        fn record(&mut self, event: SessionEvent) -> RecordSeq {
+            let sequence = RecordSeq::new(self.next);
+            self.next += 1;
+            let record = EventRecord {
+                sequence,
+                timestamp_millis: at(sequence),
+                agent: self.agent.clone(),
+                event,
+            };
+            let fact = self.states.apply(&record, &mut self.ledger);
+            self.facts.extend(fact.map(|fact| (sequence, fact)));
+            let changed = self.states.take_unwritten().requests;
+            self.changed = changed.keys().copied().collect();
+            self.requests.extend(changed);
+            sequence
+        }
+
+        fn changed(&self) -> Vec<RequestSeq> {
+            self.changed.clone()
+        }
+
+        /// A request against a fresh context for `purpose`.
+        fn request(&mut self, purpose: ModelPurpose) -> RequestSeq {
+            let context = self.record(SessionEvent::ModelContext {
+                context: crate::tests::model_context(purpose, tests::profile()),
+            });
+            self.record(tests::requested(context)).request()
+        }
+
+        /// A request whose first attempt has started.
+        fn attempted(&mut self, purpose: ModelPurpose) -> RequestSeq {
+            let request = self.request(purpose);
+            self.attempt(request, 1);
+            request
+        }
+
+        fn attempt(&mut self, request: RequestSeq, attempt: u64) {
+            self.record(SessionEvent::ModelAttemptStarted(attempt_ref(
+                request, attempt,
+            )));
+        }
+
+        fn failed(
+            &mut self,
+            request: RequestSeq,
+            attempt: u64,
+            failure: fn(String) -> Failure,
+        ) -> RecordSeq {
+            self.record(SessionEvent::ModelFailed {
+                attempt: attempt_ref(request, attempt),
+                failure: AttemptFailure::Final(failure("boom".into())),
+            })
+        }
+
+        /// A transport failure of `attempt`, retried after `delay_millis`.
+        fn retried(&mut self, request: RequestSeq, attempt: u64, delay_millis: u64) {
+            self.record(SessionEvent::ModelFailed {
+                attempt: attempt_ref(request, attempt),
+                failure: AttemptFailure::Retrying {
+                    message: "boom".into(),
+                    kind: ProviderErrorKind::Transport,
+                    delay: std::time::Duration::from_millis(delay_millis).into(),
+                },
+            });
+        }
+
+        fn reply(&mut self) -> MessageSeq {
+            self.record(SessionEvent::MessageCommitted {
+                message: Message::Assistant(vec![AssistantItem::text("answer", 0, "hi")]),
+            })
+            .message()
+        }
+
+        fn usage(&mut self, request: RequestSeq, usage: Usage) {
+            self.record(SessionEvent::Usage { request, usage });
+        }
+
+        fn record_of(&self, request: RequestSeq) -> &RequestRecord {
+            &self.requests[&request]
+        }
+
+        fn phase(&self, request: RequestSeq) -> &RequestPhase {
+            &self.record_of(request).phase
+        }
+
+        /// When the last record landed.
+        fn now(&self) -> i64 {
+            at(RecordSeq::new(self.next - 1))
+        }
+
+        fn open(&self) -> Option<RequestSeq> {
+            self.ledger.open(&self.agent)
+        }
+
+        fn request_of(&self, message: MessageSeq) -> Option<RequestSeq> {
+            match self.facts.get(&message.into())? {
+                Fact::Answers(request) => Some(*request),
+                _ => None,
+            }
+        }
+    }
+
+    fn at(sequence: impl Into<RecordSeq>) -> i64 {
+        sequence.into().get() as i64 * 1000
+    }
+
+    fn attempt_ref(request: RequestSeq, attempt: u64) -> AttemptRef {
+        AttemptRef { request, attempt }
+    }
+
+    #[test]
+    fn a_request_retries_through_its_journaled_failure_and_completes() {
+        let mut journal = Journal::new();
+        let request = journal.request(ModelPurpose::Agent);
+        assert_eq!(journal.phase(request), &RequestPhase::Requested);
+        assert_eq!(journal.open(), Some(request));
+        assert_eq!(journal.record_of(request).requested_millis, at(request));
+
+        journal.attempt(request, 1);
+        journal.usage(request, usage(5, 0, 0));
+        journal.retried(request, 1, 250);
+        assert_eq!(journal.changed(), [request]);
+        let retrying = RequestPhase::Retrying {
+            attempt: 1,
+            failure: ProviderErrorKind::Transport.error("boom"),
+            due: journal.now() + 250,
+        };
+        assert_eq!(journal.phase(request), &retrying);
+        assert_eq!(journal.open(), Some(request));
+
+        journal.attempt(request, 2);
+        let open = |message, usage| RequestPhase::Open {
+            attempt: 2,
+            message,
+            usage,
+        };
+        assert_eq!(journal.phase(request), &open(None, None));
+        journal.usage(request, usage(10, 2, 3));
+        journal.usage(request, usage(1, 1, 1));
+        let message = journal.reply();
+        // Only the attempt that answers reports for its response.
+        let answered = Some(usage(11, 3, 4));
+        assert_eq!(journal.phase(request), &open(Some(message), answered));
+        assert_eq!(journal.request_of(message), Some(request));
+        let completed = journal.record(SessionEvent::ResponseCompleted {
+            attempt: attempt_ref(request, 2),
+            message,
+            outcome: CompletedOutcome::Answer,
+        });
+        let record = journal.record_of(request);
+        let at = at(completed);
+        let completed = RequestPhase::Completed {
+            attempt: 2,
+            at,
+            usage: answered,
+        };
+        assert_eq!(record.phase, completed);
+        assert_eq!((record.attempts, record.usage), (2, usage(16, 3, 4)));
+        assert_eq!(journal.open(), None);
+        assert_eq!(journal.ledger.latest(&journal.agent), Some(request));
+    }
+
+    /// Each agent numbers its own requests, compaction included; a retry is the same
+    /// request, so it keeps its number.
+    #[test]
+    fn requests_number_per_agent_through_retries() {
+        let mut journal = Journal::new();
+        let (root, child) = (journal.agent.clone(), journal.agent.child(1));
+        let mut numbered = Vec::new();
+        for (agent, purpose) in [
+            (&root, ModelPurpose::Agent),
+            (&child, ModelPurpose::Agent),
+            (&child, ModelPurpose::Compaction),
+            (&root, ModelPurpose::Compaction),
+            (&root, ModelPurpose::Agent),
+            (&child, ModelPurpose::Agent),
+        ] {
+            journal.agent = agent.clone();
+            let request = journal.attempted(purpose);
+            journal.retried(request, 1, 5);
+            journal.attempt(request, 2);
+            numbered.push((agent, request));
+        }
+        let numbers: Vec<_> = (numbered.iter())
+            .map(|&(agent, request)| (agent, journal.record_of(request).number.0.get()))
+            .collect();
+        let expected = [
+            (&root, 1),
+            (&child, 1),
+            (&child, 2),
+            (&root, 2),
+            (&root, 3),
+            (&child, 3),
+        ];
+        assert_eq!(numbers, expected);
+    }
+
+    #[test]
+    fn failures_settle_by_kind() {
+        let mut journal = Journal::new();
+        let refused = journal.attempted(ModelPurpose::Agent);
+        journal.failed(refused, 1, Failure::Refused);
+        let declined = RequestPhase::Failed {
+            attempt: Some(1),
+            failure: Failure::Refused("boom".into()).into(),
+            at: journal.now(),
+        };
+        assert_eq!(journal.phase(refused), &declined);
+
+        // A message outside an open attempt belongs to no request.
+        let stray = journal.reply();
+        assert_eq!(journal.request_of(stray), None);
+
+        let unattempted = journal.request(ModelPurpose::Compaction);
+        let fault =
+            CompactionFault::Checkpoint(skyhook_display::session::CheckpointError::StaleTodos);
+        journal.record(SessionEvent::CompactionFailed {
+            failure: CompactionFailure::Requested(unattempted),
+            error: fault.clone(),
+        });
+        let failed = RequestPhase::Failed {
+            attempt: None,
+            failure: RequestFailure::Compaction(fault),
+            at: journal.now(),
+        };
+        assert_eq!(journal.phase(unattempted), &failed);
+    }
+
+    #[test]
+    fn interruptions_close_only_pending_requests() {
+        let mut journal = Journal::new();
+        let requested = journal.request(ModelPurpose::Agent);
+        let stop = journal.record(SessionEvent::AgentInterrupted);
+        let unattempted = RequestPhase::Interrupted {
+            attempt: None,
+            at: at(stop),
+        };
+        assert_eq!(journal.phase(requested), &unattempted);
+        assert_eq!(journal.changed(), [requested]);
+        // A settled request is left alone by a later interruption.
+        journal.record(SessionEvent::AgentInterrupted);
+        assert_eq!(journal.phase(requested), &unattempted);
+        assert_eq!(journal.changed(), []);
+
+        let after_attempt = |journal: &Journal| RequestPhase::Interrupted {
+            attempt: Some(1),
+            at: journal.now(),
+        };
+        let retrying = journal.attempted(ModelPurpose::Agent);
+        journal.retried(retrying, 1, 5);
+        journal.record(SessionEvent::AgentInterrupted);
+        assert_eq!(journal.phase(retrying), &after_attempt(&journal));
+
+        let cut = journal.attempted(ModelPurpose::Agent);
+        journal.record(SessionEvent::ModelAttemptInterrupted(attempt_ref(cut, 1)));
+        assert_eq!(journal.phase(cut), &after_attempt(&journal));
+
+        // A newer request supersedes whatever the previous one left open, which the
+        // ledger then lets go of.
+        let open = journal.attempted(ModelPurpose::Agent);
+        let next = journal.request(ModelPurpose::Agent);
+        assert_eq!(journal.changed(), [open, next]);
+        assert!(journal.ledger.get(open).is_none());
+        assert_eq!(journal.phase(open), &after_attempt(&journal));
+        assert_eq!(journal.phase(next).settled_at(), None);
+        assert_eq!(journal.open(), Some(next));
+    }
+
+    #[test]
+    fn a_checkpoint_completes_its_summary_request() {
+        let mut journal = Journal::new();
+        let checkpointed = journal.attempted(ModelPurpose::Compaction);
+        journal.record(SessionEvent::Compaction {
+            checkpoint: CompactionCheckpoint {
+                frontier: RecordSeq::new(1),
+                message: Message::User(Vec::new()),
+                todos: Vec::new(),
+                retained: Vec::new(),
+                attempt: attempt_ref(checkpointed, 1),
+                trigger: skyhook_display::session::CompactionTrigger::Occupancy(100),
+            },
+        });
+        let completed = RequestPhase::Completed {
+            attempt: 1,
+            at: journal.now(),
+            usage: None,
+        };
+        assert_eq!(journal.phase(checkpointed), &completed);
+        let record = journal.record_of(checkpointed);
+        assert_eq!(record.purpose, ModelPurpose::Compaction);
     }
 }

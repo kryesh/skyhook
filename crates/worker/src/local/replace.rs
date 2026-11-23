@@ -6,6 +6,7 @@ use crate::fs::Contents;
 use crate::op::{Events, Never, Replace, SHOWN_LINES};
 
 impl crate::op::Operation for Replace {
+    type On = crate::local::Local;
     type Event = Never;
     type End = ();
     type Error = Failure;
@@ -52,7 +53,7 @@ impl crate::op::Operation for Replace {
             ));
         }
         let output = text.replace(&old, &new);
-        crate::fs::atomic_write(path, Contents::Bytes(output.into_bytes()))
+        crate::fs::atomic_write(path, Contents::Bytes(output.into_bytes()), None)
             .await
             .map_err(|error| Failure::atomic(&replace.path, error))?;
         Ok(())

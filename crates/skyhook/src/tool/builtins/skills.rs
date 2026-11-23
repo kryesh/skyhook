@@ -6,20 +6,27 @@ use std::{
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::fs;
+
+mod sync;
+
+pub use sync::{Node as Held, held};
 
 use crate::session::SessionStore;
-use crate::tool::catalog::{Invocation, RegistryError, TARGET, ToolOptions, serialized};
-use crate::tool::policy::{Capability, CapabilitySet};
+use crate::target::{Machine, RootMachine, files};
+use crate::tool::catalog::{Admitted, Invocation, RegistryError, TARGET, ToolOptions, serialized};
 use crate::tool::{ToolError, ToolOutput, ToolRegistryBuilder};
 use skyhook_base::limits::MAX_TEXT_BYTES;
+use skyhook_display::Described;
+use skyhook_display::tool::policy::{Capability, CapabilitySet};
 use skyhook_media::{Finished, MAX_IMAGE_BYTES};
 use skyhook_tools::{
-    diagnostic::{FailureSite, PartialContext, escape_controls},
+    diagnostic::{Diagnostic, FailureSite, PartialContext, escape_controls},
     error::AdmissionError,
 };
-use skyhook_worker::diagnostic::{Operation, Subject};
-use skyhook_worker::fs::FileKind;
+use skyhook_worker::diagnostic::{Fault, Operation, Subject};
+use skyhook_worker::local::Local;
+use skyhook_worker::op::{Entry, EntryKind, ResolvedPath, TargetPath};
+use skyhook_worker::target::Target;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -56,100 +63,350 @@ const MAX_DESCRIPTION_CHARS: usize = 512;
 /// Where skills live, under the user's home and each workspace ancestor.
 const SKILLS_DIR: &str = ".agents/skills";
 /// A skill directory's instructions, with optional YAML frontmatter.
-const INSTRUCTIONS_FILE: &str = "SKILL.md";
+pub const INSTRUCTIONS_FILE: &str = "SKILL.md";
+/// The most bytes of a skill's file the `skill` tool presents; a larger one is only
+/// copied, from the skill's location.
+const MAX_ASSET_BYTES: u64 = if MAX_IMAGE_BYTES > MAX_TEXT_BYTES {
+    MAX_IMAGE_BYTES
+} else {
+    MAX_TEXT_BYTES
+};
 
-#[derive(Clone, Default)]
-pub struct HostSkills {
-    entries: Arc<BTreeMap<String, SkillEntry>>,
-    warnings: Arc<Vec<String>>,
+skyhook_base::string_newtype! {
+    /// A skill's name, which is its directory's: ASCII letters, digits, `-`, `_` and `.`,
+    /// and neither `.` nor `..`.
+    #[derive(PartialOrd, Ord)]
+    pub struct SkillName(InvalidSkillName) = |name| {
+        let named = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
+        let admitted = !matches!(name, "" | "." | "..") && name.bytes().all(named);
+        admitted.then_some(()).ok_or(InvalidSkillName)
+    };
 }
 
-#[derive(Clone)]
-struct SkillEntry {
-    name: String,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a skill's name is ASCII letters, digits, `-`, `_` and `.`, and neither `.` nor `..`")]
+pub struct InvalidSkillName;
+
+pub struct SkillInstructions {
+    text: String,
     description: String,
-    root: PathBuf,
-    instructions: String,
     frontmatter: serde_json::Value,
 }
 
-impl HostSkills {
-    pub async fn discover(workspace: &Path) -> Self {
-        Self::discover_from(workspace, user_skills_root().as_deref()).await
+#[derive(Debug, thiserror::Error)]
+pub enum InvalidSkillInstructions {
+    #[error("{INSTRUCTIONS_FILE} exceeds {MAX_TEXT_BYTES} bytes")]
+    TooLarge,
+    #[error(transparent)]
+    NotText(#[from] std::str::Utf8Error),
+    #[error("{0}")]
+    Unparsed(String),
+}
+
+impl SkillInstructions {
+    /// `bytes` as a skill's instructions: UTF-8 text of at most [`MAX_TEXT_BYTES`] whose
+    /// YAML frontmatter, if it has any, is a mapping, with a description or prose to
+    /// summarize the skill by.
+    pub fn read(bytes: Vec<u8>) -> Result<Self, InvalidSkillInstructions> {
+        if bytes.len() as u64 > MAX_TEXT_BYTES {
+            return Err(InvalidSkillInstructions::TooLarge);
+        }
+        let text = String::from_utf8(bytes).map_err(|error| error.utf8_error())?;
+        let (description, frontmatter) =
+            parse_instructions(&text).map_err(InvalidSkillInstructions::Unparsed)?;
+        Ok(Self {
+            text,
+            description,
+            frontmatter,
+        })
+    }
+}
+
+/// The skills a session offers: those its host supplies and, over them, those of its
+/// workspace. Each is read on the machine that keeps it, with the operations tools run
+/// there.
+#[derive(Clone, Default)]
+pub struct HostSkills {
+    entries: BTreeMap<String, Arc<SkillEntry>>,
+    warnings: Vec<SkillWarning>,
+}
+
+/// Where a description says each skill and each problem is.
+#[derive(Clone, Copy, Debug)]
+pub enum Shown<'a> {
+    /// At its path on the machine that keeps it, each problem as its whole diagnostic.
+    Paths,
+    /// Held by the named holder, whose paths are not shown: each problem by its place
+    /// in the skills directory it was met in, and why.
+    Held(&'a str),
+}
+
+/// What discovery skipped, and why. It reads as the whole diagnostic, which names the
+/// paths its machine resolved.
+#[derive(Clone, Debug)]
+pub struct SkillWarning {
+    path: String,
+    diagnostic: Diagnostic,
+}
+
+impl SkillWarning {
+    fn new(path: impl Into<String>, error: ToolError) -> Self {
+        Self {
+            path: path.into(),
+            diagnostic: at_host(error),
+        }
     }
 
-    async fn discover_from(workspace: &Path, user_root: Option<&Path>) -> Self {
-        let mut entries = BTreeMap::new();
-        let mut warnings = Vec::new();
-        if let Some(user_root) = user_root {
-            scan_root(user_root, &mut entries, &mut warnings).await;
+    /// The directory or file skipped, relative to the directory discovery was given:
+    /// `.` for that directory itself.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn reason(&self) -> String {
+        self.diagnostic.reason()
+    }
+}
+
+impl std::fmt::Display for SkillWarning {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&host_view(&self.diagnostic))
+    }
+}
+
+struct SkillEntry {
+    name: String,
+    /// The machine that keeps the skill: the session host for one its host supplies,
+    /// the root for one of its workspace.
+    machine: Machine,
+    root: ResolvedPath,
+    instructions: SkillInstructions,
+}
+
+impl HostSkills {
+    /// The user's own skills, kept under their home directory on this machine.
+    pub async fn user() -> Self {
+        let home = std::env::home_dir().filter(|home| !home.as_os_str().is_empty());
+        Self::kept(home.map(|home| home.join(SKILLS_DIR))).await
+    }
+
+    /// The skills `directories` hold on this machine, in order: of skills of one name,
+    /// the one in the last directory that holds one is offered. A directory that does
+    /// not exist holds none.
+    pub async fn kept(directories: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut skills = Self::default();
+        for directory in directories {
+            if let Some((machine, directory)) = skills.here(&directory).await {
+                let Ok(()) = skills.scan(&machine, &directory, ".").await;
+            }
         }
-        let workspace = match fs::canonicalize(workspace).await {
-            Ok(workspace) => workspace,
+        skills
+    }
+
+    /// The skill `name` alone of those `directory` holds on this machine, as
+    /// [`kept`](Self::kept) admits it there: the entry the directory lists by that name,
+    /// with no other entry inspected, resolved or read.
+    pub async fn named(directory: &Path, name: &SkillName) -> Self {
+        let mut skills = Self::default();
+        if let Some((machine, directory)) = skills.here(directory).await {
+            // A skill's name is its entry's as the directory lists it: resolving the name
+            // asked for would find whichever entry the file system takes that name for.
+            match files::lists(&directory, name.as_str()).await {
+                Ok(true) => {
+                    let names = vec![name.to_string()];
+                    let Ok(()) = skills.load(&machine, &directory, ".", names).await;
+                }
+                Ok(false) => {}
+                Err(error) => skills.warnings.push(SkillWarning::new(".", error)),
+            }
+        }
+        skills
+    }
+
+    async fn here(&mut self, directory: &Path) -> Option<(Local, TargetPath)> {
+        match files::here(directory).await {
+            Ok(machine) => machine.map(|machine| {
+                let directory = machine.facts().authorization_root;
+                (machine, directory)
+            }),
             Err(error) => {
-                warnings.push(host_warning(ToolError::from(error).operation(
-                    Operation::Resolve,
-                    Subject::WorkingDirectory(spelled(workspace)),
-                )));
-                workspace.to_path_buf()
+                self.warnings.push(SkillWarning::new(".", error));
+                None
+            }
+        }
+    }
+
+    /// These skills under those the root `root` keeps for its workspace on this machine,
+    /// as a session rooted there lays them.
+    pub async fn with_workspace(self, root: &Local) -> Self {
+        let Ok(skills) = self.with_root(root, &root.facts().authorization_root).await;
+        skills
+    }
+
+    /// These skills under those `root` keeps for its `workspace`, in the workspace and
+    /// in each directory above it: of skills of one name, the one nearest the workspace
+    /// is offered, and any of them rather than the host's.
+    pub(crate) async fn with_root<T>(
+        mut self,
+        root: &T,
+        workspace: &TargetPath,
+    ) -> Result<Self, T::Unreachable>
+    where
+        T: Target + Clone,
+        Machine: From<T>,
+    {
+        // Only its machine splits a path, so it says how many directories hold the
+        // workspace, and names each from there.
+        let depth = match files::find(root, workspace, ".").await? {
+            Ok(workspace) => workspace.components.len(),
+            Err(failure) => {
+                self.warnings.push(SkillWarning::new(".", failure.into()));
+                return Ok(self);
             }
         };
-        let mut ancestors = workspace.ancestors().collect::<Vec<_>>();
-        ancestors.reverse();
-        for ancestor in ancestors {
-            scan_root(&ancestor.join(SKILLS_DIR), &mut entries, &mut warnings).await;
+        let directories: Vec<_> = (0..depth)
+            .rev()
+            .map(|above| format!("{}{SKILLS_DIR}", "../".repeat(above)))
+            .collect();
+        let spellings = directories.iter().map(String::as_str);
+        let resolved = files::resolve(root, workspace, spellings).await?;
+        let mut scanned = None;
+        for (spelled, directory) in directories.iter().zip(resolved) {
+            match directory.found {
+                // Above its machine's top a path names the top again.
+                Ok(directory) if scanned.as_ref() == Some(&directory.path) => {}
+                Ok(directory) => {
+                    self.scan(root, &directory.path, spelled).await?;
+                    scanned = Some(directory.path);
+                }
+                Err(failure) if files::absent(&failure) => {}
+                Err(failure) => self
+                    .warnings
+                    .push(SkillWarning::new(spelled, failure.into())),
+            }
         }
-        Self {
-            entries: Arc::new(entries),
-            warnings: Arc::new(warnings),
+        Ok(self)
+    }
+
+    async fn scan<T>(
+        &mut self,
+        machine: &T,
+        directory: &TargetPath,
+        spelled: &str,
+    ) -> Result<(), T::Unreachable>
+    where
+        T: Target + Clone,
+        Machine: From<T>,
+    {
+        let mut names: Vec<_> = match files::list(machine, directory).await? {
+            Ok(entries) => entries.into_iter().map(|entry| entry.name).collect(),
+            Err(failure) => {
+                self.warnings
+                    .push(SkillWarning::new(spelled, failure.into()));
+                return Ok(());
+            }
+        };
+        names.sort();
+        self.load(machine, directory, spelled, names).await
+    }
+
+    async fn load<T>(
+        &mut self,
+        machine: &T,
+        directory: &TargetPath,
+        spelled: &str,
+        names: Vec<String>,
+    ) -> Result<(), T::Unreachable>
+    where
+        T: Target + Clone,
+        Machine: From<T>,
+    {
+        let paths =
+            (names.iter()).flat_map(|name| [name.clone(), format!("{name}/{INSTRUCTIONS_FILE}")]);
+        let resolved = files::resolve(machine, directory, paths).await?;
+        let (resolved, _) = resolved.as_chunks::<2>();
+        let inside = |path: String| match spelled {
+            "." => path,
+            _ => format!("{spelled}/{path}"),
+        };
+        for (name, [skill, instructions]) in names.into_iter().zip(resolved) {
+            let entry = inside(name.clone());
+            let file = inside(format!("{name}/{INSTRUCTIONS_FILE}"));
+            let loaded = match skill_files(&name, skill, instructions) {
+                Ok((root, found)) => {
+                    let read = files::read_regular(machine, &found.path, MAX_TEXT_BYTES).await?;
+                    let keeper = Machine::from(machine.clone());
+                    (read.map_err(ToolError::from))
+                        .and_then(|bytes| load_skill(keeper, name, root, found, bytes))
+                        .map_err(|error| SkillWarning::new(file, error))
+                }
+                Err(Unadmitted::Entry(error)) => Err(SkillWarning::new(entry, error)),
+                Err(Unadmitted::Instructions(error)) => Err(SkillWarning::new(file, error)),
+            };
+            match loaded {
+                Ok(entry) => {
+                    self.entries.insert(entry.name.clone(), Arc::new(entry));
+                }
+                Err(warning) => self.warnings.push(warning),
+            }
         }
+        Ok(())
     }
 
     /// Render every winning skill's source, description, frontmatter and asset
-    /// tree without reading asset contents. Returns the text and all errors.
-    pub async fn describe(&self) -> (String, Vec<String>) {
-        let (mut text, mut errors) = (String::new(), self.warnings.to_vec());
+    /// tree without reading asset contents, with every error met, each placed as `shown`
+    /// says.
+    pub async fn describe(&self, shown: Shown<'_>) -> Described {
+        let mut skills = BTreeMap::new();
+        let mut warnings = self.warnings.clone();
         let mut unreadable = Vec::new();
         for entry in self.entries.values() {
-            let yaml = serde_saphyr::to_string(&entry.frontmatter)
+            let yaml = serde_saphyr::to_string(&entry.instructions.frontmatter)
                 .unwrap_or_else(|error| format!("[cannot render YAML: {error}]"));
-            // The canonical root may have been replaced since discovery; links are not followed.
-            let listed = match fs::symlink_metadata(&entry.root).await {
-                Ok(metadata) if !metadata.is_dir() => Err(ToolError::failed(
-                    "skill root is no longer a directory",
-                )
-                .operation(
-                    Operation::ReadDirectory,
-                    Subject::Path(spelled(&entry.root)),
-                )),
-                _ => asset_tree(&entry.root, true, Some(&mut unreadable)).await,
-            };
-            errors.extend(unreadable.drain(..).map(host_warning));
+            let root = &entry.root.path;
+            let listed = asset_tree(&entry.machine, root, true, Some(&mut unreadable)).await;
+            let unread = unreadable
+                .drain(..)
+                .map(|error| SkillWarning::new(&entry.name, error));
+            warnings.extend(unread);
             let assets = listed.unwrap_or_else(|error| {
-                errors.push(host_warning(error));
+                warnings.push(SkillWarning::new(&entry.name, error));
                 String::new()
             });
-            text.push_str(&format!(
+            let source = match shown {
+                Shown::Paths => root.as_str(),
+                Shown::Held(holder) => holder,
+            };
+            let mut text = format!(
                 "{}\n  source: {}\n  description: {}\n",
                 escape_controls(&entry.name),
-                escape_controls(entry.root.display()),
-                escape_controls(&entry.description)
-            ));
+                escape_controls(source),
+                escape_controls(&entry.instructions.description)
+            );
             for (title, body) in [("frontmatter", yaml), ("assets", assets)] {
                 text.push_str(&format!("  {title}:\n"));
                 for line in body.lines() {
                     text.push_str(&format!("    {}\n", escape_controls(line)));
                 }
             }
+            skills.insert(entry.name.clone(), text);
         }
-        if text.is_empty() {
-            text.push_str("skills (empty)\n");
+        let errors = warnings.iter().map(|warning| match shown {
+            Shown::Paths => warning.to_string(),
+            Shown::Held(holder) => format!("{holder}: {}: {}", warning.path(), warning.reason()),
+        });
+        Described {
+            skills,
+            errors: errors.collect(),
         }
-        (text, errors)
     }
 
-    pub fn warnings(&self) -> &[String] {
+    pub fn warnings(&self) -> &[SkillWarning] {
         &self.warnings
+    }
+
+    pub fn skills(&self) -> impl Iterator<Item = KeptSkill<'_>> {
+        self.entries.values().map(|entry| KeptSkill(entry))
     }
 
     fn summaries(&self) -> Vec<SkillSummary> {
@@ -157,146 +414,88 @@ impl HostSkills {
             .values()
             .map(|entry| SkillSummary {
                 name: entry.name.clone(),
-                description: entry.description.clone(),
+                description: entry.instructions.description.clone(),
             })
             .collect()
     }
 
     fn get(&self, name: &str) -> Result<&SkillEntry, ToolError> {
-        self.entries.get(name).ok_or_else(|| {
+        let unknown = || {
             ToolError::failed("unknown skill")
                 .operation(Operation::Lookup, Subject::argument(["name"]))
-        })
+        };
+        (self.entries.get(name).map(|entry| &**entry)).ok_or_else(unknown)
     }
 }
 
-fn user_skills_root() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(SKILLS_DIR))
+pub struct KeptSkill<'a>(&'a SkillEntry);
+
+impl KeptSkill<'_> {
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    pub fn description(&self) -> &str {
+        &self.0.instructions.description
+    }
 }
 
 /// Discovery and describe report outside tool dispatch, which would otherwise bind the site.
-fn host_warning(error: ToolError) -> String {
-    error
-        .at(FailureSite::Host)
-        .diagnostic()
-        .render(CapabilitySet::default().target_view())
+fn at_host(error: ToolError) -> Diagnostic {
+    error.at(FailureSite::Host).diagnostic()
 }
 
-/// A skill's path on the session host as the root names its paths. Skills are
-/// read on the host itself, so a name that is not text shows its replacement
-/// characters.
-fn spelled(path: &Path) -> skyhook_worker::op::TargetPath {
-    path.to_string_lossy().as_ref().into()
+fn host_view(diagnostic: &Diagnostic) -> String {
+    diagnostic.render(CapabilitySet::default().target_view())
 }
 
-fn at(operation: Operation, path: &Path) -> PartialContext {
-    PartialContext::new(operation, Subject::Path(spelled(path)))
+enum Unadmitted {
+    Entry(ToolError),
+    Instructions(ToolError),
 }
 
-async fn scan_root(
-    root: &Path,
-    entries: &mut BTreeMap<String, SkillEntry>,
-    warnings: &mut Vec<String>,
-) {
-    let mut directory = match fs::read_dir(root).await {
-        Ok(directory) => directory,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(error) => {
-            warnings.push(host_warning(
-                ToolError::io(error).context(at(Operation::ReadDirectory, root)),
-            ));
-            return;
-        }
-    };
-    let mut paths = Vec::new();
-    loop {
-        match directory.next_entry().await {
-            Ok(Some(entry)) => paths.push(entry.path()),
-            Ok(None) => break,
-            Err(error) => {
-                warnings.push(host_warning(
-                    ToolError::io(error).context(at(Operation::ReadDirectory, root)),
-                ));
-                break;
-            }
-        }
+fn skill_files(
+    name: &str,
+    directory: &files::Sought,
+    instructions: &files::Sought,
+) -> Result<(ResolvedPath, ResolvedPath), Unadmitted> {
+    let entry = || Subject::Path(directory.spelled.clone());
+    let root = (directory.found.clone()).map_err(|failure| Unadmitted::Entry(failure.into()))?;
+    if !root.directory {
+        let error = ToolError::failed("entry is not a directory");
+        return Err(Unadmitted::Entry(error.operation(Operation::Load, entry())));
     }
-    paths.sort();
-    for path in paths {
-        match load_skill(&path).await {
-            Ok(entry) => {
-                entries.insert(entry.name.clone(), entry);
-            }
-            Err(error) => warnings.push(host_warning(error)),
-        }
+    if let Err(invalid) = name.parse::<SkillName>() {
+        let error = ToolError::failed(invalid).operation(Operation::Validate, entry());
+        return Err(Unadmitted::Entry(error));
     }
+    let file =
+        (instructions.found.clone()).map_err(|failure| Unadmitted::Instructions(failure.into()))?;
+    if !file.components.starts_with(&root.components) {
+        let error = ToolError::failed(format!("{INSTRUCTIONS_FILE} escapes its skill directory"))
+            .operation(Operation::Validate, Subject::Path(file.path));
+        return Err(Unadmitted::Instructions(error));
+    }
+    Ok((root, file))
 }
 
-async fn load_skill(path: &Path) -> Result<SkillEntry, ToolError> {
-    let metadata = fs::metadata(path)
-        .await
-        .map_err(ToolError::annotated(at(Operation::Inspect, path)))?;
-    if !metadata.is_dir() {
-        return Err(ToolError::failed("entry is not a directory")
-            .operation(Operation::Load, Subject::Path(spelled(path))));
-    }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| {
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        })
-        .ok_or_else(|| {
-            ToolError::failed("skill directory name is invalid")
-                .operation(Operation::Validate, Subject::Path(spelled(path)))
-        })?
-        .to_owned();
-    let root = fs::canonicalize(path)
-        .await
-        .map_err(ToolError::annotated(at(Operation::Resolve, path)))?;
-    let instruction_path = path.join(INSTRUCTIONS_FILE);
-    let instruction_path =
-        fs::canonicalize(&instruction_path)
-            .await
-            .map_err(ToolError::annotated(at(
-                Operation::Resolve,
-                &instruction_path,
-            )))?;
-    if !instruction_path.starts_with(&root) {
-        return Err(
-            ToolError::failed(format!("{INSTRUCTIONS_FILE} escapes its skill directory"))
-                .operation(
-                    Operation::Validate,
-                    Subject::Path(spelled(&instruction_path)),
-                ),
-        );
-    }
-    let bytes = skyhook_worker::fs::read_regular(&instruction_path, MAX_TEXT_BYTES)
-        .await
-        .map_err(ToolError::annotated(at(Operation::Read, &instruction_path)))?;
-    let instructions = String::from_utf8(bytes).map_err(|error| {
-        ToolError::failed(error.utf8_error()).operation(
-            Operation::Deserialize,
-            Subject::Path(spelled(&instruction_path)),
-        )
-    })?;
-    let (description, frontmatter) = parse_instructions(&instructions).map_err(|error| {
-        ToolError::failed(error).operation(
-            Operation::Deserialize,
-            Subject::Path(spelled(&instruction_path)),
-        )
+/// The skill `name` that `machine` keeps in `root`, whose instruction `file` holds
+/// `bytes`.
+fn load_skill(
+    machine: Machine,
+    name: String,
+    root: ResolvedPath,
+    file: ResolvedPath,
+    bytes: Vec<u8>,
+) -> Result<SkillEntry, ToolError> {
+    let instructions = SkillInstructions::read(bytes).map_err(|error| {
+        ToolError::failed(error).operation(Operation::Deserialize, Subject::Path(file.path))
     })?;
     Ok(SkillEntry {
         name,
-        description,
+        machine,
         root,
         instructions,
-        frontmatter,
     })
 }
 
@@ -322,7 +521,7 @@ fn parse_instructions(instructions: &str) -> Result<(String, serde_json::Value),
             })
             .ok_or_else(|| "unterminated YAML frontmatter".to_owned())?;
         let invalid = |error: &dyn std::fmt::Display| format!("invalid YAML frontmatter: {error}");
-        let value = crate::yaml::from_str(frontmatter).map_err(|error| invalid(&error))?;
+        let value = skyhook_config::yaml::from_str(frontmatter).map_err(|error| invalid(&error))?;
         // A derived struct would also accept a sequence positionally.
         let fields = Option::<serde_json::Map<String, Value>>::deserialize(value)
             .map_err(|error| invalid(&error))?;
@@ -357,12 +556,15 @@ pub(super) fn register(
     builder: &mut ToolRegistryBuilder,
     skills: HostSkills,
     store: SessionStore,
+    root: RootMachine,
 ) -> Result<(), RegistryError> {
-    // Discovery is startup-only, so a session without skills never needs the tool.
+    // Skills are discovered once, so a session without any never needs the tool.
     if skills.entries.is_empty() {
         return Ok(());
     }
-    builder.register_checked(
+    let skills = Arc::new(skills);
+    let copies = Arc::new(sync::Copies::new(store.id()));
+    builder.register(
         "skill",
         "List host-owned skills, or with `name` load complete skill instructions and discover assets. Select a relative path to list a directory, read text, attach a supported image, or inspect binary metadata; copy binary contents with write's source from the skill location",
         ToolOptions::new(vec![Capability::Read])
@@ -373,28 +575,36 @@ pub(super) fn register(
                 Capability::Targets,
                 skyhook_tools::target::TargetedPath::target_schema(&schemars::generate::Contract::Serialize),
             ),
-        |args: SkillArgs| SkillRequest::try_from(args),
-        move |request| {
-            let skills = skills.clone();
-            let store = store.clone();
-            Invocation::new(move |context| async move {
+        move |args: SkillArgs| {
+            let request = SkillRequest::try_from(args)?;
+            let (skills, store, root) = (skills.clone(), store.clone(), root.clone());
+            let copies = copies.clone();
+            Ok(Admitted::host(Invocation::new(move |context| async move {
                 match request {
                     SkillRequest::List => serialized(SkillOutput::List {
                         skills: skills.summaries(),
                     }),
                     SkillRequest::Instructions { name } => {
                         let entry = skills.get(&name)?;
+                        let location = match root_target(&context) {
+                            Some(target) => Some(skyhook_tools::target::TargetedPath {
+                                path: on_root(&root, &copies, &skills, entry).await?,
+                                target,
+                            }),
+                            None => None,
+                        };
+                        let assets = asset_tree(&entry.machine, &entry.root.path, true, None);
                         serialized(SkillOutput::Skill {
-                            location: location(&context, &entry.root),
-                            content: entry.instructions.clone(),
-                            assets: nonempty(asset_tree(&entry.root, true, None).await?),
+                            location,
+                            content: entry.instructions.text.clone(),
+                            assets: nonempty(assets.await?),
                         })
                     }
                     SkillRequest::Inspect { name, asset } => {
                         inspect_asset(skills.get(&name)?, asset, &store).await
                     }
                 }
-            })
+            })))
         },
     )?;
     Ok(())
@@ -406,36 +616,33 @@ async fn inspect_asset(
     store: &SessionStore,
 ) -> Result<ToolOutput, ToolError> {
     let source = resolve_asset(entry, &asset).await?;
-    let metadata = fs::metadata(&source)
-        .await
-        .map_err(ToolError::annotated(at(Operation::Inspect, &source)))?;
-    if metadata.is_dir() {
+    if source.directory {
+        let tree = asset_tree(&entry.machine, &source.path, false, None).await?;
         return serialized(SkillOutput::Directory {
-            assets: nonempty(asset_tree(&source, false, None).await?),
+            assets: nonempty(tree),
         });
     }
+    let subject = || Subject::Path(source.path.clone());
     // Presentation reads only: larger assets are copied with write's source.
-    let bytes = skyhook_worker::fs::read_regular(&source, MAX_IMAGE_BYTES.max(MAX_TEXT_BYTES))
-        .await
-        .map_err(|error| {
-            match error {
-                skyhook_worker::op::FsError::TooLarge { limit } => ToolError::failed(format!(
-                    "skill asset exceeds {limit} bytes; copy it with write's source"
-                )),
-                error => error.into(),
-            }
-            .context(at(Operation::Read, &source))
-        })?;
-    let size = bytes.len();
-    let classified = skyhook_media::classify(bytes).await.map_err(|error| {
-        ToolError::failed(error).operation(Operation::Deserialize, Subject::Path(spelled(&source)))
+    let read = files::read_regular(&entry.machine, &source.path, MAX_ASSET_BYTES).await?;
+    let bytes = read.map_err(|failure| match failure.fault {
+        Fault::TooLarge { limit } => ToolError::failed(format!(
+            "skill asset exceeds {limit} bytes; copy it with write's source"
+        ))
+        .operation(Operation::Read, subject()),
+        _ => failure.into(),
     })?;
+    let size = bytes.len();
+    let classified = skyhook_media::classify(bytes)
+        .await
+        .map_err(|error| ToolError::failed(error).operation(Operation::Deserialize, subject()))?;
     match classified {
         Finished::Image(image) => {
+            let storing = PartialContext::new(Operation::StoreImage, subject());
             let image = store
                 .store_image(Some(asset.clone()), &image)
                 .await
-                .map_err(ToolError::annotated(at(Operation::StoreImage, &source)))?;
+                .map_err(ToolError::annotated(storing))?;
             Ok(serialized(SkillOutput::Image {
                 image: skyhook_tools::builtins::ImageSummary::from(&image),
             })?
@@ -444,7 +651,7 @@ async fn inspect_asset(
         Finished::Text(content) if content.len() as u64 > MAX_TEXT_BYTES => Err(ToolError::failed(
             format!("text skill asset exceeds {MAX_TEXT_BYTES} bytes; copy it with write's source"),
         )
-        .operation(Operation::Read, Subject::Path(spelled(&source)))),
+        .operation(Operation::Read, subject())),
         Finished::Text(content) => serialized(SkillOutput::Text {
             bytes: content.len(),
             content,
@@ -453,130 +660,133 @@ async fn inspect_asset(
     }
 }
 
-/// Skills live on the session host. The target is named only for callers that
-/// can select one; a remote caller without that capability cannot reach the
-/// directory, so it gets no location.
-fn location(
+/// How the caller names a path on the root, as ordinary tools reach it there: the
+/// target is named only for callers that can select one, and a remote caller without
+/// that capability cannot reach the root at all.
+fn root_target(
     context: &crate::tool::ToolContext,
-    root: &Path,
-) -> Option<skyhook_tools::target::TargetedPath> {
+) -> Option<Option<skyhook_config::target::TargetRef>> {
     let target = context
         .capabilities()
-        .visible_target(&skyhook_tools::target::TargetRef::Root)
+        .visible_target(&skyhook_config::target::TargetRef::Root)
         .cloned();
-    (target.is_some() || context.caller_location().is_root()).then(|| {
-        skyhook_tools::target::TargetedPath {
-            path: spelled(root),
-            target,
-        }
-    })
+    (target.is_some() || context.caller_location().is_root()).then_some(target)
 }
 
-// Render the complete tree; the output schema, not discovery, controls model-view
-// truncation. Keep an explicit stack so deeply nested assets do not recurse.
-// With an error sink, an unreadable directory is marked and reported instead of
-// failing the listing.
+/// The skill's directory on the root: where it is, for one on the root's machine, and
+/// for one its host holds on another, the session's copy there, brought in step first,
+/// beside where the copy of each other skill of `skills` its host holds goes.
+async fn on_root(
+    root: &RootMachine,
+    copies: &sync::Copies,
+    skills: &HostSkills,
+    entry: &SkillEntry,
+) -> Result<TargetPath, ToolError> {
+    match (root, &entry.machine) {
+        (RootMachine::Connected(_), Machine::Here(_)) => {
+            let held = (skills.entries.values())
+                .filter(|other| matches!(other.machine, Machine::Here(_)))
+                .map(|other| other.name.as_str());
+            copies.copy(root, &entry.name, held, &entry.root.path).await
+        }
+        _ => Ok(entry.root.path.clone()),
+    }
+}
+
+// Render the complete tree of the resolved directory `root` on `machine`; the output
+// schema, not discovery, controls model-view truncation. Keep an explicit stack so
+// deeply nested assets do not recurse. With an error sink, an unreadable directory is
+// marked and reported instead of failing the listing.
 async fn asset_tree(
-    root: &Path,
+    machine: &Machine,
+    root: &TargetPath,
     exclude_instructions: bool,
     mut unreadable: Option<&mut Vec<ToolError>>,
 ) -> Result<String, ToolError> {
+    let is_directory = |entry: &Entry| matches!(entry.kind, EntryKind::Directory);
     let mut tree = String::new();
-    let mut pending = vec![(root.to_path_buf(), String::new(), true, true)];
-    while let Some((path, prefix, last, is_root)) = pending.pop() {
-        let metadata = fs::symlink_metadata(&path)
-            .await
-            .map_err(ToolError::annotated(at(Operation::Inspect, &path)))?;
-        let kind = FileKind::from(metadata.file_type());
-        if !is_root {
-            tree.push_str(&prefix);
-            tree.push_str(if last { "└── " } else { "├── " });
-            // Control characters in filenames must not create fake tree lines.
-            tree.push_str(&escape_controls(
-                path.file_name().unwrap().to_string_lossy(),
-            ));
-            tree.push_str(match kind {
-                FileKind::File => "",
-                FileKind::Directory => "/",
-                FileKind::Symlink => " [symlink]",
-                FileKind::Other => " [special]",
-            });
-            tree.push('\n');
-        }
+    // Each entry still to show: its line, which the root has none of; where its machine
+    // lists it, when it is a directory; and what the lines of its own entries start with.
+    let mut pending = vec![(String::new(), Some(Ok(root.clone())), String::new())];
+    while let Some((line, listing, prefix)) = pending.pop() {
+        tree.push_str(&line);
         // Never traverse a symlink, including links back to a parent directory.
-        if kind != FileKind::Directory {
-            continue;
-        }
-        let mut directory = match (fs::read_dir(&path).await, unreadable.as_deref_mut()) {
-            (Ok(directory), _) => directory,
-            (Err(error), Some(unreadable)) => {
+        let Some(listing) = listing else { continue };
+        let is_root = line.is_empty();
+        let listed = match listing {
+            Ok(path) => (files::list(machine, &path).await?).map(|entries| (path, entries)),
+            Err(failure) => Err(failure),
+        };
+        let (path, mut children) = match (listed, unreadable.as_deref_mut()) {
+            (Ok(listed), _) => listed,
+            (Err(failure), Some(unreadable)) => {
                 if !is_root {
                     tree.insert_str(tree.len() - 1, " [unreadable]");
                 }
-                unreadable.push(ToolError::io(error).context(at(Operation::ReadDirectory, &path)));
+                unreadable.push(failure.into());
                 continue;
             }
-            (Err(error), None) => {
-                return Err(ToolError::io(error).context(at(Operation::ReadDirectory, &path)));
-            }
+            (Err(failure), None) => return Err(failure.into()),
         };
-        let mut children = Vec::new();
-        while let Some(child) = directory
-            .next_entry()
-            .await
-            .map_err(ToolError::annotated(at(Operation::ReadDirectory, &path)))?
-        {
-            if is_root && exclude_instructions && child.file_name() == INSTRUCTIONS_FILE {
-                continue;
-            }
-            let kind = child
-                .file_type()
-                .await
-                .map_err(ToolError::annotated(at(Operation::Inspect, &child.path())))?;
-            children.push((!kind.is_dir(), child.file_name(), child.path()));
+        if is_root && exclude_instructions {
+            children.retain(|child| child.name != INSTRUCTIONS_FILE);
         }
         // Directories first, then other entries; each group is name-sorted.
-        children.sort();
+        children.sort_by(|a, b| (!is_directory(a), &a.name).cmp(&(!is_directory(b), &b.name)));
+        let inside = children.iter().filter(|child| is_directory(child));
+        let inside = inside.map(|child| child.name.as_str());
+        let inside = files::resolve(machine, &path, inside).await?;
+        let mut inside = (inside.into_iter()).map(|sought| sought.found.map(|found| found.path));
         let count = children.len();
-        let child_prefix = if is_root {
-            String::new()
-        } else {
-            format!("{prefix}{}", if last { "    " } else { "│   " })
-        };
-        for (index, (_, _, child)) in children.into_iter().enumerate().rev() {
-            pending.push((child, child_prefix.clone(), index + 1 == count, false));
-        }
+        let shown = children.into_iter().enumerate().map(|(index, child)| {
+            let (mark, listing) = match child.kind {
+                EntryKind::File { .. } => ("", None),
+                EntryKind::Directory => ("/", inside.next()),
+                EntryKind::Symlink => (" [symlink]", None),
+                EntryKind::Other => (" [special]", None),
+            };
+            let (branch, below) = match index + 1 == count {
+                true => ("└── ", "    "),
+                false => ("├── ", "│   "),
+            };
+            // Control characters in filenames must not create fake tree lines.
+            let name = escape_controls(&child.name);
+            let line = format!("{prefix}{branch}{name}{mark}\n");
+            (line, listing, format!("{prefix}{below}"))
+        });
+        pending.extend(shown.collect::<Vec<_>>().into_iter().rev());
     }
     // No trailing newline keeps empty trees an ordinary empty string.
     tree.pop();
     Ok(tree)
 }
 
-/// A nonblank relative source with no parent/root/prefix components.
-fn check_asset_syntax(asset: &str) -> Result<(), ToolError> {
-    if asset.trim().is_empty()
-        || Path::new(asset)
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
-    {
-        return Err(ToolError::invalid_arguments(
-            "asset path must be relative and cannot contain `..`",
-        ));
-    }
-    Ok(())
+/// Whether `path`, as it is spelled, names something inside the directory it is read
+/// in: it is nonblank and relative, with no `..`. Whether its links lead out is its
+/// machine's to resolve.
+pub fn names_within(path: &str) -> bool {
+    let inside = |component| matches!(component, Component::Normal(_) | Component::CurDir);
+    !path.trim().is_empty() && Path::new(path).components().all(inside)
 }
 
-// Canonicalization checks actual symlink containment at use time.
-async fn resolve_asset(entry: &SkillEntry, asset: &str) -> Result<PathBuf, ToolError> {
+fn check_asset_syntax(asset: &str) -> Result<(), ToolError> {
+    match names_within(asset) {
+        true => Ok(()),
+        false => Err(ToolError::invalid_arguments(
+            "asset path must be relative and cannot contain `..`",
+        )),
+    }
+}
+
+// Its machine resolves the asset as it is used, through every link, which is what
+// containment is checked against.
+async fn resolve_asset(entry: &SkillEntry, asset: &str) -> Result<ResolvedPath, ToolError> {
     check_asset_syntax(asset)
         .map_err(|error| error.operation(Operation::Validate, Subject::argument(["path"])))?;
-    let source = entry.root.join(asset);
-    let source = fs::canonicalize(&source)
-        .await
-        .map_err(ToolError::annotated(at(Operation::Resolve, &source)))?;
-    if !source.starts_with(&entry.root) {
+    let source = files::find(&entry.machine, &entry.root.path, asset).await??;
+    if !source.components.starts_with(&entry.root.components) {
         return Err(ToolError::failed("skill asset escapes its skill directory")
-            .operation(Operation::Validate, Subject::Path(spelled(&source))));
+            .operation(Operation::Validate, Subject::Path(source.path)));
     }
     Ok(source)
 }
@@ -600,9 +810,11 @@ enum SkillOutput {
         /// The skill's instructions, never shortened
         #[schemars(transform = skyhook_tools::output::complete)]
         content: String,
+        #[schemars(transform = skyhook_tools::schema::Absence::Text)]
         assets: Option<String>,
     },
     Directory {
+        #[schemars(transform = skyhook_tools::schema::Absence::Text)]
         assets: Option<String>,
     },
     Image {
@@ -631,6 +843,14 @@ mod tests {
     use super::*;
     use crate::{tests::TestRuntime, tool::ToolRegistryBuilder};
     use skyhook_tools::diagnostic::Cause;
+    use tokio::fs;
+
+    /// The skills of `workspace` and the directories above it, as a session rooted there
+    /// with a host that supplies none reads them.
+    async fn workspace_skills(workspace: &Path) -> HostSkills {
+        let root = Local::new(workspace.to_owned());
+        HostSkills::default().with_workspace(&root).await
+    }
 
     #[test]
     fn summary_comes_from_a_string_description_else_the_first_prose() {
@@ -686,15 +906,21 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join(".agents/skills/missing-instructions");
         fs::create_dir_all(&missing).await.unwrap();
-        let error = load_skill(&missing).await.err().unwrap();
-        let diagnostic = error.diagnostic();
-        assert_eq!(diagnostic.context.operation, Operation::Resolve);
-        assert_eq!(
-            diagnostic.context.subject,
-            Subject::Path(spelled(&missing.join("SKILL.md")))
+        let skills = workspace_skills(temp.path()).await;
+        let [warning] = skills.warnings() else {
+            panic!("{:?}", skills.warnings());
+        };
+        let text = warning.to_string();
+        assert!(
+            text.starts_with("resolve path") && text.contains("missing-instructions/SKILL.md"),
+            "{text}"
         );
-        let skills = HostSkills::discover_from(temp.path(), None).await;
-        assert_matches!(skills.warnings(), [warning] if warning.contains("SKILL.md"));
+        // The warning names what it skipped as discovery was given the workspace.
+        let path = ".agents/skills/missing-instructions/SKILL.md";
+        assert_eq!(
+            (warning.path(), warning.reason().as_str()),
+            (path, "not found")
+        );
         // Without discovered skills the session offers no skill tool at all.
         let runtime = TestRuntime::new().await;
         assert!(builder(&runtime, skills).build().get("skill").is_none());
@@ -703,11 +929,10 @@ mod tests {
     #[tokio::test]
     async fn describe_renders_frontmatter_and_assets_and_reports_every_error() {
         let temp = tempfile::tempdir().unwrap();
-        let skills = HostSkills::discover_from(temp.path(), None).await;
-        assert_eq!(
-            skills.describe().await,
-            ("skills (empty)\n".to_owned(), Vec::new())
-        );
+        let skills = workspace_skills(temp.path()).await;
+        let described = skills.describe(Shown::Paths).await;
+        assert_eq!(described, Described::default());
+        assert_eq!(described.text(), "skills (empty)\n");
 
         let root = temp.path().join(".agents/skills");
         for (name, text) in [
@@ -730,10 +955,11 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
         }
         let is_root = std::fs::read_dir(&locked[0]).is_ok();
-        let (text, errors) = HostSkills::discover_from(temp.path(), None)
+        let described = workspace_skills(temp.path())
             .await
-            .describe()
+            .describe(Shown::Paths)
             .await;
+        let (text, errors) = (described.text(), described.errors);
         for path in &locked {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -757,14 +983,12 @@ mod tests {
         }
 
         // A root replaced after discovery is an error, never an empty listing.
-        let skills = HostSkills::discover_from(temp.path(), None).await;
+        let skills = workspace_skills(temp.path()).await;
         std::fs::remove_dir_all(root.join("good")).unwrap();
         std::fs::write(root.join("good"), "not a directory").unwrap();
-        let (_, errors) = skills.describe().await;
+        let errors = skills.describe(Shown::Paths).await.errors;
         assert!(
-            errors
-                .iter()
-                .any(|error| error.contains("no longer a directory")),
+            errors.iter().any(|error| error.contains("not a directory")),
             "{errors:?}"
         );
     }
@@ -781,7 +1005,8 @@ mod tests {
 
     fn builder(runtime: &TestRuntime, skills: HostSkills) -> ToolRegistryBuilder {
         let mut builder = ToolRegistryBuilder::default();
-        super::register(&mut builder, skills, runtime.store.clone()).unwrap();
+        let root = Local::new(runtime.root.path().to_owned()).into();
+        super::register(&mut builder, skills, runtime.store.clone(), root).unwrap();
         builder
     }
 
@@ -792,12 +1017,13 @@ mod tests {
     async fn fixture_skills() -> HostSkills {
         let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo or nextest");
         let workspace = Path::new(&manifest).join("src/tool/builtins/testdata/skill-workspace");
-        HostSkills::discover_from(&workspace, None).await
+        workspace_skills(&workspace).await
     }
 
     #[tokio::test]
     async fn malformed_requests_never_authorize_and_assets_stay_confined() {
-        use crate::tool::policy::{Approval, AuthorizationRequest, Policy};
+        use crate::tool::policy::{Approval, Policy};
+        use skyhook_display::tool::policy::AuthorizationRequest;
         struct UnexpectedAuthorization;
         impl Policy for UnexpectedAuthorization {
             fn authorize(&self, _: AuthorizationRequest) -> Approval<'_> {
@@ -849,7 +1075,7 @@ mod tests {
         symlink(runtime.root.path().join("secret"), root.join("escape")).unwrap();
         symlink("SKILL.md", root.join("inside")).unwrap();
         symlink(".", root.join("loop")).unwrap();
-        let skills = HostSkills::discover_from(runtime.root.path(), None).await;
+        let skills = workspace_skills(runtime.root.path()).await;
         let executor = runtime.executor(builder(&runtime, skills));
         let skill = async |args| executor.run_host(&runtime.agent, "skill", args).await;
         let listed = skill(json!({"name":"demo"})).await.unwrap();
@@ -868,25 +1094,88 @@ mod tests {
         assert_eq!(loaded.output.value["kind"], "text");
     }
 
+    /// A skill asked for by name is admitted as discovery admits it, whatever its
+    /// directory holds beside it: under the name its entry has, a link's its own, and no
+    /// other, whichever names its file system takes for that entry.
+    #[tokio::test]
+    async fn a_named_skill_is_read_without_the_others_of_its_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let wanted = temp.path().join("wanted");
+        fs::create_dir_all(&wanted).await.unwrap();
+        fs::write(wanted.join(INSTRUCTIONS_FILE), "# Wanted\n\nprose")
+            .await
+            .unwrap();
+        fs::create_dir(temp.path().join("empty")).await.unwrap();
+        std::os::unix::fs::symlink("wanted", temp.path().join("linked")).unwrap();
+        let named = async |name: &str| {
+            let skills = HostSkills::named(temp.path(), &name.parse().unwrap()).await;
+            let kept = skills.skills().map(|skill| skill.name().to_owned());
+            let skipped = skills.warnings().iter().map(|warning| warning.path.clone());
+            (Vec::from_iter(kept), Vec::from_iter(skipped))
+        };
+        for listed in ["wanted", "linked"] {
+            assert_eq!(named(listed).await, (vec![listed.to_owned()], vec![]));
+        }
+        let skipped = format!("empty/{INSTRUCTIONS_FILE}");
+        assert_eq!(named("empty").await, (vec![], vec![skipped]));
+        for unlisted in ["WANTED", "absent"] {
+            assert_eq!(named(unlisted).await, (vec![], vec![]), "{unlisted}");
+        }
+    }
+
+    /// A skill asked for by name is found among the names its directory lists, with no
+    /// entry beside it inspected: one that cannot be, its path longer than the system
+    /// takes, keeps nobody from the skill.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_named_skill_is_found_beside_an_entry_that_cannot_be_inspected() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut directory = temp.path().to_owned();
+        while directory.as_os_str().len() < 3840 {
+            directory.push("d".repeat(200));
+        }
+        let wanted = directory.join("wanted");
+        fs::create_dir_all(&wanted).await.unwrap();
+        fs::write(wanted.join(INSTRUCTIONS_FILE), "# Wanted\n\nprose")
+            .await
+            .unwrap();
+        // Too long to name where it is, the entry is made through a link to its directory.
+        let (link, beside) = (temp.path().join("link"), "b".repeat(255));
+        std::os::unix::fs::symlink(&directory, &link).unwrap();
+        fs::create_dir(link.join(&beside)).await.unwrap();
+        assert!(fs::symlink_metadata(directory.join(&beside)).await.is_err());
+
+        let skills = HostSkills::named(&directory, &"wanted".parse().unwrap()).await;
+        let kept = Vec::from_iter(skills.skills().map(|skill| skill.name().to_owned()));
+        assert_eq!(kept, ["wanted"]);
+    }
+
+    /// The workspace's skills are read through the root and the host's where the host
+    /// keeps them; a caller names a skill, never where it comes from.
     #[tokio::test]
     async fn nearest_skill_wins_and_its_location_sources_asset_copies() {
         let runtime = TestRuntime::new().await;
         let user = runtime.root.path().join("user-skills");
         let outer = runtime.root.path().join("project");
         let workspace = outer.join("workspace");
-        for (skills_root, marker) in [
-            (user.clone(), "user"),
-            (outer.join(".agents/skills"), "outer"),
-            (workspace.join(".agents/skills"), "nearest"),
+        for (skills_root, name, marker) in [
+            (user.clone(), "common", "user"),
+            (user.clone(), "own", "host"),
+            (outer.join(".agents/skills"), "common", "outer"),
+            (workspace.join(".agents/skills"), "common", "nearest"),
         ] {
-            let skill = skills_root.join("common");
+            let skill = skills_root.join(name);
             std::fs::create_dir_all(&skill).unwrap();
             std::fs::write(skill.join("SKILL.md"), format!("# Common\n\n{marker}")).unwrap();
             std::fs::write(skill.join("asset.bin"), marker.as_bytes()).unwrap();
             std::fs::write(skill.join(" asset "), "spaced content").unwrap();
         }
         let workspace = std::fs::canonicalize(workspace).unwrap();
-        let skills = HostSkills::discover_from(&workspace, Some(&user)).await;
+        let root = Local::new(workspace.clone());
+        let skills = HostSkills::kept([user.clone()])
+            .await
+            .with_workspace(&root)
+            .await;
         let location =
             skyhook_tools::target::ExecutionLocation::root(crate::tests::text(&workspace));
         let mut builder = builder(&runtime, skills);
@@ -904,8 +1193,19 @@ mod tests {
         let listed = skill(json!({})).await;
         assert_eq!(
             listed.output.value,
-            json!({"kind":"list", "skills":[{"name":"common", "description":"nearest"}]})
+            json!({"kind":"list", "skills":[
+                {"name":"common", "description":"nearest"},
+                {"name":"own", "description":"host"},
+            ]})
         );
+        let own = skill(json!({"name":"own"})).await.output.value;
+        let kept = std::fs::canonicalize(user.join("own")).unwrap();
+        assert_eq!(
+            (&own["location"], &own["assets"]),
+            (&json!({"path": kept}), &json!("├──  asset \n└── asset.bin"))
+        );
+        let asset = skill(json!({"name":"own","path":"asset.bin"})).await;
+        assert_eq!(asset.output.value["content"], "host");
         let loaded = skill(json!({"name":"common"})).await;
         assert!(
             loaded.output.value["content"]

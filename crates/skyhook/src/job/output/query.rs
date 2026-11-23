@@ -12,13 +12,14 @@ use struson::{
 };
 
 use super::{
-    FieldPointer, Match, MatchPage, OutputPreview, Presented, ToolError, check_cancelled,
+    FieldPointer, Presented, ToolError, check_cancelled,
     elements::Budget,
     json::saved_json,
     preview::{self, Accounting, json_bytes},
     shape::Shape,
     stream::JsonField,
 };
+use skyhook_display::job::output::{Match, MatchPage, OutputPreview};
 
 /// What selects a match page's values from a JSON field.
 #[derive(Clone, Copy)]

@@ -1,19 +1,16 @@
 use super::events::Work;
 use super::observation::PreparedObservation;
-use super::prompts::UiPrompt;
-use super::{App, TITLE_CHARS, scope};
+use super::prompts::{PromptKey, UiPrompt};
+use super::{App, Phase, TITLE_CHARS, scope};
 use crate::text::brief;
 use crate::tui::model;
 use crate::tui::model::Ticket;
-use skyhook::agent::SessionHandle;
-use skyhook::config::mode::ModeName;
-use skyhook::identity::{AgentId, SessionId};
-use skyhook::interaction::PromptKind;
-use skyhook::interaction::UiInteraction;
-use skyhook::launch::Launch;
-use skyhook::session::TitleSource;
-use skyhook::session::{AgentActivity, TurnFailure};
-use std::sync::Arc;
+use skyhook::display::Sessions;
+use skyhook_display::identity::{AgentId, SessionId};
+use skyhook_display::interaction::ApprovalMode;
+use skyhook_display::session::TitleSource;
+use skyhook_display::session::{AgentActivity, TurnFailure};
+use skyhook_display::{AgentGrants, Grants, Rename, SetTitle, Title};
 use tokio::sync::mpsc;
 
 /// One open session's place in the host.
@@ -81,35 +78,44 @@ pub struct Peer {
     pub working: bool,
 }
 
+/// What an agent's grants are read for: the agent, and the newest start or mode change
+/// the projection folded.
+pub(crate) type GrantsKey = (AgentId, skyhook_display::session::RecordSeq);
+
 /// What a session's peer summary is drawn from: it is summarized again only
 /// once this changes.
 #[derive(PartialEq)]
 pub(super) struct PeerKey {
     session: Option<SessionId>,
     revision: u64,
-    prompts: Vec<u64>,
+    prompts: Vec<PromptKey>,
     working: bool,
 }
 
 impl App {
-    pub fn is_view_only(&self) -> bool {
-        self.session().is_some_and(SessionHandle::is_view_only)
-    }
-
     pub fn session_id(&self) -> Option<SessionId> {
-        self.session().map(SessionHandle::id)
+        self.facts().map(|facts| facts.id)
+    }
+    /// Whether this app holds session `id` as it runs: not one that closed under it,
+    /// which is opened afresh.
+    pub fn holds(&self, id: SessionId) -> bool {
+        self.session_id() == Some(id) && !self.closed()
     }
     pub fn root_agent(&self) -> &AgentId {
-        self.session()
-            .map_or(&self.selected, SessionHandle::root_agent)
+        self.facts().map_or(&self.selected, |facts| &facts.root)
     }
-    pub(super) fn show_warnings(&mut self) {
-        if let Some(session) = self.session().cloned() {
-            // Configuration and connection warnings describe this installation,
-            // not the session: shown in the UI-only status tail, never journaled.
-            for warning in session.warnings() {
-                self.push_local(session.root_agent().clone(), startup_warning(warning));
-            }
+    /// Show each warning of the session's start the live slice holds that `shown` does
+    /// not.
+    pub(super) fn show_warnings(&mut self, shown: &[String]) {
+        let Some(facts) = self.facts() else {
+            return;
+        };
+        // Configuration and connection warnings describe this installation,
+        // not the session: shown in the UI-only status tail, never journaled.
+        let root = facts.root.clone();
+        let warnings = self.snapshot.warnings.clone();
+        for warning in warnings.iter().filter(|warning| !shown.contains(warning)) {
+            self.push_local(root.clone(), startup_warning(warning));
         }
     }
     /// What the configuration's loader and the product warned of, then why the saved UI
@@ -127,26 +133,23 @@ impl App {
         }
     }
     pub(super) fn set_title(&self, title: &str) {
-        let Some(session) = self.session().cloned() else {
-            return;
-        };
         let title = brief(title, TITLE_CHARS);
-        let notices = self.root_notifier();
-        tokio::spawn(async move {
-            if let Err(e) = session.set_title(title).await {
-                notices.send(format!("Could not save session title: {e}"));
-            }
+        self.call(SetTitle { title }, |set| {
+            let error = set.err()?;
+            Some(Work::Notice(format!(
+                "Could not save session title: {error}"
+            )))
         });
     }
     /// Ask for the session's new title in a prompt of its own. The answer is
     /// kept as brief as an automatic title; an empty one returns the session to
     /// its automatic title.
     pub(super) fn rename_session(&mut self) {
-        let Some(session) = self.session().cloned() else {
+        if self.viewer().is_none() {
             self.toast("Send a message to start the session first");
             return;
-        };
-        let renaming = |prompt: &UiPrompt| matches!(prompt.kind, PromptKind::Rename { .. });
+        }
+        let renaming = |prompt: &UiPrompt| prompt.key() == PromptKey::Rename;
         if self.prompts.iter().any(renaming) {
             return;
         }
@@ -157,40 +160,64 @@ impl App {
             .map(|title| brief(&title.text, TITLE_CHARS))
             .unwrap_or_default();
         // Shown at once: input already buffered behind the request answers it.
-        let (prompt, answer) = self.ui.rename(current);
-        self.prompt(prompt);
-        let notices = self.root_notifier();
-        tokio::spawn(async move {
-            let Ok(answer) = answer.await else {
-                return;
-            };
-            let title = brief(&answer, TITLE_CHARS);
-            if let Err(e) = session.rename((!title.is_empty()).then_some(title)).await {
-                notices.send(format!("Could not rename session: {e}"));
-            }
+        self.ask_rename(current);
+    }
+    pub(super) fn rename(&self, answer: &str) {
+        let title = brief(answer, TITLE_CHARS);
+        let title = (!title.is_empty()).then_some(title);
+        self.call(Rename { title }, |renamed| {
+            let error = renamed.err()?;
+            Some(Work::Notice(format!("Could not rename session: {error}")))
         });
+    }
+    /// Ask the session what the viewed agent holds, once for each agent and contract:
+    /// the read lands as work.
+    pub(crate) fn read_grants(&mut self) {
+        if self.asked_grants().is_some() || self.viewer().is_none() {
+            return;
+        }
+        let key = (self.selected.clone(), self.projection.contract);
+        self.grants = Some((key.clone(), None));
+        let agent = key.0.clone();
+        // A read that fails leaves the journaled capabilities shown.
+        self.call(Grants { agent }, |read| {
+            let grants = read.ok()?;
+            Some(Work::Grants { key, grants })
+        });
+    }
+    /// The session answered the read for `key`, which a newer one may have replaced.
+    pub(super) fn grants_read(&mut self, key: GrantsKey, grants: AgentGrants) {
+        if let Some((read, answer)) = &mut self.grants
+            && *read == key
+        {
+            *answer = Some(grants);
+        }
+    }
+    /// The answer to the read for the viewed agent as it now stands, if the session
+    /// was asked: none until it lands.
+    fn asked_grants(&self) -> Option<&Option<AgentGrants>> {
+        let ((agent, contract), answer) = self.grants.as_ref()?;
+        let current = *agent == self.selected && *contract == self.projection.contract;
+        current.then_some(answer)
+    }
+    /// What the session holds of the viewed agent, once it has answered.
+    pub(crate) fn grants(&self) -> Option<&AgentGrants> {
+        self.asked_grants()?.as_ref()
     }
     /// Read the session's title again; only the newest read is shown.
     pub(super) fn load_title(&mut self) {
-        let Some(session) = self.session().cloned() else {
-            return;
-        };
         let ticket = Ticket::default();
         self.title_ticket = ticket.clone();
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let title = session.store().title().await;
-            let _ = tx.send(Work::Title { ticket, title });
-        });
+        self.call(Title, |title| Some(Work::Title { ticket, title }));
     }
     /// A draft nobody has typed into: replaced rather than kept alongside.
     pub fn untouched(&self) -> bool {
-        self.session().is_none() && self.unattended()
+        self.viewer().is_none() && self.unattended()
     }
-    /// A session with nothing to come back for: closed rather than kept open, so
-    /// its lock is free and the session list shows it saved.
+    /// A session with nothing to come back for: left rather than kept open, so it
+    /// unloads once nobody views it, freeing its lock for the session list.
     pub fn settled(&self) -> bool {
-        self.session().is_some()
+        self.viewer().is_some()
             && self.unattended()
             && self.prompts.is_empty()
             && !self.active_work()
@@ -200,6 +227,8 @@ impl App {
         !self.creating()
             && self.editor.is_empty()
             && self.queue.is_empty()
+            && !self.sending()
+            && self.root_rows().is_empty()
             && !self.scope.as_ref().is_some_and(scope::ScopePanel::edited)
     }
     /// A notice about the interface itself: shown here, never journaled.
@@ -217,35 +246,48 @@ impl App {
         self.dirty = true;
         self.content_dirty = true;
     }
-    /// The modes a message can be sent in.
-    pub fn modes(&self) -> &indexmap::IndexMap<ModeName, skyhook::config::mode::Mode> {
-        &self.launch.model().config().config().modes
-    }
-
-    /// Another session's app, inheriting this one's UI preferences.
+    /// Another session's app, opened from `sessions`, inheriting this one's UI
+    /// preferences and sharing its approval mode.
     pub fn sibling(
         &self,
         observation: Option<PreparedObservation>,
-        launch: Launch,
-        ui: Arc<UiInteraction>,
+        sessions: Sessions,
         tx: mpsc::UnboundedSender<Work>,
     ) -> Self {
-        let draft = observation.is_none();
-        let prefs = self.prefs.clone();
-        let mut app = Self::new(observation, launch, ui, Some(&self.mode), prefs, tx);
-        // The selection carries over only where the new launch's catalog offers it.
-        let offered = app.launch.model().config().select_model(&self.model);
-        if draft && offered.is_ok() {
-            app.model.clone_from(&self.model);
+        let (workspace, prefs) = (self.workspace.clone(), self.prefs.clone());
+        let selection = (Some(&self.model), Some(&self.mode));
+        let shared = (self.approvals.clone(), self.drafts.clone());
+        Self::sharing(
+            observation,
+            sessions,
+            workspace,
+            selection,
+            prefs,
+            shared,
+            tx,
+        )
+    }
+
+    /// The approval mode this app shows and switches: its session's, or in a draft the
+    /// one a new session opens in; none where it is not a choice.
+    pub fn approvals(&self) -> Option<ApprovalMode> {
+        match &self.phase {
+            Phase::Draft { .. } => self.approvals.get(),
+            Phase::Open { .. } => self.snapshot.views.approvals,
         }
-        app
+    }
+
+    /// Open new sessions in `mode` from now on, and switch this one's to it.
+    pub(super) fn choose_approvals(&mut self, mode: ApprovalMode) {
+        self.approvals.set(Some(mode));
+        self.ask(super::line::Ask::Approvals(mode));
     }
     /// This session as the others see it from `key`.
     pub fn peer(&mut self, key: SlotKey, current: bool) -> Peer {
         let drawn = PeerKey {
             session: self.session_id(),
             revision: self.snapshot.revision,
-            prompts: self.prompts.iter().map(|prompt| prompt.id).collect(),
+            prompts: self.prompts.iter().map(UiPrompt::key).collect(),
             working: self.active_work(),
         };
         if let Some((cached, peer)) = &self.peer
@@ -261,7 +303,7 @@ impl App {
         let agent = self.projection.agents.iter().find(|a| &a.id == root);
         let activity = self.snapshot.last_activity;
         let activation = match self.snapshot.phase {
-            skyhook::session::SessionPhase::Viewing => Activation::Viewed,
+            skyhook_display::session::SessionPhase::Viewing => Activation::Viewed,
             _ => Activation::Activated,
         };
         let peer = Peer {
@@ -278,8 +320,7 @@ impl App {
             current,
             state: agent.map_or(model::AgentDisplayState::Ready, |a| self.agent_status(a)),
             // A rename is the user's own doing, not the session asking.
-            attention: (self.prompts.iter())
-                .any(|prompt| !matches!(prompt.kind, PromptKind::Rename { .. }))
+            attention: (self.prompts.iter()).any(|prompt| prompt.asked().is_some())
                 || matches!(
                     self.snapshot.activity.get(root).map(|activity| &activity.state),
                     Some(AgentActivity::Stopped(failure)) if *failure != TurnFailure::Interrupted
@@ -299,10 +340,7 @@ fn startup_warning(warning: &impl std::fmt::Display) -> String {
 mod tests {
     use super::super::tests::*;
     use super::*;
-    use crate::tui::app::Pane;
     use crate::tui::app::events::Hit;
-    use crate::tui::app::input::InputTarget;
-    use crate::tui::commands::Command;
     use crate::tui::editor::TextField;
     use KeyCode::{Char, Enter};
     use crossterm::event::KeyCode;
@@ -330,66 +368,6 @@ mod tests {
         );
     }
 
-    /// A foreign session shows its recorded state read-only: no composer, title or
-    /// mutation commands, while inspection commands and the sidebar's recorded
-    /// capabilities stay available. The library refuses what the UI does not block.
-    #[tokio::test]
-    async fn foreign_sessions_allow_inspection_but_no_composer_or_mutations() {
-        use crate::tui::render::sidebar::tests::recorded_capabilities;
-        let (_root, mut app) = foreign_fixture().await;
-        app.prefs.saved.borrow_mut().sidebar = true;
-        assert!(app.is_view_only());
-        assert_eq!(app.input_target(), InputTarget::Pane(Pane::Content));
-        let screen = draw_sized(&mut app, 120, 30);
-        assert!(screen.contains("view-only · "), "{screen}");
-        assert!(screen.contains("Foreign response"), "{screen}");
-        assert!(screen.contains("Recorded capabilities"), "{screen}");
-        assert!(screen.contains("example.review"), "{screen}");
-        assert_eq!(
-            recorded_capabilities(&app),
-            ["read", "example.report_detailed_findings", "example.review"]
-        );
-        assert_eq!(app.render.composer_rect.height, 0);
-        assert!(
-            !app.render
-                .hits
-                .iter()
-                .any(|(_, hit)| matches!(hit, Hit::Composer | Hit::SessionTitle))
-        );
-        assert!(app.focus == Pane::Content);
-
-        let blocked = [
-            Command::Rename,
-            Command::Model,
-            Command::Mode,
-            Command::Retry,
-            Command::Resume,
-            Command::Queue,
-            Command::Files,
-            Command::Attention,
-        ];
-        for command in blocked {
-            assert!(!app.command_available(command));
-            app.command(command);
-            assert!(app.menu.is_none() && app.prompts.is_empty());
-        }
-        for command in [
-            Command::Export,
-            Command::Copy,
-            Command::Agents,
-            Command::Sessions,
-        ] {
-            assert!(app.command_available(command));
-        }
-        app.event(crossterm::event::Event::Paste("ignored paste".into()));
-        press(&mut app, &[Char('x'), Enter, KeyCode::Esc, KeyCode::Tab]);
-        assert!(app.editor.is_empty() && app.queue.is_empty());
-        assert!(app.focus != Pane::Composer);
-        let session = app.session().unwrap().clone();
-        session.shutdown().await.unwrap();
-        session.close().await.unwrap();
-    }
-
     /// Renaming opens from its key, the palette and the sidebar title, which then
     /// shows the new title; a draft has nothing to rename yet. An open rename
     /// needs no attention from other sessions. Keys typed straight after asking,
@@ -404,12 +382,8 @@ mod tests {
 
         let (_root, mut app) = fixture().await;
         let mut work = capture_work(&mut app);
-        let renaming = |app: &App| {
-            matches!(
-                app.prompts.front().map(|prompt| &prompt.kind),
-                Some(PromptKind::Rename { .. })
-            )
-        };
+        let renaming =
+            |app: &App| app.prompts.front().map(UiPrompt::key) == Some(PromptKey::Rename);
         key(&mut app, Char('/'), M::NONE);
         press(&mut app, &"rename".chars().map(Char).collect::<Vec<_>>());
         key(&mut app, Enter, M::NONE);
@@ -443,5 +417,44 @@ mod tests {
         click(&mut app, title);
         assert!(renaming(&app));
         assert_eq!(app.prompt_input().editor.text(), "Renamed");
+    }
+
+    /// The approval mode chosen in a draft shows in its footer and opens its session; one
+    /// chosen while that session is being created holds for it before its first input,
+    /// and the choice holds for the next new session, whichever app made it.
+    #[tokio::test]
+    async fn the_chosen_approval_mode_opens_every_new_session() {
+        let (_root, mut app) = draft_fixture().await;
+        let footer = |app: &mut App, word: &str| {
+            let screen = draw_sized(app, 120, 24);
+            let shown = format!("general · {word} · test/first");
+            assert!(screen.contains(&shown), "{screen}");
+        };
+        let choose = |app: &mut App, step: KeyCode| {
+            key(app, Char('/'), M::NONE);
+            press(app, &"approvals".chars().map(Char).collect::<Vec<_>>());
+            key(app, Enter, M::NONE);
+            press(app, &[step, Enter]);
+        };
+        footer(&mut app, "ask");
+        choose(&mut app, KeyCode::Down);
+        footer(&mut app, "allow");
+        let mut work = capture_work(&mut app);
+        app.submit("first".into());
+        choose(&mut app, KeyCode::Up);
+        footer(&mut app, "ask");
+        let Work::Started { result } = next_lifecycle(&mut work).await else {
+            panic!("the session is created");
+        };
+        app.session_started(*result.unwrap());
+        assert_eq!(app.snapshot.views.approvals, Some(ApprovalMode::Allow));
+        bounded(app.flushed()).await;
+        let viewer = app.viewer().unwrap().clone();
+        let held = bounded(viewer.observe()).await.unwrap().snapshot;
+        assert_eq!(held.views.approvals, Some(ApprovalMode::Ask));
+        let next = app.sibling(None, app.sessions.clone(), app.tx.clone());
+        app.choose_approvals(ApprovalMode::Allow);
+        assert_eq!(next.approvals(), Some(ApprovalMode::Allow));
+        shut_down(&app).await;
     }
 }

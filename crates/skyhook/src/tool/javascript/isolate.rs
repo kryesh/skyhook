@@ -18,6 +18,7 @@ use super::{
     bridge::{Failure, Finished, Returned},
     engine::{self, Engine, MemoryLimits},
     errors::JsError,
+    runtime::ScriptConsole,
     source::SubmittedSource,
 };
 
@@ -25,40 +26,22 @@ use super::{
 /// so deep recursion throws a RangeError whatever `RUST_MIN_STACK` says.
 const STACK: usize = 8 * 1024 * 1024;
 
-/// What settles a host call's promise.
-pub(super) enum Settlement {
-    Response(String),
-    Failed(String),
-}
-
 /// Starts a tool call or receive the script requested, when JavaScript makes it,
-/// for the JSON it reads.
-type Request = Box<dyn FnMut(String) -> BoxFuture<'static, Settlement> + Send>;
-/// Where the script's console lines go: kept as it logs them, and written out each
-/// time it waits, so a loop that logs costs no write per line.
-pub(super) trait Console: Send {
-    /// Keeps a line, or says why the console cannot take it.
-    fn log(&mut self, line: &str) -> Result<(), String>;
-    /// Writes out what it kept; a failure is the console's own to report at its
-    /// next line or its close.
-    fn flush(&mut self);
-}
+/// for the JSON response it reads.
+type Request = Box<dyn FnMut(String) -> BoxFuture<'static, String> + Send>;
 
 /// The script's host state, kept in its isolate for the host functions.
 pub(super) struct Host {
     request: Request,
-    console: Box<dyn Console>,
+    console: ScriptConsole,
     limits: MemoryLimits,
     started: Instant,
     /// Cancellation, or the caller letting go of the script.
     stop: CancellationToken,
     /// Work issued since the loop last waited: it starts only once JavaScript
     /// yields, so calls issued together are all published before any runs.
-    issued: Vec<(
-        v8::Global<v8::PromiseResolver>,
-        BoxFuture<'static, Settlement>,
-    )>,
-    calls: JoinSet<Settlement>,
+    issued: Vec<(v8::Global<v8::PromiseResolver>, BoxFuture<'static, String>)>,
+    calls: JoinSet<String>,
     pending: HashMap<tokio::task::Id, v8::Global<v8::PromiseResolver>>,
     /// Sleeps by the deadline taken at their call, then the order they were made,
     /// so sleeps that come due together settle as they were issued.
@@ -73,14 +56,14 @@ pub(super) struct Host {
 
 impl Host {
     pub(super) fn new(
-        request: impl FnMut(String) -> BoxFuture<'static, Settlement> + Send + 'static,
-        console: impl Console + 'static,
+        request: impl FnMut(String) -> BoxFuture<'static, String> + Send + 'static,
+        console: ScriptConsole,
         limits: MemoryLimits,
         stop: CancellationToken,
     ) -> Self {
         Self {
             request: Box::new(request),
-            console: Box::new(console),
+            console,
             limits,
             stop,
             started: Instant::now(),
@@ -101,7 +84,7 @@ pub(super) async fn run(
     source: SubmittedSource,
     config: String,
     host: Host,
-) -> (Result<Finished, JsError>, JoinSet<Settlement>) {
+) -> (Result<Finished, JsError>, JoinSet<String>) {
     let runtime = Handle::current();
     let _abandoned = host.stop.clone().drop_guard();
     let (sender, outcome) = tokio::sync::oneshot::channel();
@@ -125,7 +108,7 @@ fn execute(
     source: &SubmittedSource,
     config: &str,
     host: Host,
-) -> (Result<Finished, JsError>, JoinSet<Settlement>) {
+) -> (Result<Finished, JsError>, JoinSet<String>) {
     let _entered = runtime.enter();
     let limits = host.limits;
     let mut engine = match Engine::new(limits) {
@@ -168,7 +151,7 @@ fn execute(
 fn settle_next(runtime: &Handle, scope: &mut v8::PinScope<'_, '_>) -> Result<(), JsError> {
     enum Next {
         Woken(v8::Global<v8::PromiseResolver>),
-        Settled(v8::Global<v8::PromiseResolver>, Settlement),
+        Settled(v8::Global<v8::PromiseResolver>, String),
     }
     let Host {
         console,
@@ -205,12 +188,12 @@ fn settle_next(runtime: &Handle, scope: &mut v8::PinScope<'_, '_>) -> Result<(),
             let Some(settled) = calls.join_next_with_id().await else {
                 return std::future::pending().await;
             };
-            let (task, settlement) =
+            let (task, response) =
                 settled.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
             let resolver = pending
                 .remove(&task)
                 .expect("a host task's promise awaits it");
-            Next::Settled(resolver, settlement)
+            Next::Settled(resolver, response)
         };
         tokio::pin!(woken, settled);
         let (first, second): (
@@ -238,19 +221,15 @@ fn settle_next(runtime: &Handle, scope: &mut v8::PinScope<'_, '_>) -> Result<(),
             let undefined = v8::undefined(scope).into();
             v8::Local::new(scope, resolver).resolve(scope, undefined)
         }
-        Next::Settled(resolver, Settlement::Response(text)) => {
+        Next::Settled(resolver, response) => {
             let resolver = v8::Local::new(scope, resolver);
-            match v8::String::new(scope, &text) {
-                Some(text) => resolver.resolve(scope, text.into()),
+            match v8::String::new(scope, &response) {
+                Some(response) => resolver.resolve(scope, response.into()),
                 None => resolver.reject(
                     scope,
                     error(scope, "the host response is too large to be a string"),
                 ),
             }
-        }
-        Next::Settled(resolver, Settlement::Failed(message)) => {
-            let resolver = v8::Local::new(scope, resolver);
-            resolver.reject(scope, error(scope, &message))
         }
     };
     Ok(())
@@ -520,11 +499,11 @@ mod tests {
             let mut builder = ToolRegistryBuilder::default();
             let (notify, end) = (entered.clone(), ended.clone());
             builder
-                .register_product::<skyhook_tools::arguments::Arguments, Value, _, _>(
+                .register::<skyhook_tools::arguments::Arguments>(
                     "entered",
                     "",
-                    ToolOptions::default(),
-                    move |context, _| {
+                    ToolOptions::default().result::<Value>(),
+                    crate::tests::producing(move |context, _| {
                         notify.notify_one();
                         let end = end.clone();
                         async move {
@@ -533,7 +512,7 @@ mod tests {
                             end.store(true, std::sync::atomic::Ordering::SeqCst);
                             Ok(ToolOutput::default())
                         }
-                    },
+                    }),
                 )
                 .unwrap();
             let (_scope, executor, context) = test_runtime(builder).await;

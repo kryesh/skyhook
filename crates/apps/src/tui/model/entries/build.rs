@@ -6,12 +6,12 @@ use super::super::requests::{request_entry, request_timing};
 use super::super::{Entry, EntryKey, EntryView, ResponseRef, Surface, Tab, Title};
 use super::{Built, Dep, Inputs, Place, Source, ToolGroup, status_entry};
 use crate::tui::format::{Clean, Timing, number, pretty, span};
-use skyhook::provider::protocol::{AssistantItem, BlockRef};
-use skyhook::session::{
+use skyhook_display::provider::protocol::{AssistantItem, BlockRef};
+use skyhook_display::session::{
     CompactionCheckpoint, CompactionTrigger, EventRecord, JobEvent, Message, PageFacts,
     SessionEvent, UserPart,
 };
-use skyhook::session::{CompactionFault, Failure};
+use skyhook_display::session::{CompactionFault, Failure};
 use skyhook_worker::job::JobId;
 use std::fmt::Write as _;
 
@@ -105,12 +105,7 @@ impl<'a> Presented<'a> {
                 Message::Assistant(items) => Self::Assistant(items),
                 Message::State(_) | Message::Tool(_) => return None,
             },
-            SessionEvent::JobCreated {
-                job,
-                parent,
-                origin,
-                ..
-            } if !skyhook::job::nests(*parent, origin) => Self::Job(*job),
+            SessionEvent::JobCreated { job, spec } if !spec.nests() => Self::Job(*job),
             SessionEvent::Compaction { checkpoint } => Self::Compaction(checkpoint),
             SessionEvent::Status { message } => Self::Status(message),
             SessionEvent::AgentFailed { failure } => Self::AgentFailed(failure),
@@ -364,8 +359,8 @@ fn group(place: &Place, inputs: Inputs<'_>) -> Option<ToolGroup> {
     };
     let record = inputs.window.transcript()?.record(ordinal)?;
     match &record.event {
-        SessionEvent::JobCreated { job, origin, .. } => {
-            Some(origin.as_ref().map_or(ToolGroup::Job(*job), |origin| {
+        SessionEvent::JobCreated { job, spec } => {
+            Some(spec.origin.as_ref().map_or(ToolGroup::Job(*job), |origin| {
                 ToolGroup::Response(origin.message)
             }))
         }

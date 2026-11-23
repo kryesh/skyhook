@@ -4,12 +4,41 @@
 //! mode a reopened session recorded.
 
 use super::{AgentContext, Boundary, HarnessError, Selection, SessionRuntime, TurnContext};
-use crate::identity::AgentId;
-use crate::provider::model::{ModelEntry, ModelRef};
-use crate::provider::protocol::SystemSegment;
-use crate::session::Message;
-use crate::session::{AppliedMode, Command, CoreState, Plan, SessionEvent};
-use crate::{config::mode::ModeName, tool::policy::CapabilitySet};
+use crate::provider::ModelEntry;
+use crate::session::{AppliedMode, Command, CoreState, Plan};
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::identity::AgentId;
+use skyhook_display::provider::model::ModelRef;
+use skyhook_display::provider::protocol::SystemSegment;
+use skyhook_display::session::Message;
+use skyhook_display::session::SessionEvent;
+use skyhook_display::tool::policy::CapabilitySet;
+
+/// The model last chosen for an agent's work that names none, from the next work it
+/// takes, until a submission that names its own supersedes it.
+#[derive(Clone, Default)]
+pub(super) struct Chosen(Option<super::SessionModel>);
+
+impl Chosen {
+    /// Choose `model`, in place of an older choice.
+    pub(super) fn choose(&mut self, model: super::SessionModel) {
+        self.0 = Some(model);
+    }
+
+    /// Take a submission under `selection`, whose model, where it names one, is newer
+    /// than the choice.
+    pub(super) fn submitted(&mut self, selection: &Selection) {
+        if selection.model.is_some() {
+            self.0 = None;
+        }
+    }
+
+    /// The model work that names `named` runs on: that one, as it was selected when
+    /// the work was sent, else the choice.
+    pub(super) fn over(&self, named: Option<ModelRef>) -> Option<ModelRef> {
+        named.or_else(|| self.0.as_ref().map(|model| model.name.clone()))
+    }
+}
 
 /// A resolved model and mode selection, journaled with the input it applies to.
 pub(in crate::agent) struct Selected {
@@ -58,11 +87,14 @@ impl SessionRuntime {
     /// `None` when it already runs the edition it renders now with what it grants now.
     /// Its prompt was rendered for the grant last journaled, so a live ceiling that
     /// narrows or widens that grant, as a host without the user does, changes it too.
+    /// Only a root changes mode, and the mode renders with the `facts` its machine
+    /// reported, where they are known.
     pub(super) fn mode_change(
         &self,
         agent: &AgentId,
         current: Option<&AppliedMode>,
         name: &ModeName,
+        facts: Option<skyhook_worker::target::Facts>,
     ) -> Result<Option<ModeChange>, HarnessError> {
         let held = self.store.read(|state| {
             let location = state.contracts.get(agent)?.location.clone();
@@ -75,8 +107,6 @@ impl SessionRuntime {
         });
         let (location, depth, rendered) =
             held.ok_or_else(|| HarnessError::NoRecordedModel(agent.clone()))?;
-        // Only a root changes mode, and a root runs on the session host.
-        let facts = Some(self.executor.root_facts());
         let (mode, granted) = self.applied(
             name,
             agent.depth(),
@@ -100,12 +130,11 @@ impl SessionRuntime {
         &self,
         current: Option<&AppliedMode>,
         requested: Option<ModeName>,
-    ) -> Option<ModeName> {
-        requested.or_else(|| {
-            let current = current?;
-            let (modes, default) = self.harness.modes.configured()?;
-            let kept = modes.contains_key(&current.name);
-            Some(if kept { &current.name } else { default }.clone())
+    ) -> ModeName {
+        requested.unwrap_or_else(|| {
+            let modes = &self.harness.modes;
+            let kept = current.filter(|current| modes.modes.contains_key(&current.name));
+            kept.map_or(&modes.default, |current| &current.name).clone()
         })
     }
 
@@ -121,10 +150,11 @@ impl SessionRuntime {
             return false;
         };
         let current = current.as_ref();
-        gone || self.root_mode(current, None).is_some_and(|name| {
-            let change = self.mode_change(root, current, &name);
-            !matches!(change, Ok(None))
-        })
+        gone || {
+            let name = self.root_mode(current, None);
+            let facts = self.router.root().known_facts();
+            !matches!(self.mode_change(root, current, &name, facts), Ok(None))
+        }
     }
 
     /// Warnings that the configuration has moved on from the selection the reopened
@@ -149,10 +179,10 @@ impl SessionRuntime {
             return model.into_iter().collect();
         };
         let name = &running.name;
-        let configured = self.harness.modes.configured();
-        let kept = configured.is_some_and(|(modes, _)| modes.contains_key(name));
-        let mode = match (kept, configured) {
-            (true, _) => match self.mode_change(root, Some(&running), name) {
+        let modes = &self.harness.modes;
+        let facts = self.router.root().known_facts();
+        let mode = if modes.modes.contains_key(name) {
+            match self.mode_change(root, Some(&running), name, facts) {
                 Ok(change) => change
                     .is_some_and(|change| change.mode != running)
                     .then(|| {
@@ -165,16 +195,13 @@ impl SessionRuntime {
                     "Mode `{name}`, which this session last ran in, no longer renders for the \
                      root agent: {error}. Running the root agent in it fails until it does."
                 )),
-            },
-            (false, Some((_, default))) => Some(format!(
+            }
+        } else {
+            Some(format!(
                 "The configuration no longer has mode `{name}`, which this session last ran \
-                 in; the root agent moves to the default mode `{default}` when it next runs."
-            )),
-            (false, None) => Some(format!(
-                "The configuration no longer has mode `{name}`, which this session last ran \
-                 in; without a default mode, the root agent keeps running it within the \
-                 current capabilities."
-            )),
+                 in; the root agent moves to the default mode `{}` when it next runs.",
+                modes.default
+            ))
         };
         model.into_iter().chain(mode).collect()
     }
@@ -192,6 +219,31 @@ pub(in crate::agent) enum Adopting {
 impl SessionRuntime {
     /// A model this runtime's catalog serves. Journaled names are checked here on
     /// resume, since the catalog may have changed since they were recorded.
+    /// The profile an agent running `current` runs on `model`, if named, refused
+    /// where it cannot take the images the context it runs then `holds`: those its
+    /// history holds, and those of every input that commits to it before or with it.
+    /// Admission and the boundary both ask this, so neither admits what the other
+    /// refuses.
+    pub(super) fn profile_for(
+        &self,
+        current: &skyhook_display::session::ProfileSnapshot,
+        model: Option<&ModelRef>,
+        holds: bool,
+    ) -> Result<skyhook_display::session::ProfileSnapshot, HarnessError> {
+        let snapshot = match model.filter(|name| **name != current.name) {
+            Some(name) => skyhook_display::session::ProfileSnapshot {
+                name: name.clone(),
+                profile: self.model_entry(name)?.profile,
+            },
+            None => current.clone(),
+        };
+        if holds && !snapshot.profile.supports_images {
+            let model = snapshot.profile.model.clone();
+            return Err(HarnessError::ImagesUnsupported(model));
+        }
+        Ok(snapshot)
+    }
+
     pub(super) fn model_entry(&self, model: &ModelRef) -> Result<ModelEntry, HarnessError> {
         self.harness
             .models
@@ -221,7 +273,7 @@ impl SessionRuntime {
         ceiling: &CapabilitySet,
         facts: Option<skyhook_worker::target::Facts>,
     ) -> Result<(AppliedMode, CapabilitySet), HarnessError> {
-        let definition = (self.harness.modes.configured()).and_then(|(modes, _)| modes.get(name));
+        let definition = self.harness.modes.modes.get(name);
         let definition = definition.ok_or_else(|| HarnessError::UnknownMode(name.clone()))?;
         let capabilities = definition.grants(ceiling, available_depth);
         let grants = (available_depth, &capabilities);
@@ -233,7 +285,7 @@ impl SessionRuntime {
     /// The contract of an agent at `depth` and `location` holding `grants` in `mode`, as
     /// its prompt describes it.
     fn prompt_agent<'a>(
-        &self,
+        &'a self,
         depth: usize,
         location: &'a skyhook_tools::target::ExecutionLocation,
         (available_depth, capabilities): (usize, &'a CapabilitySet),
@@ -241,8 +293,8 @@ impl SessionRuntime {
         facts: Option<skyhook_worker::target::Facts>,
     ) -> Result<crate::prompts::Agent<'a>, HarnessError> {
         let definition = match &location.target {
-            skyhook_tools::target::TargetRef::Root => None,
-            skyhook_tools::target::TargetRef::Named(name) => {
+            skyhook_config::target::TargetRef::Root => None,
+            skyhook_config::target::TargetRef::Named(name) => {
                 Some(self.router.targets(|targets| targets.get(name))?)
             }
         };
@@ -251,13 +303,15 @@ impl SessionRuntime {
             available_depth,
             capabilities,
             mode,
+            modes: &self.harness.modes.modes,
             workspace: &location.workspace,
             target: &location.target,
             definition,
             facts,
+            rooting: self.harness.root.rooting(),
         })
     }
-    pub(super) fn system_prompt(
+    pub(super) async fn system_prompt(
         &self,
         agent: &AgentId,
         location: &skyhook_tools::target::ExecutionLocation,
@@ -266,12 +320,12 @@ impl SessionRuntime {
         capabilities: &CapabilitySet,
         facts: Option<skyhook_worker::target::Facts>,
     ) -> Result<Vec<SystemSegment>, HarnessError> {
+        let files = &self.tools().await?.instructions;
         let grants = (available_depth, capabilities);
         let name = mode.map(|mode| &mode.name);
         let agent = self.prompt_agent(agent.depth(), location, grants, name, facts)?;
         let instructions = mode.and_then(|mode| mode.definition.instructions.as_ref());
-        let prompts = &self.harness.prompts;
-        let text = prompts.system(&agent, instructions, &self.harness.instructions)?;
+        let text = self.harness.prompts.system(&agent, instructions, files)?;
         Ok(vec![SystemSegment { text, cache: true }])
     }
     /// Open a context for `profile` on the live provider of its model, offering the
@@ -284,26 +338,27 @@ impl SessionRuntime {
     pub(super) async fn open_agent_context(
         &self,
         agent: &AgentId,
-        profile: crate::session::ProfileSnapshot,
+        profile: skyhook_display::session::ProfileSnapshot,
         system: Vec<SystemSegment>,
         capabilities: &CapabilitySet,
-        pinned: Option<Vec<std::sync::Arc<crate::tool::catalog::ToolDefinition>>>,
+        pinned: Option<Vec<std::sync::Arc<skyhook_display::tool::ToolDefinition>>>,
     ) -> Result<AgentContext, HarnessError> {
-        let id = crate::provider::protocol::ContextId::from(agent);
+        let id = skyhook_display::provider::protocol::ContextId::from(agent);
         let provider = match self.harness.models.get(&profile.name) {
             Some(entry) => Some(entry.provider.open_context(id)?),
             None if agent.parent().is_none() => None,
             None => return Err(HarnessError::UnknownModel(profile.name)),
         };
-        let tools = pinned.unwrap_or_else(|| {
-            let executor = self
-                .executor
-                .clone()
-                .with_capabilities(capabilities.clone());
-            crate::tool::catalog::definitions(&executor.surface_for_agent(agent))
-        });
-        let model = crate::session::ModelContext {
-            purpose: crate::session::ModelPurpose::Agent,
+        let tools = match pinned {
+            Some(pinned) => pinned,
+            None => {
+                let executor = self.tools().await?.executor.clone();
+                let executor = executor.with_capabilities(capabilities.clone());
+                crate::tool::catalog::definitions(&executor.surface_for_agent(agent))
+            }
+        };
+        let model = skyhook_display::session::ModelContext {
+            purpose: skyhook_display::session::ModelPurpose::Agent,
             profile,
             system,
             tools,
@@ -311,14 +366,17 @@ impl SessionRuntime {
         };
         Ok(AgentContext::open(agent, model, provider, &self.store).await?)
     }
-    /// Resolve an input's model and mode, where given and different, without
-    /// journaling anything: a rejected selection changes nothing. A mode is the root
+    /// Resolve an input's model, else the one chosen for the agent, and its mode,
+    /// where given and different, without journaling anything: a rejected selection
+    /// changes nothing, and a refused choice stays chosen. A mode is the root
     /// agent's capabilities, the tools they allow and its instructions; children it
     /// already started keep their own. The root also adopts the configuration's
     /// current definition of the mode it runs, or the default mode once its own is
-    /// gone, when the input names none. An agent whose model the configuration no
-    /// longer has is refused unless the input names another, and `images` rejects
-    /// an unsupported profile, before any provider context opens.
+    /// gone, when the input names none, which waits for the root to be reached and
+    /// fails with why it cannot be. An agent whose model the configuration no
+    /// longer has is refused unless another is named for it, and `images`, what the
+    /// input brings, rejects an unsupported profile, as the history does a profile
+    /// that replaces the context, before any provider context opens.
     // Boxed as a `dyn` future: proving the agent loop `Send` through this body
     // otherwise exceeds the compiler's recursion limit. Exclusive borrows keep it
     // `Send` without requiring the context to be `Sync`.
@@ -331,42 +389,35 @@ impl SessionRuntime {
     ) -> futures_util::future::BoxFuture<'a, Result<Selected, HarnessError>> {
         Box::pin(async move {
             let agent = turn.agent;
-            // An agent whose model is gone runs only on another that its input names.
-            let model = match options.model {
-                Some(model) => Some(model.name),
-                None => {
-                    context.provider()?;
-                    None
-                }
-            };
-            let model = model.filter(|name| name != &context.model.profile.name);
-            let snapshot = match &model {
-                Some(name) => crate::session::ProfileSnapshot {
-                    name: name.clone(),
-                    profile: self.model_entry(name)?.profile,
-                },
-                None => context.model.profile.clone(),
-            };
-            let profile = &snapshot.profile;
-            if images && !profile.supports_images {
-                return Err(HarnessError::ImagesUnsupported(profile.model.clone()));
+            let named = options.model.map(|model| model.name);
+            let model = self.agents(|agents| agents.runs_on(agent, named));
+            // An agent whose model is gone runs only on another named for it.
+            if model.is_none() {
+                context.provider()?;
             }
+            let model = model.filter(|name| name != &context.model.profile.name);
+            let snapshot = self.profile_for(&context.model.profile, model.as_ref(), images)?;
             let requested = options.mode.map(|mode| mode.name);
             let current = turn.settings.mode.as_ref();
             let mode = if agent.depth() != 0 {
                 // A child keeps the mode it started in.
                 None
             } else {
-                match self.root_mode(current, requested) {
-                    Some(name) => self.mode_change(agent, current, &name)?,
-                    None => None,
-                }
+                let name = self.root_mode(current, requested);
+                let facts = self.router.root().facts(turn.cancellation).await?;
+                self.mode_change(agent, current, &name, Some(facts))?
             };
+            if mode.is_some() || model.is_some() {
+                // The context replacing this one takes over its history, images and all.
+                context.refresh(&self.store, agent).await?;
+                self.profile_for(&snapshot, None, context.holds_images())?;
+            }
             let replacement = if let Some(change) = &mode {
                 let (mode, capabilities) = (Some(&change.mode), &change.capabilities);
                 let (location, facts) = (turn.location, change.facts.clone());
                 let system =
-                    self.system_prompt(agent, location, change.depth, mode, capabilities, facts)?;
+                    self.system_prompt(agent, location, change.depth, mode, capabilities, facts);
+                let system = system.await?;
                 let context = self
                     .open_agent_context(agent, snapshot.clone(), system, capabilities, None)
                     .await?;
@@ -382,9 +433,6 @@ impl SessionRuntime {
             } else {
                 None
             };
-            if let Some(replacement) = &replacement {
-                replacement.admits_images()?;
-            }
             let mut events = Vec::new();
             if model.is_some() {
                 let profile = snapshot;
@@ -429,7 +477,11 @@ impl SessionRuntime {
                 if joins && !state.agents.busy(&agent) {
                     return Err(HarnessError::Interrupted);
                 }
-                Ok(Plan::journal(events))
+                // The queued inputs leave their queue in the step that commits them.
+                let commits = move |state: &mut CoreState, _: &[_]| {
+                    joins.then(|| state.agents.committed(&agent));
+                };
+                Ok(Plan::new(events, commits))
             };
             self.store.commit(command, plan).await?;
         }
@@ -484,11 +536,11 @@ mod tests {
 
     struct DepthState;
 
-    impl crate::agent::HostState for DepthState {
+    impl crate::product::SessionExtension for DepthState {
         fn state<'a>(
             &'a self,
-            _: &'a crate::session::ExtensionDb,
-            agent: &'a crate::identity::AgentId,
+            _: crate::agent::HostSession<'a>,
+            agent: &'a skyhook_display::identity::AgentId,
         ) -> crate::agent::HostStateFuture<'a> {
             let depth = agent.depth();
             Box::pin(async move { Some(format!("depth: {depth}").parse().unwrap()) })
@@ -514,13 +566,13 @@ mod tests {
                 answer("root done"),
             ],
         );
-        let harness = test_builder(root.path(), &root.path().join("sessions"), provider, false)
-            .prompts(persona_prompts())
-            .session_schema(crate::session::tests::TABLES)
-            .host_state(Arc::new(DepthState))
-            .build()
-            .await
-            .unwrap();
+        let harness = Harness::new(HarnessConfig {
+            prompts: persona_prompts(),
+            schema: crate::session::tests::TABLES,
+            extension: Arc::new(DepthState),
+            ..test_config(root.path(), &root.path().join("sessions"), provider, false)
+        });
+        let harness = harness.await.unwrap();
         let session = ephemeral_session(&harness).await;
         assert_eq!(
             bounded(session.prompt("delegate")).await.unwrap(),
@@ -538,18 +590,13 @@ mod tests {
         shutdown_session(session).await;
     }
 
-    /// A host persona reading the agent's role and the host's `tag`.
+    /// A host persona reading the agent's role.
     fn persona_prompts() -> crate::prompts::Prompts {
-        #[derive(serde::Serialize)]
-        struct Host {
-            tag: &'static str,
-        }
-        let persona = "Persona of a {{ role }}, {{ tag }}.";
+        let persona = "Persona of a {{ role }}, custom.";
         let sources = [("host/persona.md", crate::prompts::Source::Template(persona))];
-        let host = Host { tag: "custom" };
-        let templates = crate::prompts::Templates::with(sources, &host).unwrap();
+        let templates = crate::prompts::Templates::with(sources, &[], &[]).unwrap();
         let persona = "host/persona.md".parse().unwrap();
-        crate::prompts::Prompts::host(&templates, &host, persona).unwrap()
+        crate::prompts::Prompts::host(&templates, persona)
     }
 
     #[tokio::test]
@@ -578,7 +625,7 @@ mod tests {
         let forwarded = async |count| {
             let (key, child) = (Key::Agent(child.clone()), child.clone());
             found(&session, [key], move |state| {
-                (state.agents.get(&child)?.inbox.len() == count).then_some(())
+                (state.agents.get(&child)?.queue.len() == count).then_some(())
             })
             .await
         };
@@ -618,7 +665,7 @@ mod tests {
 
         tracking.release(1);
         let completed = bounded(runtime.jobs.wait(job, true)).await.unwrap();
-        assert_eq!(completed.state, crate::job::JobState::Completed);
+        assert_eq!(completed.state, skyhook_display::job::JobState::Completed);
         assert_eq!(completed.output, Some(json!({"reply": "answer-1"})));
         drop(root_inbox);
         stop(&session).await;
@@ -639,35 +686,19 @@ mod tests {
         assert_eq!(in_flight.model.as_str(), "first-model");
 
         let first_image = vec![image("first.png", &first_png)];
-        let (first, first_cancel) = enqueue(
-            &session,
-            "test:queued-one",
-            first_image,
-            Some("queue-test/second"),
-        );
-        buffered(&session, 1).await;
+        let second = Some("queue-test/second");
+        let first = queued(&session, "test:queued-one", first_image, second);
+        enqueue_batch(&session, vec![first]).await;
         let second_image = vec![image("second.png", &second_png)];
-        let (second, second_cancel) = enqueue(
-            &session,
-            "test:queued-two",
-            second_image,
-            Some("queue-test/third"),
-        );
+        let third = Some("queue-test/third");
+        let second = queued(&session, "test:queued-two", second_image, third);
+        enqueue_batch(&session, vec![second]).await;
         buffered(&session, 2).await;
-        assert!(!first.is_finished() && !second.is_finished());
-        assert!(!first_cancel.is_claimed() && !second_cancel.is_claimed());
         assert_eq!(texts(&committed(&session)), ["test:initial"]);
         assert_eq!(count(&tracking), 1);
 
         tracking.release(0);
         let next = tracking.request(1).await;
-        bounded(first).await.unwrap().unwrap();
-        bounded(second).await.unwrap().unwrap();
-        // Receipts must not wait for the gated next response.
-        assert!(!turn.is_finished());
-        assert!(first_cancel.is_claimed() && second_cancel.is_claimed());
-        // A committed submission cannot be recalled.
-        assert!(!first_cancel.cancel() && !second_cancel.cancel());
         assert_eq!(next.model.as_str(), "third-model");
         let expected = ["test:initial", "test:queued-one", "test:queued-two"];
         assert_eq!(texts(next.messages()), expected);
@@ -713,5 +744,151 @@ mod tests {
         assert_eq!(texts(last.messages()), ["test:initial", "test:ordinary"]);
         stop(&session).await;
         assert_eq!(count(&tracking), 3);
+    }
+
+    fn model(name: &str) -> ModelRef {
+        format!("queue-test/{name}").parse().unwrap()
+    }
+
+    /// Models chosen while the root's turn runs are answered at once, and an older
+    /// choice does not outlast a newer one that is the model the root runs: the next
+    /// work runs on that, switching nothing. One chosen between turns is adopted as it
+    /// is answered.
+    #[tokio::test]
+    async fn a_newer_choice_of_the_model_in_force_replaces_an_older_choice() {
+        let (_root, tracking, session) = start(false).await;
+        let turn = spawn_prompt(&session, "test:first");
+        tracking.request(0).await;
+        for name in ["second", "first"] {
+            bounded(session.activate_on(&model(name))).await.unwrap();
+        }
+        tracking.release(0);
+        bounded(turn).await.unwrap().unwrap();
+        let next = spawn_prompt(&session, "test:next");
+        assert_eq!(tracking.pass(1).await.model.as_str(), "first-model");
+        bounded(next).await.unwrap().unwrap();
+        assert!(model_changes(&session).is_empty());
+        bounded(session.activate_on(&model("second")))
+            .await
+            .unwrap();
+        assert_eq!(model_changes(&session), ["queue-test/second"]);
+        stop(&session).await;
+    }
+
+    /// A row naming its own model, queued after a model was chosen while the turn
+    /// runs, supersedes the choice: it joins the turn's next request on its model,
+    /// and the work after the turn runs on it too.
+    #[tokio::test]
+    async fn a_row_naming_its_model_supersedes_an_earlier_choice() {
+        let (_root, tracking, session) = start(true).await;
+        let turn = spawn_prompt(&session, "test:first");
+        tracking.request(0).await;
+        bounded(session.activate_on(&model("second")))
+            .await
+            .unwrap();
+        let row = queued(&session, "test:third", vec![], Some("queue-test/third"));
+        enqueue_batch(&session, vec![row]).await;
+        tracking.release(0);
+        assert_eq!(tracking.pass(1).await.model.as_str(), "third-model");
+        bounded(turn).await.unwrap().unwrap();
+        let next = spawn_prompt(&session, "test:after");
+        assert_eq!(tracking.request(2).await.model.as_str(), "third-model");
+        bounded(next).await.unwrap().unwrap();
+        assert_eq!(model_changes(&session), ["queue-test/third"]);
+        stop(&session).await;
+    }
+
+    /// A model chosen while the turn runs that the history cannot take refuses the
+    /// work the root takes next, as a message sent on it would be: a prompt is refused
+    /// to its caller, and a queued one fails the turn, held for a retry on another
+    /// model. Between turns, such a choice is refused to its caller.
+    #[tokio::test]
+    async fn a_choice_the_history_cannot_take_refuses_the_next_work() {
+        use std::assert_matches;
+        let (_root, tracking, session) = start(false).await;
+        let image = queued(&session, "test:image", vec![unsupported().await], None);
+        enqueue_batch(&session, vec![image]).await;
+        tracking.request(0).await;
+        bounded(session.activate_on(&model("blind"))).await.unwrap();
+        tracking.release(0);
+        let prompted = bounded(async {
+            tokio::select! {
+                prompted = session.prompt("test:direct") => prompted,
+                _ = tracking.request(1) => panic!("the prompt went out on the model in force"),
+            }
+        });
+        assert_matches!(prompted.await, Err(HarnessError::ImagesUnsupported(_)));
+        let row = queued(&session, "test:row", vec![], None);
+        enqueue_batch(&session, vec![row]).await;
+        until_held(&session, &["test:row"]).await;
+        assert_eq!(failures(&session).len(), 1);
+        let retried = retry(&session, "queue-test/second");
+        let request = tracking.pass(1).await;
+        assert_eq!(request.model.as_str(), "second-model");
+        assert_eq!(texts(request.messages()), ["test:image", "test:row"]);
+        assert_eq!(bounded(retried).await.unwrap().unwrap(), "answer-1");
+        let idle = bounded(session.activate_on(&model("blind"))).await;
+        assert_matches!(idle, Err(HarnessError::ImagesUnsupported(_)));
+        stop(&session).await;
+    }
+
+    /// A row naming its own model, queued before a model is chosen while the turn
+    /// runs, joins the turn on the model it was sent on.
+    #[tokio::test]
+    async fn a_row_sent_before_a_choice_runs_on_its_own_model() {
+        let (_root, tracking, session) = start(true).await;
+        let turn = spawn_prompt(&session, "test:first");
+        tracking.request(0).await;
+        let row = queued(&session, "test:third", vec![], Some("queue-test/third"));
+        enqueue_batch(&session, vec![row]).await;
+        bounded(session.activate_on(&model("second")))
+            .await
+            .unwrap();
+        tracking.release(0);
+        assert_eq!(tracking.pass(1).await.model.as_str(), "third-model");
+        bounded(turn).await.unwrap().unwrap();
+        stop(&session).await;
+    }
+
+    /// A continue of a root held on an interrupted child, naming a model, supersedes
+    /// one chosen while it was held: what it holds runs on the model the continue
+    /// named, and so does the work after it that names none.
+    #[tokio::test]
+    async fn a_held_roots_continue_runs_on_the_model_it_names() {
+        let root = tempfile::tempdir().unwrap();
+        let child = json!({"prompt": "child task", "depth": 0});
+        let delegate = Step::new(response(vec![tool_call(0, "agent-0", "agent", child)]));
+        let steps = [
+            delegate,
+            Step::new(Vec::new()).midstream(),
+            Step::new(answer("child done")),
+            Step::new(answer("root done")),
+            Step::new(answer("after")),
+        ];
+        let provider = Script::new(steps, &Requests::default());
+        let second = crate::tests::profile("second-model", true);
+        let config = serving(root.path(), provider.clone(), [("second", second)]);
+        let harness = Harness::new(config).await.unwrap();
+        let session = ephemeral_session(&harness).await;
+        let parent = spawn_prompt(&session, "delegate");
+        provider.request(1).await;
+        root_waiting(&session).await;
+        assert_eq!(session.interrupt().await, 2);
+        bounded(session.activate_on(&model_ref("second")))
+            .await
+            .unwrap();
+        let row = queued(&session, "test:late", vec![], None);
+        let late = session.enqueue_prompts(vec![row], skyhook_display::agent::Seen::At(0));
+        bounded(late).await.unwrap();
+        let named = session.selection(Some(&model_ref("test")), None).unwrap();
+        bounded(session.continuation(named)).await.unwrap();
+        let request = provider.request(3).await;
+        assert_eq!(texts(request.messages()), ["test:late"]);
+        assert_eq!(request.model.as_str(), "test");
+        bounded(parent).await.unwrap().unwrap();
+        let next = spawn_prompt(&session, "test:after");
+        assert_eq!(provider.request(4).await.model.as_str(), "test");
+        bounded(next).await.unwrap().unwrap();
+        session.shutdown().await.unwrap();
     }
 }

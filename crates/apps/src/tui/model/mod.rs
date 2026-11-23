@@ -17,22 +17,19 @@ pub use cache::ContentCache;
 pub use changes::{Changes, Splice};
 pub use entries::entries;
 pub use jobs::{state_glyph, state_name, state_role, target_suffix};
-pub use outputs::{LoadedOutput, MAX_LOADS, OutputAttempt, OutputFailure, OutputStore};
+pub use outputs::{LoadedOutput, MAX_LOADS, OutputAttempt, OutputStore};
 #[cfg(test)]
 pub use projection::AgentLifecycle;
 pub use projection::{AgentDisplayState, AgentInfo, Projection, WaitReason};
 pub use requests::RequestRow;
-pub use transcript::shown;
-pub use window::{
-    Budget, CHILD_PAGE, ChildPage, Direction, Edge, Focus, Loaded, Near, Read, Want, Window,
-};
+pub use window::{Budget, Direction, Edge, Focus, Near, Window};
 
 use super::format::{Clean, Timing};
 use super::tool_view::{Document, Run};
 pub use entries::Inputs;
-use skyhook::identity::AgentId;
-use skyhook::provider::protocol::BlockRef;
-use skyhook::session::{MessageSeq, RecordSeq, RequestSeq};
+use skyhook_display::identity::AgentId;
+use skyhook_display::provider::protocol::BlockRef;
+use skyhook_display::session::{MessageSeq, RecordSeq, RequestSeq};
 use skyhook_worker::job::JobId;
 use std::collections::HashMap;
 
@@ -541,8 +538,8 @@ mod tests {
     use super::super::tool_view::Run;
     use super::*;
     use crate::tui::{model::OutputStore, tool_view::tests::view};
-    use skyhook::identity::SessionId;
-    use skyhook::provider::protocol::{Binding, Provenance, Replay, ReplayFormat, Scope};
+    use skyhook_display::identity::SessionId;
+    use skyhook_display::provider::protocol::{Binding, Provenance, Replay, ReplayFormat, Scope};
 
     /// Install a job view of `fields` as `job`'s output through the store's refresh path.
     pub(super) fn loaded(outputs: &mut OutputStore, job: JobId, fields: serde_json::Value) {

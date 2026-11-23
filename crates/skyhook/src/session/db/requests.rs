@@ -14,16 +14,16 @@ use super::{
     pages::{paged, paged_sql},
     *,
 };
-use crate::identity::AgentId;
-use crate::{
+use skyhook_display::identity::AgentId;
+use skyhook_display::session::ResponseOutcome;
+use skyhook_display::{
     provider::protocol::Usage,
     session::{
-        AttemptFailure, AttemptRef, CompactionCheckpoint, CompactionFailure, CompactionTrigger,
-        CompletedOutcome, EntryKind, FailureRun, MessageRole, Page, ProfileSnapshot, RequestNumber,
-        RequestPhase, RequestRecord, RequestSeq, SessionEvent, event::ResponseOutcome,
-        requests::PhaseKind,
+        AttemptFailure, AttemptRef, CompactionCheckpoint, CompactionFailure, CompactionFault,
+        CompactionTrigger, CompletedOutcome, EntryKind, Failure, FailureKind, FailureRun,
+        FaultKind, MessageRole, Page, ProfileSnapshot, RequestNumber, RequestPhase, RequestRecord,
+        RequestSeq, SessionEvent, TodoItem, requests::PhaseKind,
     },
-    session::{CompactionFault, Failure, FailureKind, FaultKind, TodoItem},
 };
 
 /// Write each request's row as the request fold leaves it, in the transaction of the
@@ -239,9 +239,7 @@ fn request_record(
         PhaseKind::Requested => RequestPhase::Requested,
         PhaseKind::Open => RequestPhase::Open {
             attempt: attempt.ok_or_else(unlike)?,
-            message: row
-                .get::<Option<i64>>(11)?
-                .map(|commit| sequence(commit).message()),
+            message: message_at(row, 11)?,
             usage: reported,
         },
         PhaseKind::Retrying => match (failure_at(row, 12)?, row.get::<Option<u64>>(15)?) {
@@ -274,9 +272,7 @@ fn request_record(
         profile: profile
             .cloned()
             .ok_or_else(|| corrupt("a context names no profile"))?,
-        through: row
-            .get::<Option<i64>>(5)?
-            .map(|through| sequence(through).message()),
+        through: message_at(row, 5)?,
         requested_millis: row.get(1)?,
         attempts: row.get(9)?,
         usage: usage_at(row, 18)?,
@@ -549,12 +545,8 @@ pub(super) fn events(
             Ok(SessionEvent::ModelRequested {
                 context: sequence(row.get(1)?),
                 checkpoint: row.get::<Option<i64>>(2)?.map(sequence),
-                through: row
-                    .get::<Option<i64>>(4)?
-                    .map(|source| sequence(source).message()),
-                from: row
-                    .get::<Option<i64>>(5)?
-                    .map(|source| sequence(source).message()),
+                through: message_at(row, 4)?,
+                from: message_at(row, 5)?,
                 tail: tails.get(&row.get::<i64>(0)?).cloned().unwrap_or_default(),
                 history_lifetime: enum_column(row, 3)?,
             })
@@ -690,12 +682,12 @@ pub(super) fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::FaultKind;
     use crate::session::{
-        EntryKind, ModelContext, ModelPurpose,
         db::tests::Fixture,
         tests::{attempt, profile, requested},
     };
+    use skyhook_display::session::FaultKind;
+    use skyhook_display::session::{EntryKind, ModelPurpose};
     use std::assert_matches;
 
     #[test]
@@ -705,7 +697,7 @@ mod tests {
         let context = fixture.one(
             root.clone(),
             SessionEvent::ModelContext {
-                context: ModelContext::test(ModelPurpose::Compaction, profile()),
+                context: crate::tests::model_context(ModelPurpose::Compaction, profile()),
             },
         );
         let mut started = Vec::new();
@@ -741,26 +733,27 @@ mod tests {
     /// leaves, a run per change of failure, whether attempts commit apart or together.
     #[test]
     fn retried_failures_read_back_in_the_runs_the_fold_leaves() {
-        use crate::provider::ProviderErrorKind::{RateLimited, Unavailable};
+        use skyhook_display::provider::ProviderErrorKind::{RateLimited, Unavailable};
         let mut fixture = Fixture::new();
         let root = fixture.start("/w");
         let context = fixture.one(
             root.clone(),
             SessionEvent::ModelContext {
-                context: ModelContext::test(ModelPurpose::Agent, profile()),
+                context: crate::tests::model_context(ModelPurpose::Agent, profile()),
             },
         );
         let request = fixture.one(root.clone(), requested(context)).request();
-        let failed = |attempt, kind: crate::provider::ProviderErrorKind, message: &str| {
-            SessionEvent::ModelFailed {
-                attempt: AttemptRef { request, attempt },
-                failure: AttemptFailure::Retrying {
-                    message: message.into(),
-                    kind,
-                    delay: std::time::Duration::from_millis(5).into(),
-                },
-            }
-        };
+        let failed =
+            |attempt, kind: skyhook_display::provider::ProviderErrorKind, message: &str| {
+                SessionEvent::ModelFailed {
+                    attempt: AttemptRef { request, attempt },
+                    failure: AttemptFailure::Retrying {
+                        message: message.into(),
+                        kind,
+                        delay: std::time::Duration::from_millis(5).into(),
+                    },
+                }
+            };
         fixture.one(root.clone(), attempt(request, 1));
         fixture.one(root.clone(), failed(1, Unavailable, "busy"));
         let together = [
@@ -773,14 +766,15 @@ mod tests {
         fixture.commit(together.collect()).unwrap();
         fixture.one(root.clone(), attempt(request, 4));
         fixture.one(root.clone(), failed(4, Unavailable, "busy"));
-        let run = |kind: crate::provider::ProviderErrorKind, message: &str, first, last| {
-            let failure = kind.error(message);
-            FailureRun {
-                failure,
-                first,
-                last,
-            }
-        };
+        let run =
+            |kind: skyhook_display::provider::ProviderErrorKind, message: &str, first, last| {
+                let failure = kind.error(message);
+                FailureRun {
+                    failure,
+                    first,
+                    last,
+                }
+            };
         let runs = [
             run(Unavailable, "busy", 1, 2),
             run(RateLimited, "429", 3, 3),

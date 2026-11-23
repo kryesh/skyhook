@@ -3,22 +3,25 @@
 
 use super::App;
 use super::tests::{attach, draft_fixture};
-use crate::tests::bounded;
+use crate::tests::{CONFIG, bounded};
 use serde_json::json;
-use skyhook::agent::SessionHandle;
-use skyhook::agent::{Harness, HarnessBuilder};
-use skyhook::identity::AgentId;
-use skyhook::interaction::Prompt;
-use skyhook::interaction::UiInteraction;
-use skyhook::job::JobTransition;
-use skyhook::launch::Launch;
-use skyhook::provider::protocol::{
+use skyhook::agent::{HarnessConfig, SessionHandle};
+use skyhook::display::Viewer;
+use skyhook::product::{HookFuture, SessionContext, SessionExtension, SessionFactory};
+use skyhook::provider::{Provider, ProviderContext, ResponseStream};
+use skyhook::tool::policy::{AllowAll, Policy};
+use skyhook_display::identity::AgentId;
+use skyhook_display::job::JobTransition;
+use skyhook_display::product::form::ScopeForm;
+use skyhook_display::product::page::{Disclosed, Page};
+use skyhook_display::provider::ProviderError;
+use skyhook_display::provider::model::{ModelName, ModelProfile};
+use skyhook_display::provider::protocol::{
     AssistantItem, BlockRef, Completion, ContextId, ItemKind, ModelRequest, ResponseEvent, ToolCall,
 };
-use skyhook::provider::{Provider, ProviderContext, ProviderError, ResponseStream};
-use skyhook::session::{AgentActivity, Message, ObservationSnapshot, RuntimeEvent};
-use skyhook::session::{EventRecord, RequestSeq, SessionEvent, UserPart};
-use skyhook::tool::policy::{AllowAll, Policy};
+use skyhook_display::session::{AgentActivity, Message, ObservationSnapshot};
+use skyhook_display::session::{EventRecord, RequestSeq, SessionEvent, UserPart};
+use skyhook_display::{Begin, Prompt, Refusal, Update};
 use skyhook_worker::job::JobId;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -40,6 +43,7 @@ pub(crate) struct Turn {
     events: mpsc::UnboundedSender<Result<ResponseEvent, ProviderError>>,
 }
 
+#[derive(Clone)]
 struct Played {
     turns: mpsc::UnboundedSender<Turn>,
     refused: Refused,
@@ -53,7 +57,7 @@ struct Conversation {
 impl Provider for Played {
     fn open_context(&self, context: ContextId) -> Result<Box<dyn ProviderContext>, ProviderError> {
         if self.refused.lock().unwrap().contains(&context) {
-            let kind = skyhook::provider::ProviderErrorKind::Authentication;
+            let kind = skyhook_display::provider::ProviderErrorKind::Authentication;
             return Err(kind.error("the provider no longer opens this conversation"));
         }
         let turns = self.turns.clone();
@@ -137,78 +141,162 @@ pub(crate) fn call(
     AssistantItem::tool_call(id, position, ToolCall::new(id, tool, arguments).unwrap())
 }
 
-/// A new session on `launch`'s model, which the test plays.
-pub(crate) async fn played(launch: &Launch) -> (SessionHandle, Model) {
-    played_under(launch, Arc::new(AllowAll)).await
+/// A fixture's sessions, opened as the terminal opens any: on the model `test/first`
+/// the test plays, their operations authorized by `policy` where one is given,
+/// carrying `extension`.
+struct Playing {
+    played: Played,
+    models: Vec<(ModelName, ModelProfile)>,
+    policy: Option<Arc<dyn Policy>>,
+    extension: Arc<Keeping>,
 }
 
-/// [`played`], its operations authorized by `policy`.
-async fn played_under(launch: &Launch, policy: Arc<dyn Policy>) -> (SessionHandle, Model) {
-    let (harness, model) = played_harness(launch, policy, |builder| builder).await;
-    (harness.new_session().await.unwrap(), model)
+impl SessionFactory for Playing {
+    fn prepare<'a>(
+        &'a self,
+        config: &'a mut HarnessConfig,
+        _: SessionContext<'a>,
+    ) -> HookFuture<'a, ()> {
+        let played: Arc<dyn skyhook::provider::Provider> = Arc::new(self.played.clone());
+        for (model, profile) in self.models.clone() {
+            let provider = played.clone();
+            let entry = skyhook::provider::ModelEntry { profile, provider };
+            let model =
+                skyhook_display::provider::model::ModelRef::new("test".parse().unwrap(), model);
+            config.models.insert(model, entry);
+        }
+        if let Some(policy) = &self.policy {
+            config.policy = policy.clone();
+        }
+        config.extension = self.extension.clone();
+        Box::pin(async { Ok(()) })
+    }
 }
 
-/// A harness for `launch`'s sessions whose model the test plays, as `configure`
-/// finishes it.
-pub(crate) async fn played_harness(
-    launch: &Launch,
-    policy: Arc<dyn Policy>,
-    configure: impl FnOnce(HarnessBuilder) -> HarnessBuilder,
-) -> (Harness, Model) {
+/// An extension that keeps the handle of the first session it begins, beside what it
+/// extends.
+pub(crate) struct Keeping {
+    extension: Arc<dyn SessionExtension>,
+    session: std::sync::OnceLock<SessionHandle>,
+}
+
+impl SessionExtension for Keeping {
+    fn views(&self) -> &[&'static str] {
+        self.extension.views()
+    }
+
+    fn refresh(
+        &self,
+        view: usize,
+        session: SessionHandle,
+        open: Disclosed,
+    ) -> HookFuture<'_, Arc<Page>> {
+        self.extension.refresh(view, session, open)
+    }
+
+    fn opened<'a>(
+        &'a self,
+        session: &'a SessionHandle,
+        context: SessionContext<'a>,
+    ) -> HookFuture<'a, ()> {
+        let _ = self.session.set(session.clone());
+        self.extension.opened(session, context)
+    }
+
+    fn scope<'a>(&'a self, session: &'a SessionHandle) -> HookFuture<'a, Option<ScopeForm>> {
+        self.extension.scope(session)
+    }
+}
+
+/// Open `app`'s next sessions on the model `test/first` of the configuration `yaml`,
+/// which the test plays, as [`Playing`] says.
+pub(crate) async fn play(
+    app: &mut App,
+    yaml: &str,
+    policy: Option<Arc<dyn Policy>>,
+    extension: Arc<dyn SessionExtension>,
+) -> (Model, Arc<Keeping>) {
     let (sender, turns) = mpsc::unbounded_channel();
     let refused = Refused::default();
     let played = Played {
         turns: sender,
         refused: refused.clone(),
     };
-    let first = launch.model().profile().clone();
+    let config = skyhook::config::Config::from_yaml(yaml).unwrap();
+    let model = config.into_runtime().unwrap();
+    let model = model.select_model(&"test/first".parse().unwrap()).unwrap();
+    let first = model.profile().clone();
     // `test/seeing` is `test/first` taking images, which `first` refuses.
-    let seeing = skyhook::provider::model::ModelProfile {
+    let seeing = ModelProfile {
         supports_images: true,
         ..first.clone()
     };
-    let models = [
+    let models = vec![
         ("first".parse().unwrap(), first),
         ("seeing".parse().unwrap(), seeing),
     ];
-    let builder = (HarnessBuilder::configured(
-        launch.model(),
-        launch.workspace(),
-        launch.identity().host.clone(),
-    )
-    .unwrap())
-    .provider("test".parse().unwrap(), Arc::new(played), models)
-    .policy(policy);
-    let harness = configure(builder).build().await.unwrap();
-    (harness, Model { turns, refused })
+    let extension = Arc::new(Keeping {
+        extension,
+        session: Default::default(),
+    });
+    let playing = Playing {
+        played,
+        models,
+        policy,
+        extension: extension.clone(),
+    };
+    let product = crate::tests::Fixture {
+        factory: Arc::new(playing),
+        ..Default::default()
+    };
+    app.relaunch(&product, yaml).await;
+    (Model { turns, refused }, extension)
+}
+
+/// Create a session of `app`'s, begin it as the terminal does and attach `app` to it:
+/// its handle, which `kept` keeps.
+pub(crate) async fn begun(app: &mut App, kept: &Keeping) -> SessionHandle {
+    let viewer = app.create().await;
+    bounded(viewer.call(Begin { model: None })).await.unwrap();
+    attach(app, viewer).await;
+    kept.session.get().expect("the session began").clone()
 }
 
 /// An app open on a played session.
 pub(crate) async fn played_fixture() -> (tempfile::TempDir, App, Model, SessionHandle) {
-    played_fixture_under(Arc::new(AllowAll)).await
+    played_fixture_under(Some(Arc::new(AllowAll)), Arc::new(())).await
 }
 
-/// [`played_fixture`], its operations needing approval asking the returned prompts.
-pub(crate) async fn attended_fixture() -> (
-    tempfile::TempDir,
-    App,
-    Model,
-    SessionHandle,
-    mpsc::UnboundedReceiver<Prompt>,
-) {
-    let (ui, prompts) = UiInteraction::new();
-    let policy = skyhook::interaction::policy::HostApprovalPolicy::Attended(ui);
-    let (root, app, model, session) = played_fixture_under(Arc::new(policy)).await;
-    (root, app, model, session, prompts)
+/// [`played_fixture`], its operations needing approval asking the app.
+pub(crate) async fn attended_fixture() -> (tempfile::TempDir, App, Model, SessionHandle) {
+    played_fixture_under(None, Arc::new(())).await
 }
 
-async fn played_fixture_under(
-    policy: Arc<dyn Policy>,
+/// An app open on a played session whose operations `policy` authorizes where one is
+/// given, and otherwise its viewers are asked to, carrying `extension`.
+pub(crate) async fn played_fixture_under(
+    policy: Option<Arc<dyn Policy>>,
+    extension: Arc<dyn SessionExtension>,
 ) -> (tempfile::TempDir, App, Model, SessionHandle) {
     let (root, mut app) = draft_fixture().await;
-    let (session, model) = played_under(&app.launch, policy).await;
-    attach(&mut app, session.clone()).await;
+    let (model, kept) = play(&mut app, CONFIG, policy, extension).await;
+    let session = begun(&mut app, &kept).await;
     (root, app, model, session)
+}
+
+/// Fail `session`'s journal as storage fails one: its database refuses the next
+/// status, which stops the session.
+pub(crate) async fn fail_journal(app: &App, session: &SessionHandle) {
+    use skyhook::db::{Db, OpenMode};
+    let sessions = super::tests::sessions_directory(app);
+    let journal = sessions.join(session.id().to_string()).join("session.db");
+    let refusing = "CREATE TRIGGER refusing BEFORE INSERT ON entry_text \
+                    BEGIN SELECT RAISE(ABORT, 'refused'); END";
+    let db = Db::connect(&journal, OpenMode::Open).unwrap();
+    db.execute(refusing, Vec::new()).unwrap();
+    drop(db);
+    let root = session.root_agent().clone();
+    assert!(session.record_status(root, "refused".into()).await.is_err());
 }
 
 /// A call that fails before any job starts: an empty command line.
@@ -216,30 +304,33 @@ pub(crate) fn failing_call(id: &str) -> AssistantItem {
     call(id, "exec", json!({"command": []}), 0)
 }
 
-/// Run a host script on `session` that sleeps until cancelled.
+/// Run a host script on `viewer`'s session that sleeps until cancelled.
 pub(crate) fn sleeping_script(
-    session: &SessionHandle,
-) -> tokio::task::JoinHandle<Result<skyhook::tool::ToolOutput, skyhook::agent::HarnessError>> {
-    let session = session.clone();
-    tokio::spawn(async move { session.run_script("await sleep(60000);").await })
+    viewer: &Viewer,
+) -> tokio::task::JoinHandle<Result<skyhook_display::job::JobEnd, Refusal>> {
+    let viewer = viewer.clone();
+    tokio::spawn(async move { super::tests::execute(&viewer, "await sleep(60000);").await })
 }
 
-/// Prompt `session` as a user would; its turn waits on the played model.
-pub(crate) fn ask(
-    session: &SessionHandle,
-    text: &str,
-) -> tokio::task::JoinHandle<Result<String, skyhook::agent::HarnessError>> {
-    let (session, text) = (session.clone(), text.to_owned());
-    tokio::spawn(async move { session.prompt(text).await })
+/// Prompt `viewer`'s session as a user would; its turn waits on the played model.
+pub(crate) fn ask(viewer: &Viewer, text: &str) -> tokio::task::JoinHandle<Result<String, Refusal>> {
+    let viewer = viewer.clone();
+    let prompt = Prompt {
+        text: text.to_owned(),
+        attachments: Vec::new(),
+        model: None,
+        mode: None,
+    };
+    tokio::spawn(async move { viewer.call(prompt).await })
 }
 
 /// Fold the next observed update as the host does, returning it.
-pub(crate) async fn observe_next(app: &mut App) -> RuntimeEvent {
-    let event = bounded(app.recv_observation()).await;
-    let event = event.expect("observation open");
-    let records = app.observe(event.clone());
+pub(crate) async fn observe_next(app: &mut App) -> Update {
+    let update = bounded(app.recv_observation()).await;
+    let update = update.expect("observation open");
+    let records = app.observe(update.clone());
     app.observed(records);
-    event.event
+    update
 }
 
 /// Fold observed updates as the host does until `done` holds.
@@ -275,20 +366,20 @@ pub(crate) async fn exchange(
     items: Vec<AssistantItem>,
 ) {
     let before = count(&app.journal, answered);
-    let asked = ask(app.session().unwrap(), prompt);
+    let asked = ask(app.viewer().unwrap(), prompt);
     model.turn().await.end(items);
     bounded(asked).await.unwrap().unwrap();
     observe_until(app, |app| count(&app.journal, answered) > before).await;
 }
 
-/// Have the root of `session` start a child for each of `tasks`, its agent
+/// Have the root of `viewer`'s session start a child for each of `tasks`, its agent
 /// call's arguments: each child's first request, in the order it arrived.
 pub(crate) async fn delegate(
-    session: &SessionHandle,
+    viewer: &Viewer,
     model: &mut Model,
     tasks: &[serde_json::Value],
 ) -> Vec<Turn> {
-    let _delegating = ask(session, "delegate");
+    let _delegating = ask(viewer, "delegate");
     let calls = tasks.iter().enumerate().map(|(index, task)| {
         call(
             &format!("agent-{index}"),
@@ -311,15 +402,11 @@ pub(crate) fn asking() -> AssistantItem {
     call("question", "ask", question, 0)
 }
 
-/// Have the root of `session` start a child for `task` that asks it a
+/// Have the root of `viewer`'s session start a child for `task` that asks it a
 /// question, and the root end its turn unanswered: the child's agent job
 /// waits for its input.
-pub(crate) async fn asking_child(
-    session: &SessionHandle,
-    model: &mut Model,
-    task: serde_json::Value,
-) {
-    let mut turns = delegate(session, model, &[task]).await;
+pub(crate) async fn asking_child(viewer: &Viewer, model: &mut Model, task: serde_json::Value) {
+    let mut turns = delegate(viewer, model, &[task]).await;
     turns.remove(0).end(vec![asking()]);
     model.turn().await.answer("later");
 }
@@ -345,7 +432,7 @@ pub(crate) async fn spawn_children(
     let tasks: Vec<_> = (0..count)
         .map(|index| json!({"prompt": format!("child task {index}")}))
         .collect();
-    let turns = delegate(app.session().unwrap(), model, &tasks).await;
+    let turns = delegate(app.viewer().unwrap(), model, &tasks).await;
     observe_until(app, |app| children(&app.journal).len() == tasks.len()).await;
     (children(&app.journal), turns)
 }
@@ -394,11 +481,14 @@ pub(crate) async fn reached(app: &mut App, job: JobId, state: JobTransition) {
 /// The job started for the call `id`, once there is one.
 pub(crate) fn job_of_call(records: &[Arc<EventRecord>], id: &str) -> Option<JobId> {
     records.iter().find_map(|record| match &record.event {
-        SessionEvent::JobCreated {
-            job,
-            origin: Some(origin),
-            ..
-        } if origin.call_id == id => Some(*job),
+        SessionEvent::JobCreated { job, spec }
+            if spec
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.call_id == id) =>
+        {
+            Some(*job)
+        }
         _ => None,
     })
 }
@@ -436,7 +526,7 @@ pub(crate) fn completed(event: &SessionEvent) -> bool {
 
 pub(crate) fn answered(event: &SessionEvent) -> bool {
     matches!(event, SessionEvent::ResponseCompleted { outcome, .. }
-        if *outcome == skyhook::session::CompletedOutcome::Answer)
+        if *outcome == skyhook_display::session::CompletedOutcome::Answer)
 }
 
 pub(crate) fn model_failed(event: &SessionEvent) -> bool {
@@ -497,7 +587,7 @@ pub(crate) fn stopped(snapshot: &ObservationSnapshot, agent: &AgentId) -> bool {
 
 /// Send the agent job `job` the input `value`, a script expression, as its
 /// owner would.
-pub(crate) async fn answer_child(session: &SessionHandle, job: JobId, value: &str) {
-    let answer = format!("(await tool.control({{job:{job}, send:{value}}})).unwrap();");
-    session.run_script(&answer).await.unwrap();
+pub(crate) async fn answer_child(viewer: &Viewer, job: JobId, value: &str) {
+    let source = format!("(await tool.control({{job:{job}, send:{value}}})).unwrap();");
+    super::tests::execute(viewer, source).await.unwrap();
 }

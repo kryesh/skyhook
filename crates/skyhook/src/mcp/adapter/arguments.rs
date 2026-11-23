@@ -122,9 +122,11 @@ impl Arguments {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::catalog::{AgentLevel, Invocation, InvocationKind, ToolOptions, ToolSpec};
-    use crate::tool::policy::CapabilitySet;
+    use crate::tool::catalog::{
+        Admitted, AgentLevel, Invocation, InvocationKind, ToolOptions, ToolSpec,
+    };
     use crate::tool::{ToolOutput, ToolRegistryBuilder};
+    use skyhook_display::tool::policy::CapabilitySet;
 
     /// The spec an agent is shown for an upstream tool taking `schema`, and the
     /// adapted schema, registered as the adapter registers it.
@@ -132,10 +134,10 @@ mod tests {
         let arguments = Arguments::new(schema)?;
         let mut builder = ToolRegistryBuilder::default();
         let options = ToolOptions::default().external_schema().background();
-        let admit = |arguments: &Map<String, Value>| Ok(arguments.clone());
-        let invoke = |_| Invocation::new(|_| async { Ok(ToolOutput::new(Value::Null)) });
+        let invoke = || Invocation::new(|_| async { Ok(ToolOutput::new(Value::Null)) });
+        let admit = move |_: &Map<String, Value>, _: &_| Ok(Admitted::host(invoke()));
         builder
-            .register_schema("mcp", "", arguments.schema.clone(), options, admit, invoke)
+            .register_schema("mcp", "", arguments.schema.clone(), options, admit)
             .map_err(|error| error.to_string())?;
         let tool = builder.build().get("mcp").unwrap();
         let spec = tool.spec(&CapabilitySet::default(), AgentLevel::Root);

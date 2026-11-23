@@ -1,9 +1,11 @@
 //! Jobs read a page at a time, for hosts: an owner's root jobs, a parent's children,
 //! and jobs by id.
 
-use super::{JobEnvelope, JobError, JobManager, Settled};
-use crate::identity::AgentId;
-use crate::session::{Page, SessionError};
+use super::{JobError, JobManager, Settled};
+use crate::session::SessionError;
+use skyhook_display::identity::AgentId;
+use skyhook_display::job::JobEnvelope;
+use skyhook_display::session::Page;
 use skyhook_worker::job::JobId;
 
 /// Which jobs a page lists.
@@ -78,12 +80,11 @@ impl JobManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::job::JobRole;
-    use crate::{
+    use crate::{session::tests::job_created, tests::TestRuntime};
+    use skyhook_display::job::JobRole;
+    use skyhook_display::{
         job::{JobEnd, JobState, JobTransition},
-        session::{ObservationSnapshot, RuntimeEvent},
-        session::{SessionEvent, tests::job_created},
-        tests::TestRuntime,
+        session::{ObservationSnapshot, RuntimeEvent, SessionEvent},
     };
 
     /// Observing holds only the jobs the session still holds, however many it let
@@ -102,7 +103,7 @@ mod tests {
         let id = |id: u64| JobId::new(id).unwrap();
         let started = async |job| {
             append(job_created(job, JobRole::Tool)).await;
-            for state in [JobTransition::AwaitingApproval, JobTransition::Running] {
+            for state in [JobTransition::Pending, JobTransition::Running] {
                 append(SessionEvent::JobStateChanged { job, state }).await;
             }
         };
@@ -129,8 +130,8 @@ mod tests {
         );
         let mut updates = observation.updates;
         let mut child = job_created(id(7), JobRole::Tool);
-        if let SessionEvent::JobCreated { parent, .. } = &mut child {
-            *parent = Some(id(1));
+        if let SessionEvent::JobCreated { spec, .. } = &mut child {
+            std::sync::Arc::make_mut(spec).parent = Some(id(1));
         }
         append(child).await;
         let listed =

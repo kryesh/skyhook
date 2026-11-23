@@ -15,13 +15,13 @@ pub fn client_builder() -> reqwest::ClientBuilder {
 }
 
 /// The Mozilla roots and this machine's store, loaded once.
-pub(crate) fn trusted() -> &'static RootCertStore {
+pub fn trusted() -> &'static RootCertStore {
     static TRUSTED: OnceLock<RootCertStore> = OnceLock::new();
     TRUSTED.get_or_init(|| roots(rustls_native_certs::load_native_certs().certs))
 }
 
 /// The Mozilla roots and those of `extra` that parse; the others are left out.
-pub(crate) fn roots(extra: impl IntoIterator<Item = CertificateDer<'static>>) -> RootCertStore {
+pub fn roots(extra: impl IntoIterator<Item = CertificateDer<'static>>) -> RootCertStore {
     let mut roots: RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
     roots.add_parsable_certificates(extra);
     roots
@@ -29,7 +29,7 @@ pub(crate) fn roots(extra: impl IntoIterator<Item = CertificateDer<'static>>) ->
 
 /// A client configuration trusting `roots`, offering HTTP/2 and HTTP/1.1 as reqwest's
 /// own does.
-pub(crate) fn client_config(roots: RootCertStore) -> ClientConfig {
+pub fn client_config(roots: RootCertStore) -> ClientConfig {
     let mut config = config_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();

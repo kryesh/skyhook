@@ -9,13 +9,11 @@ mod targets;
 use crate::tool::catalog::RegistryError;
 use crate::{job::JobManager, session::SessionStore, tool::ToolRegistryBuilder};
 
-/// Host tool names, shared by registration and host presentation.
-pub mod names {
-    pub const AGENT: &str = "agent";
-    pub const SCRIPT: &str = "script";
-}
 pub(crate) use script::install_script_tool;
-pub use skills::HostSkills;
+pub use skills::{
+    Held, HostSkills, INSTRUCTIONS_FILE, InvalidSkillInstructions, InvalidSkillName, KeptSkill,
+    Shown, SkillInstructions, SkillName, SkillWarning, held, names_within,
+};
 
 /// Register the standard workspace, process, and job-control tool set.
 pub(crate) fn register_coding_tools(
@@ -27,7 +25,7 @@ pub(crate) fn register_coding_tools(
 ) -> Result<(), RegistryError> {
     crate::tool::target_tools::register(builder)?;
     jobs::register(builder, jobs)?;
-    skills::register(builder, skills, store)?;
+    skills::register(builder, skills, store, router.root_machine().clone())?;
     targets::register(builder, router)?;
     Ok(())
 }

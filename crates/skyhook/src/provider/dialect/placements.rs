@@ -5,13 +5,14 @@ use serde::Serialize;
 
 use crate::provider::{
     codec::{
-        BodyPath, CacheKey, Codec, CodecName, Locations, NonEmpty, chat_completions, messages,
-        overlaps, responses,
+        BodyPath, CacheKey, Codec, Locations, NonEmpty, chat_completions, messages, overlaps,
+        responses,
     },
     http::Fields,
     settings::Nullable,
 };
 use skyhook_base::enums::NamedEnum;
+use skyhook_display::provider::CodecName;
 
 /// Locations chosen in place of the preset, if any were: none for null.
 fn chosen<T: Clone>(selection: &Nullable<NonEmpty<T>>) -> Option<Locations<T>> {
@@ -243,7 +244,7 @@ mod tests {
 
     #[test]
     fn selections_apply_per_family_and_reject_foreign_ones() {
-        let placements: Placements = crate::yaml::parse(
+        let placements: Placements = skyhook_config::yaml::parse(
             "output_limit: max_tokens\nreasoning_replay: null\ncache_key: {header: x-session-id}\nuser_id: metadata.user\n",
         )
         .unwrap();
@@ -265,7 +266,8 @@ mod tests {
         assert_eq!(chat.effort, NonEmpty::one(path("reasoning_effort")));
         // Placing no replay suits every family; naming a field only Chat.
         assert!(placements.apply(base(CodecName::Responses)).is_ok());
-        let replay: Placements = crate::yaml::parse("reasoning_replay: reasoning").unwrap();
+        let replay: Placements =
+            skyhook_config::yaml::parse("reasoning_replay: reasoning").unwrap();
         assert_eq!(
             replay.apply(base(CodecName::Responses)).unwrap_err(),
             PlacementError::Foreign {
@@ -288,12 +290,14 @@ mod tests {
             panic!()
         };
         assert_eq!(responses.output_limit, Locations::NONE);
-        assert!(crate::yaml::parse::<PlacementsPatch>("reasoning_effort: null").is_err());
-        assert!(crate::yaml::parse::<Placements>("cache_key: {header: 'bad header'}").is_err());
-        assert!(crate::yaml::parse::<Placements>("unknown: 1").is_err());
+        assert!(skyhook_config::yaml::parse::<PlacementsPatch>("reasoning_effort: null").is_err());
+        assert!(
+            skyhook_config::yaml::parse::<Placements>("cache_key: {header: 'bad header'}").is_err()
+        );
+        assert!(skyhook_config::yaml::parse::<Placements>("unknown: 1").is_err());
         // `dump config` writes the tagged spelling back.
         assert_eq!(
-            crate::yaml::to_string(&placements).unwrap().trim(),
+            skyhook_config::yaml::to_string(&placements).unwrap().trim(),
             "output_limit: max_tokens\nreasoning_replay: null\ncache_key:\n  header: x-session-id\nuser_id: metadata.user"
         );
     }
@@ -306,10 +310,10 @@ mod tests {
             reasoning_effort: [reasoning_effort, reasoning.effort]\n\
             reasoning_replay: [reasoning, reasoning_content]\n\
             cache_key: [{header: x-session-id}, {body: prompt_cache_key}]\n";
-        let placements: Placements = crate::yaml::parse(text).unwrap();
-        let written = crate::yaml::to_string(&placements).unwrap();
+        let placements: Placements = skyhook_config::yaml::parse(text).unwrap();
+        let written = skyhook_config::yaml::to_string(&placements).unwrap();
         assert_eq!(
-            crate::yaml::parse::<Placements>(&written).unwrap(),
+            skyhook_config::yaml::parse::<Placements>(&written).unwrap(),
             placements
         );
         let applied = placements.apply(base(CodecName::ChatCompletions)).unwrap();
@@ -338,7 +342,7 @@ mod tests {
             Locations::one(header("x-session-id")).with(CacheKey::Body(path("prompt_cache_key")))
         );
         let nested: Placements =
-            crate::yaml::parse("output_limit: [limits, limits.output]").unwrap();
+            skyhook_config::yaml::parse("output_limit: [limits, limits.output]").unwrap();
         assert_eq!(
             check(
                 &nested.apply(base(CodecName::Responses)).unwrap(),
@@ -351,7 +355,8 @@ mod tests {
                 other_path: path("limits.output"),
             })
         );
-        let refused = crate::yaml::parse::<Placements>("cache_key: [{header: 'bad header'}]");
+        let refused =
+            skyhook_config::yaml::parse::<Placements>("cache_key: [{header: 'bad header'}]");
         assert!(
             refused
                 .unwrap_err()
@@ -364,7 +369,7 @@ mod tests {
     fn a_replay_field_keeps_the_dialect_shape() {
         use crate::provider::codec::UnsignedReasoning;
         use chat_completions::{NativeReplay, ReasoningReplay};
-        let field: Placements = crate::yaml::parse("reasoning_replay: kept").unwrap();
+        let field: Placements = skyhook_config::yaml::parse("reasoning_replay: kept").unwrap();
         let native = |objects, unsigned| NativeReplay {
             objects: NonEmpty::one(path(objects)),
             unsigned,
@@ -434,7 +439,7 @@ mod tests {
             }
         }
         let checked = |family, text: &str| {
-            let placements: Placements = crate::yaml::parse(text).unwrap();
+            let placements: Placements = skyhook_config::yaml::parse(text).unwrap();
             check(&placements.apply(base(family)).unwrap(), &Fields::default())
         };
         let chat = CodecName::ChatCompletions;

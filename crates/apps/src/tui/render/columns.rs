@@ -7,7 +7,7 @@ use crate::tui::theme::theme;
 use crate::tui::wrapping::clipped;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use skyhook::session::RequestPhase;
+use skyhook_display::session::RequestPhase;
 use unicode_width::UnicodeWidthStr;
 
 /// Numeric fields share their own right edge, not just the footer's right edge.
@@ -413,7 +413,7 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use ratatui::widgets::{Paragraph, Widget};
-    use skyhook::session::{RequestNumber, RequestSeq};
+    use skyhook_display::session::{RequestNumber, RequestSeq};
 
     /// Every row formats to the columns' width, right-aligned, however many of its
     /// values are empty; short of room, every row drops the same leftmost columns
@@ -475,10 +475,10 @@ mod tests {
         model::RequestRow {
             sequence: RequestSeq::default(),
             number: RequestNumber::FIRST,
-            purpose: skyhook::session::ModelPurpose::Agent,
+            purpose: skyhook_display::session::ModelPurpose::Agent,
             model: "model".into(),
             phase,
-            usage: skyhook::provider::protocol::Usage::prompted(80, 20, 0, output),
+            usage: skyhook_display::provider::protocol::Usage::prompted(80, 20, 0, output),
             sent: "14:02:31".into(),
             timing,
         }
@@ -592,7 +592,7 @@ mod tests {
         let row = model::RequestRow {
             sequence: RequestSeq::default(),
             number: RequestNumber::FIRST,
-            purpose: skyhook::session::ModelPurpose::Compaction,
+            purpose: skyhook_display::session::ModelPurpose::Compaction,
             model: "long model 界界 😀".into(),
             phase: RequestPhase::Requested,
             usage: Default::default(),

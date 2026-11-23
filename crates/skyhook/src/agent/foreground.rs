@@ -6,11 +6,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::SessionRuntime;
-use crate::identity::AgentId;
-use crate::{
-    job::MoveTrigger,
-    session::{Key, Wait},
-};
+use crate::session::{Key, Wait};
+use skyhook_display::identity::AgentId;
+use skyhook_display::job::MoveTrigger;
 use skyhook_worker::job::JobId;
 
 /// How long a turn's foreground calls hold their agent. The notices a moved call
@@ -51,9 +49,7 @@ impl SessionRuntime {
                     if !calls.iter().any(|job| state.jobs.blocks(*job)) {
                         return Some(false);
                     }
-                    let input = (state.agents.get(&agent)).is_some_and(|facts| {
-                        facts.window.ready_inputs != facts.window.observed_inputs
-                    });
+                    let input = state.agents.has_input(&agent);
                     (input || state.jobs.notified(&agent)).then_some(true)
                 })
             };
@@ -83,16 +79,15 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{
-        agent::{
-            HarnessBuilder, SessionHandle,
-            queue::QueuedPrompt,
-            tests::{
-                Script, bounded, enqueue_prompts, ephemeral_session, jobs_found, models,
-                provider_name, spawn_prompt,
-            },
-            wait::tests::{answer, call_at, call_view, tracking_all},
+    use crate::agent::{
+        Harness, HarnessConfig, SessionHandle,
+        queue::QueuedPrompt,
+        tests::{
+            Script, bounded, enqueue_prompts, ephemeral_session, jobs_found, models, spawn_prompt,
         },
+        wait::tests::{answer, call_at, call_view, tracking_all},
+    };
+    use skyhook_display::{
         job::{JobState, Notice},
         provider::{model::ModelProfile, protocol::ModelRequest},
     };
@@ -106,19 +101,17 @@ mod tests {
             hint: Some(model.parse().unwrap()),
             ..crate::tests::profile(model, true)
         };
-        let harness = HarnessBuilder::new(root.path(), "test".parse().unwrap())
-            .session_root(root.path().join("sessions"))
-            .coalescing(super::super::inbox::Coalescing::NONE)
-            .foreground(limits)
-            .provider(
-                provider_name("wait-test"),
-                tracking.clone(),
-                models([("root", profile("root")), ("child", profile("child"))]),
-            )
-            .default_model("wait-test/root".parse().unwrap())
-            .build()
-            .await
-            .unwrap();
+        let sessions = root.path().join("sessions");
+        let workspace = crate::agent::Root::Local(root.path().into());
+        let profiles = [("root", profile("root")), ("child", profile("child"))];
+        let models = models("wait-test", tracking.clone(), profiles);
+        let (host, root_model) = ("test".parse().unwrap(), "wait-test/root".parse().unwrap());
+        let config = HarnessConfig {
+            coalescing: super::super::inbox::Coalescing::NONE,
+            foreground: limits,
+            ..HarnessConfig::new(workspace, sessions, host, models, root_model)
+        };
+        let harness = Harness::new(config).await.unwrap();
         let session = ephemeral_session(&harness).await;
         (root, session)
     }
@@ -164,12 +157,10 @@ mod tests {
             text: "steer".into(),
             ..Default::default()
         };
-        let queued = tokio::spawn({
-            let session = session.clone();
-            async move { enqueue_prompts(&session, vec![steer]).await.pop().unwrap() }
-        });
+        bounded(enqueue_prompts(&session, vec![steer]))
+            .await
+            .unwrap();
         let request = tracking.request(1).await;
-        bounded(queued).await.unwrap().unwrap();
         let notice = json!(Notice::MovedOnEvent.to_string());
         for id in ["a", "b"] {
             assert_eq!(
@@ -239,8 +230,8 @@ mod tests {
         let root = session.root.clone();
         let kid = jobs_found(&session, &root, [], |_, jobs| {
             jobs.iter()
-                .find(|job| job.tool == "exec" && job.moved == Some(MoveTrigger::Limit))?;
-            let kid = jobs.iter().find(|job| job.tool == "agent")?;
+                .find(|job| job.spec.tool == "exec" && job.moved == Some(MoveTrigger::Limit))?;
+            let kid = jobs.iter().find(|job| job.spec.tool == "agent")?;
             Some((kid.moved, kid.state))
         })
         .await;

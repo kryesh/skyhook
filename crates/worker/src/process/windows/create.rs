@@ -14,12 +14,11 @@ use windows_sys::Win32::{
     System::{
         Console::HPCON,
         Threading::{
-            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-            UpdateProcThreadAttribute,
+            CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+            EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
+            LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+            STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
         },
     },
 };
@@ -27,7 +26,7 @@ use windows_sys::Win32::{
 use super::check;
 use crate::{
     origin::ProcessEnvironment,
-    process::{exclusively, windows_command_line},
+    process::{ProcessGroup, exclusively, windows_command_line},
 };
 
 /// A process created suspended, and its one thread.
@@ -112,8 +111,8 @@ fn environment_block(overrides: &ProcessEnvironment) -> Vec<u16> {
     block
 }
 
-/// Create the process suspended, with `stdio`, inheritable, as its standard streams
-/// and the only handles it inherits.
+/// Create the process as a tree's first is created, with `stdio`, inheritable, as its
+/// standard streams and the only handles it inherits.
 fn create(
     program: &Path,
     line: &mut [u16],
@@ -161,7 +160,7 @@ fn create(
             std::ptr::null(),
             std::ptr::null(),
             TRUE,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | ProcessGroup::CREATION,
             environment.as_ptr().cast(),
             std::ptr::null(),
             &raw const startup.StartupInfo,

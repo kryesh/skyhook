@@ -16,9 +16,8 @@ use super::{
     entry::{KeySource, ProviderOptions},
 };
 use crate::provider::{
-    ProviderError,
     codec::{
-        Cache, CacheKey, Codec, CodecName, Identity, Locations, SchemaConstraint, StateRole,
+        Cache, CacheKey, Codec, Identity, Locations, SchemaConstraint, StateRole,
         UnsignedReasoning, header, path,
         responses::{self, Instructions, ReasoningSummary},
     },
@@ -28,6 +27,7 @@ use crate::provider::{
         headers::{Authenticator, Value},
     },
 };
+use skyhook_display::provider::{CodecName, ProviderError};
 
 const ACCOUNT_HEADER: HeaderName = HeaderName::from_static("chatgpt-account-id");
 /// Names Skyhook as the client on every request to the service.
@@ -36,14 +36,14 @@ const SKYHOOK: HeaderValue = HeaderValue::from_static("skyhook");
 /// The most of a JSON answer's body that is read.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
-/// The subscription service's Responses conventions: `instructions` is required, no
-/// output limit is accepted, cache affinity travels as the official client sends it
-/// (the session and thread headers and `prompt_cache_key`), the server alone places
+/// The subscription service's Responses conventions: instructions open the input as a
+/// developer message, no output limit is accepted, cache affinity travels in the session
+/// and thread headers and `prompt_cache_key`, the server alone places
 /// cache breakpoints, response schemas are strict, reasoning goes back only with its encrypted state, and quota notices
 /// ride the stream.
 fn responses() -> responses::Dialect {
     responses::Dialect {
-        instructions: Instructions::RequiredEvenWhenEmpty,
+        instructions: Instructions::Developer,
         output_limit: Locations::NONE,
         identity: Identity {
             cache_key: Locations::one(header("session-id"))
@@ -95,7 +95,7 @@ impl ProviderOptions for Options {
         connection: &Connection,
     ) -> Result<Option<Login>, ProviderError> {
         let manager = auth::AuthManager::new(command, self.issuer())?;
-        Ok(Some(Login::Codex(Account::new(manager, connection))))
+        Ok(Some(Account::new(manager, connection)))
     }
 }
 
@@ -195,14 +195,14 @@ mod tests {
         codec::common::tests::reduce,
         dialect::{Common, ModelError},
         http::tests::reasoning_tool_request,
-        protocol::Outcome,
     };
     use crate::tests::{Plan, Server, header_values, reply};
     use futures_util::StreamExt;
     use serde_json::{Value, json};
+    use skyhook_display::provider::protocol::Outcome;
 
     /// A provider on stored test credentials, at a server's root.
-    fn provider(
+    async fn provider(
         name: &str,
         server: &Server,
         directory: std::path::PathBuf,
@@ -215,9 +215,9 @@ mod tests {
         let wire = Config::default().admit(request.codec).unwrap();
         let wire = request.apply(wire).unwrap();
         let connection = common.admit(BaseUrl::Required).unwrap();
-        let credentials = subscription(auth::test_manager(directory));
+        let credentials = subscription(auth::tests::test_manager(directory).await);
         super::super::build(
-            name,
+            &name.parse().unwrap(),
             wire,
             &connection,
             credentials,
@@ -244,11 +244,11 @@ mod tests {
         let sse = reply("200 OK", "Content-Type: text/event-stream\r\n", &body);
         let server = Server::start(vec![Plan::reply(sse)]).await;
         let directory = tempfile::tempdir().unwrap();
-        let settings = crate::yaml::parse(
+        let settings = skyhook_config::yaml::parse(
             "codec: responses\nservice_tier: priority\naccess_programs: {cyber: daybreak_blue}",
         )
         .unwrap();
-        let provider = provider("codex", &server, directory.path().to_owned(), &settings);
+        let provider = provider("codex", &server, directory.path().to_owned(), &settings).await;
         let mut context = provider.open_context("context".parse().unwrap()).unwrap();
         let request = reasoning_tool_request(&provider.scope);
         let events: Vec<_> = context.invoke(request).collect().await;
@@ -273,7 +273,6 @@ mod tests {
         let body: Value = serde_json::from_str(body).unwrap();
         assert!(body.get("max_output_tokens").is_none());
         assert_eq!(body["prompt_cache_key"], "context");
-        assert_eq!(body["instructions"], "");
         assert_eq!(body["service_tier"], "priority");
         assert_eq!(body["reasoning"]["summary"], "auto");
         assert_eq!(body["access_programs"], json!({"cyber": "daybreak_blue"}));
@@ -316,14 +315,16 @@ mod tests {
         // A key is refused at the service or a mirror.
         for base_url in ["", "base_url: https://api.example/codex\n"] {
             let yaml = format!("dialect: codex\n{base_url}api_key: k");
-            let refused = crate::yaml::parse::<super::super::RawProviderConfig>(&yaml).unwrap_err();
+            let refused =
+                skyhook_config::yaml::parse::<super::super::RawProviderConfig>(&yaml).unwrap_err();
             let refused = refused.to_string();
             assert!(
                 refused.contains("`api_key`: api_key does not apply to codex"),
                 "{refused}"
             );
         }
-        let mirror = |url: &str| crate::yaml::parse::<Options>(&format!("auth_url: '{url}'"));
+        let mirror =
+            |url: &str| skyhook_config::yaml::parse::<Options>(&format!("auth_url: '{url}'"));
         // OAuth paths join beneath a mirror's path prefix.
         let tenant = mirror("https://auth.example/tenant").unwrap().issuer();
         assert_eq!(

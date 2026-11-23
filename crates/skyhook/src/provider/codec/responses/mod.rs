@@ -1,18 +1,16 @@
 //! Native Responses wire codec, shared by every Responses dialect.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+use crate::provider::codec::common::{Finish, Native, replay};
 use crate::provider::codec::errors::ErrorSignals;
-use crate::provider::codec::{
-    CodecName,
-    common::{Finish, Native, replay},
-};
-use crate::provider::{
+use skyhook_display::provider::CodecName;
+use skyhook_display::provider::{
     ProviderError,
     protocol::{
         AssistantItem, Binding, BlockId, BlockRef, ItemId, ItemKind, ReplayFormat, ResponseEvent,
-        Scope, TextBlock, ToolCall, Usage,
+        Scope, TextBlock, ToolCall,
     },
 };
 
@@ -20,252 +18,23 @@ mod decoder;
 mod dialect;
 mod encoder;
 mod events;
-mod identity;
 mod input;
 mod native;
-mod normalization;
 mod reasoning;
 mod terminal;
 
+pub(crate) use decoder::Decoder;
 pub use dialect::{CyberAccessProgram, ReasoningSummary};
 pub(crate) use dialect::{Dialect, Instructions};
 
 pub(crate) use encoder::{BODY_FIELDS, encode};
 use native::{arguments, array, final_parts};
 pub(crate) use reasoning::is_sealed;
-use reasoning::{readable_reasoning, reasoning_parts, reasoning_position, reasoning_text};
+use reasoning::{
+    in_content, readable_reasoning, reasoning_parts, reasoning_position, reasoning_text,
+};
 
 const NATIVE: Native = Native(CodecName::Responses);
-
-/// A content part: streaming, or its authoritative text as the wire states it.
-enum Part {
-    Streaming { text: String, added: bool },
-    Completed(String),
-}
-impl Default for Part {
-    fn default() -> Self {
-        Self::Streaming {
-            text: String::new(),
-            added: false,
-        }
-    }
-}
-impl Part {
-    fn ended(&self) -> Option<&str> {
-        match self {
-            Self::Completed(text) => Some(text),
-            Self::Streaming { .. } => None,
-        }
-    }
-    fn streamed(&self) -> &str {
-        match self {
-            Self::Streaming { text, .. } => text,
-            Self::Completed(_) => "",
-        }
-    }
-}
-
-#[derive(Default)]
-struct TextState {
-    parts: BTreeMap<usize, Part>,
-    snapshot: Option<Value>,
-}
-#[derive(Default)]
-struct ReasoningState {
-    parts: BTreeMap<usize, Part>,
-    snapshot: Option<Value>,
-}
-
-/// A malformed/partial arguments.done is retained until the stop reason is
-/// known.
-enum FinalArguments {
-    Object(serde_json::Map<String, Value>),
-    Incomplete(String),
-}
-#[derive(Default)]
-struct StreamingFunction {
-    call_id: Option<String>,
-    name: Option<String>,
-    /// The argument deltas so far.
-    streamed: String,
-    final_arguments: Option<FinalArguments>,
-}
-enum FunctionPhase {
-    Streaming(StreamingFunction),
-    Provisional(Value),
-    Completed { native: Value, call: ToolCall },
-}
-impl Default for FunctionPhase {
-    fn default() -> Self {
-        Self::Streaming(StreamingFunction::default())
-    }
-}
-#[derive(Default)]
-struct FunctionState {
-    phase: FunctionPhase,
-}
-/// Variant accessors whose mismatch is a protocol error.
-macro_rules! variant_accessors {
-    ($field:ident, $message:literal, $($enum:ident::$variant:ident => $name:ident, $name_mut:ident: $ty:ty;)+) => {$(
-        fn $name(&self) -> Result<&$ty, ProviderError> {
-            match &self.$field {
-                $enum::$variant(state) => Ok(state),
-                _ => Err(NATIVE.error($message)),
-            }
-        }
-        fn $name_mut(&mut self) -> Result<&mut $ty, ProviderError> {
-            match &mut self.$field {
-                $enum::$variant(state) => Ok(state),
-                _ => Err(NATIVE.error($message)),
-            }
-        }
-    )+};
-}
-
-impl FunctionState {
-    variant_accessors!(phase, "event after output item ended",
-        FunctionPhase::Streaming => streaming, streaming_mut: StreamingFunction;);
-    fn snapshot(&self) -> Option<&Value> {
-        match &self.phase {
-            FunctionPhase::Streaming(_) => None,
-            FunctionPhase::Provisional(native) | FunctionPhase::Completed { native, .. } => {
-                Some(native)
-            }
-        }
-    }
-}
-
-enum ItemBody {
-    Text(TextState),
-    Reasoning(ReasoningState),
-    Function(FunctionState),
-}
-struct Item {
-    native_id: ItemId,
-    wire_index: Option<usize>,
-    body: ItemBody,
-}
-impl Item {
-    fn block_ref(&self, position: usize) -> BlockRef {
-        BlockRef {
-            item: self.native_id.clone(),
-            block: BlockId::try_from(self.kind().part_id(position)).expect("part ids are nonblank"),
-        }
-    }
-
-    /// The complete item at the terminal event. Every part must have settled by
-    /// then; a function call is either executable or a failed response.
-    fn build(
-        &self,
-        index: usize,
-        model: &str,
-        scope: &Scope,
-    ) -> Result<AssistantItem, ProviderError> {
-        let id = self.native_id.clone();
-        let position = crate::provider::codec::common::position(index)?;
-        let blocks = |parts: &BTreeMap<usize, Part>| {
-            parts
-                .iter()
-                .map(|(part, content)| {
-                    let Part::Completed(text) = content else {
-                        return Err(NATIVE.error("output item ended with an open content part"));
-                    };
-                    Ok(TextBlock {
-                        id: self.block_ref(*part).block,
-                        position: crate::provider::codec::common::position(*part)?,
-                        text: text.to_owned(),
-                    })
-                })
-                .collect::<Result<Vec<_>, ProviderError>>()
-        };
-        Ok(match &self.body {
-            ItemBody::Text(state) => AssistantItem::Text {
-                id,
-                position,
-                blocks: blocks(&state.parts)?,
-            },
-            ItemBody::Reasoning(state) => AssistantItem::Reasoning {
-                id,
-                position,
-                blocks: blocks(&state.parts)?,
-                replay: state.snapshot.as_ref().map(|native| {
-                    replay(
-                        ReplayFormat::Responses,
-                        model,
-                        scope,
-                        reasoning::replayed(native, &state.parts),
-                        Binding::Free,
-                    )
-                }),
-            },
-            ItemBody::Function(state) => match &state.phase {
-                FunctionPhase::Completed { call, .. } => AssistantItem::ToolCall {
-                    id,
-                    position,
-                    call: call.clone(),
-                },
-                // A malformed call held for the stop reason fails a normal finish.
-                FunctionPhase::Provisional(native) => {
-                    native::function_call(native)?;
-                    return Err(NATIVE.error("conflicting final output item"));
-                }
-                FunctionPhase::Streaming(_) => {
-                    return Err(NATIVE.error("terminal response omitted a streamed output item"));
-                }
-            },
-        })
-    }
-
-    fn kind(&self) -> ItemKind {
-        match self.body {
-            ItemBody::Text(_) => ItemKind::Text,
-            ItemBody::Reasoning(_) => ItemKind::Reasoning,
-            ItemBody::Function(_) => ItemKind::ToolCall,
-        }
-    }
-    fn snapshot(&self) -> Option<&Value> {
-        match &self.body {
-            ItemBody::Text(state) => state.snapshot.as_ref(),
-            ItemBody::Reasoning(state) => state.snapshot.as_ref(),
-            ItemBody::Function(state) => state.snapshot(),
-        }
-    }
-    variant_accessors!(body, "event does not match output item kind",
-        ItemBody::Function => function, function_mut: FunctionState;
-        ItemBody::Reasoning => reasoning, reasoning_mut: ReasoningState;);
-    /// The content parts of a text or reasoning item; a function has none.
-    fn parts(&self) -> impl Iterator<Item = (&usize, &Part)> {
-        match &self.body {
-            ItemBody::Text(state) => Some(&state.parts),
-            ItemBody::Reasoning(state) => Some(&state.parts),
-            ItemBody::Function(_) => None,
-        }
-        .into_iter()
-        .flatten()
-    }
-
-    fn delta(&self, position: usize, text: &str) -> ResponseEvent {
-        ResponseEvent::Delta {
-            block: self.block_ref(position),
-            kind: self.kind(),
-            text: text.into(),
-        }
-    }
-}
-
-pub(crate) struct Decoder {
-    metadata_events: &'static [&'static str],
-    errors: ErrorSignals,
-    model: String,
-    scope: Scope,
-    items: BTreeMap<usize, Item>,
-    /// Every native ID and alias, and every bound wire index, to its item.
-    ids: HashMap<String, usize>,
-    wires: HashMap<usize, usize>,
-    /// Items whose final state said they stopped short.
-    unfinished: BTreeSet<usize>,
-    completed: bool,
-}
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -273,7 +42,7 @@ pub(super) mod tests {
     pub(super) use crate::provider::codec::common::tests::{
         Reduced, reasoning_item, reduce, scope,
     };
-    pub(super) use crate::provider::protocol::{CutReason, Outcome};
+    pub(super) use skyhook_display::provider::protocol::{CutReason, Outcome};
 
     pub(super) fn completed(output: Vec<Value>) -> Value {
         json!({"type":"response.completed", "response":{"status":"completed", "output":output,

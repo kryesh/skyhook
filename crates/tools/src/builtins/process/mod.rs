@@ -1,6 +1,7 @@
 use super::{TimeoutSecs, duration};
 use crate::diagnostic::PartialContext;
 use crate::output::ProducedOutput;
+use crate::schema::Absence;
 use crate::spec::TargetTool;
 use crate::{
     error::{AdmissionError, CallError},
@@ -33,7 +34,6 @@ impl TargetTool for RunCommand {
     type Input = ExecArgs;
     type Admitted = Exec;
     type Op = op::Exec;
-    type Rendering = ();
 
     fn result_schema() -> Option<serde_json::Value> {
         Some(crate::schema::result_schema::<ProcessOutput>())
@@ -74,11 +74,9 @@ impl TargetTool for RunCommand {
         })
     }
 
-    fn rendering(_: Exec) {}
-
     /// Wait until the process exits, the call is cancelled, or the deadline elapses.
     async fn render<U: Into<CallError> + Send + 'static>(
-        (): (),
+        _: Exec,
         mut running: op::Running<op::Exec, U>,
         context: &Call,
     ) -> Result<ProducedOutput, CallError> {
@@ -207,9 +205,9 @@ fn produced(exit: op::ExitStatus, captures: Vec<FinishedOutput>) -> ProducedOutp
 #[derive(JsonSchema, Serialize)]
 struct ProcessOutput {
     exit: op::ExitStatus,
-    #[schemars(with = "crate::output::JsonText", transform = ends)]
+    #[schemars(with = "crate::output::JsonText", transform = ends, transform = Absence::Text)]
     stdout: Option<String>,
-    #[schemars(transform = ends)]
+    #[schemars(transform = ends, transform = Absence::Text)]
     stderr: Option<String>,
 }
 

@@ -6,7 +6,7 @@ use super::{
     AgentContext, HarnessError, SessionRuntime, TurnContext,
     recovery::{FailureRecord, TurnError},
 };
-use crate::{
+use skyhook_display::{
     provider::{ProviderErrorKind, protocol::ModelRequest},
     session::{AttemptRef, CompactionFailure, CompactionTrigger, ProfileSnapshot},
 };
@@ -125,7 +125,7 @@ impl SessionRuntime {
                     return Err(HarnessError::Interrupted.into());
                 }
                 Err(error) => {
-                    use crate::session::CompactionFault;
+                    use skyhook_display::session::CompactionFault;
                     let fault = CompactionFault::from(&error);
                     let ends = !fault.retryable() || attempt == MAX_COMPACTION_ATTEMPTS;
                     if fault == CompactionFault::Overflowed {
@@ -165,19 +165,20 @@ mod tests {
     use super::{TurnError, summary_max_output};
     pub(super) use crate::agent::tests::{
         Requests, Script, Sent, SentPart, Step, answer, bounded, count, cut, ephemeral_session,
-        events, interrupt_on, models, provider_name, recoverable, response, retrying,
-        set_root_turn, spawn_prompt, summary_json, test_builder, todo, until_queued, usage,
+        events, interrupt_on, models, recoverable, response, retrying, set_root_turn, spawn_prompt,
+        summary_json, test_config, todo, until_queued, usage,
     };
     use crate::agent::{HarnessError, SessionHandle, Turn, TurnContext};
-    use crate::provider::model::StateMode;
-    use crate::tool::policy::CapabilitySet;
-    use crate::{
+    use skyhook_display::provider::model::StateMode;
+    use skyhook_display::tool::policy::CapabilitySet;
+    use skyhook_display::{
         provider::{
             ProviderErrorKind,
             protocol::{AssistantItem, CutReason, ModelRequest, ResponseEvent, ToolCall, Usage},
         },
-        session::{CompactionFault, TodoStatus},
-        session::{CompactionTrigger, Message, SessionEvent, UserPart},
+        session::{
+            CompactionFault, CompactionTrigger, Message, SessionEvent, TodoStatus, UserPart,
+        },
     };
     use skyhook_tools::target::ExecutionLocation;
 
@@ -252,18 +253,15 @@ mod tests {
             let steps = [Step::new(answer("done"))].into_iter().chain(steps);
             let script = Script::new(steps, &Requests::default());
             let sessions = workspace.path().join("sessions");
-            let profile = crate::provider::model::ModelProfile {
+            let profile = skyhook_display::provider::model::ModelProfile {
                 max_output: crate::tests::limit(16_384),
                 state_mode,
                 ..crate::tests::profile("test", false)
             };
-            let builder = test_builder(workspace.path(), &sessions, script.clone(), false)
-                .provider(
-                    provider_name("test"),
-                    script.clone(),
-                    models([("test", profile)]),
-                );
-            let session = ephemeral_session(&builder.build().await.unwrap()).await;
+            let mut config = test_config(workspace.path(), &sessions, script.clone(), false);
+            config.models = models("test", script.clone(), [("test", profile)]);
+            let harness = crate::agent::Harness::new(config).await.unwrap();
+            let session = ephemeral_session(&harness).await;
             let research =
                 session.prompt("Research the existing task and preserve its constraints.");
             research.await.unwrap();
@@ -296,13 +294,13 @@ mod tests {
             runtime.commit(root, next).await.unwrap();
         }
 
-        pub(super) fn records(&self) -> Vec<Arc<crate::session::EventRecord>> {
+        pub(super) fn records(&self) -> Vec<Arc<skyhook_display::session::EventRecord>> {
             self.session.runtime.store.records()
         }
 
         pub(super) async fn history(
             &self,
-            agent: &crate::identity::AgentId,
+            agent: &skyhook_display::identity::AgentId,
         ) -> crate::session::Projection {
             crate::session::tests::projected(&self.session.runtime.store, agent).await
         }
@@ -348,7 +346,7 @@ mod tests {
             };
             // As the agent's context builds it: only a stateless mode sends no state.
             let state = runtime.runtime_state(&turn).await.unwrap();
-            let state = crate::session::Message::State(state);
+            let state = skyhook_display::session::Message::State(state);
             let sends = context.sends_state();
             input.context = context.projected.context(sends.then_some(&state));
             let (root, token) = (agent.clone(), cancellation.clone());
@@ -369,7 +367,7 @@ mod tests {
     /// sent. The failure names only an attempt that committed.
     #[tokio::test]
     async fn an_interrupt_either_side_of_a_summary_attempt_start_fails_on_what_committed() {
-        use crate::provider::protocol::HistoryLifetime;
+        use skyhook_display::provider::protocol::HistoryLifetime;
         let summarizing: fn(&SessionEvent) -> bool = |event| {
             matches!(event, SessionEvent::ModelRequested { history_lifetime, .. }
                 if *history_lifetime == HistoryLifetime::Detached)
@@ -455,7 +453,11 @@ mod tests {
             text: "joined".into(),
             ..Default::default()
         };
-        let receipts = session.enqueue_prompts(vec![queued]).await;
+        let seen = session.store().revision();
+        session
+            .enqueue_prompts(vec![queued], skyhook_display::agent::Seen::At(seen))
+            .await
+            .unwrap();
         until_queued(session, &session.root).await;
         let joined: fn(&SessionEvent) -> bool = |event| {
             matches!(
@@ -474,9 +476,6 @@ mod tests {
             matches!(interrupted, Err(HarnessError::Interrupted)),
             "{interrupted:?}"
         );
-        for receipt in receipts {
-            bounded(receipt.into_future()).await.unwrap();
-        }
         let records = fixture.records();
         let compacting = records[from..].iter().filter(|record| {
             matches!(
@@ -493,7 +492,7 @@ mod tests {
     /// The fault of the compaction failure that ends a turn, carried for its end.
     fn final_fault(
         compacted: Result<(), TurnError>,
-        agent: &crate::identity::AgentId,
+        agent: &skyhook_display::identity::AgentId,
     ) -> CompactionFault {
         let Err(TurnError {
             record: Some(record),
@@ -538,7 +537,7 @@ mod tests {
             let ledger = crate::session::tests::ledger(&fixture.session.runtime.store);
             let ended = ledger.facts.get(&ended.sequence);
             assert!(
-                matches!(ended, Some(crate::session::Fact::EndedOn)),
+                matches!(ended, Some(skyhook_display::session::Fact::EndedOn)),
                 "{error}"
             );
             fixture.session.shutdown().await.unwrap();
@@ -551,7 +550,7 @@ mod tests {
     /// todos.
     #[tokio::test]
     async fn failed_summaries_preserve_history() {
-        use crate::session::FailureKind;
+        use skyhook_display::session::FailureKind;
         let arguments = json!({"path":"must-not-exist", "content":"side effect"});
         let call = ToolCall::new("never-execute", "write", arguments).unwrap();
         let tool_call = response(vec![AssistantItem::tool_call("never-execute", 0, call)]);

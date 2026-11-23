@@ -1,21 +1,22 @@
 //! Syntax-only CLI admission, shared by the binaries. Paths and inputs remain unread until
 //! their session starts.
 use crate::batch::BatchRequest;
-use crate::config::{LayerResolutionError, ResolvedConfig};
+use crate::config::ConfigFile;
 use crate::dump::DumpRequest;
 use crate::stats::{StatsRequest, StatsTarget};
 use crate::tui::InteractiveRequest;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
-use skyhook::identity::SessionId;
-use skyhook::launch::request::{ExecutionRequest, InitialInput, PermissionRequest};
-use skyhook::product::{Product, RootMode};
-use skyhook::tool::policy::Capability;
-use skyhook::{
-    config::mode::ModeName,
-    provider::model::{ModelRef, ProviderName},
-};
+use skyhook::launch::request::{ExecutionRequest, InitialInput};
+use skyhook::product::Product;
 use skyhook_base::enums::NamedEnum;
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::identity::SessionId;
+use skyhook_display::product::{Profile, RootMode};
+use skyhook_display::provider::model::{ModelRef, ProviderName};
+use skyhook_display::tool::policy::{
+    Capability, CapabilitySet, InvalidCapability, ModeCapabilities, UnknownCapability,
+};
 use std::path::{Path, PathBuf};
 
 /// Session options belong to session execution only: a subcommand takes just its own.
@@ -34,7 +35,7 @@ struct Args<A: clap::Args = NoArgs, C: Subcommand = NoCommand> {
 }
 
 // The mode a switchable root starts in at the terminal. A doc comment here or on
-// `Permissions` would replace the description of the command it augments.
+// `BatchMode` would replace the description of the command it augments.
 #[derive(clap::Args)]
 #[group(skip)]
 struct Mode {
@@ -43,16 +44,13 @@ struct Mode {
     mode: Option<ModeName>,
 }
 
-// What a switchable root may do in a batch job.
+// The mode a switchable root runs a batch job in.
 #[derive(clap::Args)]
 #[group(skip)]
-struct Permissions {
+struct BatchMode {
     /// Run in this mode instead of the default.
-    #[arg(long, value_name = "NAME", conflicts_with = "capabilities")]
+    #[arg(long, value_name = "NAME")]
     mode: Option<ModeName>,
-    /// Exact comma-separated policy capabilities, instead of a mode.
-    #[arg(long, value_name = "LIST", value_parser = parse_capabilities)]
-    capabilities: Option<Capabilities>,
 }
 
 /// What a session runs with, in the terminal or as a batch job.
@@ -63,7 +61,7 @@ struct SessionArgs<A: clap::Args> {
     #[command(flatten)]
     product: A,
     #[command(flatten)]
-    config: ConfigArgs,
+    config: SourceArgs,
     /// Resume an existing session id.
     #[arg(long)]
     resume: Option<SessionId>,
@@ -86,6 +84,14 @@ struct SessionArgs<A: clap::Args> {
         group = "input"
     )]
     script: Option<PathBuf>,
+    /// Remove these comma-separated policy capabilities from every mode of a new session.
+    #[arg(
+        long,
+        value_name = "LIST",
+        value_parser = |value: &str| parse_capabilities(value, &skyhook::product::Skyhook.profile()),
+        conflicts_with = "resume"
+    )]
+    block_capabilities: Option<ModeCapabilities>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -105,22 +111,31 @@ pub enum StatsFormat {
     Json,
 }
 
-#[derive(Clone, Debug)]
-struct Capabilities(Vec<Capability>);
-
-fn parse_capabilities(value: &str) -> Result<Capabilities, String> {
-    if value.is_empty() {
-        return Ok(Capabilities(Vec::new()));
+/// The capabilities `value` lists, by commas, as a mode of `profile`'s product may list them,
+/// and none its root cannot run without. A name that is none of those is told what is.
+fn parse_capabilities(value: &str, profile: &Profile) -> Result<ModeCapabilities, String> {
+    let blockable = |name: String| {
+        let mut unknown = UnknownCapability::named(name, &profile.capabilities);
+        let alone = |capability: &Capability| CapabilitySet::from_iter([capability.clone()]);
+        let blocks =
+            |set: CapabilitySet| set.try_into().is_ok_and(|set| profile.blocks(&set).is_ok());
+        unknown.valid.retain(|capability| blocks(alone(capability)));
+        unknown.to_string()
+    };
+    let names = value.split(',').filter(|_| !value.is_empty());
+    let listed = names.map(|name| match name.trim().parse::<Capability>() {
+        Err(InvalidCapability::Unknown(unknown)) => Err(blockable(unknown.name)),
+        parsed => parsed.map_err(|invalid| invalid.to_string()),
+    });
+    let listed = listed.collect::<Result<CapabilitySet, _>>()?;
+    if let Some(unknown) = UnknownCapability::among(listed.iter(), &profile.capabilities).next() {
+        return Err(blockable(unknown.name));
     }
-    value
-        .split(',')
-        .map(|name| {
-            name.trim()
-                .parse::<Capability>()
-                .map_err(|error| error.to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Capabilities)
+    let blocked = ModeCapabilities::try_from(listed).map_err(|listed| listed.to_string())?;
+    profile
+        .blocks(&blocked)
+        .map_err(|required| required.to_string())?;
+    Ok(blocked)
 }
 
 #[derive(Subcommand)]
@@ -147,7 +162,14 @@ enum Command<A: clap::Args, C: Subcommand> {
         #[command(flatten)]
         product: A,
         #[command(flatten)]
-        config: ConfigArgs,
+        config: SourceArgs,
+    },
+    /// Register this command line with the server its configuration file's `server`
+    /// names, as a client of your account, by your account's enrolment token.
+    Register {
+        /// Read `server` from this YAML config instead of the user config.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
     },
     /// Report a saved session's token usage, model requests, delegation, and tool calls.
     Stats {
@@ -206,40 +228,26 @@ pub struct SourceArgs {
     pub(crate) config: Option<PathBuf>,
 }
 
-/// Configuration discovery and CLI policy overrides, shared by execution and
-/// config inspection.
-#[derive(clap::Args)]
-#[group(skip)]
-pub struct ConfigArgs {
-    #[command(flatten)]
-    pub(crate) source: SourceArgs,
-    /// Approve every tool invocation without prompting.
-    #[arg(short, long)]
-    pub(crate) approve_all: bool,
-}
+/// A product's session options as its command line gives them, choosing `L` for a launch.
+/// One in the `new` group applies to a new session only, so it conflicts with `--resume`.
+pub trait ProductArgs<L> {
+    /// The file the product's settings are layered from as `config.yaml` is, if it has
+    /// one; what it reads and refuses is reported after the main configuration's.
+    const SETTINGS: Option<ConfigFile> = None;
 
-/// A product's session options as its command line gives them: `O` once the configuration
-/// file of its own that they name is read. One in the `new` group applies to a new session
-/// only, so it conflicts with `--resume`.
-pub trait ProductArgs<O> {
-    /// The product's options for sessions in `workspace`, with what its file's loader
-    /// read and refused, reported after the main configuration's.
-    fn load(
-        self,
-        workspace: &Path,
-    ) -> impl Future<Output = Result<ResolvedConfig<O>, LayerResolutionError>>;
+    /// The one settings file the command line names, read in place of the discovered ones.
+    fn settings(&self) -> Option<&Path> {
+        None
+    }
+
+    fn launch(self) -> L;
 }
 
 /// Product options/subcommands for a binary that adds none.
 #[derive(clap::Args)]
 pub struct NoArgs {}
 impl ProductArgs<()> for NoArgs {
-    async fn load(self, _: &Path) -> Result<ResolvedConfig<()>, LayerResolutionError> {
-        Ok(ResolvedConfig {
-            config: (),
-            report: Default::default(),
-        })
-    }
+    fn launch(self) {}
 }
 #[derive(clap::Subcommand)]
 pub enum NoCommand {}
@@ -255,15 +263,34 @@ pub enum Invocation<C, A> {
     Product(C),
     Auth(AuthCommand),
     Dump(DumpRequest<A>),
+    Register(Option<PathBuf>),
     Stats(StatsRequest),
     Batch(BatchRequest<A>),
     Interactive(InteractiveRequest<A>),
 }
 
+impl<C, A> Invocation<C, A> {
+    /// The configuration file the command line names, which decides whether it is
+    /// tethered: none where it reads the user's.
+    pub fn config(&self) -> Option<&Path> {
+        let source = match self {
+            Self::Auth(AuthCommand::Login { target, .. } | AuthCommand::Status { target, .. }) => {
+                &target.source
+            }
+            Self::Dump(DumpRequest::Config { config, .. }) => config,
+            Self::Register(config) => return config.as_deref(),
+            Self::Batch(request) => &request.config,
+            Self::Interactive(request) => &request.config,
+            Self::Product(_) | Self::Dump(DumpRequest::Skills(_)) | Self::Stats(_) => return None,
+        };
+        source.config.as_deref()
+    }
+}
+
 /// The process's command line for `product`, whose session options are `A` and whose own
 /// commands are `C`, described by `about`; help, version and syntax errors exit here.
 ///
-/// `Product::identity` and clap's value parsers must not write stdout or start threads: the
+/// `Product::profile` and clap's value parsers must not write stdout or start threads: the
 /// invocation's `.env` is loaded after this.
 pub fn parse<A, C, P>(product: &P, about: &'static str) -> Invocation<C, A>
 where
@@ -284,31 +311,42 @@ where
     C: Subcommand,
     P: Product,
 {
-    let identity = product.identity();
+    let profile = product.profile();
+    // What a session's modes may list is the product's to declare, and what its root
+    // cannot run without is never blocked.
+    let blocking = profile.clone();
+    let blocks = move |argument: clap::Arg| {
+        let profile = blocking.clone();
+        argument.value_parser(move |value: &str| parse_capabilities(value, &profile))
+    };
     let mut command = Args::<A, C>::command()
-        .name(identity.name().to_owned())
-        .about(about);
-    if identity.root_mode == RootMode::Switchable {
+        .name(profile.name().to_owned())
+        .about(about)
+        .mut_arg("block_capabilities", blocks.clone())
+        .mut_subcommand("batch", |batch| batch.mut_arg("block_capabilities", blocks));
+    if profile.root_mode == RootMode::Switchable {
         command = <Mode as clap::Args>::augment_args(command)
-            .mut_subcommand("batch", <Permissions as clap::Args>::augment_args);
+            .mut_subcommand("batch", <BatchMode as clap::Args>::augment_args);
     }
     let matches = command.try_get_matches_from_mut(args)?;
     if let Some((_, sub)) = matches.subcommand() {
         admit_command(Command::from_arg_matches(&matches)?, sub)
     } else {
         let session = SessionArgs::<A>::from_arg_matches(&matches)?;
-        let (config, execution, input, options) = session.into_request();
+        let (config, (execution, model), blocked, input, options) = session.into_request();
         Ok(Invocation::Interactive(InteractiveRequest {
             config,
             execution,
+            model,
             mode: selected(&matches, "mode"),
+            blocked,
             input,
             options,
         }))
     }
 }
 
-/// What the command line gave for `id`, an option of [`Mode`] or [`Permissions`].
+/// What the command line gave for `id`, an option of [`Mode`] or [`BatchMode`].
 fn selected<T: Clone + Send + Sync + 'static>(matches: &ArgMatches, id: &str) -> Option<T> {
     matches.try_get_one(id).ok().flatten().cloned()
 }
@@ -317,18 +355,23 @@ fn conflict(message: &str) -> clap::Error {
     clap::Error::raw(clap::error::ErrorKind::ArgumentConflict, message)
 }
 
-/// Whether `matches` hold a product option the command line gave, which clap
-/// cannot tie to a subcommand's own value for a generic product.
-fn given<A: clap::Args>(matches: &ArgMatches) -> bool {
+/// The product options the command line gave, as it spells them, which clap cannot
+/// tie to a subcommand's own value for a generic product.
+fn given<A: clap::Args>(matches: &ArgMatches) -> Vec<String> {
     let product = A::augment_args(clap::Command::new("product"));
-    product.get_arguments().any(|argument| {
+    let given = product.get_arguments().filter(|argument| {
         matches
             .try_get_raw(argument.get_id().as_str())
             .is_ok_and(|_| {
                 matches.value_source(argument.get_id().as_str())
                     == Some(clap::parser::ValueSource::CommandLine)
             })
-    })
+    });
+    let spelled = given.map(|argument| match argument.get_long() {
+        Some(long) => format!("--{long}"),
+        None => argument.get_id().to_string(),
+    });
+    spelled.collect()
 }
 
 /// `matches` are the command's own. Only the commands that start or inspect a session
@@ -343,23 +386,28 @@ fn admit_command<A: clap::Args, C: Subcommand>(
     match command {
         Command::Product(command) => Ok(Inv::Product(command)),
         Command::Auth { command } => Ok(Inv::Auth(command)),
+        Command::Register { config } => Ok(Inv::Register(config)),
         Command::Dump {
             what: DumpKind::Skills,
             config,
             product: _,
         } => {
-            if config.source.config.is_some() || config.approve_all || given::<A>(matches) {
+            if config.config.is_some() || !given::<A>(matches).is_empty() {
                 return Err(conflict(
-                    "dump skills uses skill discovery, not --config, --approve-all or session options",
+                    "dump skills uses skill discovery, not --config or session options",
                 ));
             }
-            Ok(Inv::Dump(DumpRequest::Skills(config.source.workspace)))
+            Ok(Inv::Dump(DumpRequest::Skills(config.workspace)))
         }
         Command::Dump {
             what: DumpKind::Config,
             config,
             product,
-        } => Ok(Inv::Dump(DumpRequest::Config(config, product))),
+        } => Ok(Inv::Dump(DumpRequest::Config {
+            config,
+            options: product,
+            given: given::<A>(matches),
+        })),
         Command::Stats {
             session,
             list: _,
@@ -373,7 +421,7 @@ fn admit_command<A: clap::Args, C: Subcommand>(
             Ok(Inv::Stats(StatsRequest { target, workspace }))
         }
         Command::Batch { session } => {
-            let (config, execution, input, options) = session.into_request();
+            let (config, (execution, model), blocked, input, options) = session.into_request();
             let mode = selected::<ModeName>(matches, "mode");
             if execution.resume.is_some()
                 && mode.is_some()
@@ -383,10 +431,6 @@ fn admit_command<A: clap::Args, C: Subcommand>(
                     "--mode changes a resumed session with its next prompt; a script has none",
                 ));
             }
-            let permissions = match selected(matches, "capabilities") {
-                Some(Capabilities(capabilities)) => PermissionRequest::Exact(capabilities),
-                None => PermissionRequest::Mode(mode),
-            };
             let input = input.ok_or_else(|| {
                 clap::Error::raw(
                     clap::error::ErrorKind::MissingRequiredArgument,
@@ -396,7 +440,9 @@ fn admit_command<A: clap::Args, C: Subcommand>(
             Ok(Inv::Batch(BatchRequest {
                 config,
                 execution,
-                permissions,
+                model,
+                mode,
+                blocked,
                 input,
                 options,
             }))
@@ -405,7 +451,16 @@ fn admit_command<A: clap::Args, C: Subcommand>(
 }
 
 impl<A: clap::Args> SessionArgs<A> {
-    fn into_request(self) -> (ConfigArgs, ExecutionRequest, Option<InitialInput>, A) {
+    /// The request, with what it blocks: nothing where the command line names nothing.
+    fn into_request(
+        self,
+    ) -> (
+        SourceArgs,
+        (ExecutionRequest, Option<ModelRef>),
+        ModeCapabilities,
+        Option<InitialInput>,
+        A,
+    ) {
         // Clap rejects both together: `--prompt` is `conflicts_with = "script"`.
         let input = match self.prompt {
             Some(text) => Some(InitialInput::Prompt {
@@ -416,9 +471,10 @@ impl<A: clap::Args> SessionArgs<A> {
         };
         let request = ExecutionRequest {
             resume: self.resume,
-            model: self.model,
         };
-        (self.config, request, input, self.product)
+        let blocked = self.block_capabilities.unwrap_or(ModeCapabilities::empty());
+        let request = (request, self.model);
+        (self.config, request, blocked, input, self.product)
     }
 }
 
@@ -459,19 +515,15 @@ pub(crate) mod tests {
         assert_eq!(target.provider.as_str(), "work");
         assert_eq!(target.source.workspace, Path::new("w"));
         assert!(command(&["--prompt", "hello"]).is_none());
-        // A batch job takes exactly one input; allowlists must name real capabilities.
+        // A batch job takes exactly one input; blocked capabilities must be real ones.
+        let block = "--block-capabilities";
         for (args, valid) in [
             (&["batch"][..], false),
             (&["batch", "-p", "hello"], true),
             (&["batch", "-s", "run.js"], true),
             (&["batch", "-p", "hello", "-s", "run.js"], false),
             (&["batch", "-p", "x", "--mode", "readonly"], true),
-            (
-                &["batch", "-p", "x", "--mode", "m", "--capabilities", "read"],
-                false,
-            ),
-            (&["batch", "-p", "x", "--capabilities", "read,typo"], false),
-            (&["batch", "-p", "x", "--capabilities", "read,"], false),
+            (&["batch", "-p", "x", "--mode", "m", block, "exec"], true),
             (&["--mode", "readonly", "-p", "hello"], true),
             (&["--mode", "readonly", "batch", "-p", "hello"], false),
             (&["batch", "--resume", ID, "--mode", "m", "-s", "x"], false),
@@ -484,27 +536,74 @@ pub(crate) mod tests {
             let parsed = invocation(std::iter::once(&"skyhook").chain(args));
             assert_eq!(parsed.is_ok(), valid, "{args:?}");
         }
-        let permissions = |args: &[&str]| match invocation([&["skyhook"], args].concat()) {
-            Ok(Invocation::Batch(request)) => request.permissions,
+        let batch = |args: &[&str]| match invocation([&["skyhook"], args].concat()) {
+            Ok(Invocation::Batch(request)) => request,
             _ => panic!("batch invocation"),
         };
-        assert!(matches!(
-            permissions(&["batch", "-p", "x", "--capabilities="]),
-            PermissionRequest::Exact(capabilities) if capabilities.is_empty()
-        ));
-        assert!(matches!(
-            permissions(&["batch", "-p", "x", "--capabilities", "read,exec,targets"]),
-            PermissionRequest::Exact(capabilities)
-                if capabilities == [Capability::Read, Capability::Exec, Capability::Targets]
-        ));
-        assert!(matches!(
-            permissions(&["batch", "-p", "x", "--mode", "m"]),
-            PermissionRequest::Mode(Some(mode)) if mode.as_str() == "m"
-        ));
-        assert!(matches!(
-            permissions(&["batch", "-s", "x"]),
-            PermissionRequest::Mode(None)
-        ));
+        // Every product's terminal and batch block, for a new session, what a mode of the
+        // product may list, and nothing where the command line names nothing.
+        let security = |args: Vec<String>| {
+            parse_from::<NoArgs, NoCommand, _>(&skyhook_security::Security, "", args)
+        };
+        let sessions = [&["p", "batch", "-p", "x"][..], &["p"]];
+        type Parse = fn(Vec<String>) -> Result<Invocation<NoCommand, NoArgs>, clap::Error>;
+        let products: [(Parse, bool); 2] = [(invocation::<String>, false), (security, true)];
+        for (parse, declares) in products {
+            for session in sessions {
+                let blocked = |args: &[&str]| {
+                    let args = session.iter().chain(args);
+                    parse(args.map(ToString::to_string).collect())
+                };
+                let blocked = |args: &[&str]| match blocked(args) {
+                    Ok(Invocation::Batch(BatchRequest { blocked, .. }))
+                    | Ok(Invocation::Interactive(InteractiveRequest { blocked, .. })) => {
+                        Ok(Vec::from_iter(blocked.iter().cloned()))
+                    }
+                    Ok(_) => panic!("a session's invocation"),
+                    Err(error) => Err(error.kind()),
+                };
+                assert_eq!(blocked(&[]), Ok(Vec::new()));
+                assert_eq!(blocked(&["--block-capabilities="]), Ok(Vec::new()));
+                assert_eq!(
+                    blocked(&[block, "mcp,exec,targets"]),
+                    Ok(vec![Capability::Exec, Capability::Targets, Capability::Mcp])
+                );
+                for refused in ["read,typo", "read,", "interactive", "foo.bar"] {
+                    let refused = blocked(&[block, refused]);
+                    assert_eq!(refused, Err(clap::error::ErrorKind::ValueValidation));
+                }
+                assert_eq!(blocked(&[block, "security.live"]).is_ok(), declares);
+                // What a product's root cannot run without is refused.
+                let required = blocked(&[block, "exec,agents"]).err();
+                let refused = declares.then_some(clap::error::ErrorKind::ValueValidation);
+                assert_eq!(required, refused);
+                let resumed = blocked(&["--resume", ID, block, "exec"]);
+                assert_eq!(resumed, Err(clap::error::ErrorKind::ArgumentConflict));
+            }
+        }
+        // A name the flag does not know is told the names it accepts for the product.
+        let typo = ["p", "batch", "-p", "x", block, "typo"].map(String::from);
+        let refused = security(typo.into()).err().unwrap().to_string();
+        let offered = refused
+            .lines()
+            .next()
+            .unwrap()
+            .split("expected one of ")
+            .nth(1);
+        let offered = Vec::from_iter(
+            offered
+                .unwrap()
+                .split(", ")
+                .map(|name| name.trim_matches('`')),
+        );
+        assert_eq!(
+            offered,
+            ["exec", "network", "targets", "mcp", "security.live"]
+        );
+        let request = batch(&["batch", "-p", "x", "--mode", "m"]);
+        assert_eq!(request.mode.unwrap().as_str(), "m");
+        let request = batch(&["batch", "-s", "x"]);
+        assert!(request.mode.is_none() && request.blocked == ModeCapabilities::empty());
         assert!(matches!(
             invocation(["skyhook", "--mode", "m"]),
             Ok(Invocation::Interactive(request)) if request.mode.as_ref().is_some_and(|mode| mode.as_str() == "m")
@@ -513,7 +612,7 @@ pub(crate) mod tests {
         assert!(matches!(
             invocation(["skyhook", "-m", "local/first"]),
             Ok(Invocation::Interactive(request))
-                if request.execution.model.as_ref().is_some_and(|model| model.to_string() == "local/first")
+                if request.model.as_ref().is_some_and(|model| model.to_string() == "local/first")
         ));
         let Err(unqualified) = invocation(["skyhook", "batch", "-p", "x", "-m", "first"]) else {
             panic!("an unqualified model is rejected");
@@ -550,15 +649,8 @@ pub(crate) mod tests {
         }
         assert!(parse(&["--workspace", "w", "dump"]).is_none());
         assert!(parse(&["batch", "-p", "x", "dump"]).is_none());
-        assert!(invocation(["skyhook", "dump", "--capabilities", "read"]).is_err());
+        assert!(invocation(["skyhook", "dump", "--block-capabilities", "read"]).is_err());
         assert!(parse(&["dump", "unknown"]).is_none());
-        assert!(
-            parse(&["-c", "c.yaml", "-a", "-p", "x"])
-                .unwrap()
-                .session
-                .config
-                .approve_all
-        );
         assert!(invocation(["skyhook", "dump", "skills", "--config", "other.yaml"]).is_err());
         let stats = |args: &[&str]| match invocation([&["skyhook", "stats"], args].concat()) {
             Ok(Invocation::Stats(request)) => request,
@@ -598,10 +690,9 @@ pub(crate) mod tests {
             invocation(["skyhook", "auth", "status", "codex"]).unwrap(),
             Invocation::Auth(AuthCommand::Status { check: false, .. })
         ));
-        assert!(invocation(["skyhook", "--approve-all", "auth", "status", "codex"]).is_err());
         assert!(matches!(
             invocation(["skyhook", "dump"]).unwrap(),
-            Invocation::Dump(DumpRequest::Config(_, _))
+            Invocation::Dump(DumpRequest::Config { .. })
         ));
         assert!(matches!(
             invocation(["skyhook", "dump", "skills"]).unwrap(),
@@ -650,11 +741,12 @@ pub(crate) mod tests {
     }
     struct Research;
     impl Product for Research {
-        type Options = ResearchArgs;
-        fn identity(&self) -> skyhook::product::Identity {
-            skyhook::product::Identity {
+        type Settings = skyhook::product::NoSettings;
+        type Launch = ();
+        fn profile(&self) -> skyhook_display::product::Profile {
+            skyhook_display::product::Profile {
                 host: "research".parse().unwrap(),
-                ..skyhook::product::Skyhook.identity()
+                ..skyhook::product::Skyhook.profile()
             }
         }
     }
@@ -670,12 +762,12 @@ pub(crate) mod tests {
         let product = ["--run", "first", "-m", "provider/model", "--prompt", "go"];
         match research(&[&["research"], &product[..]].concat()).unwrap() {
             Invocation::Interactive(InteractiveRequest {
-                execution,
+                model,
                 input: Some(InitialInput::Prompt { text, .. }),
                 options,
                 ..
             }) => {
-                assert_eq!(execution.model.unwrap().to_string(), "provider/model");
+                assert_eq!(model.unwrap().to_string(), "provider/model");
                 assert_eq!(options.run.as_deref(), Some("first"));
                 assert_eq!(text, "go");
             }
@@ -687,7 +779,8 @@ pub(crate) mod tests {
         }
         assert!(matches!(
             research(&["research", "dump", "--run", "first"]).unwrap(),
-            Invocation::Dump(DumpRequest::Config(_, args)) if args.run.as_deref() == Some("first")
+            Invocation::Dump(DumpRequest::Config { options, given, .. })
+                if options.run.as_deref() == Some("first") && given == ["--run"]
         ));
         assert!(matches!(
             research(&["research", "runs"]).unwrap(),

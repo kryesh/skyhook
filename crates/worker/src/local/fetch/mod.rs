@@ -5,6 +5,9 @@ mod redirects;
 mod request;
 mod response;
 
+pub use client::Clients;
+pub use request::transport_error;
+
 use std::time::Instant;
 
 use reqwest::{Method, header::HeaderMap};
@@ -14,13 +17,14 @@ use crate::op::{
     Events, Fetch, FetchEvent, FetchOutput, FetchStep, Fetched, HttpRequestUrl, Redirect,
 };
 use redirects::{FollowableRedirectStatus, redirect_headers};
-use request::{Upload, prepare_body, transport_error};
+use request::{Upload, prepare_body};
 
 fn os(error: std::io::Error) -> Fault {
     error.into()
 }
 
 impl crate::op::Operation for Fetch {
+    type On = crate::local::Local;
     type Event = FetchEvent;
     type End = Fetched;
     type Error = Failure;

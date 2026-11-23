@@ -7,8 +7,7 @@ use crate::tui::model::{Entry, Tab};
 use crate::tui::model::{EntryKey, Surface};
 use crate::tui::tool_view::{Document, Role, Run, Section, Wrap};
 use crossterm::event::{KeyCode, KeyEvent};
-use skyhook::product::Opening;
-use skyhook::product::form::{FieldKind, FieldValue, ScopeForm, ScopeReply};
+use skyhook_display::product::form::{FieldKind, FieldValue, ScopeForm, ScopeReply};
 use std::ops::RangeInclusive;
 use unicode_width::UnicodeWidthStr;
 
@@ -41,7 +40,8 @@ enum Draft {
         options: Vec<String>,
         selected: usize,
     },
-    /// A number as typed, checked against `range` when the values are sent.
+    /// A number as typed; `range` is what the field takes, as the panel says when
+    /// the number is not one of it.
     Number {
         text: String,
         range: RangeInclusive<u16>,
@@ -269,16 +269,19 @@ impl ScopePanel {
         }
     }
 
-    /// The values to send; the first field that is not a number in range otherwise.
+    /// The values to send; the first field whose value its form does not offer, as a
+    /// number out of range or not a number at all, otherwise. The launch refuses such
+    /// values too; the panel says which field before anything is sent.
     fn reply(&self) -> Result<ScopeReply, Invalid> {
-        (self.drafts.iter().enumerate())
-            .map(|(field, draft)| match draft {
+        let fields = self.form.fields.iter();
+        (self.drafts.iter().zip(fields).enumerate())
+            .map(|(index, (draft, field))| match draft {
                 Draft::Choice { selected, .. } => Ok(FieldValue::Choice(*selected)),
                 Draft::Number { text, range } => (text.parse().ok())
-                    .filter(|value| range.contains(value))
                     .map(FieldValue::Integer)
+                    .filter(|value| field.kind.admits(*value))
                     .ok_or_else(|| Invalid {
-                        field,
+                        field: index,
                         range: range.clone(),
                     }),
             })
@@ -289,10 +292,7 @@ impl ScopePanel {
 impl App {
     /// A draft opens with its factory's form in view.
     pub(super) fn open_scope_panel(&mut self) {
-        let form = self.launch.factory().form(
-            self.launch
-                .context(Opening::New(None), skyhook::product::Attendance::Attended),
-        );
+        let form = self.drafts.catalog().form.clone();
         self.scope = form
             .filter(|form| !form.fields.is_empty())
             .map(ScopePanel::new);
@@ -480,7 +480,7 @@ impl App {
     /// A draft whose last unsent message is gone writes its values again: nothing is
     /// left to carry them.
     pub(super) fn release_scope(&mut self) {
-        if self.session().is_some() || self.creating() || !self.queue.is_empty() {
+        if self.viewer().is_some() || self.creating() || !self.queue.is_empty() {
             return;
         }
         if let Some(panel) = self.scope.as_mut().filter(|panel| !panel.editable()) {
@@ -518,7 +518,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{draft_fixture, draw_sized, key, viewing};
+    use super::super::tests::{draft_fixture, draw_sized, key, shut_down, viewing};
     use super::*;
     use crate::tests::{CONFIG, Fixture};
     use crate::tui::app::events::Hit;
@@ -527,8 +527,8 @@ mod tests {
     use crate::tui::commands::Command;
     use crate::tui::render::tests::statuses;
     use crossterm::event::{KeyCode, KeyModifiers as M};
-    use skyhook::product::form::{Choice, Field};
-    use skyhook::product::{SessionContext, SessionFactory};
+    use skyhook::product::{Opening, SessionContext, SessionFactory};
+    use skyhook_display::product::form::{Choice, Field};
     use std::sync::Arc;
 
     /// A level and a depth, then this many more choices.
@@ -574,9 +574,8 @@ mod tests {
             factory: Arc::new(Scoped(more)),
             ..Fixture::default()
         };
-        product.identity.root_mode = skyhook::product::RootMode::Fixed;
-        let mode = skyhook::launch::request::PermissionRequest::Mode(None);
-        app.relaunch(&product, CONFIG, mode).await;
+        product.profile.root_mode = skyhook_display::product::RootMode::Fixed;
+        app.relaunch(&product, CONFIG).await;
     }
 
     /// A session the app opens rather than starts shows its extension's scope, already
@@ -584,30 +583,22 @@ mod tests {
     #[tokio::test]
     async fn an_opened_session_shows_its_scope_frozen() {
         let (_root, app) = draft_fixture().await;
-        let form = Scoped(0)
-            .form(
-                app.launch
-                    .context(Opening::New(None), skyhook::product::Attendance::Attended),
-            )
-            .unwrap();
-        let session = app.create(Opening::New(None)).await.unwrap().session;
-        let mut observation = PreparedObservation::load(session, Arc::new(()), app.budget)
-            .await
-            .unwrap();
+        let context = SessionContext {
+            sessions: &super::super::tests::sessions_directory(&app),
+            opening: Opening::New(None),
+        };
+        let form = Scoped(0).form(context).unwrap();
+        let viewer = app.create().await;
+        let mut observation = PreparedObservation::load(viewer, app.budget).await.unwrap();
         observation.scope = Some(form);
-        let mut opened = app.sibling(
-            Some(observation),
-            app.launch.clone(),
-            app.ui.clone(),
-            app.tx.clone(),
-        );
+        let mut opened = app.sibling(Some(observation), app.sessions.clone(), app.tx.clone());
         assert!(opened.scope.is_some() && !opened.scope_editable());
         let screen = draw_sized(&mut opened, 100, 24);
         let frozen = ["level  low", "depth  2"]
             .iter()
             .all(|row| screen.contains(row));
         assert!(frozen && !screen.contains('◂'), "{screen}");
-        opened.session().unwrap().shutdown().await.unwrap();
+        shut_down(&opened).await;
     }
 
     /// The panel is edited beside the composer: Shift+Tab walks the fields, a choice
@@ -665,8 +656,8 @@ mod tests {
         key(&mut app, KeyCode::Backspace, M::NONE);
         key(&mut app, KeyCode::Char('4'), M::NONE);
         key(&mut app, KeyCode::Esc, M::NONE);
-        // Enter resumed delivery above; hold it so the queued row can be read.
-        app.paused = Some(Paused::Stopped);
+        // Hold delivery so the queued row can be read.
+        app.paused = Some(Paused::Editing { stopped: false });
         app.submit(Submission {
             text: String::new(),
             attachments: Vec::new(),
@@ -686,8 +677,8 @@ mod tests {
             "{screen}"
         );
         // Withdrawing the message that would have carried them opens the values again.
-        assert!(app.remove_queued(app.queue[0].id).is_some());
-        assert!(app.scope_editable());
+        app.remove_queued(crate::tui::app::QueuedInputId::Unsent(app.queue[0].id));
+        assert!(app.queue.is_empty() && app.scope_editable());
     }
 
     /// A panel taller than the view scrolls only as far as the focused field needs.
@@ -723,8 +714,8 @@ mod tests {
     /// has none.
     #[tokio::test]
     async fn the_scope_panel_scrolls_with_the_root_conversation_and_stays_out_of_child_views() {
-        let (_root, _app, session) = statuses(60).await;
-        let (_viewer, mut app) = viewing(&session, Tab::Conversation).await;
+        let (_root, _app, viewer) = statuses(60).await;
+        let (_viewer, mut app) = viewing(&viewer, Tab::Conversation).await;
         scoped(&mut app, 0).await;
         app.open_scope_panel();
         app.invalidate_content();
@@ -744,7 +735,7 @@ mod tests {
             "{screen}"
         );
         // A child's conversation shows no panel and takes no scope keys.
-        app.select(session.root_agent().child(1));
+        app.select(viewer.facts().root.child(1));
         let screen = draw_sized(&mut app, 100, 24);
         assert!(!screen.contains("level"), "{screen}");
         assert!(!app.scope_editable());

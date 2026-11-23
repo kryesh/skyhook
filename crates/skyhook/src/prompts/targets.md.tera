@@ -1,5 +1,5 @@
 Tools default to the target and workspace in context. A tool's target selects the execution machine; write commands as if already on that machine. If the task's machine is unclear, use targets to discover available machines. Findings apply only to the target inspected.
 
-"root" selects the session host running Skyhook and its configured workspace. Selecting another target uses its configured workspace; selecting the current remote target preserves your workspace override.
+"root" selects the machine this session is rooted on and its configured workspace. Selecting another target uses its configured workspace; selecting the current remote target preserves your workspace override.
 
 Remote commands receive SSH_AUTH_SOCK when their target's connection forwards an SSH agent.

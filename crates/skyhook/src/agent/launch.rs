@@ -5,12 +5,13 @@ use super::{
     AgentLaunch, AgentLoop, AgentSettings, HarnessError, Invocation, Resumed, SessionRuntime, Turn,
     agents, child,
 };
-use crate::identity::AgentId;
-use crate::session::{
-    AppliedMode, Command, Contract, CoreState, EventRecord, Journaled, Message, Plan, SessionEvent,
-    TodoItem, TurnFailure, UserPart,
+use crate::session::{AppliedMode, Command, Contract, CoreState, Journaled, Plan};
+use crate::target::TargetDefinition;
+use skyhook_display::identity::AgentId;
+use skyhook_display::session::{
+    EventRecord, Message, SessionEvent, TodoItem, TurnFailure, UserPart,
 };
-use crate::tool::policy::CapabilitySet;
+use skyhook_display::tool::policy::CapabilitySet;
 use skyhook_worker::job::JobId;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -39,9 +40,10 @@ pub(super) struct PreparedAgentLaunch {
     start: Start,
 }
 
-/// Whether a prepared agent is journaled as it starts, with its initial todos.
+/// Whether a prepared agent is journaled as it starts, with its initial todos and, for
+/// the root of a new session, the targets the session starts with.
 enum Start {
-    New(Option<Vec<TodoItem>>),
+    New(Option<Vec<TodoItem>>, Option<Vec<TargetDefinition>>),
     /// Journaled before: resume as the journal, read beforehand, leaves it,
     /// without starting it again, read after how many of its loops had ended.
     Resume(Resumed, Box<Journaled>, u64),
@@ -50,7 +52,7 @@ enum Start {
 impl Start {
     /// Whether it resumes on `profile` in place of its journaled model, which its
     /// start journals and the images its history holds must suit.
-    fn moves_to(&self, profile: &crate::session::ProfileSnapshot) -> bool {
+    fn moves_to(&self, profile: &skyhook_display::session::ProfileSnapshot) -> bool {
         matches!(self, Self::Resume(_, read, _) if read.contract.profile.name != profile.name)
     }
 }
@@ -83,7 +85,7 @@ impl PreparedAgentLaunch {
                 facts,
             } => {
                 let contract = Contract {
-                    profile: crate::session::ProfileSnapshot {
+                    profile: skyhook_display::session::ProfileSnapshot {
                         profile: runtime.model_entry(&model)?.profile,
                         name: model,
                     },
@@ -93,7 +95,16 @@ impl PreparedAgentLaunch {
                 };
                 let grants = (available_depth, capabilities.for_agent(available_depth));
                 let facts = facts.map(|facts| *facts);
-                (contract, grants, Start::New(todos), Some(facts))
+                // Every entry references an agent, so a new session starts with its
+                // root, the only agent that starts rather than resumes without an owner.
+                let session = match id.parent() {
+                    None => {
+                        runtime.tools().await?;
+                        Some((runtime.router).targets(crate::target::TargetRegistry::reconfigured))
+                    }
+                    Some(_) => None,
+                };
+                (contract, grants, Start::New(todos, session), Some(facts))
             }
             // Resumed as its journal leaves its last turn.
             AgentLaunch::Resume { on } => {
@@ -109,7 +120,7 @@ impl PreparedAgentLaunch {
                 });
                 if let Some(name) = on.filter(|name| *name != contract.profile.name) {
                     let profile = runtime.model_entry(&name)?.profile;
-                    contract.profile = crate::session::ProfileSnapshot { name, profile };
+                    contract.profile = skyhook_display::session::ProfileSnapshot { name, profile };
                 }
                 let start = Start::Resume(resumed, journaled.into(), ended);
                 (contract, grants, start, None)
@@ -130,27 +141,27 @@ impl PreparedAgentLaunch {
             Some(system) => system,
             None => {
                 // One resumed without a context has no call that approved a connection,
-                // so a remote target's facts are known only from the launch that brought it.
-                let facts = facts.unwrap_or_else(|| match location.target {
-                    skyhook_tools::target::TargetRef::Root => Some(runtime.executor.root_facts()),
-                    skyhook_tools::target::TargetRef::Named(_) => None,
-                });
-                let mode = mode.as_ref();
-                runtime.system_prompt(
-                    &id,
-                    &location,
-                    available_depth,
-                    mode,
-                    &capabilities,
-                    facts,
-                )?
+                // so a named target's facts are known only from the launch that brought
+                // it; the root's are the session's own to read.
+                let facts = match (facts, &location.target) {
+                    (Some(facts), _) => facts,
+                    (None, skyhook_config::target::TargetRef::Root) => {
+                        let unstopped = crate::job::CancellationToken::new();
+                        Some(runtime.router.root().facts(&unstopped).await?)
+                    }
+                    (None, skyhook_config::target::TargetRef::Named(_)) => None,
+                };
+                let (mode, held) = (mode.as_ref(), &capabilities);
+                let system =
+                    runtime.system_prompt(&id, &location, available_depth, mode, held, facts);
+                system.await?
             }
         };
         let context =
             (runtime.open_agent_context(&id, profile, system, &capabilities, tools)).await?;
         // A journaled profile ran the history it resumes; another must suit it.
         if start.moves_to(&context.model.profile) {
-            context.admits_images()?;
+            runtime.profile_for(&context.model.profile, None, context.holds_images())?;
         }
         Ok(Self {
             runtime,
@@ -186,13 +197,17 @@ impl PreparedAgentLaunch {
     /// again. Returns where the child's answer arrives.
     async fn install(self, call: Option<Call>) -> Result<Option<ChildAnswer>, HarnessError> {
         let started = self.started(call.as_ref());
+        let targets = match &self.start {
+            Start::New(_, Some(targets)) => targets.clone(),
+            _ => Vec::new(),
+        };
         let store = self.runtime.store.clone();
         let launch = move |state: &CoreState| {
             if let Some(call) = &call {
                 state.jobs.accepts(call.job)?;
             }
             let run = move |state: &mut CoreState, _: &[Arc<EventRecord>]| self.run(state, call);
-            Ok::<_, HarnessError>(Plan::new(started, run))
+            Ok::<_, HarnessError>(Plan::new(started, run).defining(targets))
         };
         store.commit(Command::Start, launch).await
     }
@@ -201,7 +216,7 @@ impl PreparedAgentLaunch {
     /// of its `call`; for one that resumes, the model it moves to, if any.
     pub(super) fn started(&self, call: Option<&Call>) -> Vec<(AgentId, SessionEvent)> {
         let (runtime, agent_loop) = (&self.runtime, &self.agent_loop);
-        let Start::New(todos) = &self.start else {
+        let Start::New(todos, session) = &self.start else {
             let profile = &agent_loop.context.model.profile;
             let moved = (self.start.moves_to(profile)).then(|| {
                 let profile = profile.clone();
@@ -221,12 +236,13 @@ impl PreparedAgentLaunch {
             location: agent_loop.location.clone(),
         };
         let id = &agent_loop.id;
-        // Every entry references an agent, so a new session starts with its
-        // root, the only agent that starts rather than resumes without an owner.
-        let session = id.parent().is_none().then(|| SessionEvent::SessionStarted {
-            host: runtime.store.host().clone(),
-            targets: runtime.harness.targets.definitions(),
-        });
+        let session = session
+            .as_deref()
+            .map(|targets| SessionEvent::SessionStarted {
+                host: runtime.store.host().clone(),
+                targets: crate::target::pins(targets),
+                blocked: runtime.harness.blocked.clone(),
+            });
         // The seed lands with the start, so the child never shows an empty list.
         let seeded = (todos.clone()).map(|items| SessionEvent::TodosReplaced { items });
         let prompted = call.map(|call| {
@@ -249,7 +265,7 @@ impl PreparedAgentLaunch {
         } = self;
         // A resumed agent's last invocation resolved: only input opens the next.
         let (turn, invocation, read) = match start {
-            Start::New(_) => (Turn::Idle, Invocation::Open, None),
+            Start::New(..) => (Turn::Idle, Invocation::Open, None),
             Start::Resume(Resumed::Idle, read, ..) => {
                 (Turn::Idle, Invocation::Resolved, Some(read))
             }
@@ -270,7 +286,9 @@ impl PreparedAgentLaunch {
             window: Default::default(),
             invocation,
             turn_token: runtime.jobs.supervisor().token(),
-            held: None,
+            queue: Vec::new(),
+            stopped: false,
+            chosen: Default::default(),
         };
         state.contracts.hold(&id, read);
         state.agents.insert(id.clone(), facts);
@@ -336,13 +354,15 @@ impl crate::job::Restarter for SessionRuntime {
                         return;
                     };
                     let owned = |_: &CoreState| Ok(Plan::journal(Vec::new()));
-                    let started = match runtime.with_loops(&owner, owned).await {
-                        Ok(()) => runtime.journaled(&owner).await,
-                        Err(error) => Err(error),
+                    let started = async {
+                        runtime.with_loops(&owner, owned).await?;
+                        let executor = runtime.tools().await?.executor.clone();
+                        let (journaled, grants, _) = runtime.journaled(&owner).await?;
+                        Ok((executor, journaled, grants))
                     };
-                    match started {
-                        Ok((journaled, (_, capabilities), _)) => {
-                            let relaunch = (runtime.executor.clone())
+                    match started.await {
+                        Ok((executor, journaled, (_, capabilities))) => {
+                            let relaunch = executor
                                 .with_location(journaled.contract.location)
                                 .with_capabilities(capabilities)
                                 .relaunch();
@@ -410,7 +430,7 @@ impl SessionRuntime {
                         return Ok(Plan::new(Vec::new(), move |_, _| parked));
                     }
                     if !starts.is_empty() {
-                        state.phase().admits(Command::Start)?;
+                        state.admits(Command::Start)?;
                     }
                     let moved = starts
                         .iter()
@@ -508,7 +528,10 @@ mod tests {
         for committed in [false, true] {
             let (_root, _, session) = scripted_session([]).await;
             let runtime = &session.runtime;
-            let todos = Some(vec![todo("seed", crate::session::TodoStatus::Pending)]);
+            let todos = Some(vec![todo(
+                "seed",
+                skyhook_display::session::TodoStatus::Pending,
+            )]);
             let id = runtime.next_child(&session.root).await.unwrap();
             let job = owner(&session, false).await;
             let launch = child_launch(&session, todos);
@@ -564,7 +587,8 @@ mod tests {
             state.contains("\nin_progress:\n  Make the change\n"),
             "{state}"
         );
-        let seeded: Vec<crate::session::TodoItem> = serde_json::from_value(todos).unwrap();
+        let seeded: Vec<skyhook_display::session::TodoItem> =
+            serde_json::from_value(todos).unwrap();
         let child = session.root.child(1);
         let journaled = session.runtime.store.inspect_todos(&child);
         assert_eq!(journaled, seeded);
@@ -643,7 +667,7 @@ mod tests {
         let root_inbox = quiet_root(&session);
         // Each invocation is a separate script, but the caller owns its children.
         let call = async |owner: &AgentId, source: &str| {
-            bounded(runtime.executor.execute(
+            bounded(runtime.executor().execute(
                 owner.clone(),
                 "script",
                 json!({"source":source}),
@@ -712,12 +736,12 @@ mod tests {
         assert_ne!(first, second);
         tracking.request(2).await;
         let completed = bounded(runtime.jobs.wait(second, true)).await.unwrap();
-        assert_eq!(completed.state, crate::job::JobState::Completed);
+        assert_eq!(completed.state, skyhook_display::job::JobState::Completed);
         refused(&call(&manager, duplicate).await, second);
 
         tracking.release(0);
         let completed = bounded(runtime.jobs.wait(first, true)).await.unwrap();
-        assert_eq!(completed.state, crate::job::JobState::Completed);
+        assert_eq!(completed.state, skyhook_display::job::JobState::Completed);
         // A parked child keeps its name.
         until_parked(&session, &runtime.jobs.child_agent(first).await.unwrap()).await;
         refused(&call(&session.root, duplicate).await, first);

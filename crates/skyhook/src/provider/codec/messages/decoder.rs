@@ -8,7 +8,6 @@ use super::{
     native::{BlockType, initial_input, tool_content},
 };
 use crate::provider::{
-    ProviderError,
     codec::{
         common::{
             Finish, Settle, Settlement, StopReason, delta, is_signed, position, replay, tagged,
@@ -17,11 +16,14 @@ use crate::provider::{
         usage::{Counters, InputAccounting, Observed, Spelling},
     },
     http::transport::SseEvent,
+};
+use skyhook_base::enums::NamedEnum;
+use skyhook_display::provider::{
+    ProviderError,
     protocol::{
         AssistantItem, Binding, Completion, ItemKind, Replay, ReplayFormat, ResponseEvent, Scope,
     },
 };
-use skyhook_base::enums::NamedEnum;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, NamedEnum)]
 #[serde(rename_all = "snake_case")]
@@ -411,12 +413,12 @@ impl Settle for Decoder {
 mod tests {
     use super::super::{Dialect, encode};
     use super::*;
-    use crate::provider::ProviderErrorKind;
     use crate::provider::codec::common::tests::{Reduced, drain, reduce, scope, tool_result};
     use crate::provider::http::transport::tests::event;
-    use crate::provider::protocol::Entry;
-    use crate::provider::protocol::{CutReason, Message, ModelRequest, Outcome, Usage};
     use serde_json::json;
+    use skyhook_display::provider::ProviderErrorKind;
+    use skyhook_display::provider::protocol::Entry;
+    use skyhook_display::provider::protocol::{CutReason, Message, ModelRequest, Outcome, Usage};
 
     fn start() -> Value {
         json!({"type":"message_start", "message":{
@@ -632,7 +634,7 @@ mod tests {
         assert_eq!(reduced.completion.outcome(), Outcome::ToolUse);
         let mut items = reduced.items().to_vec();
         assert_eq!(
-            items[0].reasoning_text().as_deref(),
+            crate::tests::reasoning_text(&items[0]).as_deref(),
             Some("original private text")
         );
         assert_eq!(items[0].replay().unwrap().payload, native);

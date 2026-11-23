@@ -4,9 +4,9 @@
 use serde_json::Value;
 
 use super::{Arguments, RegisteredTool, ToolPlacement, ToolSpec};
-use crate::job::JobName;
+use skyhook_config::target::TargetRef;
+use skyhook_display::job::JobName;
 use skyhook_tools::error::AdmissionError;
-use skyhook_tools::target::TargetRef;
 use skyhook_worker::diagnostic::{Operation, Subject};
 
 pub const BACKGROUND: &str = "bg";
@@ -16,7 +16,7 @@ pub const TARGET: &str = "target";
 pub(super) fn name_schema() -> Value {
     serde_json::json!({
         "type": ["string", "null"],
-        "pattern": crate::job::NAME_PATTERN,
+        "pattern": skyhook_display::job::NAME_PATTERN,
         "description": "Lowercase kebab-case name shown in job state and notifications"
     })
 }
@@ -72,8 +72,10 @@ pub fn split_envelope(
     }
     let target = target.map(|target| target.parse::<TargetRef>()).transpose();
     let target = target.map_err(|error| {
-        AdmissionError::from(crate::target::TargetError::from(error))
-            .operation(Operation::Validate, Subject::argument([TARGET]))
+        AdmissionError::from(crate::target::TargetError::from(
+            skyhook_config::target::InvalidTarget::from(error),
+        ))
+        .operation(Operation::Validate, Subject::argument([TARGET]))
     })?;
     let launch = JobLaunch {
         background: bg,

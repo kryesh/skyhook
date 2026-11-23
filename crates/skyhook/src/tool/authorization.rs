@@ -5,19 +5,15 @@ use std::{
 
 use futures_util::future::{BoxFuture, FutureExt as _, Shared, WeakShared};
 
-use crate::identity::AgentId;
-use crate::target::{Revisions, TargetDefinition};
-use crate::tool::policy::{ApprovalGrant, CapabilitySet, PermissionUse};
-use crate::{
-    job::CancellationToken,
-    session::SessionStore,
-    target::{TargetRegistry, replaces},
-};
+use crate::{job::CancellationToken, session::SessionStore, target::TargetRegistry};
+use skyhook_config::target::Revisions;
+use skyhook_display::identity::AgentId;
+use skyhook_display::tool::policy::{ApprovalGrant, CapabilitySet, PermissionUse};
 use skyhook_tools::arguments::Arguments;
-use skyhook_tools::target::TargetName;
 use skyhook_worker::job::JobId;
 
-use super::policy::{Approval, AuthorizationRequest, Policy, PolicyDecision};
+use super::policy::{Approval, Policy, PolicyDecision};
+use skyhook_display::tool::policy::AuthorizationRequest;
 
 #[derive(Clone)]
 pub(crate) struct AuthorizationSubject {
@@ -42,7 +38,7 @@ pub(crate) struct AuthorizationArguments {
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct SourceArguments {
     pub(crate) path: skyhook_worker::op::TargetPath,
-    pub(crate) target: skyhook_tools::target::TargetRef,
+    pub(crate) target: skyhook_config::target::TargetRef,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) route: Option<crate::target::RouteArguments>,
 }
@@ -78,7 +74,7 @@ pub(crate) struct AuthorizationCoordinator {
 /// Grants last as long as the coordinator: a reopened session asks again.
 #[derive(Default)]
 struct ApprovalState {
-    /// Each grant with the revisions of the targets its resource names, as approved.
+    /// Each grant with the route of the target its resource names, as approved.
     grants: Vec<(ApprovalGrant, Revisions)>,
     decisions: HashMap<u64, Decision>,
     next_decision: u64,
@@ -91,8 +87,8 @@ struct Decision {
     /// belongs to its own call.
     asking: Asking,
     future: WeakShared<BoxFuture<'static, Result<(), Ended>>>,
-    /// The revisions of the targets its call's permissions name, granted or not.
-    revisions: Revisions,
+    /// The route of each target its call's permissions name, granted or not.
+    revisions: Vec<Revisions>,
     revoked: CancellationToken,
 }
 
@@ -116,28 +112,32 @@ impl AuthorizationCoordinator {
         self.targets.read(|state| read(&state.targets))
     }
 
-    /// Withdraw the decisions asked about a revision `redefined` replaces; a call
+    /// Withdraw the decisions asked about a route that no longer stands; a call
     /// waiting for one plans again. Grants need no revoking: each counts only
-    /// for the revisions it was approved for.
-    pub(crate) fn revoke(&self, redefined: &[TargetDefinition]) {
+    /// while the route it was approved for stands.
+    pub(crate) fn revoke(&self) {
         let mut state = self.state();
-        let revoked = |_: &u64, decision: &mut Decision| replaces(redefined, &decision.revisions);
-        for (_, decision) in state.decisions.extract_if(revoked) {
-            decision.revoked.cancel();
-        }
+        self.read(|targets| {
+            let revoked = |_: &u64, decision: &mut Decision| {
+                !(decision.revisions.iter()).all(|route| targets.stands(route))
+            };
+            for (_, decision) in state.decisions.extract_if(revoked) {
+                decision.revoked.cancel();
+            }
+        });
     }
 
     /// Ask the policy for what `permissions` need beyond the grants held, sharing
     /// a decision another call already awaits for the same proposal. A call
-    /// naming a target revision since replaced, or asking from a connection
-    /// `admitted` at one, is refused as redefined.
+    /// naming a target whose route has changed since, or asking from a connection
+    /// `admitted` along such a route, is refused as redefined.
     pub(crate) async fn authorize(
         &self,
         subject: &AuthorizationSubject,
         tool: String,
         permissions: Vec<PermissionUse>,
         arguments: serde_json::Value,
-        admitted: &[(TargetName, u64)],
+        admitted: &[Revisions],
         asking: Asking,
     ) -> Result<(), AuthorizationError> {
         if permissions
@@ -186,16 +186,16 @@ impl AuthorizationCoordinator {
         tool: &str,
         permissions: &[PermissionUse],
         arguments: &serde_json::Value,
-        admitted: &[(TargetName, u64)],
+        admitted: &[Revisions],
         asking: Asking,
     ) -> Result<Option<Pending>, AuthorizationError> {
         let mut state = self.state();
         let grants = &mut state.grants;
         let asked = self.targets.read(|session| {
             let targets = &session.targets;
-            grants.retain(|(_, approved)| targets.current(approved));
+            grants.retain(|(_, approved)| targets.stands(approved));
             let asked = (permissions.iter()).map(|use_| targets.revisions(&use_.resource));
-            let asked = (targets.current(admitted))
+            let asked = (admitted.iter().all(|route| targets.stands(route)))
                 .then(|| asked.collect::<Option<Vec<_>>>())
                 .flatten()?;
             let covered = |use_: &&PermissionUse| {
@@ -252,7 +252,7 @@ impl AuthorizationCoordinator {
             proposals,
             asking,
             future: future.downgrade().expect("a new decision has not finished"),
-            revisions: asked.into_iter().flatten().collect(),
+            revisions: asked,
             revoked,
         };
         state.decisions.insert(id, decision);
@@ -275,7 +275,8 @@ impl AuthorizationCoordinator {
                 let revisions = targets.revisions(&grant.resource)?;
                 Some((grant, revisions))
             });
-            (targets.current(&decision.revisions)).then(|| approved.collect::<Vec<_>>())
+            let standing = decision.revisions.iter().all(|route| targets.stands(route));
+            standing.then(|| approved.collect::<Vec<_>>())
         });
         for (grant, revisions) in approved.ok_or(Ended::Revoked)? {
             state.grants.retain(|(known, _)| known != &grant);
@@ -412,8 +413,8 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
-    use crate::identity::SessionId;
-    use crate::tool::policy::{Capability, ResourceId};
+    use skyhook_display::identity::SessionId;
+    use skyhook_display::tool::policy::{Capability, ResourceId};
 
     fn subject(cancellation: CancellationToken) -> AuthorizationSubject {
         AuthorizationSubject {
@@ -553,6 +554,98 @@ mod tests {
             )
         );
         assert!(asked.try_recv().is_err());
+    }
+
+    /// A grant counts only while the route it was approved for is the whole route its
+    /// target has: once a session target takes the name of the root machine an origin
+    /// names, that target is reached through it, on another machine, at the same
+    /// revision, and a write there is asked again.
+    #[tokio::test]
+    async fn a_grant_lapses_when_its_targets_route_gains_a_hop() {
+        use crate::target::tests::{definition, remote_mut};
+        use skyhook_config::target::{Origin, TargetName, TargetRef};
+        let (prompts, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let policy = Arc::new(crate::tests::PromptingPolicy(prompts));
+        let (session, coordinator) = coordinator(policy).await;
+        let name = |name: &str| -> TargetName { name.parse().unwrap() };
+        let store = &session.store;
+        store
+            .live(move |state| state.targets.configure(Vec::new(), Some(name("home"))))
+            .await;
+        let define = async |target| {
+            let target = store.read(|state| state.targets.upsert(target)).unwrap();
+            crate::session::tests::define(store, session.agent.clone(), vec![target]).await;
+        };
+        let mut behind = definition("behind", ".", None);
+        remote_mut(&mut behind).origin = Origin::Target(name("home"));
+        define(behind).await;
+        let route = || store.read(|state| state.targets.route(&name("behind")).unwrap().identity());
+        assert_eq!(route(), [(name("behind"), 1)]);
+        let subject = subject(CancellationToken::new());
+        let resource = ResourceId::Path {
+            target: TargetRef::Named(name("behind")),
+            components: vec!["/".into(), "srv".into(), "file".into()],
+        };
+        let first = authorize(&coordinator, &subject, &resource);
+        let answer = async { asked.recv().await.unwrap().1.send(()).unwrap() };
+        crate::tests::bounded(async { tokio::join!(first, answer).0 })
+            .await
+            .unwrap();
+        define(definition("home", ".", None)).await;
+        assert_eq!(route(), [(name("home"), 1), (name("behind"), 1)]);
+        let mut again = Box::pin(authorize(&coordinator, &subject, &resource));
+        assert!(futures_util::poll!(&mut again).is_pending());
+        assert!(asked.try_recv().is_ok());
+    }
+
+    /// A decision asked about a route that then gains a hop, as a session target takes
+    /// the name of the root machine an origin names: withdrawn, its prompt with it, once
+    /// the coordinator is asked to revoke what the change no longer bears out, and
+    /// granting nothing if answered first. Either way the call is refused as redefined,
+    /// and the next asks afresh along the new route.
+    #[tokio::test]
+    async fn a_decision_whose_route_changes_is_withdrawn_and_grants_nothing() {
+        use crate::target::tests::{definition, remote_mut};
+        use skyhook_config::target::{Origin, TargetName, TargetRef};
+        for revoked in [true, false] {
+            let (prompts, mut asked) = tokio::sync::mpsc::unbounded_channel();
+            let policy = Arc::new(crate::tests::PromptingPolicy(prompts));
+            let (session, coordinator) = coordinator(policy).await;
+            let name = |name: &str| -> TargetName { name.parse().unwrap() };
+            let store = &session.store;
+            store
+                .live(move |state| state.targets.configure(Vec::new(), Some(name("home"))))
+                .await;
+            let define = async |target| {
+                let target = store.read(|state| state.targets.upsert(target)).unwrap();
+                crate::session::tests::define(store, session.agent.clone(), vec![target]).await;
+            };
+            let mut behind = definition("behind", ".", None);
+            remote_mut(&mut behind).origin = Origin::Target(name("home"));
+            define(behind).await;
+            let subject = subject(CancellationToken::new());
+            let resource = ResourceId::Path {
+                target: TargetRef::Named(name("behind")),
+                components: vec!["/".into(), "srv".into(), "file".into()],
+            };
+            let mut first = Box::pin(authorize(&coordinator, &subject, &resource));
+            assert!(futures_util::poll!(&mut first).is_pending());
+            let (_, reply) = crate::tests::bounded(asked.recv()).await.unwrap();
+            define(definition("home", ".", None)).await;
+            let withdrawn = if revoked {
+                coordinator.revoke();
+                Some(reply)
+            } else {
+                reply.send(()).unwrap();
+                None
+            };
+            let first = crate::tests::bounded(first).await;
+            assert_matches!(first, Err(AuthorizationError::TargetRedefined), "{revoked}");
+            assert!(withdrawn.is_none_or(|reply| reply.is_closed()));
+            let mut again = Box::pin(authorize(&coordinator, &subject, &resource));
+            assert!(futures_util::poll!(&mut again).is_pending());
+            assert!(asked.try_recv().is_ok(), "{revoked}");
+        }
     }
 
     /// Only calls that may ask share a decision: a call that may not ask

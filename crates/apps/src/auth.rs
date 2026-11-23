@@ -1,12 +1,19 @@
-//! The `auth` commands: sign a managed provider in and inspect its credentials.
+//! The `auth` commands: sign a managed provider in and inspect its credentials, kept
+//! beside the configuration file that defines it, or by the server when tethered.
 
 use std::time::Duration;
 
 use crate::args::AuthCommand;
-use skyhook::product::Identity;
+use crate::tether::{self, Mode, TetherError, Tethering};
+use skyhook::display::Sessions;
+use skyhook::product::Product;
 use skyhook::provider::dialect::{
-    AccountUsage, AuthStatus, LoginFlow, LoginPresenter, LoginRequired,
+    ConfigHome, LoginCommand, LoginFlow, LoginPresenter, LoginRequired, Loopback,
 };
+use skyhook_display::product::Profile;
+use skyhook_display::provider::login::{AccountUsage, LoginReason};
+use skyhook_display::provider::model::ProviderName;
+use skyhook_display::{Account, Accounted, Attempt, Checked, Kept, ProviderLogin, Refusal, Settle};
 
 /// Why an `auth` command failed.
 #[derive(Debug, thiserror::Error)]
@@ -16,11 +23,16 @@ pub enum AuthError {
     #[error(transparent)]
     Login(#[from] skyhook::provider::dialect::LoginError),
     #[error(transparent)]
-    Provider(#[from] skyhook::provider::ProviderError),
-    #[error(transparent)]
-    Check(#[from] skyhook::provider::dialect::BuildError),
+    Provider(#[from] skyhook_display::provider::ProviderError),
     #[error(transparent)]
     LoginRequired(LoginRequired),
+    #[error(transparent)]
+    Tether(#[from] TetherError),
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    /// The sign-in or check on the server failed, for this reason.
+    #[error("{0}")]
+    Failed(String),
 }
 
 /// Print `text` with its terminal controls escaped: provider names, paths and
@@ -29,65 +41,265 @@ fn say(text: impl std::fmt::Display) {
     println!("{}", skyhook_tools::diagnostic::escape_controls(text));
 }
 
-pub async fn run(command: AuthCommand, identity: &Identity) -> Result<(), AuthError> {
+pub async fn run(
+    product: &impl Product,
+    command: AuthCommand,
+    mode: &Mode,
+) -> Result<(), AuthError> {
+    let profile = product.profile();
+    match mode {
+        Mode::Local => local(command, &profile).await,
+        Mode::Tethered(tethering) => tethered(product, command, &profile, tethering).await,
+    }
+}
+
+async fn local(command: AuthCommand, profile: &Profile) -> Result<(), AuthError> {
     let (AuthCommand::Login { target, .. } | AuthCommand::Status { target, .. }) = &command;
     let (provider, source) = (&target.provider, &target.source);
-    // Host layers may carry host settings such as `approve_all`, which the library refuses.
     // No product runs here, so none's capability declarations bear on what the file grants.
-    let config = crate::config::resolve_layers::<skyhook::launch::config::HostConfig>(
-        &source.workspace,
-        source.config.as_deref(),
-        None,
-    )
-    .await?
-    .config
-    .config;
-    let login = config.login(provider, &identity.host)?;
+    let config = crate::config::host(None)
+        .resolve(&source.workspace, source.config.as_deref())
+        .await?
+        .config;
+    let login = config.login(provider, &profile.host)?;
     match &command {
         AuthCommand::Login { headless, .. } => {
-            let flow = if *headless {
-                LoginFlow::Device
-            } else {
-                LoginFlow::Browser
-            };
-            login.login(flow, &Terminal { identity }).await?;
-            say(format_args!(
-                "Signed in `{provider}` for {}.",
-                identity.display_name
-            ));
+            login.login(flow(*headless), &Terminal { profile }).await?;
+            signed_in(provider, profile);
         }
-        AuthCommand::Status { check, .. } => match login.status().await? {
-            AuthStatus::LoginRequired(required) => {
-                if *check {
-                    return Err(AuthError::LoginRequired(required));
-                }
-                say(format_args!("{required}."));
-            }
-            AuthStatus::LoggedIn { expires_at } => {
-                say(format_args!(
-                    "`{provider}`: {} credentials present (access token expires at Unix time {expires_at}; refreshed automatically when needed).",
-                    identity.display_name
-                ));
-                if *check {
-                    let usage = login.check().await?;
-                    say(format_args!("`{provider}`: {}.", accepted(&usage)));
-                }
-            }
-        },
+        AuthCommand::Status { check, .. } => {
+            let kept = login.status().await?;
+            let checked =
+                check.then(|| async { Ok(skyhook::display::checked(login.check().await)) });
+            let required = |reason| login.required(reason);
+            show(provider, profile, kept, checked, required).await?;
+        }
     }
     Ok(())
 }
 
+/// The flow `auth login` signs in with: the device flow under `--headless`.
+fn flow(headless: bool) -> LoginFlow {
+    match headless {
+        true => LoginFlow::Device,
+        false => LoginFlow::Browser,
+    }
+}
+
+/// The command on the server it is tethered to, over its display connection: a login
+/// signs in there, the browser flow's return caught here and handed over, and the server
+/// keeps the login, whose tokens never reach the command line.
+async fn tethered(
+    product: &impl Product,
+    command: AuthCommand,
+    profile: &Profile,
+    tethering: &Tethering,
+) -> Result<(), AuthError> {
+    let (AuthCommand::Login { target, .. } | AuthCommand::Status { target, .. }) = &command;
+    let provider = target.provider.clone();
+    let workspace = &target.source.workspace;
+    tether::through(
+        tethering,
+        profile,
+        product.schema(),
+        workspace,
+        async |sessions| match &command {
+            AuthCommand::Login { headless, .. } => {
+                log_in(sessions, provider, profile, flow(*headless)).await
+            }
+            AuthCommand::Status { check, .. } => status(sessions, provider, profile, *check).await,
+        },
+    )
+    .await
+}
+
+/// Sign `provider` in on the server with `flow`, showing where to enter which code or
+/// opening the browser and handing its return over, and wait for the outcome.
+async fn log_in(
+    sessions: &Sessions,
+    provider: ProviderName,
+    profile: &Profile,
+    flow: LoginFlow,
+) -> Result<(), AuthError> {
+    let terminal = Terminal { profile };
+    let settled = |attempt| {
+        let settle = Settle::Settled(attempt);
+        sessions.call(Account::Login {
+            provider: provider.clone(),
+            settle,
+        })
+    };
+    let settled = match flow {
+        LoginFlow::Device => {
+            let code = sessions.call(Account::LogIn {
+                provider: provider.clone(),
+            });
+            let Accounted::Device(code) = code.await? else {
+                return Err(Refusal::Unasked.into());
+            };
+            terminal.device_code(&code.url, &code.code);
+            settled(code.attempt).await?
+        }
+        LoginFlow::Browser => {
+            let loopback = Loopback::bind().await?;
+            let authorizing = sessions.call(Account::Authorize {
+                provider: provider.clone(),
+            });
+            let Accounted::Authorizing(authorizing) = authorizing.await? else {
+                return Err(Refusal::Unasked.into());
+            };
+            terminal.authorize(&authorizing.url);
+            // A sign-in the server ends first, by its time limit or another sign-in, ends
+            // the wait for the browser.
+            tokio::select! {
+                returned = loopback.returned(&authorizing.state) => {
+                    let returned = Account::Returned { provider: provider.clone(), returned: returned? };
+                    sessions.call(returned).await?
+                }
+                settled = settled(authorizing.attempt) => settled?,
+            }
+        }
+    };
+    let Accounted::Login(settled) = settled else {
+        return Err(Refusal::Unasked.into());
+    };
+    match settled {
+        ProviderLogin {
+            attempt: Some(Attempt::Failed(reason)),
+            ..
+        } => Err(AuthError::Failed(reason)),
+        ProviderLogin {
+            attempt: Some(Attempt::Replaced),
+            ..
+        } => Err(AuthError::Failed(format!(
+            "another sign-in of `{provider}` began on the server and replaced this one"
+        ))),
+        ProviderLogin {
+            kept: Kept::LoggedIn { .. },
+            ..
+        } => {
+            signed_in(&provider, profile);
+            Ok(())
+        }
+        // Kept, and signed out again before it was read.
+        ProviderLogin {
+            kept: Kept::Required(reason),
+            ..
+        } => Err(AuthError::LoginRequired(required(
+            &provider, profile, reason,
+        ))),
+    }
+}
+
+/// What the server keeps of `provider`'s login, and its sign-in; presented to the
+/// service where `check` says.
+async fn status(
+    sessions: &Sessions,
+    provider: ProviderName,
+    profile: &Profile,
+    check: bool,
+) -> Result<(), AuthError> {
+    let state = sessions.call(Account::Login {
+        provider: provider.clone(),
+        settle: Settle::Now,
+    });
+    let Accounted::Login(state) = state.await? else {
+        return Err(Refusal::Unasked.into());
+    };
+    let checked = check.then_some(async {
+        let checked = sessions.call(Account::Check {
+            provider: provider.clone(),
+        });
+        match checked.await? {
+            Accounted::Checked(checked) => Ok(checked),
+            _ => Err(Refusal::Unasked.into()),
+        }
+    });
+    let required = |reason| required(&provider, profile, reason);
+    show(&provider, profile, state.kept, checked, required).await?;
+    match state.attempt {
+        Some(Attempt::Pending(code)) => say(format_args!(
+            "`{provider}`: a sign-in is under way on the server: enter {} at {}.",
+            code.code, code.url
+        )),
+        Some(Attempt::Browser) => say(format_args!(
+            "`{provider}`: a sign-in is under way on the server, in a browser, for the command \
+             line that began it."
+        )),
+        Some(Attempt::Failed(reason)) => say(format_args!(
+            "`{provider}`: the last sign-in on the server failed: {reason}"
+        )),
+        Some(Attempt::Replaced) | None => {}
+    }
+    Ok(())
+}
+
+/// Show `provider`'s login as its keeper keeps it, `kept`, and present it to the service
+/// as `checked` does, where asked. A login required, which `required` tells how to sign
+/// in again, is shown, or is the command's failure where the login is checked.
+async fn show(
+    provider: &ProviderName,
+    profile: &Profile,
+    kept: Kept,
+    checked: Option<impl Future<Output = Result<Checked, AuthError>>>,
+    required: impl Fn(LoginReason) -> LoginRequired,
+) -> Result<(), AuthError> {
+    let expires_at = match kept {
+        Kept::LoggedIn { expires_at } => expires_at,
+        Kept::Required(reason) => {
+            let required = required(reason);
+            if checked.is_some() {
+                return Err(AuthError::LoginRequired(required));
+            }
+            say(format_args!("{required}."));
+            return Ok(());
+        }
+    };
+    present(provider, profile, expires_at);
+    let Some(checked) = checked else {
+        return Ok(());
+    };
+    match checked.await? {
+        Checked::Accepted(usage) => say(format_args!("`{provider}`: {}.", accepted(&usage))),
+        Checked::Required(reason) => return Err(AuthError::LoginRequired(required(reason))),
+        Checked::Failed(reason) => return Err(AuthError::Failed(reason)),
+    }
+    Ok(())
+}
+
+fn signed_in(provider: &ProviderName, profile: &Profile) {
+    say(format_args!(
+        "Signed in `{provider}` for {}.",
+        profile.display_name
+    ));
+}
+
+fn present(provider: &ProviderName, profile: &Profile, expires_at: u64) {
+    say(format_args!(
+        "`{provider}`: {} credentials present (access token expires at Unix time {expires_at}; refreshed automatically when needed).",
+        profile.display_name
+    ));
+}
+
+fn required(provider: &ProviderName, profile: &Profile, reason: LoginReason) -> LoginRequired {
+    let command = LoginCommand {
+        program: profile.host.clone(),
+        provider: provider.clone(),
+        home: ConfigHome::Unfiled,
+    };
+    LoginRequired { command, reason }
+}
+
 /// Login instructions on stderr, which leaves stdout to the command's result.
 struct Terminal<'a> {
-    identity: &'a Identity,
+    profile: &'a Profile,
 }
 
 impl LoginPresenter for Terminal<'_> {
     fn authorize(&self, url: &str) {
         eprintln!(
             "Open this URL to sign in for {}:\n{url}",
-            self.identity.display_name
+            self.profile.display_name
         );
         // Best effort: the URL is printed for manual opening.
         tokio::spawn(launch_browser(url.to_owned()));
@@ -96,7 +308,7 @@ impl LoginPresenter for Terminal<'_> {
     fn device_code(&self, url: &str, code: &str) {
         eprintln!(
             "Open {url} and enter this one-time code: {code}\nOnly continue if you initiated this {} login. The code expires in 15 minutes.",
-            self.identity.display_name
+            self.profile.display_name
         );
     }
 }

@@ -1,19 +1,22 @@
-use crate::provider::protocol::{ContextId, ModelRequest, ResponseEvent};
+use skyhook_display::provider::ProviderError;
+use skyhook_display::provider::protocol::{ContextId, ModelRequest, ResponseEvent};
 
 pub(crate) mod codec;
 pub mod dialect;
-mod error;
 pub(crate) mod http;
-pub mod model;
-pub mod protocol;
 pub(crate) mod settings;
-
-pub use error::{ProviderError, ProviderErrorKind};
 
 /// An owned, movable response; consuming or dropping it releases invocation state.
 /// An error is terminal: nothing follows it.
 pub type ResponseStream =
     futures_util::stream::BoxStream<'static, Result<ResponseEvent, ProviderError>>;
+
+/// A configured model: its profile and the provider that serves it.
+#[derive(Clone)]
+pub struct ModelEntry {
+    pub profile: skyhook_display::provider::model::ModelProfile,
+    pub provider: std::sync::Arc<dyn Provider>,
+}
 
 pub trait Provider: Send + Sync {
     /// Create independently owned conversation state without making a model request.

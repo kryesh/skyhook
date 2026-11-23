@@ -1,519 +1,258 @@
-//! Request-boundary user input mailbox and cancellation ownership.
+//! The input each agent takes at its request boundaries: one list in its facts,
+//! which its activity publishes and any viewer changes by row.
 
 use super::selection::Adopting;
-use std::sync::atomic::AtomicU8;
-
 use super::{
-    AgentCommand, AgentContext, AgentSettings, HarnessError, Selection, SessionHandle,
-    SessionRuntime, TurnContext,
+    AgentContext, HarnessError, Selection, SessionHandle, SessionRuntime, Submitted, TurnContext,
 };
-use crate::identity::AgentId;
-use crate::session::{Message, SessionError, UserPart};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use tokio::sync::oneshot;
+use crate::session::CoreState;
+use skyhook_display::agent::{RowId, Seen};
+use skyhook_display::identity::AgentId;
+use skyhook_display::session::{Message, UserPart};
 
-/// Who has a queued input: nobody yet, its submitter (withdrawn), the runtime,
-/// or nobody again, held with the failed turn that refused it. The host withdraws
-/// input from its UI at once, before or after it reaches the core, so the claim is
-/// an atomic its handle shares with the core rather than core state.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Claim {
-    Pending = 0,
-    Cancelled = 1,
-    Claimed = 2,
-    Retained = 3,
-}
-
-impl Claim {
-    fn from_stored(value: u8) -> Self {
-        match value {
-            0 => Self::Pending,
-            1 => Self::Cancelled,
-            2 => Self::Claimed,
-            3 => Self::Retained,
-            _ => unreachable!("only a Claim is stored"),
-        }
-    }
-}
-
-/// Clonable handle deciding whether a queued input may still be withdrawn.
-/// Cancellation and the runtime's claim are mutually exclusive.
-#[derive(Clone, Default)]
-pub struct QueuedPromptCancellation(Arc<Cancellation>);
-
-#[derive(Default)]
-struct Cancellation {
-    claim: AtomicU8,
-    /// Where the input was queued, which settles what withdrawing it from a
-    /// held batch leaves.
-    queued: std::sync::OnceLock<Queued>,
-}
-
-/// The session core and agent an input was queued for, held without keeping
-/// the session open.
-struct Queued {
-    core: crate::session::WeakCore,
-    agent: AgentId,
-}
-
-impl std::fmt::Debug for QueuedPromptCancellation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("QueuedPromptCancellation")
-            .field(&self.claim())
-            .finish()
-    }
-}
-
-impl QueuedPromptCancellation {
-    /// Success guarantees the user message cannot enter history. Failure means
-    /// the runtime already claimed the input: await its receipt.
-    #[must_use]
-    pub fn cancel(&self) -> bool {
-        let found = self.transition(Claim::Cancelled);
-        // A failed turn whose held batch this empties rests.
-        if found == Claim::Retained
-            && let Some(Queued { core, agent }) = self.0.queued.get()
-        {
-            let agent = agent.clone();
-            core.enqueue(move |state| {
-                super::agents::settle_held(state, &agent);
-            });
-        }
-        found != Claim::Claimed
-    }
-
-    fn queue_for(&self, core: crate::session::WeakCore, agent: AgentId) {
-        let _ = self.0.queued.set(Queued { core, agent });
-    }
-
-    /// Whether the session holds the input with the failed turn that refused
-    /// its batch, for `continue` to try again; withdrawing it still succeeds.
-    pub fn is_retained(&self) -> bool {
-        self.claim() == Claim::Retained
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_claimed(&self) -> bool {
-        self.claim() == Claim::Claimed
-    }
-
-    fn is_withdrawn(&self) -> bool {
-        self.claim() == Claim::Cancelled
-    }
-
-    fn claim(&self) -> Claim {
-        Claim::from_stored(self.0.claim.load(Ordering::Acquire))
-    }
-
-    fn try_claim(&self) -> bool {
-        matches!(
-            self.transition(Claim::Claimed),
-            Claim::Pending | Claim::Retained
-        )
-    }
-
-    /// Hold the input with a refused batch, unless it was withdrawn: the
-    /// runtime's own claim, or an input it was sent, moves to retained.
-    fn hold(&self) -> bool {
-        let mut found = self.claim();
-        loop {
-            match found {
-                Claim::Retained => return true,
-                Claim::Cancelled => return false,
-                Claim::Pending | Claim::Claimed => {
-                    let held = (self.0.claim).compare_exchange(
-                        found as u8,
-                        Claim::Retained as u8,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                    match held {
-                        Ok(_) => return true,
-                        Err(actual) => found = Claim::from_stored(actual),
-                    }
-                }
-            }
-        }
-    }
-
-    /// Move an input nobody holds to `claim`; returns the claim found.
-    fn transition(&self, claim: Claim) -> Claim {
-        let mut found = self.claim();
-        while matches!(found, Claim::Pending | Claim::Retained) {
-            match (self.0.claim).compare_exchange(
-                found as u8,
-                claim as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => found = Claim::from_stored(actual),
-            }
-        }
-        found
-    }
-}
-
-/// The model and mode a queued prompt committed under: those its batch, or the
-/// `continue` that retried it, selected, or else the agent's own.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QueuedPromptCommitted {
-    pub model: crate::provider::model::ModelRef,
-    pub mode: Option<crate::config::mode::ModeName>,
-}
-
-/// One submission for the request-boundary mailbox.
 #[derive(Debug, Default)]
-pub struct QueuedPrompt {
-    pub text: String,
-    pub attachments: Vec<skyhook_media::Attachment>,
-    pub options: Selection,
-    /// Keep a clone to withdraw the input before the runtime claims it.
-    pub cancellation: QueuedPromptCancellation,
+pub(crate) struct QueuedPrompt {
+    pub(crate) text: String,
+    pub(crate) attachments: Vec<skyhook_media::Attachment>,
+    pub(crate) options: Selection,
 }
 
-pub(super) struct QueuedInput {
-    pub content: Vec<UserPart>,
+/// What a queued message says, which the boundary that takes it commits.
+#[derive(Clone)]
+pub(crate) struct Input {
+    pub(crate) content: Vec<UserPart>,
     /// Checked and stored with the batch a request boundary takes it in.
-    pub attachments: Vec<skyhook_media::Attachment>,
-    pub options: Selection,
-    pub cancellation: QueuedPromptCancellation,
-    pub committed: oneshot::Sender<Result<QueuedPromptCommitted, HarnessError>>,
+    pub(crate) attachments: Vec<skyhook_media::Attachment>,
+    pub(crate) options: Selection,
 }
 
-impl QueuedInput {
-    fn images(&self) -> bool {
+impl Input {
+    pub(super) fn images(&self) -> bool {
         self.content.iter().any(UserPart::is_image)
             || (self.attachments.iter())
                 .any(|attachment| matches!(attachment, skyhook_media::Attachment::Image { .. }))
     }
 
-    pub(super) fn reject(self, error: HarnessError) {
-        let _ = self.cancellation.cancel();
-        let _ = self.committed.send(Err(error));
+    pub(crate) fn model(&self) -> Option<skyhook_display::provider::model::ModelRef> {
+        self.options.model.as_ref().map(|model| model.name.clone())
+    }
+
+    pub(crate) fn mode(&self) -> Option<skyhook_display::config::mode::ModeName> {
+        self.options.mode.as_ref().map(|mode| mode.name.clone())
+    }
+
+    /// What it says, without its attachments.
+    pub(crate) fn text(&self) -> String {
+        let text = self.content.iter().filter_map(|part| match part {
+            UserPart::Text { text } | UserPart::ParentInput { text } => Some(text.as_str()),
+            _ => None,
+        });
+        text.collect()
     }
 }
 
-/// Queued inputs taken as one submission: claimed while a boundary or
-/// `continue` commits them, held while a failed turn keeps them for `continue`.
-#[derive(Default)]
-pub(super) struct Batch {
-    inputs: Vec<QueuedInput>,
+pub(super) struct Row {
+    pub(super) id: RowId,
+    pub(super) input: Input,
+    /// A boundary is taking it: it commits, or a stop queues it again.
+    pub(super) claimed: bool,
 }
 
-impl Batch {
-    /// Hold `inputs` too, in order; one withdrawn meanwhile is handed back.
-    pub(super) fn join(&mut self, inputs: impl IntoIterator<Item = QueuedInput>) {
-        for input in inputs {
-            match input.cancellation.hold() {
-                true => self.inputs.push(input),
-                false => input.reject(HarnessError::Interrupted),
-            }
+impl Row {
+    pub(super) fn observed(&self) -> skyhook_display::session::QueuedRow {
+        skyhook_display::session::QueuedRow {
+            id: self.id,
+            text: self.input.text(),
+            attachments: self.input.attachments.len(),
+            model: self.input.model(),
+            mode: self.input.mode(),
+            claimed: self.claimed,
         }
-    }
-
-    /// Whether anything it holds was not withdrawn.
-    pub(super) fn retains(&self) -> bool {
-        (self.inputs.iter()).any(|input| !input.cancellation.is_withdrawn())
-    }
-
-    /// The batch held for `continue`, unless nothing in it is left.
-    pub(super) fn held(self) -> Option<Self> {
-        let mut held = Self::default();
-        held.join(self.inputs);
-        (!held.inputs.is_empty()).then_some(held)
-    }
-
-    /// The batch claimed, unless everything in it was withdrawn.
-    pub(super) fn claimed(self) -> Option<Claimed> {
-        Claimed::claim(self.inputs)
-    }
-
-    /// Whether anything held is left, once what was withdrawn since is dropped.
-    pub(super) fn holds(&mut self) -> bool {
-        for input in self
-            .inputs
-            .extract_if(.., |input| input.cancellation.is_withdrawn())
-        {
-            input.reject(HarnessError::Interrupted);
-        }
-        !self.inputs.is_empty()
-    }
-
-    /// Give every input back to its submitter.
-    pub(super) fn hand_back(self) {
-        (self.inputs.into_iter()).for_each(|input| input.reject(HarnessError::Interrupted));
-    }
-}
-
-/// Queued inputs the runtime claimed as one submission: none can be withdrawn.
-pub(super) struct Claimed(Vec<QueuedInput>);
-
-impl Claimed {
-    /// `inputs` claimed in order, handing back each withdrawn meanwhile, unless
-    /// none is left.
-    fn claim(inputs: impl IntoIterator<Item = QueuedInput>) -> Option<Self> {
-        let mut claimed = Vec::new();
-        for input in inputs {
-            match input.cancellation.try_claim() {
-                true => claimed.push(input),
-                false => input.reject(HarnessError::Interrupted),
-            }
-        }
-        (!claimed.is_empty()).then_some(Self(claimed))
-    }
-
-    /// Check every input as the session takes a message, then resolve what the
-    /// batch commits under: what `over` names, else the last model and mode
-    /// any input names. A refused batch is the refusal's, as it was claimed.
-    pub(super) fn admit(
-        self,
-        runtime: &SessionRuntime,
-        over: Selection,
-    ) -> Result<(Admitted, Selection), Refusal> {
-        let Self(inputs) = self;
-        let admits =
-            |input: &QueuedInput| runtime.admit_message(&input.attachments, &input.options);
-        if let Some(error) = inputs.iter().find_map(|input| admits(input).err()) {
-            let batch = Some(Box::new(Batch { inputs }));
-            return Err(Refusal { error, batch });
-        }
-        let named = || inputs.iter().rev().map(|input| &input.options);
-        let selection = Selection {
-            model: (over.model).or_else(|| named().find_map(|options| options.model.clone())),
-            mode: (over.mode).or_else(|| named().find_map(|options| options.mode.clone())),
-        };
-        Ok((Admitted(inputs), selection))
-    }
-}
-
-/// A claimed batch the session admitted, for the turn that takes it to prepare
-/// and commit, or to hold again as it was.
-pub(super) struct Admitted(Vec<QueuedInput>);
-
-impl Admitted {
-    /// Whether any of its inputs carries an image.
-    pub(super) fn images(&self) -> bool {
-        self.0.iter().any(QueuedInput::images)
-    }
-
-    /// Its messages, once their attachments are stored.
-    pub(super) async fn messages(
-        &self,
-        runtime: &SessionRuntime,
-    ) -> Result<Vec<Message>, HarnessError> {
-        let mut messages = Vec::with_capacity(self.0.len());
-        for input in &self.0 {
-            let content = input.content.clone();
-            let content = runtime.with_attachments(content, &input.attachments);
-            messages.push(Message::User(content.await?));
-        }
-        Ok(messages)
-    }
-
-    /// Tell every submitter its message committed under the agent's selection.
-    pub(super) fn committed(self, context: &AgentContext, settings: &AgentSettings) {
-        let committed = QueuedPromptCommitted {
-            model: context.model.profile.name.clone(),
-            mode: (settings.mode.as_ref()).map(|mode| mode.name.clone()),
-        };
-        for input in self.0 {
-            let _ = input.committed.send(Ok(committed.clone()));
-        }
-    }
-
-    /// The batch held again, with `behind` queued since, unless nothing in it
-    /// is left.
-    pub(super) fn release(self, behind: Vec<QueuedInput>) -> Option<Batch> {
-        let mut batch = Batch { inputs: self.0 };
-        batch.join(behind);
-        batch.held()
-    }
-
-    /// The batch `error` refused, for whoever holds it.
-    pub(super) fn refused(self, error: HarnessError) -> Refusal {
-        let batch = Some(Box::new(Batch { inputs: self.0 }));
-        Refusal { error, batch }
-    }
-
-    /// Give every input back to its submitter.
-    pub(super) fn hand_back(self) {
-        Batch { inputs: self.0 }.hand_back();
-    }
-}
-
-/// Why the session refused what a turn took, with the queued batch it refused,
-/// which the turn's failure holds.
-pub(super) struct Refusal {
-    pub(super) error: HarnessError,
-    pub(super) batch: Option<Box<Batch>>,
-}
-
-impl From<HarnessError> for Refusal {
-    fn from(error: HarnessError) -> Self {
-        Self { error, batch: None }
-    }
-}
-
-/// Resolves once the input's user message is committed to history, not when
-/// the model turn ends, or with why it never will be: an input the session
-/// dropped unclaimed reports the session's refusal, or the root agent stopped.
-/// One withdrawn is `Interrupted`. One in a batch the session refused waits
-/// with the turn the refusal failed, which reports why, for `continue`.
-pub struct QueuedPromptReceipt {
-    committed: oneshot::Receiver<Result<QueuedPromptCommitted, HarnessError>>,
-    store: crate::session::WeakStore,
-}
-
-impl std::future::IntoFuture for QueuedPromptReceipt {
-    type Output = Result<QueuedPromptCommitted, HarnessError>;
-    type IntoFuture = futures_util::future::BoxFuture<'static, Self::Output>;
-
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(async move {
-            let Ok(committed) = self.committed.await else {
-                return Err(match self.store.upgrade() {
-                    Some(store) => super::dropped_input(&store).await,
-                    None => SessionError::Refused(crate::session::SessionPhase::Closed).into(),
-                });
-            };
-            committed
-        })
     }
 }
 
 impl SessionHandle {
-    /// Queue the prompts in order for the next request boundary, returning one
-    /// receipt per prompt. A prompt already withdrawn resolves `Interrupted`.
-    /// Everything queued when a boundary takes it is one submission, checked and
-    /// committed whole or not at all; while a failed turn holds a refused batch,
-    /// they join it for `continue`.
-    pub async fn enqueue_prompts(&self, prompts: Vec<QueuedPrompt>) -> Vec<QueuedPromptReceipt> {
-        let mut receipts = Vec::with_capacity(prompts.len());
-        let mut batch = Vec::with_capacity(prompts.len());
-        for prompt in prompts {
-            let (committed, receipt) = oneshot::channel();
-            receipts.push(QueuedPromptReceipt {
-                committed: receipt,
-                store: self.runtime.store.downgrade(),
-            });
-            if prompt.cancellation.is_withdrawn() {
-                let _ = committed.send(Err(HarnessError::Interrupted));
-                continue;
-            }
-            let core = self.runtime.store.weak_core();
-            prompt.cancellation.queue_for(core, self.root.clone());
-            batch.push(QueuedInput {
-                content: vec![UserPart::Text { text: prompt.text }],
-                attachments: prompt.attachments,
-                options: prompt.options,
-                cancellation: prompt.cancellation,
-                committed,
-            });
+    /// Queue the prompts in order for the next request boundary, from a caller that had
+    /// `seen` what it did of the session. Everything queued when a boundary takes it is
+    /// one submission, checked and committed whole or not at all. While a stop holds
+    /// the root's queue, prompts from a caller that had not seen the stop wait with it;
+    /// from one that had, they are a new prompt, refused whole where the session would
+    /// refuse it with what it holds. Refused too where the session cannot run, or its
+    /// root's model is gone and no prompt names another. Returns the rows they are
+    /// queued as: none for no prompts, which are no new prompt and change nothing.
+    pub(crate) async fn enqueue_prompts(
+        &self,
+        prompts: Vec<QueuedPrompt>,
+        seen: Seen,
+    ) -> Result<Vec<RowId>, HarnessError> {
+        if prompts.is_empty() {
+            return Ok(Vec::new());
         }
-        if batch.is_empty() {
-            return receipts;
+        self.resume_work().await?;
+        self.running().await?;
+        let root = self.runtime.root_model();
+        let named = prompts.iter().any(|prompt| prompt.options.model.is_some());
+        if !named && !self.runtime.harness.models.contains_key(&root) {
+            return Err(HarnessError::UnknownModel(root));
         }
-        // A session that cannot run takes nothing, nor one whose root's model is
-        // gone unless a prompt names another: the first prompt says why.
-        let admitted = async {
-            self.resume_work().await?;
-            self.running().await?;
-            let root = self.runtime.root_model();
-            let named = batch.iter().any(|input| input.options.model.is_some());
-            match named || self.runtime.harness.models.contains_key(&root) {
-                true => Ok(()),
-                false => Err(HarnessError::UnknownModel(root)),
-            }
-        };
-        if let Err(error) = admitted.await {
-            let mut batch = batch.into_iter();
-            if let Some(first) = batch.next() {
-                first.reject(error);
-            }
-            batch.for_each(|input| input.reject(HarnessError::Interrupted));
-            return receipts;
-        }
+        let inputs = prompts.into_iter().map(|prompt| Input {
+            content: vec![UserPart::Text { text: prompt.text }],
+            attachments: prompt.attachments,
+            options: prompt.options,
+        });
+        let inputs = inputs.collect();
         // Queued with the releases, so the turn the root's held wait returns to
         // finds the batch at its next request boundary.
-        let queued = AgentCommand::QueuedInputs(batch);
-        let _ = self.runtime.redirect(&self.root, queued).await;
-        receipts
+        let queued = Submitted::Queued { inputs, seen };
+        self.runtime.redirect(&self.root, queued).await
+    }
+
+    /// Take back the root's queued row `id`, which then never enters the history:
+    /// what it says, unless a boundary is taking it or it is gone.
+    pub(crate) async fn withdraw(&self, id: RowId) -> Option<Input> {
+        let root = self.root.clone();
+        let withdraw = move |state: &mut CoreState| {
+            let withdrawn = state.agents.withdraw(&root, id);
+            super::agents::settle_held(state, &root);
+            withdrawn
+        };
+        self.runtime.store.live(withdraw).await
     }
 }
 
 impl SessionRuntime {
-    /// Consume, as one submission before a provider request, `taken`, then
-    /// every input queued for the agent now: claim every member its submitter
-    /// has not withdrawn, admit them, select what they name, then store their
-    /// attachments and commit their messages with that selection in one
-    /// transaction. None when it claims nothing, or an interrupt stopped the
-    /// turn first, which hands the batch back. A batch the session refuses is
-    /// the refusal's, for the failure of the turn to hold.
+    /// What `inputs` commit under as one submission: what `over` names, else the last
+    /// model and mode an input names; refused as the session takes no message one of
+    /// them carries.
+    pub(super) fn resolve<'a>(
+        &self,
+        inputs: impl DoubleEndedIterator<Item = &'a Input> + Clone,
+        over: Selection,
+    ) -> Result<Selection, HarnessError> {
+        for input in inputs.clone() {
+            self.admit_message(&input.attachments, &input.options)?;
+        }
+        let named = || inputs.clone().rev().map(|input| &input.options);
+        Ok(Selection {
+            model: (over.model).or_else(|| named().find_map(|options| options.model.clone())),
+            mode: (over.mode).or_else(|| named().find_map(|options| options.mode.clone())),
+        })
+    }
+
+    /// Why `agent` cannot take `ahead`, what its stop holds, then `more`, under
+    /// `over`, found before anything is journaled or restarts: as a boundary would
+    /// refuse it, or as the profile or the mode the selection names, or else the
+    /// model chosen for it that none of these supersedes, cannot take it.
+    /// `ahead` runs first, under its own selection, and the rest then join its
+    /// first request under the selection that boundary resolves.
+    pub(super) fn admits_held(
+        &self,
+        state: &CoreState,
+        agent: &AgentId,
+        (ahead, more): (Option<&Input>, &[Input]),
+        over: &Selection,
+    ) -> Result<(), HarnessError> {
+        let held = state
+            .agents
+            .get(agent)
+            .filter(|_| state.agents.holding(agent));
+        let (Some(held), Some(contract)) = (held, state.contracts.get(agent)) else {
+            return Ok(());
+        };
+        // The model chosen for the agent, as what is submitted leaves it once sent.
+        let mut chosen = held.chosen.clone();
+        let submitted = ahead.into_iter().chain(more).map(|input| &input.options);
+        submitted
+            .chain([over])
+            .for_each(|selection| chosen.submitted(selection));
+        let held = held.queue.iter().map(|row| &row.input);
+        let ahead = ahead.map(|ahead| (vec![ahead], Selection::default()));
+        let rest = (held.chain(more).collect::<Vec<_>>(), over.clone());
+        let (mut profile, mut mode) = (contract.profile.clone(), contract.mode.clone());
+        let mut holds = false;
+        for (inputs, over) in ahead.into_iter().chain([rest]) {
+            let selection = self.resolve(inputs.iter().copied(), over)?;
+            let model = chosen.over(selection.model.map(|model| model.name));
+            // What a stage commits stays in the context the stages after it run over.
+            holds |= inputs.iter().any(|input| input.images());
+            profile = self.profile_for(&profile, model.as_ref(), holds)?;
+            let requested = selection.mode.map(|mode| mode.name);
+            let name = self.root_mode(mode.as_ref(), requested);
+            let facts = self.router.root().known_facts();
+            let change = self.mode_change(agent, mode.as_ref(), &name, facts)?;
+            mode = change.map(|change| change.mode).or(mode);
+        }
+        Ok(())
+    }
+
+    /// Consume, as one submission before a provider request, every input queued for the
+    /// agent now: claim them, admit them, then [`take`](Self::take) them. Whether any
+    /// committed: none when it claims nothing, or an interrupt stopped the turn first,
+    /// which holds them again. A batch the session refuses fails the turn, which holds it.
     pub(super) async fn consume_queued(
         &self,
         turn: &mut TurnContext<'_>,
         context: &mut AgentContext,
-        taken: Vec<QueuedInput>,
-    ) -> Option<Result<(), Refusal>> {
+    ) -> Result<bool, HarnessError> {
         let agent = turn.agent.clone();
-        let queued = (self.store)
-            .live(move |state| state.agents.take_queued(&agent))
+        let taken = (self.store)
+            .live(move |state| state.agents.claim(&agent))
             .await;
-        let claimed = Claimed::claim(taken.into_iter().chain(queued))?;
-        let (admitted, options) = match claimed.admit(self, Selection::default()) {
-            Ok(admitted) => admitted,
-            Err(refusal) => return Some(Err(refusal)),
-        };
-        let images = admitted.images();
-        let adopted = async {
-            let selected = self.select(turn, context, options, images);
-            let selected = selected.await?;
-            let adopting = Adopting::Joins(admitted.messages(self).await?);
-            self.adopt(turn, context, selected, adopting).await
-        };
-        match adopted.await {
-            Ok(()) => {
-                admitted.committed(context, turn.settings);
-                Some(Ok(()))
-            }
-            // The interrupt already handed back what was queued: what waits since
-            // is new input.
-            Err(HarnessError::Interrupted) => {
-                admitted.hand_back();
-                None
-            }
-            Err(error) => Some(Err(admitted.refused(error))),
+        if taken.is_empty() {
+            return Ok(false);
+        }
+        let options = self.resolve(taken.iter(), Selection::default())?;
+        match self.take(turn, context, options, &taken).await {
+            Ok(()) => Ok(true),
+            Err(HarnessError::Interrupted) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
-    /// Consume the input queued now at a busy turn's request boundary; whether
-    /// any committed, or why the session refused it, which fails the turn.
-    pub(super) async fn consume_queued_inputs(
+    /// What `input` says, then its attachments, once their blobs are stored: the
+    /// content its message commits.
+    pub(super) async fn content(&self, input: &Input) -> Result<Vec<UserPart>, HarnessError> {
+        let mut content = input.content.clone();
+        for attachment in &input.attachments {
+            let attachment = self.store.store_attachment(attachment).await?;
+            content.push(UserPart::Attachment { attachment });
+        }
+        Ok(content)
+    }
+
+    /// Select what `taken`, the inputs the agent claimed, commit under, then store
+    /// their attachments and commit their messages with that selection in one
+    /// transaction, which removes their rows.
+    pub(super) async fn take(
         &self,
         turn: &mut TurnContext<'_>,
         context: &mut AgentContext,
-    ) -> Result<bool, Refusal> {
-        let consumed = self.consume_queued(turn, context, Vec::new());
-        consumed
-            .await
-            .transpose()
-            .map(|consumed| consumed.is_some())
+        selection: Selection,
+        taken: &[Input],
+    ) -> Result<(), HarnessError> {
+        let images = taken.iter().any(Input::images);
+        let selected = self.select(turn, context, selection, images).await?;
+        let mut messages = Vec::with_capacity(taken.len());
+        for input in taken {
+            messages.push(Message::User(self.content(input).await?));
+        }
+        let adopting = Adopting::Joins(messages);
+        self.adopt(turn, context, selected, adopting).await
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    use skyhook_display::agent::Seen;
     use std::{assert_matches, sync::Arc};
 
     use super::super::*;
     pub(super) use crate::agent::tests::{
         AssistantItem, Script, Step, bounded, enqueue_prompts, ephemeral_session, events, found,
-        models, provider_name, response, spawn_prompt, turn,
+        models, response, spawn_prompt, turn,
     };
     pub(super) use crate::agent::tests::{Sent, SentPart};
+    use skyhook_display::session::UserPart;
 
     pub(in crate::agent) fn count(script: &Script) -> usize {
         script.requests.lock().unwrap().len()
@@ -524,68 +263,49 @@ pub(super) mod tests {
     pub(in crate::agent) async fn start(
         first_calls_tool: bool,
     ) -> (tempfile::TempDir, Arc<Script>, Arc<SessionHandle>) {
-        let root = tempfile::tempdir().unwrap();
-        // Only the first two responses are gated; request `n` is answered `answer-n`.
-        let answer = |index| {
-            response(vec![AssistantItem::text(
-                "text/0",
-                0,
-                format!("answer-{index}"),
-            )])
-        };
         let todo = ToolCall::new("queue-todo", "todo", json!({"items": []})).unwrap();
         let todo = response(vec![AssistantItem::tool_call("queue-todo", 0, todo)]);
         let first = if first_calls_tool { todo } else { answer(0) };
-        let steps = [Step::new(first).gated(), Step::new(answer(1)).gated()];
+        start_with(Step::new(first)).await
+    }
+
+    /// Request `n` of the [`start`] session is answered `answer-n`.
+    fn answer(index: usize) -> Vec<skyhook_display::provider::protocol::ResponseEvent> {
+        let text = format!("answer-{index}");
+        response(vec![AssistantItem::text("text/0", 0, text)])
+    }
+
+    /// The [`start`] session, its first request answered by `first`.
+    async fn start_with(first: Step) -> (tempfile::TempDir, Arc<Script>, Arc<SessionHandle>) {
+        let root = tempfile::tempdir().unwrap();
+        // Only the first two responses are gated.
+        let steps = [first.gated(), Step::new(answer(1)).gated()];
         let steps = steps
             .into_iter()
             .chain((2..6).map(|index| Step::new(answer(index))));
         let tracking = Script::new(steps, &Default::default());
         let profile = |model: &str| crate::tests::profile(model, true);
-        let harness = HarnessBuilder::new(root.path(), "test".parse().unwrap())
-            .session_root(root.path().join("sessions"))
-            .coalescing(inbox::Coalescing::NONE)
-            .provider(
-                provider_name("queue-test"),
-                tracking.clone(),
-                models([
-                    ("first", profile("first-model")),
-                    ("second", profile("second-model")),
-                    ("third", profile("third-model")),
-                    (
-                        "blind",
-                        ModelProfile {
-                            supports_images: false,
-                            ..profile("blind-model")
-                        },
-                    ),
-                ]),
-            )
-            .default_model("queue-test/first".parse().unwrap())
-            .build()
-            .await
-            .unwrap();
+        let sessions = root.path().join("sessions");
+        let workspace = crate::agent::Root::Local(root.path().into());
+        let blind = ModelProfile {
+            supports_images: false,
+            ..profile("blind-model")
+        };
+        let profiles = [
+            ("first", profile("first-model")),
+            ("second", profile("second-model")),
+            ("third", profile("third-model")),
+            ("blind", blind),
+        ];
+        let models = models("queue-test", tracking.clone(), profiles);
+        let first = "queue-test/first".parse().unwrap();
+        let harness = Harness::new(HarnessConfig {
+            coalescing: inbox::Coalescing::NONE,
+            ..HarnessConfig::new(workspace, sessions, "test".parse().unwrap(), models, first)
+        });
+        let harness = harness.await.unwrap();
         let session = Arc::new(ephemeral_session(&harness).await);
         (root, tracking, session)
-    }
-
-    pub(super) type Receipt = tokio::task::JoinHandle<Result<QueuedPromptCommitted, HarnessError>>;
-
-    /// Enqueues from a task; returns its receipt and the submission's cancellation handle.
-    pub(in crate::agent) fn enqueue(
-        session: &Arc<SessionHandle>,
-        text: &'static str,
-        attachments: Vec<skyhook_media::Attachment>,
-        model: Option<&str>,
-    ) -> (Receipt, QueuedPromptCancellation) {
-        let input = queued(session, text, attachments, model);
-        let cancellation = input.cancellation.clone();
-        let session = session.clone();
-        let receipt =
-            tokio::spawn(
-                async move { enqueue_prompts(&session, vec![input]).await.pop().unwrap() },
-            );
-        (receipt, cancellation)
     }
 
     /// Whether a message carries the successful result of the first response's todo call.
@@ -594,20 +314,44 @@ pub(super) mod tests {
             if results.iter().any(|result| result.call_id == "queue-todo" && !result.is_error))
     }
 
-    fn enqueue_batch(
-        session: &Arc<SessionHandle>,
+    /// Queue `inputs` for the root, as a caller that has seen everything so far.
+    pub(in crate::agent) async fn enqueue_batch(
+        session: &SessionHandle,
         inputs: Vec<QueuedPrompt>,
-    ) -> tokio::task::JoinHandle<Vec<Result<QueuedPromptCommitted, HarnessError>>> {
-        let session = session.clone();
-        tokio::spawn(async move { enqueue_prompts(&session, inputs).await })
+    ) {
+        bounded(enqueue_prompts(session, inputs)).await.unwrap();
+    }
+
+    /// [`enqueue_batch`] from a viewer that had folded publication `seen`.
+    async fn enqueue_seen(session: &SessionHandle, inputs: Vec<QueuedPrompt>, seen: u64) {
+        bounded(session.enqueue_prompts(inputs, Seen::At(seen)))
+            .await
+            .unwrap();
+    }
+
+    /// Take back the root's row that says `text`: whether it was there to take.
+    pub(in crate::agent) async fn withdraw(session: &SessionHandle, text: &str) -> bool {
+        let (root, text) = (session.root.clone(), text.to_owned());
+        let row = session.runtime.store.read(move |state| {
+            let row = state.agents.get(&root)?.queue.iter();
+            row.into_iter()
+                .find(|row| row.input.text() == text)
+                .map(|row| row.id)
+        });
+        match row {
+            Some(row) => bounded(session.withdraw(row)).await.is_some(),
+            None => false,
+        }
     }
 
     // The provider gate prevents consumption. Waiting for the actual send also covers
     // asynchronous image loading/import, which merely polling once would not do.
+    /// Until `count` commands and queued inputs wait for the root.
     pub(in crate::agent) async fn buffered(session: &SessionHandle, count: usize) {
         let (key, root) = (Key::Agent(session.root.clone()), session.root.clone());
         found(session, [key], move |state| {
-            (state.agents.get(&root)?.inbox.len() == count).then_some(())
+            let facts = state.agents.get(&root)?;
+            (facts.inbox.len() + facts.queue.len() == count).then_some(())
         })
         .await;
     }
@@ -659,7 +403,7 @@ pub(super) mod tests {
             .collect()
     }
 
-    fn queued(
+    pub(in crate::agent) fn queued(
         session: &SessionHandle,
         text: &str,
         attachments: Vec<skyhook_media::Attachment>,
@@ -671,7 +415,6 @@ pub(super) mod tests {
             options: session
                 .selection(model.map(|model| model.parse().unwrap()).as_ref(), None)
                 .unwrap(),
-            cancellation: QueuedPromptCancellation::default(),
         }
     }
 
@@ -682,12 +425,8 @@ pub(super) mod tests {
             queued(&session, "test:first", vec![], None),
             queued(&session, "test:last", vec![], None),
         ];
-        let tokens = inputs.iter().map(|input| input.cancellation.clone());
-        let tokens = tokens.collect::<Vec<_>>();
-        let enqueue = enqueue_batch(&session, inputs);
+        enqueue_batch(&session, inputs).await;
         let request = tracking.request(0).await;
-        assert!(bounded(enqueue).await.unwrap().iter().all(Result::is_ok));
-        assert!(tokens.iter().all(QueuedPromptCancellation::is_claimed));
         assert_eq!(texts(request.messages()), ["test:first", "test:last"]);
         tracking.release(0);
         stop(&session).await;
@@ -701,32 +440,18 @@ pub(super) mod tests {
         let (_root, tracking, session) = start(true).await;
         let turn = spawn_prompt(&session, "test:initial");
         tracking.request(0).await;
-        let withdrawn = QueuedPromptCancellation::default();
+        let images = crate::tests::over_limit_images().await;
+        let third = Some("queue-test/third");
         let inputs = vec![
             queued(&session, "test:one", vec![], Some("queue-test/second")),
-            QueuedPrompt {
-                cancellation: withdrawn.clone(),
-                ..queued(
-                    &session,
-                    "test:withdrawn",
-                    crate::tests::over_limit_images().await,
-                    Some("queue-test/third"),
-                )
-            },
+            queued(&session, "test:withdrawn", images, third),
             queued(&session, "test:two", vec![], None),
         ];
-        let enqueue = enqueue_batch(&session, inputs);
-        buffered(&session, 1).await;
-        assert!(withdrawn.cancel());
-        assert!(withdrawn.cancel());
+        enqueue_batch(&session, inputs).await;
+        assert!(withdraw(&session, "test:withdrawn").await);
+        assert!(!withdraw(&session, "test:withdrawn").await);
         tracking.release(0);
         let next = tracking.request(1).await;
-        let results = bounded(enqueue).await.unwrap();
-        assert_matches!(
-            results.as_slice(),
-            [Ok(_), Err(HarnessError::Interrupted), Ok(_)]
-        );
-        assert!(!withdrawn.is_claimed());
         assert_eq!(next.model.as_str(), "second-model");
         let sent = ["test:initial", "test:one", "test:two"];
         assert_eq!(texts(next.messages()), sent);
@@ -736,24 +461,6 @@ pub(super) mod tests {
         stop(&session).await;
         assert_eq!(texts(&committed(&session)), sent);
         assert_eq!(count(&tracking), 2);
-    }
-
-    #[tokio::test]
-    async fn idle_batch_of_a_canceled_input_starts_no_turn_and_journals_nothing() {
-        let (_root, tracking, session) = start(false).await;
-        let input = queued(
-            &session,
-            "test:already-canceled",
-            vec![],
-            Some("queue-test/second"),
-        );
-        assert!(input.cancellation.cancel());
-        let results = bounded(enqueue_prompts(&session, vec![input])).await;
-        assert_matches!(results[..], [Err(HarnessError::Interrupted)]);
-        stop(&session).await;
-        assert_eq!(count(&tracking), 0);
-        assert!(committed(&session).is_empty());
-        assert!(model_changes(&session).is_empty());
     }
 
     /// Every batch queued at a request boundary is one submission, checked
@@ -771,29 +478,25 @@ pub(super) mod tests {
             vec![],
             Some("queue-test/second"),
         )];
-        let first = enqueue_batch(&session, first);
-        buffered(&session, 1).await;
+        enqueue_batch(&session, first).await;
         let blind = vec![queued(
             &session,
             "test:b",
             vec![unsupported().await],
             Some("queue-test/blind"),
         )];
-        let second = enqueue_batch(&session, blind);
+        enqueue_batch(&session, blind).await;
         buffered(&session, 2).await;
         tracking.release(0);
         let ended = bounded(turn).await.unwrap();
         assert_matches!(ended, Err(HarnessError::ImagesUnsupported(_)));
         assert_eq!(failures(&session).len(), 1);
-        assert!(!first.is_finished() && !second.is_finished());
+        until_held(&session, &["test:a", "test:b"]).await;
         let continued = retry(&session, "queue-test/third");
         let next = tracking.request(1).await;
         assert_eq!(next.model.as_str(), "third-model");
         assert_eq!(texts(next.messages()), ["test:initial", "test:a", "test:b"]);
         assert!(next.messages().any(todo_finished));
-        for results in [first, second] {
-            assert!(bounded(results).await.unwrap().iter().all(Result::is_ok));
-        }
         tracking.release(1);
         assert_eq!(bounded(continued).await.unwrap().unwrap(), "answer-1");
         stop(&session).await;
@@ -813,8 +516,7 @@ pub(super) mod tests {
             vec![unsupported().await],
             blind,
         )];
-        let refused = enqueue_batch(&session, refused);
-        buffered(&session, 1).await;
+        enqueue_batch(&session, refused).await;
         tracking.release(0);
         assert_eq!(bounded(turn).await.unwrap().unwrap(), "answer-0");
         assert_eq!(failures(&session).len(), 1);
@@ -822,7 +524,6 @@ pub(super) mod tests {
         let next = tracking.request(1).await;
         assert_eq!(next.model.as_str(), "second-model");
         assert_eq!(texts(next.messages()), ["test:initial", "test:refused"]);
-        assert!(bounded(refused).await.unwrap().iter().all(Result::is_ok));
         tracking.release(1);
         assert_eq!(bounded(continued).await.unwrap().unwrap(), "answer-1");
         stop(&session).await;
@@ -844,23 +545,20 @@ pub(super) mod tests {
         _root: tempfile::TempDir,
         tracking: Arc<Script>,
         session: Arc<SessionHandle>,
-        held: [QueuedPromptCancellation; 2],
-        receipts: [tokio::task::JoinHandle<Vec<Result<QueuedPromptCommitted, HarnessError>>>; 2],
     }
+
+    const HELD_ON_BLIND: [&str; 2] = ["test:refused", "test:joined"];
 
     async fn held_on_blind() -> HeldOnBlind {
         let (_root, tracking, session) = start(false).await;
-        let ([first], refused) = held_image(&session, "test:refused").await;
+        held_image(&session, "test:refused").await;
         let joined = queued(&session, "test:joined", vec![], None);
-        let held = [first, joined.cancellation.clone()];
-        let joined = enqueue_batch(&session, vec![joined]);
-        until_held(&session, &held).await;
+        enqueue_seen(&session, vec![joined], 0).await;
+        until_held(&session, &HELD_ON_BLIND).await;
         HeldOnBlind {
             _root,
             tracking,
             session,
-            held,
-            receipts: [refused, joined],
         }
     }
 
@@ -871,21 +569,17 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_refused_idle_batch_fails_its_turn_and_is_held_through_refused_continues() {
         let HeldOnBlind {
-            tracking,
-            session,
-            held,
-            receipts,
-            ..
+            tracking, session, ..
         } = held_on_blind().await;
         let changes = model_changes(&session);
         let bare = bounded(session.continue_turn()).await;
         assert_matches!(bare, Err(HarnessError::ImagesUnsupported(_)));
         let again = bounded(retry(&session, "queue-test/blind")).await.unwrap();
         assert_matches!(again, Err(HarnessError::ImagesUnsupported(_)));
-        until_held(&session, &held).await;
+        until_held(&session, &HELD_ON_BLIND).await;
         assert!(changes.is_empty() && model_changes(&session).is_empty());
         assert_eq!(count(&tracking), 0);
-        assert!(held[0].cancel());
+        assert!(withdraw(&session, "test:refused").await);
         let continued = spawn_continue(&session);
         let request = tracking.request(0).await;
         assert_eq!(request.model.as_str(), "first-model");
@@ -893,10 +587,6 @@ pub(super) mod tests {
         tracking.release(0);
         assert_eq!(bounded(continued).await.unwrap().unwrap(), "answer-0");
         assert!(model_changes(&session).is_empty());
-        let [refused, joined] = receipts;
-        let refused = bounded(refused).await.unwrap();
-        assert_matches!(refused[..], [Err(HarnessError::Interrupted)]);
-        assert!(bounded(joined).await.unwrap().iter().all(Result::is_ok));
         stop(&session).await;
         let failures = failures(&session);
         assert!(
@@ -911,11 +601,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_continue_on_a_model_that_takes_the_held_batch_claims_and_commits_it() {
         let HeldOnBlind {
-            tracking,
-            session,
-            held,
-            receipts,
-            ..
+            tracking, session, ..
         } = held_on_blind().await;
         let continued = retry(&session, "queue-test/second");
         // Withdrawing what `continue` took finds it already being submitted.
@@ -930,13 +616,12 @@ pub(super) mod tests {
         bounded(session.runtime.store.until(selected))
             .await
             .unwrap();
-        assert!(held.iter().all(|held| !held.cancel()));
+        for held in HELD_ON_BLIND {
+            assert!(!withdraw(&session, held).await);
+        }
         let next = tracking.request(0).await;
         assert_eq!(next.model.as_str(), "second-model");
-        assert_eq!(texts(next.messages()), ["test:refused", "test:joined"]);
-        for results in receipts {
-            assert!(bounded(results).await.unwrap().iter().all(Result::is_ok));
-        }
+        assert_eq!(texts(next.messages()), HELD_ON_BLIND);
         tracking.release(0);
         assert_eq!(bounded(continued).await.unwrap().unwrap(), "answer-0");
         rests(&session, false).await;
@@ -972,22 +657,19 @@ pub(super) mod tests {
         };
         let many = vec![empty; crate::agent::ImageBudget::MAX_IMAGES + 1];
         let many = queued(&session, "test:many-images", many, Some("queue-test/third"));
-        let cancellation = many.cancellation.clone();
-        let many = enqueue_batch(&session, vec![many]);
-        until_held(&session, std::slice::from_ref(&cancellation)).await;
+        enqueue_batch(&session, vec![many]).await;
+        until_held(&session, &["test:many-images"]).await;
         let records = session.runtime.store.records().len();
         let bare = bounded(session.continue_turn()).await;
         assert_matches!(bare, Err(HarnessError::ImageLimit));
         assert!(model_changes(&session).is_empty());
         assert_eq!(session.runtime.store.records().len(), records);
-        assert!(cancellation.cancel());
+        assert!(withdraw(&session, "test:many-images").await);
         rests(&session, false).await;
-        assert!(bounded(many).await.unwrap().iter().all(Result::is_err));
-        let next = enqueue_batch(&session, vec![queued(&session, "test:next", vec![], None)]);
+        enqueue_batch(&session, vec![queued(&session, "test:next", vec![], None)]).await;
         let request = tracking.request(0).await;
         assert_eq!(texts(request.messages()), ["test:next"]);
         tracking.release(0);
-        assert!(bounded(next).await.unwrap().iter().all(Result::is_ok));
         stop(&session).await;
         assert_eq!(failures(&session), [HarnessError::ImageLimit.to_string()]);
         assert_eq!(count(&tracking), 1);
@@ -999,7 +681,7 @@ pub(super) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_continue_while_another_prepares_leaves_its_batch_held() {
         let (_root, tracking, session, gate) = gated(false).await;
-        let (held, batch) = held_image(&session, "test:image").await;
+        held_image(&session, "test:image").await;
         let records = session.runtime.store.records().len();
         let preparing = retry(&session, "gate/gated");
         gate.opening().await;
@@ -1011,13 +693,12 @@ pub(super) mod tests {
             matches!(refused, Err(HarnessError::Provider(_))),
             "{refused:?}"
         );
-        until_held(&session, &held).await;
+        until_held(&session, &["test:image"]).await;
         assert_eq!(session.runtime.store.records().len(), records);
         let continued = retry(&session, "queue-test/second");
         assert_eq!(tracking.request(0).await.model.as_str(), "second-model");
         tracking.release(0);
         assert_eq!(bounded(continued).await.unwrap().unwrap(), "answer-0");
-        assert!(bounded(batch).await.unwrap().iter().all(Result::is_ok));
         stop(&session).await;
     }
 
@@ -1028,21 +709,16 @@ pub(super) mod tests {
     #[tokio::test]
     async fn an_interrupt_before_the_root_takes_a_continue_stops_it() {
         let (_root, tracking, session) = start(false).await;
-        let (held, batch) = held_image(&session, "test:image").await;
+        held_image(&session, "test:image").await;
         let records = session.runtime.store.records().len();
         let (runtime, root) = (session.runtime.clone(), session.root.clone());
-        let (done, refused) = oneshot::channel();
+        let (taken, refused) = oneshot::channel();
         let interrupt = move |state: &mut CoreState| {
             let facts = state.agents.get_mut(&root).unwrap();
-            let claimed = facts.held.take().and_then(super::Batch::claimed).unwrap();
-            let Ok((batch, selection)) = claimed.admit(&runtime, Selection::default()) else {
-                panic!("the batch is admitted");
-            };
             let continuing = AgentCommand::Continue {
-                selection,
-                batch: Some(batch),
+                selection: Selection::default(),
                 resting: Box::new(facts.set_turn(Turn::Busy)),
-                done: RequestCompletion::Root(done),
+                taken,
             };
             state.agents.send(&root, continuing);
             runtime.stop_turns(state, &root)
@@ -1050,7 +726,7 @@ pub(super) mod tests {
         assert_eq!(bounded(session.runtime.store.live(interrupt)).await, 1);
         let refused = bounded(refused).await.unwrap();
         assert_matches!(refused, Err(HarnessError::Interrupted));
-        until_held(&session, &held).await;
+        until_held(&session, &["test:image"]).await;
         assert_eq!(session.runtime.store.records().len(), records);
         let continued = retry(&session, "queue-test/second");
         let request = tracking.request(0).await;
@@ -1058,7 +734,6 @@ pub(super) mod tests {
         assert_eq!(texts(request.messages()), ["test:image"]);
         tracking.release(0);
         assert_eq!(bounded(continued).await.unwrap().unwrap(), "answer-0");
-        assert!(bounded(batch).await.unwrap().iter().all(Result::is_ok));
         stop(&session).await;
     }
 
@@ -1079,16 +754,14 @@ pub(super) mod tests {
         tracking.request(0).await;
         let blind = Some("queue-test/blind");
         let image = queued(&session, "test:image", vec![unsupported().await], blind);
-        let held = [image.cancellation.clone()];
-        let batch = enqueue_batch(&session, vec![image]);
-        buffered(&session, 1).await;
+        enqueue_batch(&session, vec![image]).await;
         tracking.release(0);
         let failed = bounded(initial).await.unwrap();
         assert!(
             matches!(failed, Err(HarnessError::ImagesUnsupported(_))),
             "{failed:?}"
         );
-        until_held(&session, &held).await;
+        until_held(&session, &["test:image"]).await;
         let records = session.runtime.store.records().len();
 
         let stopped = retry(&session, "gate/gated");
@@ -1122,39 +795,33 @@ pub(super) mod tests {
         assert_eq!(texts(request.messages()), ["test:initial", "test:image"]);
         tracking.release(1);
         assert_eq!(bounded(next).await.unwrap().unwrap(), "answer-1");
-        let receipts = bounded(batch).await.unwrap();
-        let second = |receipt: &Result<QueuedPromptCommitted, _>| matches!(receipt, Ok(committed) if committed.model.to_string() == "queue-test/second");
-        assert!(receipts.iter().all(second), "{receipts:?}");
         assert_eq!(model_changes(&session), ["queue-test/second"]);
         stop(&session).await;
     }
 
     /// Queue `text` with an image the text-only "blind" refuses, and wait until
-    /// the root's failed turn holds it: its cancellation handle and receipts.
-    async fn held_image(session: &Arc<SessionHandle>, text: &'static str) -> HeldImage {
+    /// the root's failed turn holds it.
+    async fn held_image(session: &SessionHandle, text: &'static str) {
         let blind = Some("queue-test/blind");
         let image = queued(session, text, vec![unsupported().await], blind);
-        let held = [image.cancellation.clone()];
-        let batch = enqueue_batch(session, vec![image]);
-        until_held(session, &held).await;
-        (held, batch)
+        enqueue_batch(session, vec![image]).await;
+        until_held(session, &[text]).await;
     }
 
-    type HeldImage = (
-        [QueuedPromptCancellation; 1],
-        tokio::task::JoinHandle<Vec<Result<QueuedPromptCommitted, HarnessError>>>,
-    );
-
-    /// Once the root's failed turn holds `held`, every input still retained.
-    async fn until_held(session: &SessionHandle, held: &[QueuedPromptCancellation]) {
+    /// Once a stop of the root holds the rows that say `held`, and nothing else.
+    pub(in crate::agent) async fn until_held(session: &SessionHandle, held: &[&str]) {
         bounded(async {
-            while !held.iter().all(QueuedPromptCancellation::is_retained)
-                || !matches!(turn(session, &session.root), Turn::Parked(_))
-            {
+            while self::held(session).is_none_or(|rows| rows != held) {
                 tokio::task::yield_now().await;
             }
         })
         .await;
+    }
+
+    /// What a stop of the root holds, once one does.
+    pub(in crate::agent) fn held(session: &SessionHandle) -> Option<Vec<String>> {
+        let root = session.root.clone();
+        (session.runtime.store).read(move |state| state.agents.held(&root))
     }
 
     /// A bare `continue` from a task.
@@ -1189,9 +856,11 @@ pub(super) mod tests {
     impl crate::provider::Provider for Gate {
         fn open_context(
             &self,
-            context: crate::provider::protocol::ContextId,
-        ) -> Result<Box<dyn crate::provider::ProviderContext>, crate::provider::ProviderError>
-        {
+            context: skyhook_display::provider::protocol::ContextId,
+        ) -> Result<
+            Box<dyn crate::provider::ProviderContext>,
+            skyhook_display::provider::ProviderError,
+        > {
             self.opening.add_permits(1);
             // Opening a context is synchronous: the worker hands its other tasks
             // on while it waits for the test.
@@ -1201,7 +870,9 @@ pub(super) mod tests {
             });
             match opens {
                 Some(true) => self.script.open_context(context),
-                _ => Err(crate::provider::ProviderErrorKind::Protocol.error("not opened")),
+                _ => {
+                    Err(skyhook_display::provider::ProviderErrorKind::Protocol.error("not opened"))
+                }
             }
         }
     }
@@ -1239,43 +910,47 @@ pub(super) mod tests {
             supports_images: false,
             ..profile("blind-model")
         };
-        let harness = HarnessBuilder::new(root.path(), "test".parse().unwrap())
-            .session_root(root.path().join("sessions"))
-            .coalescing(inbox::Coalescing::NONE)
-            .provider(
-                provider_name("queue-test"),
-                tracking.clone(),
-                models([
-                    ("first", profile("first-model")),
-                    ("second", profile("second-model")),
-                    ("blind", blind),
-                ]),
-            )
-            .provider(
-                provider_name("gate"),
-                gate.clone(),
-                models([("gated", profile("gated-model"))]),
-            )
-            .default_model("queue-test/first".parse().unwrap())
-            .build()
-            .await
-            .unwrap();
+        let sessions = root.path().join("sessions");
+        let workspace = crate::agent::Root::Local(root.path().into());
+        let profiles = [
+            ("first", profile("first-model")),
+            ("second", profile("second-model")),
+            ("blind", blind),
+        ];
+        let mut models = models("queue-test", tracking.clone(), profiles);
+        models.extend(super::super::tests::models(
+            "gate",
+            gate.clone(),
+            [("gated", profile("gated-model"))],
+        ));
+        let first = "queue-test/first".parse().unwrap();
+        let harness = Harness::new(HarnessConfig {
+            coalescing: inbox::Coalescing::NONE,
+            ..HarnessConfig::new(workspace, sessions, "test".parse().unwrap(), models, first)
+        });
+        let harness = harness.await.unwrap();
         let session = Arc::new(ephemeral_session(&harness).await);
         (root, tracking, session, gate)
     }
 
-    /// A direct prompt breaks the hold of a refused batch: the batch is handed
-    /// back, and the prompt runs on its own selection.
+    /// A direct prompt runs ahead of what a stop holds, which joins its first
+    /// request; behind a batch the session would refuse again, it is refused,
+    /// journaling nothing, until that batch is taken back.
     #[tokio::test]
-    async fn a_prompt_breaks_the_hold_of_a_refused_batch() {
+    async fn a_direct_prompt_runs_ahead_of_what_the_root_holds() {
         let (_root, tracking, session) = start(false).await;
-        let (_held, refused) = held_image(&session, "test:refused").await;
+        held_image(&session, "test:refused").await;
+        let records = session.runtime.store.records().len();
+        let prompt = bounded(session.prompt("test:direct")).await;
+        assert_matches!(prompt, Err(HarnessError::ImagesUnsupported(_)));
+        assert_eq!(session.runtime.store.records().len(), records);
+        assert!(withdraw(&session, "test:refused").await);
+        let held = queued(&session, "test:held", vec![], None);
+        enqueue_seen(&session, vec![held], 0).await;
+        until_held(&session, &["test:held"]).await;
         let prompt = spawn_prompt(&session, "test:direct");
         let request = tracking.request(0).await;
-        assert_eq!(texts(request.messages()), ["test:direct"]);
-        assert_eq!(request.model.as_str(), "first-model");
-        let refused = bounded(refused).await.unwrap();
-        assert_matches!(refused[..], [Err(HarnessError::Interrupted)]);
+        assert_eq!(texts(request.messages()), ["test:direct", "test:held"]);
         tracking.release(0);
         assert_eq!(bounded(prompt).await.unwrap().unwrap(), "answer-0");
         stop(&session).await;
@@ -1290,14 +965,11 @@ pub(super) mod tests {
         tracking.request(0).await;
         let blind = Some("queue-test/blind");
         let refused = queued(&session, "test:refused", vec![unsupported().await], blind);
-        let held = refused.cancellation.clone();
-        let refused = enqueue_batch(&session, vec![refused]);
-        buffered(&session, 1).await;
+        enqueue_batch(&session, vec![refused]).await;
         tracking.release(0);
         assert!(bounded(turn_task).await.unwrap().is_err());
-        assert!(held.is_retained() && held.cancel());
-        let refused = bounded(refused).await.unwrap();
-        assert_matches!(refused[..], [Err(HarnessError::Interrupted)]);
+        until_held(&session, &["test:refused"]).await;
+        assert!(withdraw(&session, "test:refused").await);
         let continued = retry(&session, "queue-test/first");
         let request = tracking.request(1).await;
         assert_eq!(texts(request.messages()), ["test:initial"]);
@@ -1308,7 +980,7 @@ pub(super) mod tests {
         assert_eq!(count(&tracking), 2);
     }
 
-    async fn unsupported() -> skyhook_media::Attachment {
+    pub(in crate::agent) async fn unsupported() -> skyhook_media::Attachment {
         skyhook_media::Attachment::Image {
             file: None,
             image: crate::tests::png(b"unsupported").await,
@@ -1316,7 +988,7 @@ pub(super) mod tests {
     }
 
     /// `continue` from a task, on `model`.
-    fn retry(
+    pub(in crate::agent) fn retry(
         session: &Arc<SessionHandle>,
         model: &str,
     ) -> tokio::task::JoinHandle<Result<String, HarnessError>> {
@@ -1331,7 +1003,7 @@ pub(super) mod tests {
     }
 
     /// The failures journaled for the session's turns.
-    fn failures(session: &SessionHandle) -> Vec<String> {
+    pub(in crate::agent) fn failures(session: &SessionHandle) -> Vec<String> {
         let records = session.runtime.store.records();
         events!(records, SessionEvent::AgentFailed { failure } => failure.to_string())
     }
@@ -1347,8 +1019,12 @@ pub(super) mod tests {
             queued(&session, "test:first", vec![], Some("queue-test/second")),
             queued(&session, "test:last", vec![], None),
         ];
-        let results = bounded(enqueue_prompts(&session, inputs)).await;
-        assert!(results.iter().all(Result::is_err));
+        enqueue_batch(&session, inputs).await;
+        // The refused write fails the journal, which ends every wait.
+        let never = |_: &CoreState| None::<()>;
+        let failed = crate::session::Wait::on([Key::Agent(session.root.clone())], never);
+        let failed = bounded(session.runtime.store.until(failed)).await;
+        assert_matches!(failed, Err(SessionError::JournalFailed(_)));
         assert!(committed(&session).is_empty());
         assert!(model_changes(&session).is_empty());
         assert_eq!(count(&tracking), 0);
@@ -1361,42 +1037,37 @@ pub(super) mod tests {
         let turn = spawn_prompt(&session, "test:initial");
         tracking.request(0).await;
         let late = vec![queued(&session, "test:late", vec![], None)];
-        let enqueue = enqueue_batch(&session, late);
-        buffered(&session, 1).await;
+        enqueue_batch(&session, late).await;
         let store = &session.runtime.store;
         bounded(store.enter(Command::BeginShutdown)).await.unwrap();
         tracking.release(0);
         // The refusal leaves the answer standing; closing drops the batch it holds.
         assert_eq!(bounded(turn).await.unwrap().unwrap(), "answer-0");
         stop(&session).await;
-        let results = bounded(enqueue).await.unwrap();
-        assert_matches!(
-            results[..],
-            [Err(HarnessError::Session(SessionError::Refused(_)))]
-        );
         assert_eq!(texts(&committed(&session)), ["test:initial"]);
     }
 
-    /// Queued input is not lost at a final response boundary: its receipt resolves
-    /// claimed without waiting for the continuation it joins, and input whose
-    /// receipt was dropped still commits, exactly once.
+    /// Input queued by separate calls is not lost at a final response boundary:
+    /// it continues the turn, committed exactly once.
     #[tokio::test]
-    async fn queued_input_joins_a_final_boundary_once_even_with_its_receipt_dropped() {
+    async fn queued_input_joins_a_final_boundary_once() {
         let (_root, tracking, session) = start(false).await;
         let turn = spawn_prompt(&session, "test:initial");
         tracking.request(0).await;
-        let (dropped, _) = enqueue(&session, "test:dropped", vec![], Some("queue-test/second"));
-        buffered(&session, 1).await;
-        let (receipt, claim) = enqueue(&session, "test:follow-up", vec![], None);
-        buffered(&session, 2).await;
-        dropped.abort();
-        let _ = dropped.await;
-        assert!(!receipt.is_finished());
+        let second = Some("queue-test/second");
+        enqueue_batch(
+            &session,
+            vec![queued(&session, "test:first", vec![], second)],
+        )
+        .await;
+        enqueue_batch(
+            &session,
+            vec![queued(&session, "test:follow-up", vec![], None)],
+        )
+        .await;
         tracking.release(0);
         let next = tracking.request(1).await;
-        bounded(receipt).await.unwrap().unwrap();
-        assert!(claim.is_claimed());
-        let expected = ["test:initial", "test:dropped", "test:follow-up"];
+        let expected = ["test:initial", "test:first", "test:follow-up"];
         assert_eq!(next.model.as_str(), "second-model");
         assert_eq!(texts(next.messages()), expected);
         tracking.release(1);
@@ -1406,11 +1077,10 @@ pub(super) mod tests {
         assert_eq!(count(&tracking), 2);
     }
 
-    /// Every buffered receipt resolves when an interrupt or shutdown lands, before
-    /// its batch is claimed or while the claim commits: exactly the inputs whose
-    /// receipts are Ok are committed.
+    /// An interrupt or shutdown that lands before a batch is claimed, or while the
+    /// claim commits, commits the batch whole or not at all, and nothing unclaimed.
     #[tokio::test]
-    async fn interrupt_and_shutdown_resolve_every_receipt_and_commit_exactly_the_ok_ones() {
+    async fn interrupt_and_shutdown_commit_a_batch_whole_or_not_at_all() {
         for (shutdown, claimed) in [(false, false), (true, false), (false, true), (true, true)] {
             let (_root, tracking, session) = start(false).await;
             let turn = spawn_prompt(&session, "test:initial");
@@ -1419,68 +1089,331 @@ pub(super) mod tests {
                 queued(&session, "test:one", vec![], Some("queue-test/second")),
                 queued(&session, "test:two", vec![], Some("queue-test/third")),
             ];
-            let claim = inputs[0].cancellation.clone();
-            let enqueue = enqueue_batch(&session, inputs);
-            buffered(&session, 1).await;
+            enqueue_batch(&session, inputs).await;
             if claimed {
                 tracking.release(0);
                 // The claim precedes the commit's awaits: stop while it is in progress.
-                bounded(async {
-                    while !claim.is_claimed() {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await;
+                let root = session.root.clone();
+                let claimed = move |state: &CoreState| {
+                    let queue = &state.agents.get(&root)?.queue;
+                    queue.iter().all(|row| row.claimed).then_some(())
+                };
+                found(&session, [Key::Agent(session.root.clone())], claimed).await;
             }
-            if shutdown {
-                stop(&session).await;
-            } else {
+            if !shutdown {
                 session.interrupt().await;
             }
-            let results = bounded(enqueue).await.unwrap();
-            assert_eq!(results.len(), 2);
-            let _ = bounded(turn).await.unwrap();
             stop(&session).await;
-            let accepted = results.iter().filter(|result| result.is_ok()).count();
+            let _ = bounded(turn).await.unwrap();
             let found = texts(&committed(&session));
-            assert_eq!(found[1..], ["test:one", "test:two"][..accepted]);
-            if !claimed {
-                assert!(results.iter().all(|result| shutdown && result.is_err()
-                    || matches!(result, Err(HarnessError::Interrupted))));
-                assert_eq!(count(&tracking), 1);
+            match claimed {
+                true => assert!(found.len() == 1 || found[1..] == ["test:one", "test:two"]),
+                false => assert_eq!((&found[1..], count(&tracking)), (&[][..], 1)),
             }
         }
     }
 
-    #[test]
-    fn cancellation_and_claim_are_exclusive_across_handles() {
-        let cancelled = QueuedPromptCancellation::default();
-        let observer = cancelled.clone();
-        assert!(cancelled.cancel() && observer.cancel());
-        assert!(!observer.try_claim() && !observer.is_claimed());
-
-        let claimed = QueuedPromptCancellation::default();
-        let copy = claimed.clone();
-        assert!(claimed.try_claim());
-        assert!(copy.is_claimed() && !copy.cancel() && !copy.try_claim());
+    /// An interrupt holds what was queued behind the turn it stops, which every
+    /// observer reads, for `continue`: one the held prompts would refuse is
+    /// refused up front, and the next carries them where a re-sent queue would.
+    #[tokio::test]
+    async fn an_interrupt_holds_what_was_queued_for_continue() {
+        let (_root, tracking, session) = start(false).await;
+        let turn = spawn_prompt(&session, "test:p1");
+        tracking.request(0).await;
+        let rows = vec![
+            queued(&session, "test:q2", vec![], None),
+            queued(&session, "test:q3", vec![unsupported().await], None),
+        ];
+        enqueue_batch(&session, rows).await;
+        assert_eq!(session.interrupt().await, 1);
+        assert!(bounded(turn).await.unwrap().is_err());
+        let held = ["test:q2", "test:q3"];
+        until_held(&session, &held).await;
+        let observed = &session.store().observe().snapshot.activity[&session.root];
+        let observed_texts = observed.queued.iter().map(|row| row.text.as_str());
+        assert!(observed.held && observed_texts.eq(held));
+        let records = session.runtime.store.records().len();
+        let refused = bounded(retry(&session, "queue-test/blind")).await.unwrap();
+        assert_matches!(refused, Err(HarnessError::ImagesUnsupported(_)));
+        assert_eq!(session.runtime.store.records().len(), records);
+        until_held(&session, &held).await;
+        let continued = spawn_continue(&session);
+        let request = tracking.request(1).await;
+        assert_eq!(texts(request.messages()), ["test:p1", "test:q2", "test:q3"]);
+        tracking.release(1);
+        assert_eq!(bounded(continued).await.unwrap().unwrap(), "answer-1");
+        stop(&session).await;
     }
 
-    /// A receipt whose input was dropped unclaimed reports why: the agent stopped
-    /// in a session that still takes input, and closed once nothing holds it.
+    /// An interrupt that stops a continued turn while it prepares holds what was
+    /// queued behind it, behind the batch the continue claimed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupt_during_a_continue_holds_what_was_queued_behind_it() {
+        let (_root, tracking, session, gate) = gated(true).await;
+        let initial = spawn_prompt(&session, "test:initial");
+        tracking.request(0).await;
+        let blind = Some("queue-test/blind");
+        let image = queued(&session, "test:image", vec![unsupported().await], blind);
+        enqueue_batch(&session, vec![image]).await;
+        tracking.release(0);
+        assert!(bounded(initial).await.unwrap().is_err());
+        until_held(&session, &["test:image"]).await;
+        let stopped = retry(&session, "gate/gated");
+        gate.opening().await;
+        let behind = queued(&session, "test:behind", vec![], None);
+        enqueue_batch(&session, vec![behind]).await;
+        assert_eq!(bounded(session.interrupt()).await, 1);
+        gate.open(true);
+        assert!(bounded(stopped).await.unwrap().is_err());
+        until_held(&session, &["test:image", "test:behind"]).await;
+        stop(&session).await;
+    }
+
+    /// A row a boundary claimed as the stop lands can be taken back as soon as the
+    /// stop is observed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_claimed_as_the_stop_lands_can_be_taken_back_once_it_is_seen() {
+        let (_root, tracking, session, gate) = gated(true).await;
+        let initial = spawn_prompt(&session, "test:initial");
+        tracking.request(0).await;
+        let row = queued(&session, "test:row", vec![], Some("gate/gated"));
+        enqueue_batch(&session, vec![row]).await;
+        tracking.release(0);
+        gate.opening().await;
+        assert!(!withdraw(&session, "test:row").await);
+        assert_eq!(bounded(session.interrupt()).await, 1);
+        let observed = session.store().observe().snapshot.activity;
+        assert!(observed[&session.root].state.is_retryable());
+        assert!(withdraw(&session, "test:row").await);
+        gate.open(true);
+        let _ = bounded(initial).await;
+        stop(&session).await;
+        assert!(texts(&committed(&session)) == ["test:initial"]);
+    }
+
+    /// A viewer is past a stop exactly when its snapshot shows it: one that folded
+    /// only a publication posted inside the stop's own step, ahead of the stop's,
+    /// queues a row the root holds.
     #[tokio::test]
-    async fn a_dropped_receipt_reports_why_its_input_was_not_taken() {
-        let (_root, _requests, session) = crate::agent::tests::scripted_session([]).await;
-        let receipt = |store| super::QueuedPromptReceipt {
-            committed: tokio::sync::oneshot::channel().1,
-            store,
+    async fn a_viewer_whose_snapshot_misses_the_stop_queues_a_held_row() {
+        let (_root, tracking, session) = start(false).await;
+        let turn = spawn_prompt(&session, "test:p1");
+        tracking.request(0).await;
+        let (runtime, root) = (session.runtime.clone(), session.root.clone());
+        let interrupt = move |state: &mut CoreState| {
+            runtime.stop_turns(state, &root);
+            let agent = root.clone();
+            runtime.store.post(RuntimeEvent::TurnCompleted { agent });
+            runtime.store.revision()
         };
-        let running = receipt(session.runtime.store.downgrade());
-        assert_matches!(running.await, Err(HarnessError::AgentStopped));
-        let dropped = receipt(session.runtime.store.downgrade());
-        session.shutdown().await.unwrap();
-        drop(session);
-        let closed = crate::session::SessionPhase::Closed;
-        assert_matches!(dropped.await,
-            Err(HarnessError::Session(SessionError::Refused(phase))) if phase == closed);
+        let seen = bounded(session.runtime.store.live(interrupt)).await;
+        assert!(bounded(turn).await.unwrap().is_err());
+        let row = queued(&session, "test:late", vec![], None);
+        enqueue_seen(&session, vec![row], seen).await;
+        until_held(&session, &["test:late"]).await;
+        assert_eq!(count(&tracking), 1);
+        stop(&session).await;
+    }
+
+    /// Every stop is seen afresh: a viewer that had seen a stop a `continue` then took
+    /// on, but not the stop after it, queues a row the root holds.
+    #[tokio::test]
+    async fn a_viewer_that_saw_only_an_earlier_stop_queues_a_held_row() {
+        let (_root, tracking, session) = start(false).await;
+        let turn = spawn_prompt(&session, "test:p1");
+        tracking.request(0).await;
+        assert_eq!(bounded(session.interrupt()).await, 1);
+        assert!(bounded(turn).await.unwrap().is_err());
+        let seen = session.store().revision();
+        let continued = spawn_continue(&session);
+        tracking.request(1).await;
+        assert_eq!(bounded(session.interrupt()).await, 1);
+        assert!(bounded(continued).await.unwrap().is_err());
+        let row = queued(&session, "test:late", vec![], None);
+        enqueue_seen(&session, vec![row], seen).await;
+        until_held(&session, &["test:late"]).await;
+        assert_eq!(count(&tracking), 2);
+        stop(&session).await;
+    }
+
+    /// A turn that fails holds what was queued behind it, and what is queued
+    /// once it has failed, without starting a turn: `continue` carries both.
+    #[tokio::test]
+    async fn a_failed_turn_holds_what_is_queued_behind_and_after_it() {
+        let rejected =
+            skyhook_display::provider::ProviderErrorKind::Authentication.error("rejected");
+        let (_root, tracking, session) = start_with(Step::fail(rejected)).await;
+        let turn = spawn_prompt(&session, "test:p1");
+        tracking.request(0).await;
+        let behind = queued(&session, "test:behind", vec![], None);
+        enqueue_batch(&session, vec![behind]).await;
+        tracking.release(0);
+        assert!(bounded(turn).await.unwrap().is_err());
+        until_held(&session, &["test:behind"]).await;
+        let after = queued(&session, "test:after", vec![], None);
+        enqueue_seen(&session, vec![after], 0).await;
+        until_held(&session, &["test:behind", "test:after"]).await;
+        assert_eq!(count(&tracking), 1);
+        let continued = spawn_continue(&session);
+        let request = tracking.request(1).await;
+        let sent = ["test:p1", "test:behind", "test:after"];
+        assert_eq!(texts(request.messages()), sent);
+        tracking.release(1);
+        assert_eq!(bounded(continued).await.unwrap().unwrap(), "answer-1");
+        stop(&session).await;
+    }
+
+    /// An answer stands: a row the boundary after an answer was taking when an
+    /// interrupt landed is held, the caller gets the answer, and the root rests as a
+    /// reopen reads it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_stands_when_an_interrupt_lands_behind_it() {
+        let (_root, tracking, session, gate) = gated(false).await;
+        let initial = spawn_prompt(&session, "test:initial");
+        tracking.request(0).await;
+        let row = queued(&session, "test:row", vec![], Some("gate/gated"));
+        enqueue_batch(&session, vec![row]).await;
+        tracking.release(0);
+        gate.opening().await;
+        assert_eq!(bounded(session.interrupt()).await, 1);
+        gate.open(true);
+        assert_eq!(bounded(initial).await.unwrap().unwrap(), "answer-0");
+        until_held(&session, &["test:row"]).await;
+        assert_eq!(turn(&session, &session.root), Turn::Idle);
+        stop(&session).await;
+    }
+
+    /// A new prompt that lands while a `continue` prepares joins the turn it takes
+    /// on; a refusal only preparing finds rests the root as it was, and both wait
+    /// with what it held, in the order queued.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_prompt_behind_a_continue_preparing_waits_if_the_continue_is_refused() {
+        let (_root, _tracking, session, gate) = gated(false).await;
+        held_image(&session, "test:image").await;
+        let preparing = retry(&session, "gate/gated");
+        gate.opening().await;
+        let new = queued(&session, "test:new", vec![], None);
+        enqueue_batch(&session, vec![new]).await;
+        gate.open(false);
+        assert!(bounded(preparing).await.unwrap().is_err());
+        until_held(&session, &["test:image", "test:new"]).await;
+        stop(&session).await;
+    }
+
+    /// A direct prompt is admitted with what a stop holds, under the model its own
+    /// selection moves the root to, with the images it brings staying in the context the
+    /// held rows then run over: one onto a text-only model behind a held image that names
+    /// none, and one bringing an image behind a held row that moves the root to that
+    /// model, are each refused up front, journaling nothing.
+    #[tokio::test]
+    async fn a_direct_prompt_is_admitted_with_what_is_held_under_its_own_model() {
+        for brings_image in [false, true] {
+            let (_root, tracking, session) = start(false).await;
+            let turn = spawn_prompt(&session, "test:p1");
+            tracking.request(0).await;
+            let held = match brings_image {
+                false => queued(&session, "test:held", vec![unsupported().await], None),
+                true => queued(&session, "test:held", vec![], Some("queue-test/blind")),
+            };
+            enqueue_batch(&session, vec![held]).await;
+            assert_eq!(session.interrupt().await, 1);
+            assert!(bounded(turn).await.unwrap().is_err());
+            until_held(&session, &["test:held"]).await;
+            let records = session.runtime.store.records().len();
+            let (images, selection) = match brings_image {
+                false => {
+                    let blind = "queue-test/blind".parse().unwrap();
+                    (Vec::new(), session.selection(Some(&blind), None).unwrap())
+                }
+                true => (vec![unsupported().await], Selection::default()),
+            };
+            let prompt = session.prompt_with_options("test:direct", &images, selection);
+            assert_matches!(
+                bounded(prompt).await,
+                Err(HarnessError::ImagesUnsupported(_))
+            );
+            assert_eq!(session.runtime.store.records().len(), records);
+            until_held(&session, &["test:held"]).await;
+            stop(&session).await;
+        }
+    }
+
+    /// A direct prompt runs under its own selection before what is held joins it:
+    /// an image onto a text-only model is refused up front, whatever model a held
+    /// row names, and the root stays held on its child with nothing journaled.
+    #[tokio::test]
+    async fn a_direct_prompt_is_admitted_under_its_own_model_before_what_is_held() {
+        use crate::agent::tests::{Requests, root_waiting, serving, tool_call};
+        for held_model in [Some("test/vision"), None] {
+            let root = tempfile::tempdir().unwrap();
+            let child = json!({"prompt": "child task", "depth": 0});
+            let delegate = Step::new(response(vec![tool_call(0, "agent-0", "agent", child)]));
+            let steps = [delegate, Step::new(Vec::new()).midstream()];
+            let provider = Script::new(steps, &Requests::default());
+            let vision = crate::tests::profile("vision-model", true);
+            let config = serving(root.path(), provider.clone(), [("vision", vision)]);
+            let harness = Harness::new(config).await.unwrap();
+            let session = ephemeral_session(&harness).await;
+            let _parent = spawn_prompt(&session, "delegate");
+            provider.request(1).await;
+            root_waiting(&session).await;
+            assert_eq!(session.interrupt().await, 2);
+            let row = queued(&session, "held row", vec![], held_model);
+            enqueue_seen(&session, vec![row], 0).await;
+            let records = session.runtime.store.records().len();
+            let text = session.selection(Some(&"test/test".parse().unwrap()), None);
+            let image = crate::tests::png(b"direct").await;
+            let images = [skyhook_media::Attachment::Image { file: None, image }];
+            let direct = session.prompt_with_options("look", &images, text.unwrap());
+            assert_matches!(
+                bounded(direct).await,
+                Err(HarnessError::ImagesUnsupported(_))
+            );
+            assert_eq!(session.runtime.store.records().len(), records);
+            assert_eq!(turn(&session, &session.root), Turn::Held);
+            stop(&session).await;
+        }
+    }
+
+    /// A `continue` refused once it took the root on queues again whatever it
+    /// claimed, whether or not a stop holds the root: a row another caller queued
+    /// before the root's loop claimed it can be taken back. Held by nothing, it is
+    /// the root's next boundary's to take, whose refusal holds it.
+    #[tokio::test]
+    async fn a_refused_continue_queues_again_what_it_claimed() {
+        let (_root, tracking, session) = start(false).await;
+        let answered = spawn_prompt(&session, "test:answered");
+        tracking.request(0).await;
+        tracking.release(0);
+        assert_eq!(bounded(answered).await.unwrap().unwrap(), "answer-0");
+        let blind = Some("queue-test/blind");
+        let late = queued(&session, "test:late", vec![unsupported().await], blind);
+        let input = super::Input {
+            content: vec![UserPart::Text { text: late.text }],
+            attachments: late.attachments,
+            options: late.options,
+        };
+        let (taken, refused) = oneshot::channel();
+        let root = session.root.clone();
+        // A reopened root, interrupted with nothing holding its queue, taken on.
+        let land = move |state: &mut CoreState| {
+            let facts = state.agents.get_mut(&root).unwrap();
+            facts.set_turn(crate::agent::agents::INTERRUPTED);
+            let resting = Box::new(facts.set_turn(Turn::Busy));
+            let continuing = AgentCommand::Continue {
+                selection: Selection::default(),
+                resting,
+                taken,
+            };
+            state.agents.send(&root, continuing);
+            state.agents.queue(&root, vec![input]);
+        };
+        session.runtime.store.live(land).await;
+        let refused = bounded(refused).await.unwrap();
+        assert_matches!(refused, Err(HarnessError::ImagesUnsupported(_)));
+        until_held(&session, &["test:late"]).await;
+        assert!(withdraw(&session, "test:late").await);
+        stop(&session).await;
     }
 }

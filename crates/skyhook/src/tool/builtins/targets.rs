@@ -1,17 +1,17 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::target::{
-    Connection, ConnectionKind, Password, SshAuthKind, TargetConfig, TargetDefinition,
-    TargetRegistry, TargetSource,
-};
-use crate::tool::catalog::{RegistryError, ToolOptions, serialized};
-use crate::tool::policy::{Capability, PermissionUse, ResourceId};
+use crate::target::{Source, TargetDefinition, TargetError, TargetRegistry};
+use crate::tool::catalog::{Admitted, RegistryError, ToolOptions, serialized};
 use crate::{
     target::TargetRouter,
     tool::{ToolError, ToolRegistryBuilder, catalog::Invocation},
 };
-use skyhook_tools::target::TargetRef;
+use skyhook_config::target::TargetRef;
+use skyhook_config::target::{
+    Connection, ConnectionKind, Endpoint, Password, SshAuthKind, TargetConfig,
+};
+use skyhook_display::tool::policy::{Capability, PermissionUse, ResourceId};
 use skyhook_worker::diagnostic::Effects;
 use skyhook_worker::origin::winrm::{AuthKind, TlsKind};
 use skyhook_worker::target::Os;
@@ -24,7 +24,7 @@ struct TargetsArgs {}
 #[serde(deny_unknown_fields)]
 struct TargetAddArgs {
     /// Session-wide name; root is reserved
-    name: skyhook_tools::target::TargetName,
+    name: skyhook_config::target::TargetName,
     #[serde(flatten)]
     config: TargetConfig,
 }
@@ -63,7 +63,7 @@ impl<'de> Deserialize<'de> for TargetAddArgs {
 /// A map's entries but `name`, whose value it keeps.
 struct Named<'a, A> {
     map: A,
-    name: &'a mut Option<skyhook_tools::target::TargetName>,
+    name: &'a mut Option<skyhook_config::target::TargetName>,
 }
 
 impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for Named<'_, A> {
@@ -91,26 +91,27 @@ impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for Named<'_, 
     }
 }
 
-/// local identifies the Skyhook session host; ssh and winrm identify a remote target
+/// local identifies the session's root; ssh and winrm identify a remote target; daemon identifies a machine linked to the server
 #[derive(Clone, Copy, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum TargetKind {
     Local,
+    Daemon,
     #[serde(untagged)]
     Remote(ConnectionKind),
 }
 
-/// Where a listed target comes from: built in, for the session host, or its definition's
-/// source.
+/// Where a listed target comes from: built in, for the session's root; server, for a machine linked to the server; or its definition's source.
 #[derive(Clone, Copy, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum SourceView {
     Builtin,
+    Server,
     Config,
     Session,
 }
 
-/// The session host's own access, or how SSH or WinRM authenticates.
+/// The root's own access, or how SSH or WinRM authenticates.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum AuthView {
@@ -128,15 +129,15 @@ struct TargetView {
     r#type: TargetKind,
     os: Os,
     source: SourceView,
-    host: String,
+    host: Option<String>,
     user: Option<String>,
     port: Option<u16>,
     workspace: skyhook_worker::op::TargetPath,
     via: Option<String>,
     origin: Option<String>,
-    #[schemars(with = "String")]
-    auth: AuthView,
-    forward_agent: bool,
+    #[schemars(with = "Option<String>")]
+    auth: Option<AuthView>,
+    forward_agent: Option<bool>,
     /// How a WinRM target trusts its listener, without a CA path or fingerprint
     #[schemars(with = "Option<String>")]
     tls: Option<TlsKind>,
@@ -144,21 +145,40 @@ struct TargetView {
 }
 
 impl TargetView {
-    /// The session host, which runs `os`.
     fn root(os: Os) -> Self {
         Self {
             name: TargetRef::Root.to_string(),
             r#type: TargetKind::Local,
             os,
             source: SourceView::Builtin,
-            host: "localhost".into(),
+            host: Some("localhost".into()),
             user: None,
             port: None,
             workspace: skyhook_tools::spec::DEFAULT_PATH.into(),
             via: None,
             origin: None,
-            auth: AuthView::Local,
-            forward_agent: false,
+            auth: Some(AuthView::Local),
+            forward_agent: Some(false),
+            tls: None,
+            kdc: None,
+        }
+    }
+
+    /// A machine the server links, which is listed by nothing of how it is reached.
+    fn daemon(target: TargetDefinition) -> Self {
+        Self {
+            name: target.name.into(),
+            r#type: TargetKind::Daemon,
+            os: target.os,
+            source: SourceView::Server,
+            host: None,
+            user: None,
+            port: None,
+            workspace: target.workspace,
+            via: None,
+            origin: None,
+            auth: None,
+            forward_agent: None,
             tls: None,
             kdc: None,
         }
@@ -167,8 +187,11 @@ impl TargetView {
 
 impl From<TargetDefinition> for TargetView {
     fn from(target: TargetDefinition) -> Self {
-        let kind = target.connection.kind();
-        let (user, port, auth, forward_agent, tls, kdc) = match target.connection {
+        let Endpoint::Remote(remote) = target.endpoint else {
+            return Self::daemon(target);
+        };
+        let kind = remote.connection.kind();
+        let (user, port, auth, forward_agent, tls, kdc) = match remote.connection {
             Connection::Ssh(ssh) => (
                 ssh.user.map(String::from),
                 ssh.port,
@@ -191,17 +214,17 @@ impl From<TargetDefinition> for TargetView {
             r#type: TargetKind::Remote(kind),
             os: target.os,
             source: match target.source {
-                TargetSource::Config => SourceView::Config,
-                TargetSource::Session => SourceView::Session,
+                Source::Host(_) | Source::RootFile => SourceView::Config,
+                Source::Session => SourceView::Session,
             },
-            host: target.host,
+            host: Some(remote.host),
             user,
             port: port.map(std::num::NonZeroU16::get),
             workspace: target.workspace,
-            via: target.via.map(String::from),
-            origin: target.origin.map(String::from),
-            auth,
-            forward_agent,
+            via: remote.via.map(String::from),
+            origin: remote.origin.target().cloned().map(String::from),
+            auth: Some(auth),
+            forward_agent: Some(forward_agent),
             tls,
             kdc,
         }
@@ -213,27 +236,27 @@ pub(super) fn register(
     router: TargetRouter,
 ) -> Result<(), RegistryError> {
     let listed = router.clone();
-    builder.register_checked(
+    builder.register(
         "targets",
-        "List available execution targets and their hostnames without connecting",
+        "List available execution targets without connecting",
         ToolOptions::default()
             .requires(Capability::Targets)
             .result::<Vec<TargetView>>(),
-        Ok,
         move |_: TargetsArgs| {
             let router = listed.clone();
-            Invocation::new(move |context| async move {
-                let os = context.target()?.facts().platform.os;
+            Ok(Admitted::host(Invocation::new(move |context| async move {
+                let cancellation = context.cancellation_token();
+                let os = router.root().facts(&cancellation).await?.platform.os;
                 let targets = router.targets(TargetRegistry::list).into_iter();
                 serialized(
                     std::iter::once(TargetView::root(os))
                         .chain(targets.map(TargetView::from))
                         .collect::<Vec<_>>(),
                 )
-            })
+            })))
         },
     )?;
-    builder.register_checked(
+    builder.register(
         "target_add",
         r#"Add or replace a session target without connecting to it or changing your current target.
 
@@ -241,18 +264,21 @@ Example: `tool.target_add({name:"db", host:"db.internal", transport:{ssh:{}}, vi
 ssh.options can run commands and a password env, file or command is read on the origin, so they also require exec"#,
         ToolOptions::new(vec![Capability::Write])
             .requires(Capability::Targets)
-            .permission_resource(ResourceId::session("targets"))
-            .argument_permissions(|_, args: &TargetAddArgs| Ok(add_permissions(&args.config))),
-        Ok,
+            .permission_resource(ResourceId::session("targets")),
         move |args: TargetAddArgs| {
             let router = router.clone();
-            Invocation::unit(move |context| async move {
-                let definition = TargetDefinition::from_config(args.name.into(), args.config)
-                    .map_err(|error| ToolError::from(error).effects(Effects::Unchanged))?;
+            let permissions = add_permissions(&args.config);
+            let invocation = Invocation::unit(move |context| async move {
+                let definition = (args.config.check(args.name.into(), Source::Session))
+                    .map_err(|error| ToolError::from(TargetError::from(error)).effects(Effects::Unchanged))?;
                 router
                     .add(definition, context.invocation_subject()?)
                     .await?;
                 Ok(())
+            });
+            Ok(Admitted {
+                permissions,
+                ..Admitted::host(invocation)
             })
         },
     )?;
@@ -280,14 +306,14 @@ mod tests {
 
     #[tokio::test]
     async fn saved_target_failures_hide_submitted_aliases_from_reduced_capabilities() {
-        use crate::tool::policy::CapabilitySet;
         use crate::{tests::TestRuntime, tool::policy::AllowAll};
+        use skyhook_display::tool::policy::CapabilitySet;
         use skyhook_tools::diagnostic::FailureSite;
         use skyhook_worker::diagnostic::Subject;
         use std::sync::Arc;
 
         let runtime = TestRuntime::new().await;
-        let router = TargetRouter::test(&runtime.store, [], Arc::new(AllowAll)).await;
+        let router = TargetRouter::test(&runtime, [], Arc::new(AllowAll)).await;
         let mut builder = ToolRegistryBuilder::default();
         register(&mut builder, router.clone()).unwrap();
         let mut privileged = CapabilitySet::default();
@@ -327,13 +353,13 @@ mod tests {
     /// while an option's value may hold spaces.
     #[tokio::test]
     async fn refused_ssh_text_names_its_argument() {
-        use crate::tool::policy::CapabilitySet;
         use crate::{tests::TestRuntime, tool::policy::AllowAll};
+        use skyhook_display::tool::policy::CapabilitySet;
         use skyhook_worker::diagnostic::Subject;
         use std::sync::Arc;
 
         let runtime = TestRuntime::new().await;
-        let router = TargetRouter::test(&runtime.store, [], Arc::new(AllowAll)).await;
+        let router = TargetRouter::test(&runtime, [], Arc::new(AllowAll)).await;
         let mut builder = ToolRegistryBuilder::default();
         register(&mut builder, router.clone()).unwrap();
         let mut capabilities = CapabilitySet::default();
@@ -388,7 +414,7 @@ mod tests {
         let view =
             |target: TargetDefinition| serde_json::to_value(TargetView::from(target)).unwrap();
         let mut build = crate::target::tests::definition("build", "/srv", Some("gateway"));
-        *build.ssh_mut() = serde_json::from_value(
+        *crate::target::tests::ssh_mut(&mut build) = serde_json::from_value(
             serde_json::json!({"key": "secret-key", "password": "secret-passphrase"}),
         )
         .unwrap();
@@ -400,7 +426,7 @@ mod tests {
             "user": "alice@CORP", "password": "secret-password", "auth": "kerberos",
             "kdc": "dc.corp", "tls": {"ca": "~/secret-ca.pem"}, "port": 15986}}});
         let config = serde_json::from_value(config).unwrap();
-        let win = TargetDefinition::from_config("win".into(), config).unwrap();
+        let win = TargetConfig::check(&config, "win".into(), Source::Session).unwrap();
         let view = view(win);
         assert!(!view.to_string().contains("secret"), "{view}");
         let shape = ["type", "user", "auth", "tls", "kdc", "port"].map(|field| &view[field]);

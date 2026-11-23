@@ -4,13 +4,13 @@ use super::entries::Dep;
 use super::state_name;
 use crate::tui::format::Timing;
 use serde_json::Value;
-use skyhook::identity::AgentId;
-use skyhook::job::JobRole;
-use skyhook::job::{JobEnvelope, JobState, RunTiming};
-use skyhook::session::{AgentActivity, AgentOutline, ObservationSnapshot, SessionEvent};
-use skyhook::session::{AgentsPage, EventRecord, RecordSeq, ResidentLedger, Turns};
-use skyhook::session::{StoppedReading, TurnFailure};
-use skyhook_tools::target::TargetRef;
+use skyhook_config::target::TargetRef;
+use skyhook_display::identity::AgentId;
+use skyhook_display::job::JobRole;
+use skyhook_display::job::{JobEnvelope, JobState, RunTiming};
+use skyhook_display::session::{AgentActivity, AgentOutline, ObservationSnapshot, SessionEvent};
+use skyhook_display::session::{AgentsPage, EventRecord, RecordSeq, ResidentLedger, Turns};
+use skyhook_display::session::{StoppedReading, TurnFailure};
 use skyhook_worker::job::JobId;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -145,7 +145,11 @@ pub struct AgentInfo {
 }
 impl AgentInfo {
     /// `agent`, started with `outline`: named after the product when it is the root.
-    fn started(agent: AgentId, outline: AgentOutline, host: &skyhook::identity::HostName) -> Self {
+    fn started(
+        agent: AgentId,
+        outline: AgentOutline,
+        host: &skyhook_display::identity::HostName,
+    ) -> Self {
         Self {
             name: match agent.path().is_empty() {
                 true => host.to_string(),
@@ -164,7 +168,7 @@ impl AgentInfo {
 
 #[derive(Clone)]
 pub struct Projection {
-    host: skyhook::identity::HostName,
+    host: skyhook_display::identity::HostName,
     pub agents: Vec<AgentInfo>,
     /// The newest record the agents' summaries read: updates through it repeat them.
     through: RecordSeq,
@@ -173,15 +177,16 @@ pub struct Projection {
     turns: Turns,
     /// Each agent's most recently finished turn.
     last_turn: HashMap<AgentId, Timing>,
-    /// The jobs the session let go of, as it left them, while the agents or the view
-    /// show them.
-    released: HashMap<JobId, JobEnvelope>,
+    /// Jobs as the session last showed them beside the live slice: as it let go of
+    /// them, as the agents' summaries read their owners, or as the view's pages read
+    /// them; kept while an agent or the view shows them.
+    seen: HashMap<JobId, JobEnvelope>,
     /// Moves on with each start or mode change folded: what an agent runs under.
     pub contract: RecordSeq,
 }
 impl Projection {
     /// Nothing folded yet; `host` names the root agent once it starts.
-    pub fn empty(host: &skyhook::identity::HostName) -> Self {
+    pub fn empty(host: &skyhook_display::identity::HostName) -> Self {
         Self {
             host: host.clone(),
             agents: Vec::new(),
@@ -189,7 +194,7 @@ impl Projection {
             changes: HashSet::new(),
             turns: Turns::default(),
             last_turn: HashMap::new(),
-            released: HashMap::new(),
+            seen: HashMap::new(),
             contract: RecordSeq::default(),
         }
     }
@@ -200,10 +205,10 @@ impl Projection {
         summaries: AgentsPage,
         owners: Vec<JobEnvelope>,
         live: &ObservationSnapshot,
-        host: &skyhook::identity::HostName,
+        host: &skyhook_display::identity::HostName,
     ) -> Self {
         let mut projection = Self {
-            released: owners.into_iter().map(|job| (job.id, job)).collect(),
+            seen: owners.into_iter().map(|job| (job.id, job)).collect(),
             ..Self::empty(host)
         };
         let mut turns = Vec::new();
@@ -222,33 +227,39 @@ impl Projection {
         projection
     }
 
-    /// A job as the session last showed it: as the live slice holds it, as the
-    /// session let go of it, or as `window`'s pages read it.
+    /// A job as the session last showed it: as the live slice holds it, or as it was
+    /// last seen beside it.
     pub fn job<'a>(
         &'a self,
         live: &'a ObservationSnapshot,
-        window: Option<&'a super::Window>,
         job: &JobId,
     ) -> Option<&'a JobEnvelope> {
-        (live.jobs.get(job))
-            .or_else(|| self.released.get(job))
-            .or_else(|| window?.job(job))
+        live.jobs.get(job).or_else(|| self.seen.get(job))
     }
 
     /// Keep `jobs`, which the session let go of, as it left them. Returns whether
     /// there were any.
-    pub fn release(&mut self, jobs: &[JobEnvelope]) -> bool {
-        (self.released).extend(jobs.iter().map(|job| (job.id, job.clone())));
-        !jobs.is_empty()
+    pub fn release(&mut self, jobs: Vec<JobEnvelope>) -> bool {
+        let released = !jobs.is_empty();
+        self.seen.extend(jobs.into_iter().map(|job| (job.id, job)));
+        released
     }
 
-    /// Let go of the jobs kept for being let go of that neither an agent nor `shown`
+    /// Keep `jobs` as a page read them, but where the session let go of one since:
+    /// what the updates since the read left stays.
+    pub fn read(&mut self, jobs: Vec<JobEnvelope>) {
+        for job in jobs {
+            self.seen.entry(job.id).or_insert(job);
+        }
+    }
+
+    /// Let go of the jobs kept beside the live slice that neither an agent nor `shown`
     /// shows.
-    pub fn retain_released(&mut self, shown: &HashSet<JobId>) {
+    pub fn retain_seen(&mut self, shown: &HashSet<JobId>) {
         let owners: HashSet<_> = (self.agents.iter())
             .filter_map(|agent| agent.outline.owner_job)
             .collect();
-        (self.released).retain(|job, _| shown.contains(job) || owners.contains(job));
+        (self.seen).retain(|job, _| shown.contains(job) || owners.contains(job));
     }
 
     /// When `agent`'s open turn began.
@@ -272,7 +283,7 @@ impl Projection {
     }
 
     /// Note the requests an update changed, which history shows.
-    pub fn observe_requests(&mut self, requests: &[skyhook::session::RequestSeq]) {
+    pub fn observe_requests(&mut self, requests: &[skyhook_display::session::RequestSeq]) {
         self.changes
             .extend(requests.iter().copied().map(Dep::Request));
     }
@@ -308,7 +319,7 @@ impl Projection {
             _ => match agent
                 .outline
                 .owner_job
-                .and_then(|job| self.job(snapshot, None, &job))
+                .and_then(|job| self.job(snapshot, &job))
             {
                 Some(job) => job.timing.into(),
                 None => (self.last_turn.get(&agent.id).copied()).unwrap_or(Timing::Untimed),
@@ -355,14 +366,14 @@ impl Projection {
             let Some(id) = agent.outline.owner_job else {
                 continue;
             };
-            let (live, read) = (live.jobs.get(&id), self.released.get(&id));
+            let (live, read) = (live.jobs.get(&id), self.seen.get(&id));
             let job = if caught_up {
                 live.or(read)
             } else {
                 read.or(live)
             };
             let Some(job) = job else { continue };
-            if let Some(name) = &job.name {
+            if let Some(name) = &job.spec.name {
                 agent.name = name.to_string();
             }
             let until = match job.timing {
@@ -403,7 +414,7 @@ impl Projection {
         }
     }
     pub(super) fn job_target<'a>(&self, job: &'a JobEnvelope) -> Result<TargetRef, &'a str> {
-        if job.role == JobRole::Agent {
+        if job.spec.role == JobRole::Agent {
             self.agents
                 .iter()
                 .find(|agent| agent.outline.owner_job == Some(job.id))
@@ -411,13 +422,13 @@ impl Projection {
                     || {
                         self.child_target(
                             &job.agent,
-                            job.arguments.get(skyhook::tool::catalog::TARGET),
+                            job.spec.arguments.get(skyhook::tool::catalog::TARGET),
                         )
                     },
                     |agent| Ok(agent.outline.target.clone()),
                 )
         } else {
-            Ok(job.location.target.clone())
+            Ok(job.spec.location.target.clone())
         }
     }
     /// Why `job` failed, as its agent's capabilities render it.
@@ -448,7 +459,7 @@ impl Projection {
         let owner = agent
             .outline
             .owner_job
-            .and_then(|id| self.job(snapshot, None, &id));
+            .and_then(|id| self.job(snapshot, &id));
         if agent.terminal() {
             return State::Job(owner.map_or(JobState::Completed, |job| job.state));
         }
@@ -464,20 +475,18 @@ impl Projection {
                 let jobs: Vec<_> = (snapshot.jobs.values())
                     .filter(|job| job.agent == agent.id && !job.state.is_terminal())
                     .collect();
-                if !jobs.is_empty() && jobs.iter().all(|j| j.state == JobState::AwaitingApproval) {
-                    State::Waiting(WaitReason::Permission)
-                } else if jobs
+                if jobs
                     .iter()
-                    .any(|j| j.role == JobRole::Question || j.state == JobState::WaitingInput)
+                    .any(|j| j.spec.role == JobRole::Question || j.state == JobState::WaitingInput)
                 {
                     State::Waiting(WaitReason::Input)
                 } else if jobs
                     .iter()
-                    .any(|j| j.role == JobRole::Wait && j.state == JobState::Running)
+                    .any(|j| j.spec.role == JobRole::Wait && j.state == JobState::Running)
                 {
                     // A wait pauses the agent even while its background jobs keep running.
                     State::Waiting(WaitReason::Event)
-                } else if !jobs.is_empty() && jobs.iter().all(|j| j.role == JobRole::Agent) {
+                } else if !jobs.is_empty() && jobs.iter().all(|j| j.spec.role == JobRole::Agent) {
                     State::Waiting(WaitReason::Child)
                 } else if matches!(activity, Some(AgentActivity::Tools)) || !jobs.is_empty() {
                     State::RunningTools
@@ -505,11 +514,11 @@ mod tests {
     };
     use crate::tui::model::Tab;
     use serde_json::json;
-    use skyhook::interaction::{ApprovalReply, Prompt, PromptKind, Reply};
-    use skyhook::job::JobTransition;
-    use skyhook::provider::protocol::{AssistantItem, ContextId};
-    use skyhook::session::ObservedActivity;
-    use tokio::sync::mpsc::UnboundedReceiver;
+    use skyhook_display::Answer;
+    use skyhook_display::interaction::{ApprovalReply, PromptAnswer};
+    use skyhook_display::job::JobTransition;
+    use skyhook_display::provider::protocol::{AssistantItem, ContextId};
+    use skyhook_display::session::ObservedActivity;
 
     fn agent(projection: &Projection, id: &AgentId) -> AgentInfo {
         let mut agents = projection.agents.iter();
@@ -520,16 +529,11 @@ mod tests {
     /// summaries, as a resubscription builds, agrees.
     async fn status(app: &App, id: &AgentId) -> AgentDisplayState {
         let state = (app.projection).status(&agent(&app.projection, id), &app.snapshot);
-        let session = app.session().unwrap();
-        let agents = bounded(session.store().agents()).await.unwrap();
-        let owners = agents
-            .agents
-            .iter()
-            .filter_map(|agent| agent.outline.owner_job);
-        let owners = bounded(session.jobs().views(owners.collect()))
-            .await
-            .unwrap();
-        let fresh = Projection::new(agents, owners, &app.snapshot, session.host());
+        let viewer = app.viewer().unwrap();
+        let outlined = bounded(viewer.call(skyhook_display::Outline)).await;
+        let skyhook_display::Outlined { agents, owners } = outlined.unwrap();
+        let host = &viewer.facts().catalog.profile.host;
+        let fresh = Projection::new(agents, owners, &app.snapshot, host);
         assert_eq!(fresh.status(&agent(&fresh, id), &app.snapshot), state);
         state
     }
@@ -537,16 +541,16 @@ mod tests {
     /// The job `app` last saw created for `tool`, once there is one.
     fn job_for(app: &App, tool: &str) -> Option<JobId> {
         let mut jobs = app.snapshot.jobs.values().rev();
-        jobs.find(|job| job.tool == tool).map(|job| job.id)
+        jobs.find(|job| job.spec.tool == tool).map(|job| job.id)
     }
 
-    /// The reply to the next approval the session asks for.
-    async fn approval(prompts: &mut UnboundedReceiver<Prompt>) -> Reply<ApprovalReply> {
-        let prompt = bounded(prompts.recv()).await.unwrap();
-        let PromptKind::Approval { reply, .. } = prompt.kind else {
-            panic!("an approval")
-        };
-        reply
+    /// Allow once the first approval `app`'s session asks for.
+    async fn allow(app: &mut App) {
+        let asked = |app: &App| app.snapshot.views.prompts.keys().next().copied();
+        let prompt = observe_find(app, asked).await;
+        let answer = PromptAnswer::Approval(ApprovalReply::Allow);
+        let allowed = app.viewer().unwrap().call(Answer { prompt, answer });
+        bounded(allowed).await.unwrap();
     }
 
     /// An agent no job owns (the root) shows its last finished turn once idle.
@@ -567,7 +571,7 @@ mod tests {
         let shown = agent(&app.projection, &root);
         assert_eq!(app.projection.timing(&shown, &app.snapshot), took);
         // An app opening the session later reads it from the root's summary.
-        let (_viewer, opened) = viewing(app.session().unwrap(), Tab::Conversation).await;
+        let (_viewer, opened) = viewing(app.viewer().unwrap(), Tab::Conversation).await;
         let shown = agent(&opened.projection, &root);
         assert_eq!(opened.projection.timing(&shown, &opened.snapshot), took);
     }
@@ -592,6 +596,8 @@ mod tests {
         let working = ObservedActivity {
             state: AgentActivity::Working,
             since: 7,
+            queued: Vec::new(),
+            held: false,
         };
         snapshot.activity.insert(child.id.clone(), working);
         assert_eq!(app.projection.timing(&child, &snapshot), Timing::Since(7));
@@ -602,59 +608,62 @@ mod tests {
         assert_eq!(app.projection.timing(&child, &snapshot), ran);
     }
 
-    /// Closing a session stops its root mid-turn, and what it runs, as a crash
-    /// would: the session no longer works, and a reopen resumes the root, which
-    /// shows how it resumes, viewed and once running, never completed.
+    /// Stopping a session stops its root mid-turn, and what it runs: a reopen
+    /// resumes the root, which shows how it resumes, viewed and once running, never
+    /// completed.
     #[tokio::test]
     async fn a_stopped_root_resumes_rather_than_completing() {
         use crate::tui::app::{
             SlotKey,
             played::{played_fixture, sleeping_script},
-            tests::attach,
+            tests::{attach, shut_down},
         };
-        use skyhook::session::SessionPhase;
         let (_root, mut app, mut model, session) = played_fixture().await;
-        let _asked = ask(&session, "question");
+        let _asked = ask(app.viewer().unwrap(), "question");
         let _turn = model.turn().await;
-        let _script = sleeping_script(&session);
+        let _script = sleeping_script(app.viewer().unwrap());
         observe_until(&mut app, |app| app.snapshot.open_jobs()).await;
-        session.close().await.unwrap();
-        observe_until(&mut app, |app| app.snapshot.phase == SessionPhase::Closed).await;
-        assert!(!app.peer(SlotKey::default(), true).working);
-        let session = app
-            .create(skyhook::product::Opening::Resume(session.id()))
-            .await
-            .unwrap()
-            .session;
-        attach(&mut app, session.clone()).await;
+        shut_down(&app).await;
+        let viewer = app.resume(session.id()).await;
+        attach(&mut app, viewer.clone()).await;
         let stopped = AgentDisplayState::stopped(&TurnFailure::Interrupted);
         assert_eq!(app.peer(SlotKey::default(), true).state, stopped);
-        let root = app.root_agent().clone();
-        session
-            .record_status(root, "reopened".into())
-            .await
-            .unwrap();
-        let reopened = |event: &SessionEvent| matches!(event, SessionEvent::Status { message } if message == "reopened");
+        // A title runs the viewed session without running its root.
+        let title = Some("reopened".to_owned());
+        let renamed = viewer.call(skyhook_display::Rename { title });
+        bounded(renamed).await.unwrap();
+        let reopened = |event: &SessionEvent| matches!(event, SessionEvent::TitleSet { .. });
         observe_record(&mut app, reopened).await;
         assert_eq!(app.peer(SlotKey::default(), true).state, stopped);
-        session.shutdown().await.unwrap();
+        shut_down(&app).await;
     }
 
     /// A finished child shows its owner job's state; a child whose owner waits
     /// for its parent's input shows that over its own activity; recovery shows
-    /// without any job. Otherwise an agent's jobs say what it waits on, over its
-    /// running tools: approval while every job awaits it, then input, an event or
-    /// its children, as does an answered child whose own work still runs.
+    /// without any job, and an approval asked of it that it waits for permission.
+    /// Otherwise an agent's jobs say what it waits on, over its running tools:
+    /// input, an event or its children, as does an answered child whose own work
+    /// still runs.
     #[tokio::test]
     async fn display_precedence_preserves_terminal_owner_activity_and_job_order() {
         use AgentDisplayState as State;
-        let (_root, mut app, mut model, session, mut prompts) = attended_fixture().await;
+        let (_root, mut app, mut model, session) = attended_fixture().await;
         let root = app.root_agent().clone();
-        let mut turns = delegate(&session, &mut model, &[json!({"prompt": "ask"})]).await;
+        let mut turns = delegate(
+            app.viewer().unwrap(),
+            &mut model,
+            &[json!({"prompt": "ask"})],
+        )
+        .await;
         observe_until(&mut app, |app| !children(&app.journal).is_empty()).await;
         let child = children(&app.journal).remove(0);
         let doing = |app: &mut App, state| {
-            let activity = ObservedActivity { state, since: 0 };
+            let activity = ObservedActivity {
+                state,
+                since: 0,
+                queued: Vec::new(),
+                held: false,
+            };
             app.snapshot.activity.insert(child.clone(), activity);
         };
         doing(&mut app, AgentActivity::Reconnecting { attempt: 2 });
@@ -669,19 +678,17 @@ mod tests {
             call("exec-0", "exec", sleep.clone(), 0),
             call("exec-1", "exec", sleep, 1),
         ]);
-        let allow = approval(&mut prompts).await;
         let mut execs = Vec::new();
         for id in ["exec-0", "exec-1"] {
             let exec = observe_find(&mut app, |app| job_of_call(&app.journal, id)).await;
-            reached(&mut app, exec, JobTransition::AwaitingApproval).await;
+            reached(&mut app, exec, JobTransition::Pending).await;
             execs.push(exec);
         }
-        assert_eq!(
-            status(&app, &child).await,
-            State::Waiting(WaitReason::Permission)
-        );
+        observe_until(&mut app, |app| !app.snapshot.views.prompts.is_empty()).await;
+        let asked = app.agent_status(&agent(&app.projection, &child));
+        assert_eq!(asked, State::Waiting(WaitReason::Permission));
         // Allowed once, one call runs while the other still awaits approval.
-        allow.send(Ok(ApprovalReply::Allow)).unwrap();
+        allow(&mut app).await;
         let running = |app: &App| {
             let ran =
                 |exec: &JobId| recorded(&app.journal, job_state(*exec, JobTransition::Running));
@@ -726,7 +733,7 @@ mod tests {
         );
         assert_eq!(status(&app, &root).await, State::Waiting(WaitReason::Input));
 
-        answer_child(&session, owner, "{pick: 'this'}").await;
+        answer_child(app.viewer().unwrap(), owner, "{pick: 'this'}").await;
         let turn = next_turn(&mut model, &child).await;
         turn.answer("progress");
         let waiting =
@@ -752,7 +759,7 @@ mod tests {
         use AgentDisplayState as State;
         let (_root, mut app, mut model, session) = played_fixture().await;
         let root = app.root_agent().clone();
-        let _asked = ask(&session, "work");
+        let _asked = ask(app.viewer().unwrap(), "work");
         let (sleep, background) = (
             json!({"command": ["sleep", "60"]}),
             json!({"command": ["sleep", "60"], "bg": true}),
@@ -781,6 +788,8 @@ mod tests {
         let idle = ObservedActivity {
             state: AgentActivity::Idle,
             since: 0,
+            queued: Vec::new(),
+            held: false,
         };
         app.snapshot.activity.insert(root.clone(), idle);
         assert_eq!(status(&app, &root).await, State::RunningTools);
@@ -794,7 +803,7 @@ mod tests {
     async fn completion_grace_retires_once_and_running_owner_reopens() {
         let (_root, mut app, mut model, session) = played_fixture().await;
         let root = app.root_agent().clone();
-        let _asked = ask(&session, "delegate");
+        let _asked = ask(app.viewer().unwrap(), "delegate");
         let task = json!({"prompt": "work", "bg": true});
         model
             .turn()
@@ -856,7 +865,7 @@ mod tests {
         app.projection.reconcile(&burst);
         assert!(visible(&app.projection, index(&app), &root));
         let subscribed = app.snapshot.clone();
-        answer_child(&session, owner, "'more'").await;
+        answer_child(app.viewer().unwrap(), owner, "'more'").await;
         let running = job_state(owner, JobTransition::Running);
         observe_until(&mut app, |app| count(&app.journal, &running) == 2).await;
         // Subscribed before it ran again and summarised after: the updates since the

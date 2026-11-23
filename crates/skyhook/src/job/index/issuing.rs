@@ -25,14 +25,14 @@ impl Drop for Issuing {
 
 impl Jobs {
     fn issue(&mut self, parent: JobId) {
-        *self.calls.issuing.entry(parent).or_default() += 1;
+        *self.issuing.entry(parent).or_default() += 1;
     }
 
     fn issued(&mut self, parent: JobId) {
-        if let Some(count) = self.calls.issuing.get_mut(&parent) {
+        if let Some(count) = self.issuing.get_mut(&parent) {
             *count -= 1;
             if *count == 0 {
-                self.calls.issuing.remove(&parent);
+                self.issuing.remove(&parent);
                 self.dirty.job(parent);
             }
         }

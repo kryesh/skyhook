@@ -6,40 +6,10 @@ use libsql::Row;
 
 use super::agent_state::last_at;
 use super::{Db, DbResult, corrupt, decode::*, enum_column, optional_enum_column, params};
-use crate::{
-    session::TurnFailure,
-    session::{
-        EntryKind, MessageRole, TitleSource, UserPartKind, agent_state::stopped, core::Counters,
-        requests::PhaseKind,
-    },
-};
-
-/// A session list row, read without decoding the session.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionSummary {
-    /// The host that created this session.
-    pub host: crate::identity::HostName,
-    /// The user's title, else the newest automatic one, else the first text the
-    /// user sent the root agent, as a `Prompt` title.
-    pub title: Option<SessionTitle>,
-    /// When the session last did something: its newest record that
-    /// [`is_activity`](crate::session::SessionEvent::is_activity).
-    pub last_millis: i64,
-    /// How many entries the journal holds.
-    pub entries: u64,
-    /// The root agent's applied mode.
-    pub mode: Option<crate::config::mode::ModeName>,
-    /// The root agent's stopped turn, which resuming continues, if any. A root
-    /// that closed idle with deliveries pending has none, yet resumes interrupted.
-    pub stopped: Option<TurnFailure>,
-}
-
-/// A session's title and where it came from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionTitle {
-    pub text: String,
-    pub source: TitleSource,
-}
+use crate::session::{agent_state::stopped, core::Counters};
+use skyhook_display::session::{EntryKind, MessageRole, UserPartKind, requests::PhaseKind};
+use skyhook_display::session::{RootTurn, SessionSummary, SessionTitle};
+use skyhook_display::tool::policy::{CapabilitySet, ModeCapabilities};
 
 /// The first text the user sent the root agent, which [`root_prompt_params`] binds.
 const ROOT_PROMPT: &str = "\
@@ -116,7 +86,6 @@ pub(in crate::session) fn counters(db: &Db) -> DbResult<Counters> {
 
 /// Always one row, whether or not the session has a title or any activity.
 pub(in crate::session) fn summary(db: &Db) -> DbResult<SessionSummary> {
-    let host = host(db)?;
     let root = db.query_row(
         "SELECT (SELECT mode_name FROM agent_mode WHERE entry = s.granted), \
            s.last, f.failure, f.provider, f.detail, \
@@ -125,7 +94,7 @@ pub(in crate::session) fn summary(db: &Db) -> DbResult<SessionSummary> {
          LEFT JOIN failure f ON f.entry = s.last_entry",
         Vec::new(),
         |row| {
-            let mode = row.get::<Option<String>>(0)?.map(parsed).transpose()?;
+            let mode = parsed_at(row, 0)?;
             let last = last_at(row, 1)?;
             let phase = optional_enum_column::<PhaseKind>(row, 5)?;
             let incomplete = phase.is_some_and(|phase| phase != PhaseKind::Completed);
@@ -142,12 +111,12 @@ pub(in crate::session) fn summary(db: &Db) -> DbResult<SessionSummary> {
         title_params(),
         |row| {
             Ok(SessionSummary {
-                host: host.clone(),
                 title: title_at(row, 0)?,
                 last_millis: row.get(2)?,
                 entries: row.get(3)?,
                 mode: mode.clone(),
-                stopped: stopped.clone(),
+                turn: (stopped.clone()).map_or(RootTurn::Idle, RootTurn::Stopped),
+                asking: false,
             })
         },
     )?
@@ -155,11 +124,23 @@ pub(in crate::session) fn summary(db: &Db) -> DbResult<SessionSummary> {
 }
 
 /// The immutable session origin, read independently of the runtime's host.
-pub(in crate::session) fn host(db: &Db) -> DbResult<crate::identity::HostName> {
+pub(in crate::session) fn host(db: &Db) -> DbResult<skyhook_display::identity::HostName> {
     db.query_row("SELECT host FROM session", Vec::new(), |row| {
         parsed(row.get(0)?)
     })?
     .ok_or_else(|| corrupt("session origin is missing"))
+}
+
+/// What no agent of the session is granted.
+pub(in crate::session) fn blocked(db: &Db) -> DbResult<ModeCapabilities> {
+    let blocked = db.query(
+        "SELECT capability FROM session_blocked",
+        Vec::new(),
+        |row| parsed(row.get(0)?),
+    )?;
+    let blocked = blocked.into_iter().collect::<CapabilitySet>();
+    let refused = |refused| corrupt(format!("{refused}, in what the session blocks"));
+    blocked.try_into().map_err(refused)
 }
 
 /// The session list's title.

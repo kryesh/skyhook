@@ -9,12 +9,19 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 
 use super::{Config, ConfigError};
+use crate::config::mode::Instructions;
 use crate::{
-    config::mode::ModeName,
+    provider::{ModelEntry, dialect::AdmittedProvider},
+    target::Routes,
+};
+use skyhook_base::decode::Expected;
+use skyhook_display::config::mode::{Mode, ModeName};
+use skyhook_display::{
     identity::HostName,
+    product::RootMode,
     provider::{
-        dialect::{AdmittedProvider, CodecName},
-        model::{ModelEntry, ModelProfile, ModelRef, ProviderName},
+        CodecName,
+        model::{ModelProfile, ModelRef, ProviderName},
     },
 };
 
@@ -57,7 +64,8 @@ impl Config {
     /// contexts, or workspace access.
     pub fn into_runtime(self) -> Result<RuntimeConfig, ConfigError> {
         let providers = self.admit()?;
-        let default = self.sealable().map_err(ConfigError::Refused)?;
+        let default = self.sealable(Routes::Sessions);
+        let default = default.map_err(ConfigError::Refused)?;
         let first = providers
             .values()
             .position(|provider| !provider.models().is_empty())
@@ -143,19 +151,24 @@ impl RuntimeConfig {
         })
     }
 
-    /// Admit an external mode name, or the configured default when none is given.
-    /// Modes are looked up by name wherever they apply, so the admitted name is
-    /// the selection.
-    pub fn select_mode(&self, name: Option<&ModeName>) -> Result<&ModeName, ConfigError> {
-        let Some(name) = name else {
-            return Ok(self.default_mode());
-        };
-        let modes = &self.config().modes;
-        let known = modes.get_key_value(name).map(|(name, _)| name);
-        known.ok_or_else(|| ConfigError::Mode {
-            name: name.clone(),
-            declared: self.config().declared_modes(),
-        })
+    /// The modes a root that takes its mode as `root` says runs in, in declared order.
+    pub fn root_modes(
+        &self,
+        root: RootMode,
+    ) -> impl Iterator<Item = (&ModeName, &Mode<Instructions>)> {
+        root.modes(self.default_mode(), &self.config().modes)
+    }
+
+    /// Admit an external mode name for a root that takes its mode as `root` says. Modes
+    /// are looked up by name wherever they apply, so the admitted name is the selection.
+    pub fn select_mode(&self, name: &ModeName, root: RootMode) -> Result<&ModeName, ConfigError> {
+        let modes = || self.root_modes(root).map(|(name, _)| name);
+        modes()
+            .find(|mode| *mode == name)
+            .ok_or_else(|| ConfigError::Mode {
+                name: name.clone(),
+                declared: Expected(modes().cloned().collect()),
+            })
     }
 
     /// The mode a new session starts in; admission proved it declared.
@@ -211,10 +224,8 @@ impl ConfiguredModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{
-        dialect::{ModelSpec, ProviderSettings, compatible},
-        model::ModelName,
-    };
+    use crate::provider::dialect::{ModelSpec, ProviderSettings, compatible};
+    use skyhook_display::provider::model::ModelName;
     use std::assert_matches;
 
     const VENDOR: &str = "vendor 任意";
@@ -343,20 +354,23 @@ mod tests {
         assert_eq!(selected.profile().model.as_str(), "external:model/version");
         use crate::provider::dialect::{BuildError, ValueError, ValueField, ValueProblem};
         use skyhook_worker::secret::ResolveError;
+        let host = "test".parse().unwrap();
+        let workspace = crate::agent::Root::Local(root.path().into());
         assert!(matches!(
-            crate::agent::HarnessBuilder::configured(&selected, root.path(), "test".parse().unwrap()),
+            crate::agent::HarnessConfig::configured(&selected, workspace, root.path(), host),
             Err(ConfigError::Provider {
                 error: BuildError::Value(ValueError {
                     field: ValueField::ApiKey,
-                    problem: ValueProblem::Unreadable(ResolveError::NotSet(name)),
+                    problem: ValueProblem::Unreadable(ResolveError::NotSet),
                 }),
                 ..
-            }) if name == variable
+            })
         ));
 
         // Targets precede catalog checks.
         let mut raw = Config::from_yaml(&text("http://127.0.0.1:1/v1", "", "")).unwrap();
-        raw.targets = crate::yaml::parse("root:\n  host: unused\n  transport: {ssh: {}}").unwrap();
+        raw.targets =
+            skyhook_config::yaml::parse("root:\n  host: unused\n  transport: {ssh: {}}").unwrap();
         assert!(matches!(
             raw.clone().into_runtime(),
             Err(ConfigError::Refused(_))

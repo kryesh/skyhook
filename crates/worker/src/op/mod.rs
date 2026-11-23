@@ -2,31 +2,44 @@
 //! one call, with its guards inside, and answers with typed facts, never text.
 
 mod error;
+#[cfg(not(target_family = "wasm"))]
 mod exec;
+#[cfg(not(target_family = "wasm"))]
 mod fetch;
+#[cfg(not(target_family = "wasm"))]
 mod files;
 mod path;
+#[cfg(not(target_family = "wasm"))]
 mod relay;
+#[cfg(not(target_family = "wasm"))]
 mod search;
 
-pub use error::{FsError, IoKind, OsError};
+#[cfg(not(target_family = "wasm"))]
+pub use error::FsError;
+pub use error::{IoKind, OsError};
+#[cfg(not(target_family = "wasm"))]
 pub use exec::{
-    Exec, ExecEnd, ExecEvent, ExecStatus, ExitStatus, Extent, Pipe, Program, SpilledStream,
-    StreamRest, StreamSpill,
+    Exec, ExecEnd, ExecEvent, ExecStatus, ExitStatus, Extent, Program, SpilledStream, StreamRest,
+    StreamSpill,
 };
+#[cfg(not(target_family = "wasm"))]
 pub use fetch::{
     ClientIdentity, ContentType, DownloadStep, Fetch, FetchBody, FetchEvent, FetchOutput,
     FetchStep, Fetched, Headers, HttpMethod, HttpRequestUrl, Redirect, RedirectPolicy, UrlError,
 };
+#[cfg(not(target_family = "wasm"))]
 pub use files::{
-    Content, CreateDirs, Directories, Entry, EntryKind, Read, ReadEnd, ReadEvent, ReadFrom,
+    Content, CreateDirs, Directories, Entry, EntryKind, Mode, Read, ReadEnd, ReadEvent, ReadFrom,
     ReadMode, Remove, RemoveKind, Replace, SHOWN_LINES, Write, Written,
 };
 pub use path::{
     PathKind, Protected, Resolution, Resolve, Resolved, ResolvedPath, TargetPath, Workspace,
 };
+#[cfg(not(target_family = "wasm"))]
 pub use relay::{Open, StreamOutput};
+#[cfg(not(target_family = "wasm"))]
 pub(crate) use search::MATCH_CONTEXT_BYTES;
+#[cfg(not(target_family = "wasm"))]
 pub use search::{
     Case, Excerpt, Glob, MatchLine, REGEX_SIZE_LIMIT, Search, SearchEvent, SkipReason, Skipped,
     excerpt, line_matcher,
@@ -34,7 +47,7 @@ pub use search::{
 
 use std::{future::Future, io, pin::Pin};
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::AsyncRead;
 
 /// The most bytes one input chunk of a stream carries, each sent as one frame; an
@@ -45,6 +58,12 @@ pub const CHUNK_BYTES: usize = 32 * 1024;
 /// target could be reached and answer at all.
 pub type Answer<T, E, U> = Result<Result<T, E>, U>;
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum Pipe {
+    Stdout,
+    Stderr,
+}
+
 /// What an operation that emits no events, or cannot fail, has none of.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub enum Never {}
@@ -52,6 +71,9 @@ pub enum Never {}
 /// One tool's data-plane work on a target: a request, the events it streams back,
 /// and the facts it ends with.
 pub trait Operation: Serialize + DeserializeOwned + Send + Sized + 'static {
+    /// What performs it: any machine, as a [`Local`](crate::local::Local), or what
+    /// only some machines serve as.
+    type On: Clone + Send + Sync + 'static;
     type Event: Serialize + DeserializeOwned + Send + 'static;
     type End: Serialize + DeserializeOwned + Send + 'static;
     type Error: Serialize + DeserializeOwned + Send + 'static;
@@ -67,10 +89,17 @@ pub trait Operation: Serialize + DeserializeOwned + Send + Sized + 'static {
         Vec::new()
     }
 
+    /// Whether an end answers this request: any end of the operation, unless the request
+    /// asks a batch, whose end holds one answer for each item asked. A peer's end that
+    /// does not is no answer of it.
+    fn answers(&self) -> impl Fn(&Self::End) -> bool + Send + 'static {
+        |_: &Self::End| true
+    }
+
     /// Perform the operation on this machine.
     fn perform(
         self,
-        local: &crate::local::Local,
+        on: &Self::On,
         events: Events<Self::Event>,
     ) -> impl Future<Output = Result<Self::End, Self::Error>> + Send;
 }
@@ -80,7 +109,7 @@ pub trait Operation: Serialize + DeserializeOwned + Send + Sized + 'static {
 pub struct Events<E>(tokio::sync::mpsc::Sender<E>);
 
 impl<E: Send> Events<E> {
-    pub(crate) fn new(sender: tokio::sync::mpsc::Sender<E>) -> Self {
+    pub fn new(sender: tokio::sync::mpsc::Sender<E>) -> Self {
         Self(sender)
     }
 
@@ -90,6 +119,7 @@ impl<E: Send> Events<E> {
 
     /// Send `event` unless those before it still wait to be taken: whether it was
     /// sent. Nothing waits for its reader.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn offer(&self, event: E) -> bool {
         self.0.try_send(event).is_ok()
     }
@@ -100,6 +130,7 @@ impl<E: Send> Events<E> {
     }
 
     /// [`send`](Self::send) from a blocking thread.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn send_blocking(&self, event: E) -> io::Result<()> {
         (self.0.blocking_send(event)).map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
@@ -138,7 +169,7 @@ impl std::fmt::Debug for Input {
 }
 
 /// The bytes of an [`Input`] never travel inside the request that carries it.
-pub(crate) mod input {
+pub mod input {
     pub fn serialize<S: serde::Serializer>(_: &super::Input, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_unit()
     }

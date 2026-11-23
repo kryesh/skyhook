@@ -5,10 +5,10 @@ use crate::tui::app::{App, Peer, PeerSession, SlotKey, TITLE_CHARS, Work};
 use crate::tui::format::{Precision, local_time};
 use crate::tui::model::AgentDisplayState;
 use chrono::{Local, NaiveDate};
-use skyhook::identity::{HostName, SessionId};
-use skyhook::product::Identity;
-use skyhook::session::SessionStore;
-use std::path::{Path, PathBuf};
+use skyhook::display::Sessions;
+use skyhook_display::identity::SessionId;
+use skyhook_display::session::RootTurn;
+use skyhook_display::{Held, List, SessionRow};
 
 /// A switch-session row: an open session by host key, or one saved on disk.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,7 +48,6 @@ enum Group {
 /// A session saved in the workspace, as its row shows it.
 struct Saved {
     id: SessionId,
-    host: HostName,
     last: i64,
     label: String,
     events: String,
@@ -56,17 +55,42 @@ struct Saved {
     state: SavedStatus,
 }
 
+impl From<SessionRow> for Saved {
+    fn from(row: SessionRow) -> Self {
+        let SessionRow {
+            id, summary, held, ..
+        } = row;
+        let state = match held {
+            Held::Here | Held::Elsewhere => SavedStatus::Locked,
+            // One free here is open nowhere, so it is never working.
+            Held::Free => SavedStatus::Closed(match &summary.turn {
+                RootTurn::Stopped(failure) => AgentDisplayState::stopped(failure),
+                RootTurn::Idle | RootTurn::Working => AgentDisplayState::Ready,
+            }),
+            Held::Unknown => SavedStatus::Unknown,
+        };
+        let label = (summary.title.as_ref())
+            .map_or_else(|| id.to_string(), |title| brief(&title.text, TITLE_CHARS));
+        Self {
+            id,
+            last: summary.last_millis,
+            label,
+            events: format!("{} events", summary.entries),
+            mode: summary
+                .mode
+                .map(|mode| mode.to_string())
+                .unwrap_or_default(),
+            state,
+        }
+    }
+}
+
 impl Saved {
     /// Its label and columns, with its last activity shown as `time`.
-    fn row(self, time: String, current_host: &HostName) -> (String, Vec<String>) {
-        let host = if self.host == *current_host {
-            self.host.to_string()
-        } else {
-            format!("{} · view-only", self.host)
-        };
+    fn row(self, time: String) -> (String, Vec<String>) {
         (
             self.label,
-            vec![self.id.to_string(), self.events, self.mode, time, host],
+            vec![self.id.to_string(), self.events, self.mode, time],
         )
     }
 }
@@ -74,23 +98,18 @@ impl Saved {
 /// The current session first, then the other activated sessions, working ones
 /// first, then every other open or saved session, each group newest first.
 /// Activated rows are emphasized. Each row's columns, right to left by importance: when it was last active, its
-/// mode, how many events it holds, and its id. Host identity remains visible longest.
+/// mode, how many events it holds, and its id.
 async fn load_sessions(
-    root: PathBuf,
+    sessions: Sessions,
     peers: Vec<Peer>,
     today: NaiveDate,
-    identity: &Identity,
 ) -> Result<Vec<Item<SessionRef>>, String> {
-    let saved = load_saved(&root, identity).await?;
-    Ok(session_rows(saved, &peers, today, &identity.host))
+    let saved = sessions.call(List).await.map_err(|e| e.to_string())?;
+    let saved = saved.into_iter().map(Saved::from).collect();
+    Ok(session_rows(saved, &peers, today))
 }
 
-fn session_rows(
-    mut saved: Vec<Saved>,
-    peers: &[Peer],
-    today: NaiveDate,
-    current_host: &HostName,
-) -> Vec<Item<SessionRef>> {
+fn session_rows(mut saved: Vec<Saved>, peers: &[Peer], today: NaiveDate) -> Vec<Item<SessionRef>> {
     let time = |last| local_time(last, today, &Local, Precision::Minutes);
     let mut rows: Vec<_> = peers
         .iter()
@@ -101,7 +120,7 @@ fn session_rows(
                 index.map(|index| saved.remove(index))
             };
             let draft = || {
-                let columns = ["", "", "", "draft", current_host.as_str()].map(String::from);
+                let columns = ["", "", "", "draft"].map(String::from);
                 ("New session".to_owned(), columns.into(), Recency::Now)
             };
             let (label, columns, recency) = match peer.session {
@@ -113,15 +132,10 @@ fn session_rows(
                 }
                 PeerSession::Open { id, last, .. } => {
                     let (label, columns) = match take(id) {
-                        Some(row) => row.row(time(last), current_host),
+                        Some(row) => row.row(time(last)),
                         None => {
-                            let columns = [
-                                id.to_string(),
-                                String::new(),
-                                String::new(),
-                                time(last),
-                                String::new(),
-                            ];
+                            let columns =
+                                [id.to_string(), String::new(), String::new(), time(last)];
                             ("New session".to_owned(), columns.into())
                         }
                     };
@@ -145,7 +159,7 @@ fn session_rows(
         .collect();
     rows.extend(saved.into_iter().map(|row| {
         let (value, last) = (SessionRef::Saved(row.id, row.state), row.last);
-        let (label, columns) = row.row(time(last), current_host);
+        let (label, columns) = row.row(time(last));
         let item = Item::columned(value, label, "", columns);
         ((Group::Rest, false, Recency::At(last)), item)
     }));
@@ -153,55 +167,15 @@ fn session_rows(
     rows.into_iter().map(|(_, item)| item).collect()
 }
 
-/// Every saved session in `root` as `identity` sees it.
-async fn load_saved(root: &Path, identity: &Identity) -> Result<Vec<Saved>, String> {
-    let scans =
-        skyhook::session::SessionStore::read_each(root, |id| scan(root, id, identity)).await;
-    let sessions = scans.map_err(|e| e.to_string())?;
-    Ok(sessions.into_iter().flatten().collect())
-}
-
-/// One saved session's row, read without opening it; a session whose summary
-/// cannot be read, or that this product could not open as its own, is left out.
-async fn scan(root: &Path, id: SessionId, identity: &Identity) -> Option<Saved> {
-    let (summary, open) = tokio::join!(
-        SessionStore::summary(root, id, Some(identity.owner())),
-        SessionStore::is_open(root, id)
-    );
-    let summary = summary.ok()?;
-    let state = match open {
-        Ok(true) => SavedStatus::Locked,
-        Ok(false) => SavedStatus::Closed(
-            (summary.stopped.as_ref()).map_or(AgentDisplayState::Ready, AgentDisplayState::stopped),
-        ),
-        Err(_) => SavedStatus::Unknown,
-    };
-    let label = (summary.title.as_ref())
-        .map_or_else(|| id.to_string(), |title| brief(&title.text, TITLE_CHARS));
-    Some(Saved {
-        id,
-        host: summary.host,
-        last: summary.last_millis,
-        label,
-        events: format!("{} events", summary.entries),
-        mode: summary
-            .mode
-            .map(|mode| mode.to_string())
-            .unwrap_or_default(),
-        state,
-    })
-}
-
 impl App {
     pub(in crate::tui::app) fn open_sessions(&mut self) {
-        let root = self.launch.sessions().to_owned();
-        let identity = self.launch.identity().clone();
+        let sessions = self.sessions.clone();
         let (peers, today) = (self.peers.clone(), self.clock.day());
         let tx = self.tx.clone();
         self.open("Switch session", MenuKind::Sessions(vec![]));
         let id = self.menu.as_ref().unwrap().id;
         tokio::spawn(async move {
-            let result = load_sessions(root, peers, today, &identity).await;
+            let result = load_sessions(sessions, peers, today).await;
             let _ = tx.send(Work::MenuLoaded(MenuLoaded::Sessions(id, result)));
         });
     }
@@ -214,68 +188,40 @@ mod tests {
     /// The current session leads even while only viewed, then the other
     /// activated sessions, working first, then viewed, unstarted and saved ones,
     /// each group newest first; activated rows are bold.
-    #[tokio::test]
-    async fn switch_menu_pins_current_then_activated_sessions_then_orders_by_last_activity() {
-        use crate::tui::app::{
-            played::{ask, played},
-            session::Activation::{Activated, Viewed},
-            tests::draft_fixture,
-        };
-        use skyhook::job::JobState;
-        let (_root, app) = draft_fixture().await;
-        let root = app.launch.sessions().to_owned();
-        // Only the saved rows' states need real sessions; the rest are open peers,
-        // whose saved rows are stand-ins.
-        let mut stores = vec![];
-        for index in 2..5 {
-            let (session, mut model) = played(&app.launch).await;
-            // A prompt no answer followed resumes interrupted; its request, sent once
-            // the prompt commits, stays open.
-            let _unanswered = if index == 3 {
-                drop(ask(&session, "unanswered"));
-                Some(model.turn().await)
-            } else {
-                None
+    #[test]
+    fn switch_menu_pins_current_then_activated_sessions_then_orders_by_last_activity() {
+        use crate::tui::app::session::Activation::{Activated, Viewed};
+        use skyhook_display::job::JobState;
+        use skyhook_display::session::{RootTurn, SessionSummary, TurnFailure};
+        let ids: Vec<_> = (0..8).map(|_| SessionId::generate().unwrap()).collect();
+        // One saved session stopped with its prompt unanswered, and another instance
+        // holds one.
+        let listed = |index: usize, last_millis| {
+            let summary = SessionSummary {
+                title: None,
+                last_millis,
+                entries: 0,
+                mode: None,
+                turn: match index {
+                    3 => RootTurn::Stopped(TurnFailure::Interrupted),
+                    _ => RootTurn::Idle,
+                },
+                asking: false,
             };
-            // Keep one session held open through the scan.
-            if index != 4 {
-                session.shutdown().await.unwrap();
-                session.close().await.unwrap();
-            }
-            let last = session.store().observe().snapshot.last_activity.unwrap();
-            stores.push((session, last));
-        }
-        let mut saved = load_saved(&root, app.launch.identity()).await.unwrap();
-        assert_eq!(saved.len(), 3);
-        for row in &saved {
-            let (_, last) = (stores.iter())
-                .find(|(session, _)| session.id() == row.id)
-                .unwrap();
-            assert_eq!(row.last, *last);
-        }
-        let ids: Vec<_> = (0..8)
-            .map(|index| match index {
-                2..5 => stores[index - 2].0.id(),
-                _ => SessionId::generate().unwrap(),
+            let held = match index {
+                4 => Held::Elsewhere,
+                _ => Held::Free,
+            };
+            Saved::from(SessionRow {
+                id: ids[index],
+                product: "skyhook".parse().unwrap(),
+                site: skyhook_display::Site::Own,
+                summary,
+                held,
             })
-            .collect();
-        saved.extend([0, 1, 5, 6, 7].map(|index| Saved {
-            id: ids[index],
-            host: "skyhook".parse().unwrap(),
-            last: 0,
-            label: String::new(),
-            events: String::new(),
-            mode: String::new(),
-            state: SavedStatus::Closed(AgentDisplayState::Ready),
-        }));
-        for row in &mut saved {
-            let index = ids.iter().position(|id| *id == row.id).unwrap();
-            // Appends use wall time; row ordering must not depend on clock resolution.
-            row.last = [5, 6, 20, 40, 30, 7, 8, 9][index];
-        }
-        // Another host's saved session is listed, labelled view-only.
-        let foreign = saved.iter_mut().find(|row| row.id == ids[2]).unwrap();
-        foreign.host = "other-host".parse().unwrap();
+        };
+        let last = [5, 6, 20, 40, 30, 7, 8, 9].into_iter().enumerate();
+        let saved: Vec<_> = last.map(|(index, last)| listed(index, last)).collect();
         let keys: Vec<_> = std::iter::successors(Some(SlotKey::default()), |key| Some(key.next()))
             .take(6)
             .collect();
@@ -312,7 +258,7 @@ mod tests {
             peer(keys[5], open(ids[7], 50, Viewed), false),
         ];
         let today = Local::now().date_naive();
-        let items = session_rows(saved, &peers, today, &"skyhook".parse().unwrap());
+        let items = session_rows(saved, &peers, today);
         let rows: Vec<_> = items.iter().map(|item| item.value).collect();
         let live = [keys[0], keys[1], keys[3], keys[4], keys[2], keys[5]].map(SessionRef::Live);
         assert_eq!(rows.len(), 9);
@@ -336,16 +282,11 @@ mod tests {
         assert_eq!(time(0), local_time(1, today, &Local, Precision::Minutes));
         assert_eq!(items[0].columns[0], ids[0].to_string());
         assert!(time(2) == "draft" && time(4) == "draft");
-        let host = |index: usize| items[index].columns.last().unwrap().as_str();
-        assert_eq!(host(8), "other-host · view-only");
-        assert_eq!(host(7), "skyhook");
 
         // Once activated, the current session is bold too.
         let mut peers = peers;
         peers[0].session = open(ids[0], 1, Activated);
-        let items = session_rows(vec![], &peers, today, &"skyhook".parse().unwrap());
+        let items = session_rows(vec![], &peers, today);
         assert!(items[0].value == live[0] && items[0].emphasis == strong);
-        stores[2].0.shutdown().await.unwrap();
-        stores[2].0.close().await.unwrap();
     }
 }

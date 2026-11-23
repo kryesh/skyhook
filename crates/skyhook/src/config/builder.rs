@@ -1,14 +1,12 @@
 //! A configuration built in code.
 
-use super::{
-    Config, ConfigError,
-    mode::{Mode, ModeName},
-};
-use crate::provider::{
-    dialect::RawProviderConfig,
-    model::{ModelRef, ProviderName},
-};
-use crate::target::TargetConfig;
+use super::{Config, ConfigError};
+use crate::config::mode::Instructions;
+use crate::provider::dialect::RawProviderConfig;
+use crate::target::TargetEntry;
+use skyhook_display::config::mode::Mode;
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::provider::model::{ModelRef, ProviderName};
 
 /// A [`Config`] built in code and admitted as a parsed document is. It declares the named
 /// entries a configuration is made of, each a section a host writes or deserializes on its
@@ -24,13 +22,13 @@ impl ConfigBuilder {
     }
 
     /// Declare a mode after the built-in `general`, or in its place under that name.
-    pub fn mode(mut self, name: ModeName, mode: Mode) -> Self {
+    pub fn mode(mut self, name: ModeName, mode: Mode<Instructions>) -> Self {
         self.0.modes.insert(name, mode);
         self
     }
 
     /// Declare an execution target.
-    pub fn target(mut self, name: impl Into<String>, target: TargetConfig) -> Self {
+    pub fn target(mut self, name: impl Into<String>, target: TargetEntry) -> Self {
         self.0.targets.entries.insert(name.into(), target);
         self
     }
@@ -47,7 +45,7 @@ impl ConfigBuilder {
         self
     }
 
-    /// The configuration, refused for what [`Config::into_runtime`] refuses.
+    /// The configuration, refused as [`Config::validate`] refuses it.
     pub fn build(self) -> Result<Config, ConfigError> {
         self.0.validate()?;
         Ok(self.0)
@@ -57,7 +55,7 @@ impl ConfigBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::yaml::parse;
+    use skyhook_config::yaml::parse;
 
     /// A configuration built from its entries is the one their document parses to, and
     /// is refused as that document is.

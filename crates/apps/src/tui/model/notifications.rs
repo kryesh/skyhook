@@ -8,8 +8,8 @@ use super::{Entry, EntryKey, View};
 use crate::text::brief;
 use crate::tui::format::clean;
 use serde_json::Value;
-use skyhook::job::JobRole;
-use skyhook::session::{JobEvent, RecordSeq};
+use skyhook_display::job::JobRole;
+use skyhook_display::session::{JobEvent, RecordSeq};
 
 /// Show the events where the model received them, using their historical payload
 /// rather than the job's latest output (the same job may have since resumed). A
@@ -43,11 +43,11 @@ pub(super) fn job_event_entries(
             match event {
                 JobEvent::Message(message) => {
                     let job = inputs.job(&message.id);
-                    let tool = job.map_or(JobRole::Agent.as_str(), |job| job.tool.as_str());
+                    let tool = job.map_or(JobRole::Agent.as_str(), |job| job.spec.tool.as_str());
                     header.push(Run::new(tool, Role::ToolName));
                     header.push(Run::new(format!(" #{}", message.id), Role::Muted));
                     let name = (message.name.as_ref())
-                        .or_else(|| job.and_then(|job| job.name.as_ref()))
+                        .or_else(|| job.and_then(|job| job.spec.name.as_ref()))
                         .map(|name| name.as_str());
                     if let Some(name) = name {
                         header.push(Run::new(" · ", Role::Muted));
@@ -68,7 +68,7 @@ pub(super) fn job_event_entries(
                     let job = id.and_then(|id| inputs.job(&id));
                     let tool = job_view
                         .tool()
-                        .or_else(|| job.map(|job| job.tool.as_str()))
+                        .or_else(|| job.map(|job| job.spec.tool.as_str()))
                         .unwrap_or("job");
                     let state = job.map_or(job_view.state(), |job| job.state);
                     header.push(Run::new(tool, Role::ToolName));
@@ -80,7 +80,7 @@ pub(super) fn job_event_entries(
                     header.push(Run::new(state_name(state), state_role(state)));
                     if let Some(body) = &mut body {
                         body.line("Notification received by model", Role::Muted);
-                        let args = job.map_or(&Value::Null, |job| &job.arguments);
+                        let args = job.map_or(&Value::Null, |job| &job.spec.arguments);
                         body.output(Hints::new(tool, args), Some(job_view), &[]);
                     }
                 }
@@ -107,13 +107,13 @@ mod tests {
     };
     use crate::tui::model::Surface;
     use serde_json::json;
-    use skyhook::config::RuntimeConfig;
-    use skyhook::job::JobTransition;
-    use skyhook::session::RecordSeq;
+    use skyhook_display::Catalog;
+    use skyhook_display::job::JobTransition;
+    use skyhook_display::session::RecordSeq;
 
     use super::super::{EntryView, Projection, Tab, Window, tests::root};
     use crate::tui::model::OutputStore;
-    use skyhook::session::ObservationSnapshot;
+    use skyhook_display::session::ObservationSnapshot;
 
     /// The cards of `events` for jobs as `live` shows them.
     fn events(
@@ -121,7 +121,7 @@ mod tests {
         live: &ObservationSnapshot,
         view: &View,
         all: bool,
-        config: &RuntimeConfig,
+        catalog: &Catalog,
     ) -> Vec<Entry> {
         let agent = root(1);
         let window = Window::empty(
@@ -149,21 +149,21 @@ mod tests {
             presentation,
             outputs: &outputs,
             unsaved: &[],
-            config,
+            catalog,
         };
         job_event_entries(RecordSeq::default(), 0, events, inputs, view, all)
     }
 
     #[tokio::test]
     async fn intermediate_agent_messages_are_historical_expandable_job_events() {
-        let (_root, mut app, mut model, session) = played_fixture().await;
-        let config = app.launch.model().config().clone();
+        let (_root, mut app, mut model, _session) = played_fixture().await;
+        let config = app.catalog().clone();
         let task = json!({"prompt": "ask", "name": "current-name"});
-        asking_child(&session, &mut model, task).await;
+        asking_child(app.viewer().unwrap(), &mut model, task).await;
         let job = observe_find(&mut app, |app| job_of_call(&app.journal, "agent-0")).await;
         reached(&mut app, job, JobTransition::WaitingInput).await;
         let message = "Both reviewer gaps are fixed.\nChecking \"native\" replay — next.";
-        let reply = [JobEvent::Message(skyhook::job::AgentMessage {
+        let reply = [JobEvent::Message(skyhook_display::job::AgentMessage {
             id: job,
             name: Some("implement-native-replay".parse().unwrap()),
             message: RecordSeq::default().message(),
@@ -207,7 +207,7 @@ mod tests {
             assert!(text.contains("Which one?"));
         };
         headed(&app.snapshot, "Waiting for input");
-        answer_child(&session, job, "{pick: 'this'}").await;
+        answer_child(app.viewer().unwrap(), job, "{pick: 'this'}").await;
         model.turn().await.answer("done");
         observe_record(&mut app, job_finished(job)).await;
         headed(&app.snapshot, "Completed");

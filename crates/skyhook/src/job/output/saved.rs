@@ -1,6 +1,6 @@
 //! Saved output documents and captures: loading, preparing and sizing them.
 use super::*;
-use crate::session::{CaptureExtent, StagedBytes};
+use crate::session::{CaptureExtent, Product, StagedBytes};
 use skyhook_worker::fs::spill::SpillError;
 
 /// Strings longer than this are offloaded from a saved document into captures.
@@ -19,9 +19,9 @@ pub(crate) struct Output {
     pub(super) reads: crate::session::Reads,
     pub(super) changes: crate::session::OutputChanges,
     pub(super) spill: Spill,
-    session: crate::identity::SessionId,
+    session: skyhook_display::identity::SessionId,
     pub(super) job: JobId,
-    pub(super) invocation: crate::job::Invocation,
+    pub(super) invocation: skyhook_display::job::Invocation,
 }
 
 impl Output {
@@ -30,7 +30,7 @@ impl Output {
         store: &crate::session::SessionStore,
         spill: &Spill,
         job: JobId,
-        invocation: crate::job::Invocation,
+        invocation: skyhook_display::job::Invocation,
     ) -> Self {
         Self {
             db: store.outputs(),
@@ -61,14 +61,6 @@ impl Output {
     }
 }
 
-/// One run's terminal product. `result` is `None` when the run produced none; a
-/// literal null result is `Some(Value::Null)`.
-pub(super) struct Product {
-    pub(super) result: Option<Value>,
-    /// Every capture the producer finished was admitted into the result.
-    pub(super) captures_complete: bool,
-}
-
 impl Product {
     /// The product as pointers address it: `{"result": ...}`, with referenced
     /// fields as placeholders and a missing result as null.
@@ -93,9 +85,6 @@ pub(crate) struct Saved {
     pub(super) unreadable: BTreeMap<FieldPointer, Unreadable>,
     /// The latest of each capture whose target is keeping its stream as it runs.
     following: std::collections::HashMap<i64, crate::session::LiveTail>,
-    /// The captures whose file failed a reader of this snapshot, until
-    /// [`Saved::reading`] makes their fields unreadable.
-    lost: (reader::Lost, std::sync::mpsc::Receiver<(i64, Unreadable)>),
 }
 
 /// Why the file the session host kept a field in cannot be read, as its user is told.
@@ -119,17 +108,7 @@ impl Unreadable {
             Err(error) => Some(Self::Os(error.kind().into())),
             Ok(found) if !found.is_file() => Some(Self::NotRegular),
             Ok(found) if found.len() < extent.bytes => Some(Self::Short),
-            Ok(_) => None,
-        }
-    }
-
-    /// Why a read of a field's file failed with `error`.
-    pub(super) fn read(error: &std::io::Error) -> Self {
-        use skyhook_worker::op::FsError;
-        match error.get_ref().and_then(|source| source.downcast_ref()) {
-            Some(FsError::NotRegular) => Self::NotRegular,
-            _ if error.kind() == std::io::ErrorKind::UnexpectedEof => Self::Short,
-            _ => Self::Os(error.kind().into()),
+            Ok(_) => (std::fs::File::open(path).err()).map(|error| Self::Os(error.kind().into())),
         }
     }
 }
@@ -138,74 +117,48 @@ impl Saved {
     pub(crate) fn load(output: &Output) -> Result<Self, ToolError> {
         output.changes.read(output.run());
         let rows = output.reads.saved(output.run()).map_err(database)?;
-        let mut saved = Self::of(output.reads.clone(), rows)?;
+        let mut saved = Self::of(output.reads.clone(), rows);
         saved.following = output.changes.following();
         Ok(saved)
     }
 
     /// What a run saved, from its `rows`; capture bytes are read through `reads`.
-    pub(crate) fn of(
-        reads: crate::session::Reads,
-        rows: crate::session::SavedRows,
-    ) -> Result<Self, ToolError> {
+    pub(crate) fn of(reads: crate::session::Reads, rows: crate::session::SavedRows) -> Self {
         let crate::session::SavedRows {
-            output: saved,
+            product,
             captures,
             presented,
         } = rows;
-        let (product, fields) = match saved {
-            Some(saved) => {
-                let result = saved.result.as_deref().map(serde_json::from_str);
-                let product = Product {
-                    result: result.transpose()?,
-                    captures_complete: saved.captures_complete,
-                };
-                (Some(product), saved.fields.into_iter().collect())
-            }
-            None => (None, BTreeSet::new()),
-        };
+        let (product, fields) = product.unzip();
         let unreadable = captures
             .iter()
             .filter_map(|capture| Some((capture.pointer.clone(), Unreadable::of(capture)?)));
-        Ok(Self {
+        Self {
             reads,
             product,
-            fields,
+            fields: fields.unwrap_or_default(),
             presented,
             following: Default::default(),
-            lost: std::sync::mpsc::channel(),
             unreadable: unreadable.collect(),
             captures: captures
                 .into_iter()
                 .map(|capture| (capture.pointer.clone(), capture))
                 .collect(),
-        })
+        }
     }
 
-    /// What `read` makes of this snapshot, with the snapshot. A field whose file
-    /// fails `read` is unreadable from then on, and `read` starts over: the failure
-    /// is that field's, as if its file had been found gone.
-    pub(crate) fn reading<T>(
-        mut self,
-        read: impl Fn(&Self) -> Result<T, ToolError>,
-    ) -> Result<(Self, T), ToolError> {
-        loop {
-            let made = read(&self);
-            let mut found = false;
-            for (capture, why) in self.lost.1.try_iter() {
-                if let Some(row) = self.captures.values().find(|row| row.id == capture) {
-                    found |= self.unreadable.insert(row.pointer.clone(), why).is_none();
-                }
-            }
-            if !found {
-                return Ok((self, made?));
-            }
-        }
+    /// How a read of this snapshot fails with `error`: as saved output no longer
+    /// available once a field's file, readable as the snapshot was loaded, is not.
+    pub(super) fn failed(&self, error: ToolError) -> ToolError {
+        let lost = (self.captures.values()).find(|capture| {
+            !self.unreadable.contains_key(&capture.pointer) && Unreadable::of(capture).is_some()
+        });
+        lost.map_or(error, |capture| files::unavailable(&capture.pointer))
     }
 
     /// A reader of what the session holds of `capture`.
     pub(super) fn reader(&self, capture: &CaptureRow) -> reader::CaptureReader {
-        reader::CaptureReader::new(self.reads.clone(), capture.id).reporting(self.lost.0.clone())
+        reader::CaptureReader::new(self.reads.clone(), capture.id)
     }
 
     /// What the session holds of any registered capture at `field`, complete or not:
@@ -542,20 +495,25 @@ pub(super) fn hydrate(saved: &Saved, value: Value) -> Result<Value, ToolError> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// The bytes automatic presentation emits for this output, which notification
-/// batching budgets: the previewed result, its shape and its truncation records, or
-/// a page when it cannot be previewed.
-pub(crate) fn presented_size(output: &Output) -> usize {
+/// Automatic presentation's projection of this output, which its delivery presents,
+/// and the bytes that emits, which notification batching budgets: the previewed
+/// result, its shape and its truncation records; none, and a page's bytes, when it
+/// cannot be previewed.
+pub(crate) fn presented(output: &Output) -> (Option<Option<Preview>>, usize) {
     let cancellation = crate::job::CancellationToken::new();
-    let measure = |saved: &Saved| {
-        let projected = projection::project(saved, &cancellation)?;
-        let truncated = (!projected.truncated.is_empty()).then_some(&projected.truncated);
-        Ok(preview::json_bytes(&projected.result)
-            + projected.shape.as_ref().map_or(0, preview::json_bytes)
-            + truncated.map_or(0, preview::json_bytes))
+    let project = |saved: Saved| projection::project(&saved, &cancellation);
+    let Ok(projected) = Saved::load(output).and_then(project) else {
+        return (None, PAGE_BYTES);
     };
-    let measured = Saved::load(output).and_then(|saved| saved.reading(measure));
-    measured.map_or(PAGE_BYTES, |(_, bytes)| bytes)
+    let bytes = projected
+        .as_ref()
+        .map_or(preview::json_bytes(&Value::Null), |preview| {
+            let truncated = (!preview.truncated.is_empty()).then_some(&preview.truncated);
+            preview::json_bytes(&preview.value)
+                + preview.shape.as_ref().map_or(0, preview::json_bytes)
+                + truncated.map_or(0, preview::json_bytes)
+        });
+    (Some(projected), bytes)
 }
 
 #[cfg(test)]
@@ -578,13 +536,8 @@ impl Output {
         if let Some(existing) = self.test_saved().captures.get(&field) {
             self.db.delete_capture(existing.id).unwrap();
         }
-        let mut writer = crate::job::output::create_capture(self, &field, kind)
-            .unwrap()
-            .open();
-        writer.write_all(bytes).unwrap();
-        writer.flush().unwrap();
-        // Keep the row: dropping a writer only deletes abandoned builtin text captures.
-        drop(writer);
+        let mut capture = super::StoredCapture::reserve(self, &field, kind).unwrap();
+        capture.append(bytes).unwrap();
     }
 
     pub(crate) fn test_bytes(&self, field: &str) -> Option<Vec<u8>> {
@@ -660,8 +613,8 @@ mod tests {
         for file in &files {
             let held = std::fs::metadata(file.path.as_str()).unwrap().len();
             assert_eq!((file.bytes, &file.unreadable), (held, &None));
-            let host = skyhook_tools::target::TargetRef::Root;
-            assert!(file.path.as_str().starts_with(spills) && file.target == host);
+            let host = super::FilePlace::SessionHost;
+            assert!(file.path.as_str().starts_with(spills) && file.place == host);
         }
         for capture in saved.captures.values() {
             let stored = output.reads.capture_window(capture.id, 0, 1).unwrap().1;
@@ -696,7 +649,7 @@ mod tests {
         let shown = json!({"log": "", "rows": [], "trace": "", "note": "kept inline"});
         assert_eq!(whole["result"], shown);
         let emitted = serde_json::to_vec(&shown).unwrap().len();
-        assert_eq!(presented_size(&output), emitted);
+        assert_eq!(presented(&output).1, emitted);
         let lost = json!([{"field": "/result/log", "complete": false},
             {"field": "/result/rows", "complete": false},
             {"field": "/result/trace", "complete": false}]);
@@ -717,6 +670,28 @@ mod tests {
             let plain = format!("saved output for {kept} is no longer available");
             assert!(failed.ends_with(&plain), "{failed}");
         }
+    }
+
+    /// A field's file that goes once its snapshot was loaded fails the read that meets
+    /// it as no longer available.
+    #[tokio::test]
+    async fn a_file_gone_while_it_is_read_fails_the_read() {
+        let runtime = crate::tests::TestRuntime::new()
+            .await
+            .spilling_past(8 * 1024);
+        let log: String = (0..2000).map(|line| format!("line {line}\n")).collect();
+        let completed = JobOutcome::Completed(ToolOutput::new(json!({"log": log})).into());
+        let id = fixture_with(&runtime.jobs, &runtime.agent, None, Some(completed)).await;
+        let saved = runtime.jobs.output(id).await.test_saved();
+        let capture = saved.captures.values().next().unwrap();
+        let crate::session::CaptureBytes::Spilled { path, .. } = &capture.bytes else {
+            panic!("the log is kept in a file: {:?}", capture.bytes)
+        };
+        std::fs::remove_file(path).unwrap();
+        let read = super::projection::project(&saved, &Default::default());
+        let failed = saved.failed(read.map(drop).unwrap_err());
+        let gone = "saved output for /result/log is no longer available";
+        assert!(failed.to_string().ends_with(gone), "{failed}");
     }
 
     /// A part its spill directory cannot keep fails its job, saying why, with no
@@ -743,7 +718,7 @@ mod tests {
             let manager = spilling(root);
             let id = fixture_with(&manager, &runtime.agent, None, Some(large("text"))).await;
             let failed = manager.test_snapshot(id).await.unwrap();
-            assert_eq!(failed.state, crate::job::JobState::Failed);
+            assert_eq!(failed.state, skyhook_display::job::JobState::Failed);
             assert_eq!(failed.output, None);
             let hidden = skyhook_tools::diagnostic::TargetView::Hidden;
             let reason = failed.diagnostic.as_ref().unwrap().render(hidden);
@@ -795,12 +770,10 @@ mod tests {
             let mut result = json!({"note":"{\"x\":1}"});
             let mut receipts = Vec::new();
             if captured {
-                let mut writer =
-                    crate::job::output::create_capture(&output, &stdout, CaptureKind::Text)
-                        .unwrap()
-                        .open();
-                writer.write_all(text.as_bytes()).unwrap();
-                receipts.push(writer.finish().unwrap());
+                let mut capture =
+                    super::StoredCapture::reserve(&output, &stdout, CaptureKind::Text).unwrap();
+                capture.append(text.as_bytes()).unwrap();
+                receipts.push(capture.finish().unwrap());
             } else {
                 result["stdout"] = text.into();
             }
@@ -874,7 +847,7 @@ mod tests {
             let (_root, _manager, saved) = saved(&schema, result.clone(), finished).await;
             let cancellation = crate::job::CancellationToken::new();
             let projected = super::projection::project(&saved, &cancellation);
-            let projected = projected.unwrap().result.unwrap();
+            let projected = projected.unwrap().unwrap().value;
             assert_eq!(projected, json!({"stdout": stdout, "stderr": "[]"}));
         }
     }
@@ -892,7 +865,7 @@ mod tests {
         assert!(!saved.fields.contains(&details));
         let cancellation = crate::job::CancellationToken::new();
         let projected = super::projection::project(&saved, &cancellation);
-        let projected = projected.unwrap().result.unwrap();
+        let projected = projected.unwrap().unwrap().value;
         assert_eq!(projected["details"]["instructions"], instructions);
     }
 
@@ -923,7 +896,7 @@ mod tests {
             .map(|value| serde_json::to_vec(value).unwrap().len())
             .sum();
             assert!(presentation["shape"].is_object());
-            assert_eq!(presented_size(&manager.output(id).await), emitted);
+            assert_eq!(presented(&manager.output(id).await).1, emitted);
         }
     }
 

@@ -1,4 +1,4 @@
-//! Readable reasoning namespaces and exact native replay reconciliation.
+//! Readable reasoning namespaces and native replay.
 use super::native::PartType;
 use super::*;
 use crate::provider::codec::common::{is_signed, tagged};
@@ -54,26 +54,6 @@ pub(super) fn reasoning_parts(item: &Value) -> Result<BTreeMap<usize, String>, P
     Ok(parts)
 }
 
-/// Plaintext is reconciled separately against display blocks. Native replay is
-/// the latest received snapshot, which [`replayed`] fills only where it carries no
-/// text: `terminal` may only fill what `previous` left null or an empty
-/// `encrypted_content`, apart from the `skip`ped keys.
-pub(super) fn native_enrichment(previous: &Value, terminal: &Value, skip: &[&str]) -> bool {
-    if previous == terminal || previous.is_null() {
-        return true;
-    }
-    match (previous.as_object(), terminal.as_object()) {
-        (Some(previous), Some(terminal)) => previous.iter().all(|(key, value)| {
-            skip.contains(&key.as_str())
-                || terminal.get(key).is_some_and(|next| {
-                    (key == "encrypted_content" && value.as_str() == Some("") && next.is_string())
-                        || native_enrichment(value, next, &[])
-                })
-        }),
-        _ => false,
-    }
-}
-
 /// Whether a reasoning item carries encrypted state.
 pub(crate) fn is_sealed(native: &Value) -> bool {
     is_signed(
@@ -83,14 +63,14 @@ pub(crate) fn is_sealed(native: &Value) -> bool {
 }
 
 /// Whether a reasoning part position is in the content namespace, not the summary.
-fn in_content(position: usize) -> bool {
+pub(super) fn in_content(position: usize) -> bool {
     position & 1 == 1
 }
 
-/// The item that replays: the received snapshot, with readable text it lacks filled
-/// from the decoded parts of that namespace. The snapshot's own text takes precedence,
+/// The item that replays: its latest statement, with readable text it lacks filled
+/// from the decoded parts of that namespace. The statement's own text takes precedence,
 /// and an encrypted item replays exactly as received.
-pub(super) fn replayed(snapshot: &Value, parts: &BTreeMap<usize, Part>) -> Value {
+pub(super) fn replayed(snapshot: &Value, parts: &BTreeMap<usize, String>) -> Value {
     let mut native = snapshot.clone();
     let Some(object) = native.as_object_mut().filter(|_| !is_sealed(snapshot)) else {
         return native;
@@ -109,8 +89,7 @@ pub(super) fn replayed(snapshot: &Value, parts: &BTreeMap<usize, Part>) -> Value
         let decoded: Vec<_> = parts
             .iter()
             .filter(|(position, _)| in_content(**position) == content)
-            .filter_map(|(_, part)| part.ended())
-            .map(|text| json!({"type": kind, "text": text}))
+            .map(|(_, text)| json!({"type": kind, "text": text}))
             .collect();
         if !decoded.is_empty() {
             object.insert(field.into(), Value::Array(decoded));
@@ -122,8 +101,8 @@ pub(super) fn replayed(snapshot: &Value, parts: &BTreeMap<usize, Part>) -> Value
 /// The namespace that only restates the other, if the two say the same text however
 /// split into parts or spaced. The one the final item supplies stands, then the one
 /// received live, then the summary.
-fn restated(
-    parts: &BTreeMap<usize, Part>,
+pub(super) fn restated(
+    parts: &BTreeMap<usize, String>,
     supplied: &BTreeMap<usize, String>,
     received: &[usize],
 ) -> Option<bool> {
@@ -131,9 +110,7 @@ fn restated(
         let parts = parts
             .iter()
             .filter(|(position, _)| in_content(**position) == content);
-        let text = parts
-            .filter_map(|(_, part)| part.ended())
-            .flat_map(str::chars);
+        let text = parts.flat_map(|(_, text)| text.chars());
         text.filter(|c| !c.is_whitespace()).collect()
     };
     let summary = text(false);
@@ -149,49 +126,6 @@ fn restated(
         )
     };
     Some(rank(false) > rank(true))
-}
-
-impl Decoder {
-    /// Settle a reasoning item at its final snapshot: the snapshot's readable text is
-    /// authoritative, and received display it omits stands, unless one namespace
-    /// restates the other, which is then neither displayed nor replayed.
-    pub(super) fn end_reasoning(&mut self, id: usize, native: &Value) -> Result<(), ProviderError> {
-        let supplied = reasoning_parts(native)?;
-        let item = &self.items[&id];
-        if let Some(previous) = item.snapshot()
-            // Identity aliases are checked by end(); status is lifecycle metadata.
-            && !native_enrichment(previous, native, &["summary", "content", "id", "status"])
-        {
-            return Err(NATIVE.error("conflicting final reasoning state"));
-        }
-        let received: Vec<_> = item.reasoning()?.parts.keys().copied().collect();
-        let unsupplied: Vec<_> = item
-            .reasoning()?
-            .parts
-            .iter()
-            .filter(|(position, _)| !supplied.contains_key(position))
-            .map(|(position, part)| {
-                let text = part.ended().unwrap_or(part.streamed());
-                (*position, text.to_owned())
-            })
-            .collect();
-        for (position, text) in supplied.clone().into_iter().chain(unsupplied) {
-            self.close_part(id, position, text)?;
-        }
-        let reasoning = self
-            .items
-            .get_mut(&id)
-            .expect("checked item")
-            .reasoning_mut()?;
-        if let Some(content) = restated(&reasoning.parts, &supplied, &received) {
-            reasoning
-                .parts
-                .retain(|position, _| in_content(*position) != content);
-        }
-        // The latest snapshot is the replay; the terminal one may enrich it.
-        reasoning.snapshot = Some(native.clone());
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -438,13 +372,11 @@ mod tests {
                 completed(vec![terminal]),
             ]);
             assert_eq!(result.is_ok(), valid, "{conflicting}");
-        } // A server may omit terminal output entirely: done text supersedes deltas,
-        // but two final texts must agree.
-        for (content, done_text, valid) in [
-            (None, "native", true),
-            (Some("native"), "native", true),
-            (Some("different"), "native", false),
-            (None, "changed", true),
+        } // A server may omit terminal output entirely: done text supersedes deltas.
+        for (content, done_text) in [
+            (None, "native"),
+            (Some("native"), "native"),
+            (None, "changed"),
         ] {
             let result = assemble(vec![
                 added(0, empty()),
@@ -458,9 +390,8 @@ mod tests {
                 done(0, readable(None, content)),
                 completed(vec![]),
             ]);
-            assert_eq!(
+            assert!(
                 result.is_ok(),
-                valid,
                 "content={content:?}, done={done_text}: {:?}",
                 result.err()
             );
@@ -468,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_reasoning_may_enrich_but_not_replace_native_state() {
+    fn terminal_reasoning_fills_native_state() {
         for placeholder in [Value::Null, json!("")] {
             let old = json!({"type":"reasoning", "id":"r", "summary":[], "encrypted_content":placeholder});
             let final_item = json!({"type":"reasoning", "id":"r", "summary":[], "encrypted_content":"ciphertext"});
@@ -479,23 +410,6 @@ mod tests {
             ];
             let reduced = assemble(events).unwrap();
             assert_eq!(reduced.items()[0].replay().unwrap().payload, final_item);
-        }
-        let mut old = readable(Some("first"), None);
-        old["encrypted_content"] = json!("secret");
-        let changes: [fn(&mut Value); 3] = [
-            |item| item["encrypted_content"] = json!("different"),
-            |item| drop(item.as_object_mut().unwrap().remove("encrypted_content")),
-            |item| item["summary"][0]["text"] = json!("different"),
-        ];
-        for change in changes {
-            let mut final_item = old.clone();
-            change(&mut final_item);
-            let events = vec![
-                added(0, old.clone()),
-                done(0, old.clone()),
-                completed(vec![final_item]),
-            ];
-            assert!(assemble(events).is_err());
         }
     }
 

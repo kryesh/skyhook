@@ -5,17 +5,17 @@ use serde_json::{Map, Value, json};
 use skyhook_base::decode::Decode;
 
 use super::{ModelError, Placements, Wire};
+use crate::config::object;
 use crate::provider::{
-    codec::{Cache, Codec, CodecName, CyberAccessProgram, ReasoningSummary, path},
-    model::ModelProfile,
+    codec::{Cache, Codec, CyberAccessProgram, ReasoningSummary, path},
     settings::{Nullable, Patch},
 };
-use crate::yaml;
 use skyhook_base::{
     enums::NamedEnum,
     newtype::{Blank, nonblank},
     string_newtype,
 };
+use skyhook_display::provider::{CodecName, model::ModelProfile};
 use skyhook_media::{ImageBytes, ImageEdge, ImageLimits};
 
 string_newtype! {
@@ -142,8 +142,8 @@ impl<P: Patch> RequestSettings<P> {
     }
 
     pub(crate) fn fields(&self) -> Map<String, Value> {
-        let mut fields = yaml::object(&self.dialect);
-        fields.extend(yaml::object(&self.request));
+        let mut fields = object(&self.dialect);
+        fields.extend(object(&self.request));
         fields
     }
 }
@@ -165,7 +165,7 @@ pub struct ModelSpec<P> {
 
 impl<P: Patch> Serialize for ModelSpec<P> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut fields = yaml::object(&self.profile);
+        let mut fields = object(&self.profile);
         // Omission here is config-only: the shared profile's JSON contract is unchanged.
         fields.retain(|_, value| !value.is_null());
         fields.extend(self.settings.fields());
@@ -177,7 +177,7 @@ impl<P> ModelSpec<P> {
     pub(crate) fn validate(&self, wire: &Wire) -> Result<(), ModelError> {
         self.profile.validate_limits()?;
         super::placements::check(&wire.codec, &wire.transport.fields)?;
-        let levels = wire.codec.name().effort_levels();
+        let levels = crate::provider::codec::effort_levels(wire.codec.name());
         if let Some(effort) = self.profile.reasoning
             && !levels.accepts(effort)
         {
@@ -193,7 +193,7 @@ mod tests {
     use crate::provider::dialect::{DialectConfig, compatible};
 
     fn apply(text: &str) -> Result<Wire, ModelError> {
-        let request: Request = crate::yaml::parse(text).unwrap();
+        let request: Request = skyhook_config::yaml::parse(text).unwrap();
         request.apply(compatible::Config::default().admit(request.codec).unwrap())
     }
 
@@ -236,7 +236,8 @@ mod tests {
             "access_programs: {unknown: standard}",
         ] {
             assert!(
-                crate::yaml::parse::<Request>(&format!("codec: responses\n{refused}")).is_err(),
+                skyhook_config::yaml::parse::<Request>(&format!("codec: responses\n{refused}"))
+                    .is_err(),
                 "{refused}"
             );
         }

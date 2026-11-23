@@ -2,11 +2,9 @@
 //! for replay beside the text they carry.
 use super::super::wire;
 use super::{Block, Decoder, NativeShape};
-use crate::provider::{
-    codec::common::{self, replay},
-    protocol::{Binding, ItemKind, Replay, ReplayFormat, ResponseEvent},
-};
+use crate::provider::codec::common::{self, replay};
 use serde_json::{Map, Value};
+use skyhook_display::provider::protocol::{Binding, ItemKind, Replay, ReplayFormat, ResponseEvent};
 
 impl Decoder {
     /// A `thinking_blocks` entry. Thinking fragments continue the block
@@ -228,8 +226,8 @@ mod tests {
     use super::super::super::ReasoningFormat;
     use super::super::tests::*;
     use crate::provider::codec::common::tests::Reduced;
-    use crate::provider::protocol::{AssistantItem, Binding, ItemKind, Outcome};
     use serde_json::{Value, json};
+    use skyhook_display::provider::protocol::{AssistantItem, Binding, ItemKind, Outcome};
 
     /// The payload and binding of each reasoning item, all of `format`.
     fn native_replays(reduced: &Reduced, format: ReasoningFormat) -> Vec<(Value, Binding)> {
@@ -631,8 +629,9 @@ mod tests {
         );
         use super::super::super::{ReasoningReplay, encode, encoder::tests::*};
         let mut request = crate::provider::codec::common::tests::request("test-model");
-        let turn = crate::provider::protocol::Message::Assistant(reduced.items().to_vec());
-        (request.context).extend(crate::provider::protocol::entries([turn]));
+        let turn =
+            skyhook_display::provider::protocol::Message::Assistant(reduced.items().to_vec());
+        (request.context).extend(crate::tests::entries([turn]));
         let router = native_dialect(ReasoningReplay::Details, "reasoning_details", replayed());
         let body = encode(&request, Default::default(), &router).unwrap();
         assert_eq!(body["messages"][1]["reasoning_details"], json!(details));

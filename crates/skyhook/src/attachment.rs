@@ -1,6 +1,6 @@
 //! Workspace files attached to a prompt: from the command line or the composer.
 use skyhook_base::limits::MAX_TEXT_BYTES;
-use skyhook_media::{Attachment, DecodeError, Finished, MAX_IMAGE_BYTES, classify};
+use skyhook_media::{Attachment, DecodeError, Finished, MAX_IMAGE_BYTES, Refused, classify};
 use skyhook_worker::op::FsError;
 use std::path::{Path, PathBuf};
 
@@ -11,16 +11,14 @@ pub enum AttachmentError {
     Read(PathBuf, #[source] FsError),
     #[error("File reference leaves the workspace")]
     OutsideWorkspace,
-    #[error("File is too large to attach; ask the agent to read it instead")]
-    TooLarge,
     #[error("File is larger than {} MiB; ask the agent to read it instead", MAX_TEXT_BYTES >> 20)]
     TextTooLarge,
     #[error("{0} is neither a supported image nor UTF-8 text")]
     Unsupported(PathBuf),
     #[error("{0} is not a supported image")]
     NotImage(PathBuf),
-    #[error("{0}: {1}")]
-    InvalidImage(PathBuf, #[source] DecodeError),
+    #[error(transparent)]
+    Image(#[from] Refused),
 }
 
 /// Read a workspace file as a prompt attachment: an image when its bytes are a
@@ -32,15 +30,17 @@ pub async fn read_attachment(workspace: &Path, path: &Path) -> Result<Attachment
     if !path.starts_with(workspace) {
         return Err(AttachmentError::OutsideWorkspace);
     }
+    let refused = |error| Refused {
+        file: Some(path.clone()),
+        error,
+    };
     let bytes = skyhook_worker::fs::read_regular(&path, MAX_IMAGE_BYTES)
         .await
         .map_err(|error| match error {
-            FsError::TooLarge { .. } => AttachmentError::TooLarge,
+            FsError::TooLarge { .. } => refused(DecodeError::TooLarge).into(),
             error => AttachmentError::Read(path.clone(), error),
         })?;
-    let classified = classify(bytes)
-        .await
-        .map_err(|error| AttachmentError::InvalidImage(path.clone(), error))?;
+    let classified = classify(bytes).await.map_err(refused)?;
     match classified {
         Finished::Image(image) => Ok(Attachment::Image {
             file: Some(path),

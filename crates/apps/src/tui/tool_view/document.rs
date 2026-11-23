@@ -5,8 +5,8 @@ use crate::text::grouped;
 use crate::tui::format::{Clean, clean, pretty};
 use serde::Deserialize;
 use serde_json::Value;
-use skyhook::agent::Question;
-use skyhook::job::{JobView, OutputPreview, OutputTruncation, Presentation};
+use skyhook_display::agent::Question;
+use skyhook_display::job::{JobView, OutputPreview, OutputTruncation, Presentation};
 use skyhook_tools::output::FieldPointer;
 use unicode_width::UnicodeWidthStr;
 
@@ -218,10 +218,14 @@ impl Document {
         }
     }
     /// Where each field kept in a file is: the card shows only its preview.
-    pub fn files(&mut self, files: &[skyhook::job::FieldFile]) {
+    pub fn files(&mut self, files: &[skyhook_display::job::FieldFile]) {
         for held in files {
-            let (field, target, bytes) = (&held.field, &held.target, grouped(held.bytes));
-            let mut kept = format!("{field} · file on {target} · {bytes} bytes");
+            let (field, bytes) = (&held.field, grouped(held.bytes));
+            let place = match &held.place {
+                skyhook_display::job::FilePlace::SessionHost => "the session host".to_owned(),
+                skyhook_display::job::FilePlace::Target(target) => target.to_string(),
+            };
+            let mut kept = format!("{field} · file on {place} · {bytes} bytes");
             if let Some(unreadable) = &held.unreadable {
                 kept.push_str(&format!(" · {unreadable}"));
             }
@@ -491,7 +495,7 @@ mod tests {
     use super::super::{DocumentBlock, Wrap, tests::view, theme};
     use super::*;
 
-    const INCOMPLETE: &str = skyhook::job::Notice::OutputIncomplete.as_str();
+    const INCOMPLETE: &str = skyhook_display::job::Notice::OutputIncomplete.as_str();
     use serde_json::json;
 
     fn with_error(output: Value, error: Option<&str>) -> Document {
@@ -805,9 +809,9 @@ mod tests {
                 "presentation": {"notice": INCOMPLETE, "preview": preview}});
             let mut document = rendered("exec", &Value::Null, output);
             // A field kept in a file names the file, for its user to read it there.
-            document.files(&[skyhook::job::FieldFile {
+            document.files(&[skyhook_display::job::FieldFile {
                 field: "/result/stderr".parse().unwrap(),
-                target: "build".parse().unwrap(),
+                place: skyhook_display::job::FilePlace::Target("build".parse().unwrap()),
                 path: "/cache/spill/job4-stderr".into(),
                 bytes: 5_000_000,
                 unreadable: None,

@@ -19,6 +19,14 @@ Without `--config`, Skyhook:
 
 Automatic discovery uses only `config.yaml`, not `config.yml`.
 
+A user file (or the `--config` file) with a `server` key tethers the command line to that
+server instead, and nothing else of the local configuration is read: see
+[tethered command line](../guide/tethering.md).
+
+```yaml
+server: https://skyhook.example.com
+```
+
 Missing optional user files are fine: a complete workspace-only configuration can be used.
 A broken user file is not silently treated as missing if no fallback succeeds. The effective
 configuration must be valid; defaults are applied **after merging**.
@@ -140,7 +148,6 @@ See [authentication](authentication.md#environment-files).
 
 ```sh
 skyhook dump --workspace /path/to/project         # Same as dump config
-skyhook dump config --workspace /path/to/project --approve-all
 skyhook dump config --config ./standalone.yaml    # Explicit file only
 ```
 
@@ -179,7 +186,7 @@ refused value.
   context/output limits, reasoning replay, and connection recovery.
 - [Authentication](authentication.md): environment variables, secret-manager commands,
   `.env`, and Skyhook-owned Codex login.
-- [Permissions and capabilities](../guide/permissions.md): `approve_all`, modes, and their exact
+- [Permissions and capabilities](../guide/permissions.md): `default_approvals`, modes, and their exact
   capability allowlists.
 - [Execution targets](../guide/execution-targets.md): SSH and WinRM destinations, origins, routing,
   and authentication.

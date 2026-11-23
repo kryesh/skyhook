@@ -1,7 +1,7 @@
 //! What a waiting job asks, each question by the ask job its answer goes to, and
 //! the answers routed to those asks.
 use super::*;
-use crate::agent::Question;
+use skyhook_display::agent::Question;
 
 /// A question and the ask job that waits for its answer.
 #[derive(Clone, Debug)]
@@ -117,12 +117,13 @@ fn lone(asked: &Asked, reply: Value) -> Result<(JobId, Value), JobError> {
 /// `answer` for `asked`'s ask job, as the answer its question takes.
 fn fitted(asked: &Asked, answer: Value) -> Result<(JobId, Value), JobError> {
     let question = &asked.question;
-    let answer = crate::agent::QuestionAnswer::parse(question, answer).ok_or_else(|| {
-        JobError::MalformedAnswer {
-            header: question.header.clone(),
-            multiple: question.multiple,
-        }
-    })?;
+    let answer =
+        skyhook_display::agent::QuestionAnswer::parse(question, answer).ok_or_else(|| {
+            JobError::MalformedAnswer {
+                header: question.header.clone(),
+                multiple: question.multiple,
+            }
+        })?;
     let answer = serde_json::to_value(answer).expect("answers serialize as JSON");
     Ok((asked.ask, answer))
 }
@@ -225,7 +226,7 @@ impl Jobs {
         parent: Option<JobId>,
     ) -> impl Iterator<Item = JobId> {
         let asks = (self.unfinished(owner)).filter(move |(_, entry)| {
-            entry.parent == parent && entry.ask() == Some(AskPhase::Issued)
+            entry.spec.parent == parent && entry.ask() == Some(AskPhase::Issued)
         });
         asks.map(|(id, _)| id)
     }
@@ -245,9 +246,9 @@ impl Jobs {
     }
 
     fn answered_through(&self, ask: JobId) -> Option<JobId> {
-        let mut job = self.get(ask)?.parent?;
+        let mut job = self.get(ask)?.spec.parent?;
         while self.get(job)?.role() != JobRole::Agent {
-            job = self.get(job)?.parent?;
+            job = self.get(job)?.spec.parent?;
         }
         Some(job)
     }
@@ -289,9 +290,9 @@ mod tests {
         let owner = JobSpec {
             accepts_input: true,
             role: JobRole::Agent,
-            ..JobSpec::test(agent.clone(), "agent")
+            ..crate::tests::job_spec("agent")
         };
-        let owner = jobs.test_running(owner).await.into_test_id();
+        let owner = jobs.test_running(&agent, owner).await.into_test_id();
         let child = jobs.test_install(owner).await;
         let mut asks = Vec::new();
         for _ in 0..count {
@@ -299,9 +300,9 @@ mod tests {
                 parent: Some(owner),
                 role: JobRole::Question,
                 accepts_input: true,
-                ..JobSpec::test(child.clone(), "ask")
+                ..crate::tests::job_spec("ask")
             };
-            let lease = jobs.test_running(spec).await;
+            let lease = jobs.test_running(&child, spec).await;
             let id = lease.id();
             let (input, worker) = lease.split();
             asks.push((id, input, worker));

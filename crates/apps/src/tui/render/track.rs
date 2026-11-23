@@ -219,19 +219,19 @@ mod tests {
     use crate::tests::bounded;
     use crate::tui::model::Tab;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-    use skyhook::agent::SessionHandle;
+    use skyhook::display::Viewer;
 
-    /// Stepping through `session`'s history on a screen `height` rows tall moves the
+    /// Stepping through the history `viewer` shows on a screen `height` rows tall moves the
     /// thumb only the way it steps, and pages landing not at all but to the start once
     /// found, from flush with the top to flush with the bottom, where the view follows
     /// the newest entries.
     async fn step_through(
-        session: &SessionHandle,
+        viewer: &Viewer,
         budget: model::Budget,
         height: u16,
         step: fn(bool, ratatui::layout::Rect) -> Event,
     ) {
-        let (_viewer, mut app) = viewing_within(session, Tab::Conversation, budget).await;
+        let (_viewer, mut app) = viewing_within(viewer, Tab::Conversation, budget).await;
         let mut work = capture_work(&mut app);
         let mut screen = Screen::new(80, height);
         screen.draw(&mut app);
@@ -285,9 +285,12 @@ mod tests {
     #[tokio::test]
     async fn scrolling_a_mixed_history_moves_the_thumb_one_way() {
         use crossterm::event::MouseButton;
-        let budget = model::Budget::SMALL;
-        let (_root, _app, session) = mixed_history(budget).await;
-        step_through(&session, budget, 40, |up, rect| {
+        let budget = model::Budget {
+            kept: 64,
+            ..model::Budget::SMALL
+        };
+        let (_root, _app, viewer) = mixed_history(budget).await;
+        step_through(&viewer, budget, 40, |up, rect| {
             Event::Mouse(MouseEvent {
                 kind: match up {
                     true => MouseEventKind::ScrollUp,
@@ -299,7 +302,7 @@ mod tests {
             })
         })
         .await;
-        step_through(&session, budget, 700, |up, _| {
+        step_through(&viewer, budget, 700, |up, _| {
             let code = if up {
                 KeyCode::PageUp
             } else {
@@ -309,7 +312,7 @@ mod tests {
         })
         .await;
 
-        let (_viewer, mut app) = viewing_within(&session, Tab::Conversation, budget).await;
+        let (_viewer, mut app) = viewing_within(&viewer, Tab::Conversation, budget).await;
         let mut work = capture_work(&mut app);
         draw(&mut app);
         let track = app.render.content_rect;
@@ -343,8 +346,8 @@ mod tests {
     #[tokio::test]
     async fn a_view_on_a_notice_before_every_entry_stays_at_the_start() {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-        let (_root, _app, session) = statuses(2 * model::Budget::DEFAULT.page).await;
-        let (_viewer, mut app) = viewing(&session, Tab::Conversation).await;
+        let (_root, _app, viewer) = statuses(2 * model::Budget::DEFAULT.page).await;
+        let (_viewer, mut app) = viewing(&viewer, Tab::Conversation).await;
         crate::tui::app::tests::unsaved_at(&mut app, None, "drafted");
         let mut work = capture_work(&mut app);
         app.focus = crate::tui::app::Pane::Content;
@@ -369,8 +372,8 @@ mod tests {
         use crossterm::event::{
             Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
         };
-        let (_root, _app, session) = statuses(400).await;
-        let (_viewer, mut app) = viewing(&session, Tab::Conversation).await;
+        let (_root, _app, viewer) = statuses(400).await;
+        let (_viewer, mut app) = viewing(&viewer, Tab::Conversation).await;
         let mut work = capture_work(&mut app);
         // The jump comes while the window reads the page above its start.
         app.scroll_to(Some(0));
@@ -432,7 +435,7 @@ mod tests {
     #[tokio::test]
     async fn the_thumb_moves_through_a_streaming_reply() {
         use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
-        use skyhook::provider::protocol::ItemKind;
+        use skyhook_display::provider::protocol::ItemKind;
         let (_root, mut app, mut model, session) = played_fixture().await;
         for status in 0..20 {
             let agent = session.root_agent().clone();
@@ -441,7 +444,7 @@ mod tests {
                 .unwrap();
         }
         let text: String = (0..100).map(|line| format!("line {line}\n\n")).collect();
-        let _asked = ask(&session, "question");
+        let _asked = ask(app.viewer().unwrap(), "question");
         let turn = model.turn().await;
         turn.delta("text", ItemKind::Text, &text);
         observe_until(&mut app, |app| streamed(&app.snapshot, &text)).await;

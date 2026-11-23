@@ -7,12 +7,12 @@ let host, terminal;
 async function request(message) {
   const response = parse(await host(stringify(message)));
   if (response.outcome !== "ok") throw new Error(response.error);
-  annotate(response.value, response.presented);
+  annotate(response.value, response.presented, response.absent);
   return response.value;
 }
 
 function unwrap(view) {
-  const state = view.state ?? "completed";
+  const {state} = view;
   if (state === "completed") return view.result ?? null;
   const id = view.id ?? "(unassigned)";
   const error = new Error(terminal.has(state)

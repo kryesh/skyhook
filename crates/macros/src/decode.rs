@@ -109,13 +109,16 @@ fn field_spec(attrs: &[Attribute]) -> syn::Result<FieldSpec> {
 /// The keys and the decoding of a set of named fields, read from `map`.
 struct Read {
     keys: TokenStream,
+    /// Adds the keys whose values are named entries.
+    names: TokenStream,
     lets: TokenStream,
     build: TokenStream,
 }
 
 fn named(fields: &syn::FieldsNamed, defaults: bool) -> syn::Result<Read> {
     let base = quote!(::skyhook_base::decode);
-    let (mut keys, mut lets, mut build) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut keys, mut names, mut lets, mut build) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (index, field) in fields.named.iter().enumerate() {
         let ident = field.ident.as_ref().expect("named field");
         let ty: &Type = &field.ty;
@@ -133,9 +136,11 @@ fn named(fields: &syn::FieldsNamed, defaults: bool) -> syn::Result<Read> {
             ))
         } else if spec.flatten {
             keys.push(quote!(<#ty as #base::Fields>::keys(map, keys);));
+            names.push(quote!(<#ty as #base::Fields>::named(names);));
             quote!(<#ty as #base::Fields>::decode_fields(node, map, cx, missing))
         } else {
             keys.push(quote!(keys.push(#key);));
+            names.push(quote!(if <#ty as #base::Decode>::NAMED { names.push(#key); }));
             let field = match &spec.with {
                 Some(with) => quote!(#base::field_with::<#ty>(map, #key, cx, missing, #with)),
                 None => quote!(#base::field::<#ty>(map, #key, cx, missing)),
@@ -161,6 +166,7 @@ fn named(fields: &syn::FieldsNamed, defaults: bool) -> syn::Result<Read> {
     }
     Ok(Read {
         keys: quote!(#(#keys)*),
+        names: quote!(#(#names)*),
         lets: quote!(#(#lets)*),
         build: quote!(#(#build),*),
     })
@@ -196,20 +202,28 @@ pub(crate) fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
                 ) -> ::std::option::Option<Self> {
                     <#ty as #base::Decode>::decode(node, cx).map(|value| #build)
                 }
+
+                const NAMED: bool = <#ty as #base::Decode>::NAMED;
             }
         });
     }
-    let (keys, decode) = match &input.data {
+    let (keys, names, decode) = match &input.data {
         Data::Struct(data) => {
             let Fields::Named(fields) = &data.fields else {
                 return Err(syn::Error::new_spanned(name, "Decode reads named fields"));
             };
-            let Read { keys, lets, build } = named(fields, spec.default)?;
+            let Read {
+                keys,
+                names,
+                lets,
+                build,
+            } = named(fields, spec.default)?;
             let defaults = spec
                 .default
                 .then(|| quote!(let __defaults = <Self as ::std::default::Default>::default();));
             (
                 keys,
+                quote!(fn named(names: &mut ::std::vec::Vec<&'static str>) { #names }),
                 quote! {
                     #defaults
                     #lets
@@ -241,7 +255,9 @@ pub(crate) fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
                         )
                     }
                     Fields::Named(fields) => {
-                        let Read { keys, lets, build } = named(fields, false)?;
+                        let Read {
+                            keys, lets, build, ..
+                        } = named(fields, false)?;
                         (
                             keys,
                             quote!({ #lets ::std::option::Option::Some(Self::#ident { #build }) }),
@@ -270,6 +286,7 @@ pub(crate) fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
                         _ => { #(#every)* }
                     }
                 },
+                TokenStream::new(),
                 quote! {
                     let ::std::option::Option::Some(tag) = map.get(#tag) else {
                         missing.push(#tag);
@@ -310,6 +327,8 @@ pub(crate) fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             fn keys(map: &#base::Map, keys: &mut ::std::vec::Vec<&'static str>) {
                 #keys
             }
+
+            #names
 
             #[allow(unused_variables)]
             fn decode_fields(

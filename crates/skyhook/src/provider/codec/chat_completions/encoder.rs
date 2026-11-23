@@ -1,20 +1,20 @@
 //! Encode canonical history and provider-bound reasoning replay into Chat requests.
 use super::dialect::{Dialect, EmptyContent, ReasoningReplay, SystemRole, UsageRequest};
-use crate::provider::{
-    ProviderError,
-    codec::{
-        Cache, CacheControl, ToolNames,
-        common::{
-            PreparedImages, StateWire, image_url, is_sealed, own_replay, push_state,
-            signed_context, system_text, user_parts,
-        },
-        placement::{breakpoint, explicit_breakpoint, push_history},
-        set_each,
+use crate::provider::codec::{
+    Cache, CacheControl, ToolNames,
+    common::{
+        PreparedImages, StateWire, image_url, is_sealed, own_replay, push_state, signed_context,
+        system_text, user_parts,
     },
-    protocol::{AssistantItem, Entry, Message, ModelRequest, ReplayFormat},
+    placement::{breakpoint, explicit_breakpoint, push_history},
+    set_each,
 };
 use crate::tool::catalog::{MAX_TOOL_NAME_BYTES, is_tool_name_char};
 use serde_json::{Map, Value, json};
+use skyhook_display::provider::{
+    ProviderError,
+    protocol::{AssistantItem, Entry, Message, ModelRequest, ReplayFormat},
+};
 use skyhook_media::Image;
 
 /// The body fields this codec writes.
@@ -340,12 +340,12 @@ pub(super) mod tests {
         envelope, image, image_data, loaded, notes, request, tool_result, user,
     };
     use crate::provider::codec::{Locations, NonEmpty, SchemaConstraint, UnsignedReasoning};
-    use crate::provider::protocol::{
+    use crate::tests::{entries, state};
+    use skyhook_display::provider::protocol::{
         AssistantItem, Binding, Replay, ReplayFormat, ResponseSchema, SystemSegment, ToolCall,
         UserContent,
     };
-    use crate::provider::protocol::{entries, state};
-    use crate::tool::catalog::ToolDefinition;
+    use skyhook_display::tool::ToolDefinition;
     use skyhook_media::AttachmentRef;
 
     /// A server that rejects unknown assistant keys, like the official API.
@@ -395,7 +395,7 @@ pub(super) mod tests {
             text: "system".into(),
             cache: false,
         }];
-        request.reasoning = Some(crate::provider::model::Effort::High);
+        request.reasoning = Some(skyhook_display::provider::model::Effort::High);
         request.response_schema = Some(
             ResponseSchema::new(
                 "answer",
@@ -459,7 +459,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn thinking_blocks_replay_and_cache_breakpoints_take_the_parts_form() {
-        use crate::provider::protocol::HistoryLifetime;
+        use skyhook_display::provider::protocol::HistoryLifetime;
         let thinking_blocks = Dialect {
             cache_control: CacheControl::Sent { ttl: None },
             ..native_dialect(
@@ -503,7 +503,7 @@ pub(super) mod tests {
             ]),
             tool_result("call", "inspect", json!("ok"), vec![], false),
         ]));
-        let current = crate::provider::protocol::StateLifetime::Current;
+        let current = skyhook_display::provider::protocol::StateLifetime::Current;
         (request.context).push(state("<state>", current));
         let body = encode(&request, Default::default(), &thinking_blocks).unwrap();
         let messages = body["messages"].as_array().unwrap();
@@ -729,28 +729,35 @@ pub(super) mod tests {
             json!({"type":"reasoning.encrypted","data":"d","index":1}),
         ];
         let mut request = request("test-model");
-        request.reasoning = Some(crate::provider::model::Effort::High);
+        request.reasoning = Some(skyhook_display::provider::model::Effort::High);
         request.system = vec![SystemSegment {
             text: "stable".into(),
             cache: true,
         }];
         request
             .context
-            .push(crate::provider::protocol::Entry::from(Message::Assistant(
-                details
-                    .iter()
-                    .enumerate()
-                    .map(|(index, detail)| {
-                        let replay = envelope(
-                            ReplayFormat::ChatReasoningDetail,
-                            "test-model",
-                            detail.clone(),
-                            Binding::Conversation,
-                        );
-                        AssistantItem::reasoning(index.to_string(), index as u32, "", Some(replay))
-                    })
-                    .collect(),
-            )));
+            .push(skyhook_display::provider::protocol::Entry::from(
+                Message::Assistant(
+                    details
+                        .iter()
+                        .enumerate()
+                        .map(|(index, detail)| {
+                            let replay = envelope(
+                                ReplayFormat::ChatReasoningDetail,
+                                "test-model",
+                                detail.clone(),
+                                Binding::Conversation,
+                            );
+                            AssistantItem::reasoning(
+                                index.to_string(),
+                                index as u32,
+                                "",
+                                Some(replay),
+                            )
+                        })
+                        .collect(),
+                ),
+            ));
         let body = encode(&request, Default::default(), &router).unwrap();
         assert_eq!(body["reasoning"], json!({"effort":"high"}));
         assert!(body.get("reasoning_effort").is_none());
@@ -791,7 +798,7 @@ pub(super) mod tests {
             text: "system".into(),
             cache: true,
         }];
-        request.reasoning = Some(crate::provider::model::Effort::High);
+        request.reasoning = Some(skyhook_display::provider::model::Effort::High);
         let schema = json!({"type":"object", "properties":{"value":{}, "choice":{"oneOf":[{"const":true},{"type":"array"}]}}});
         request.tools = vec![std::sync::Arc::new(ToolDefinition {
             name: "inspect".into(),
@@ -867,7 +874,7 @@ pub(super) mod tests {
         );
         assert!(body["tools"][0]["function"].get("description").is_none());
         let mut request = history(vec![]);
-        request.reasoning = Some(crate::provider::model::Effort::Max);
+        request.reasoning = Some(skyhook_display::provider::model::Effort::Max);
         let body = encode(&request, Default::default(), &unsupported()).unwrap();
         assert_eq!(body["reasoning_effort"], "max");
         // Historical call names are sent as recorded where any name is accepted, and
@@ -981,7 +988,8 @@ pub(super) mod tests {
     /// superseded state is omitted either way.
     #[test]
     fn states_take_the_dialects_role() {
-        use crate::provider::protocol::{StateLifetime::*, state};
+        use crate::tests::state;
+        use skyhook_display::provider::protocol::StateLifetime::*;
         let call = AssistantItem::tool_call("c", 0, inspect("call", json!({})));
         let result = tool_result("call", "inspect", json!("ok"), vec![], false);
         let mut req = history(vec![call]);

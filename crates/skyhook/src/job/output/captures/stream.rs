@@ -12,8 +12,8 @@ use crate::{
     tool::ToolOutput,
 };
 use skyhook_tools::output::{
-    Abandonment, CaptureEvent, CaptureFile, CaptureId, CaptureTarget, FieldPointer, OutputContext,
-    OutputEvent, OutputSink, ProducedOutput,
+    Abandonment, CaptureEvent, CaptureFile, CaptureId, FieldPointer, OutputContext, OutputEvent,
+    OutputSink, ProducedOutput,
 };
 use skyhook_worker::{fs::spill::SpillError, job::JobId};
 
@@ -45,22 +45,6 @@ fn database(error: crate::db::DbError) -> io::Error {
     io::Error::other(error)
 }
 
-#[cfg(test)]
-pub(crate) type PendingCapture = skyhook_tools::output::PendingProducer<StoredCapture>;
-
-/// A capture of `field` reserved in `output`, which an abandoned producer retains.
-#[cfg(test)]
-pub(crate) fn create_capture(
-    output: &Output,
-    field: &FieldPointer,
-    kind: CaptureKind,
-) -> io::Result<PendingCapture> {
-    Ok(PendingCapture::new(
-        StoredCapture::reserve(output, field, kind)?,
-        skyhook_tools::output::Abandon::Retain,
-    ))
-}
-
 pub(crate) struct StoredCapture {
     output: Output,
     completed: CompletedCapture,
@@ -70,7 +54,11 @@ pub(crate) struct StoredCapture {
 }
 
 impl StoredCapture {
-    fn reserve(output: &Output, field: &FieldPointer, kind: CaptureKind) -> io::Result<Self> {
+    pub(crate) fn reserve(
+        output: &Output,
+        field: &FieldPointer,
+        kind: CaptureKind,
+    ) -> io::Result<Self> {
         let capture = output
             .db
             .create_capture(output.run(), field, kind)
@@ -118,20 +106,8 @@ impl StoredCapture {
         (self.output.changes).latest(self.completed.capture, Some(latest));
         self.changed();
     }
-}
 
-/// What a capture's target last told of its stream goes with its writer: finished,
-/// its job records what the target kept.
-impl Drop for StoredCapture {
-    fn drop(&mut self) {
-        self.output.changes.latest(self.completed.capture, None);
-    }
-}
-
-impl CaptureTarget for StoredCapture {
-    type Finished = CompletedCapture;
-
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
         let after = self.extent.after(bytes);
         if self.spilled.is_none() && after.bytes > self.output.spill.bytes {
             self.spill()?;
@@ -149,7 +125,7 @@ impl CaptureTarget for StoredCapture {
         Ok(())
     }
 
-    fn finish(&mut self) -> io::Result<CompletedCapture> {
+    pub(crate) fn finish(&mut self) -> io::Result<CompletedCapture> {
         if let Some((file, _)) = &self.spilled {
             file.sync_data().map_err(SpillError::At)?;
         }
@@ -164,6 +140,14 @@ impl CaptureTarget for StoredCapture {
         }
         self.changed();
         Ok(())
+    }
+}
+
+/// What a capture's target last told of its stream goes with its writer: finished,
+/// its job records what the target kept.
+impl Drop for StoredCapture {
+    fn drop(&mut self) {
+        self.output.changes.latest(self.completed.capture, None);
     }
 }
 
@@ -227,7 +211,7 @@ impl HostOutput {
     /// creating as the session's own, before the output is the job's.
     pub(crate) async fn finish_on(
         &self,
-        route: &crate::target::Revisions,
+        route: &skyhook_config::target::Revisions,
         mut output: ProducedOutput,
     ) -> io::Result<ToolOutput> {
         let spilled = std::mem::take(&mut output.spilled);
@@ -325,7 +309,7 @@ impl OutputSink for CaptureCollector {
 mod tests {
     use super::*;
     use crate::job::output::{Saved, tests::fixture};
-    use skyhook_tools::output::{Abandon, TextCaptureField};
+    use skyhook_tools::output::TextCaptureField;
     use std::{
         future::{Future, poll_fn},
         io::Write,
@@ -338,14 +322,14 @@ mod tests {
         }
     }
 
-    fn text(output: &Output, field: TextCaptureField) -> PendingCapture {
-        PendingCapture::new(
-            StoredCapture::reserve(output, &field.pointer(), CaptureKind::Text).unwrap(),
-            Abandon::Discard,
-        )
+    fn text(output: &Output, field: TextCaptureField) -> StoredCapture {
+        StoredCapture::reserve(output, &field.pointer(), CaptureKind::Text).unwrap()
     }
 
-    fn captures(output: &Output, terminal: bool) -> Vec<super::super::CaptureDescriptor> {
+    fn captures(
+        output: &Output,
+        terminal: bool,
+    ) -> Vec<skyhook_display::job::output::CaptureDescriptor> {
         super::super::available_captures(&Saved::load(output).unwrap(), terminal)
     }
 
@@ -459,7 +443,7 @@ mod tests {
         let mut notices = || {
             std::iter::from_fn(|| updates.try_recv().ok())
                 .filter(|update| match update.event {
-                    crate::session::RuntimeEvent::OutputChanged {
+                    skyhook_display::session::RuntimeEvent::OutputChanged {
                         job: changed,
                         invocation,
                     } => {
@@ -470,16 +454,16 @@ mod tests {
                 })
                 .count()
         };
-        let mut capture = text(&output, TextCaptureField::Stdout).open();
+        let mut capture = text(&output, TextCaptureField::Stdout);
         for line in ["one\n", "two\n"] {
-            capture.write_text(line).unwrap();
+            capture.append(line.as_bytes()).unwrap();
         }
         assert_eq!(notices(), 1);
-        capture.write_text("three\n").unwrap();
+        capture.append(b"three\n").unwrap();
         assert_eq!(notices(), 0);
         Saved::load(&output).unwrap();
-        capture.write_text("four\n").unwrap();
-        capture.write_text("five\n").unwrap();
+        capture.append(b"four\n").unwrap();
+        capture.append(b"five\n").unwrap();
         assert_eq!(notices(), 1);
     }
 
@@ -489,15 +473,10 @@ mod tests {
         let (_root, manager, job) = fixture(None).await;
         let output = manager.output(job).await;
         let matches = "/result/matches".parse().unwrap();
-        let mut writer = crate::job::output::create_capture(&output, &matches, CaptureKind::Json)
-            .unwrap()
-            .open();
-        writer.write_all(b"[\"a\"]").unwrap();
-        let completed = writer.finish().unwrap();
-        let empty = text(&output, TextCaptureField::Content)
-            .open()
-            .finish()
-            .unwrap();
+        let mut capture = StoredCapture::reserve(&output, &matches, CaptureKind::Json).unwrap();
+        capture.append(b"[\"a\"]").unwrap();
+        let completed = capture.finish().unwrap();
+        let empty = text(&output, TextCaptureField::Content).finish().unwrap();
         let descriptors = captures(&output, false);
         assert_eq!(descriptors.len(), 2);
         assert!(descriptors.iter().all(|capture| !capture.complete));
@@ -526,11 +505,12 @@ mod tests {
         runtime.block_on(async {
             let (_root, manager, job) = fixture(None).await;
             let output = manager.output(job).await;
+            let context = HostOutput::new(&manager, job).await.context();
+            let open = async |field| context.text_capture(field).await.unwrap();
             let content = TextCaptureField::Content.pointer();
-            let mut capture = text(&output, TextCaptureField::Content).open();
+            let mut capture = open(TextCaptureField::Content).await.open();
             capture.write_text("before failure\n").unwrap();
-            let collision =
-                crate::job::output::create_capture(&output, &content, CaptureKind::Text);
+            let collision = StoredCapture::reserve(&output, &content, CaptureKind::Text);
             assert!(collision.is_err());
             assert_eq!(
                 output.test_bytes(content.as_str()).unwrap(),
@@ -538,16 +518,17 @@ mod tests {
                 "collision must not truncate or delete a live writer"
             );
             drop(capture);
+            context.settle().await.unwrap();
             assert!(output.test_bytes(content.as_str()).is_none());
 
-            let mut capture = text(&output, TextCaptureField::Content).open();
+            let mut capture = open(TextCaptureField::Content).await.open();
             // Deterministic storage fault: the capture row disappears under the writer.
             let capture_id = Saved::load(&output).unwrap().captures[&content].id;
             output.db.delete_capture(capture_id).unwrap();
             assert!(capture.write_text("cannot write").is_err());
             assert!(capture.finish().is_err(), "an IO error poisons completion");
             assert!(output.test_bytes(content.as_str()).is_none());
-            let mut capture = text(&output, TextCaptureField::Stdout).open_async();
+            let mut capture = open(TextCaptureField::Stdout).await.open_async();
             // Several chunks, with characters across their boundaries.
             let payload = "é🦀".repeat(skyhook_worker::op::CHUNK_BYTES * 4 / 6);
             poll_once(capture.write_text(&payload)).await;

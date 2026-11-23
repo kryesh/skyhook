@@ -6,13 +6,13 @@ use serde::Deserialize;
 
 use super::{BaseUrl, Dialect, DialectConfig, DialectError, Scheme, Wire};
 use crate::provider::{
-    ProviderErrorKind,
     codec::{
-        CacheTtl, Codec, CodecName, StateRole, UnsignedReasoning,
+        CacheTtl, Codec, StateRole, UnsignedReasoning,
         messages::{self, SystemState, ThinkingBinding},
     },
     http::{Transport, headers::HeaderText},
 };
+use skyhook_display::provider::{CodecName, ProviderErrorKind};
 use skyhook_media::ImageLimits;
 
 /// What the service accepts of an image: 8000 px, and 7.5 MiB, which is 10 MiB
@@ -145,12 +145,10 @@ mod tests {
     /// local even while the context is unsigned; a server that accepts it gets it.
     #[test]
     fn unsigned_thinking_is_never_sent() {
-        use crate::provider::{
-            codec::common::tests::envelope,
-            dialect::compatible,
-            protocol::{AssistantItem, Binding, Message, ReplayFormat, entries},
-        };
+        use crate::provider::{codec::common::tests::envelope, dialect::compatible};
+        use crate::tests::entries;
         use serde_json::json;
+        use skyhook_display::provider::protocol::{AssistantItem, Binding, Message, ReplayFormat};
         let mut request = request();
         let thinking = |payload, binding| {
             let replay = envelope(
@@ -237,7 +235,8 @@ mod tests {
 
     #[test]
     fn a_spend_cap_is_billing_not_a_rate_limit() {
-        use crate::provider::{ProviderErrorKind, dialect::tests::rejected};
+        use crate::provider::dialect::tests::rejected;
+        use skyhook_display::provider::ProviderErrorKind;
         let kind = |body| rejected(&Config::default(), CodecName::Messages, 429, body, None);
         let capped = serde_json::json!({"error":{"type":"rate_limit_error",
             "details":{"error_code":"enforced_spend_limit_reached"}}});

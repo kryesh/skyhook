@@ -1,77 +1,42 @@
 //! Session persistence in one normalized SQLite database per session.
 pub(crate) mod agent_state;
 mod blob;
-mod content;
 mod contract;
 mod core;
 mod db;
 mod error;
-mod event;
-mod extension;
-mod failure;
+pub(crate) mod extension;
 mod history;
-mod observation;
+pub(crate) mod observation;
 mod pages;
-mod replay;
-pub(crate) mod requests;
 mod schema;
 pub mod stats;
 mod store;
 pub(crate) mod todo;
 
-pub use agent_state::Turns;
 pub use blob::BlobError;
-pub use content::{
-    HostCursor, HostEvent, HostView, JobEvent, Message, NegativeCursor, RuntimeState, StateJob,
-    StateJobKind, UserPart, ViewNamesKind,
-};
-#[cfg(test)]
-pub(crate) use content::{JOB_EVENTS, STATE};
-pub(crate) use content::{
-    JobEventKind, MessageRole, PENDING_RESPONSE, UserPartKind, cell, path_cell,
-};
 pub(crate) use contract::{AppliedMode, Contract, Contracts, Journaled};
-pub use core::SessionPhase;
-pub(crate) use core::{Command, CoreState, Dirty, Key, Plan, Prepared, Wait, WeakCore};
+pub(crate) use core::{Command, CoreState, Dirty, Key, Plan, Prepared, Wait, refusal};
+pub use db::agent_row;
 pub(crate) use db::{
-    CaptureBytes, CaptureExtent, CaptureRow, JobRow, OutputRows, Reads, SavedRows, SharedDb,
-    StagedBytes, StagedCapture, Stored, TargetFile,
+    CaptureBytes, CaptureExtent, CaptureRow, JobRow, OutputRows, Product, Reads, SavedRows,
+    SharedDb, StagedBytes, StagedCapture, Stored, TargetFile,
 };
-pub use db::{SessionSummary, SessionTitle, agent_row};
 pub(crate) use error::JOURNAL_FAILED;
-pub use error::{JournalFailure, SessionError};
-pub(crate) use event::EntryKind;
-pub use event::{
-    AttemptFailure, AttemptRef, CompactionCheckpoint, CompactionFailure, CompactionTrigger,
-    CompletedOutcome, EventRecord, MessageSeq, ModeSelection, ModelCallOrigin, ModelContext,
-    ModelPurpose, ProfileSnapshot, RecordSeq, Refused, RequestSeq, RetryDelay, SessionEvent,
-    TitleSource, Truncation,
-};
+pub use error::{Foreign, SessionError};
 pub use extension::{AgentJobTexts, ExtensionDb, Unconfirmed};
-pub use failure::{CompactionFault, Failure, TurnFailure};
-pub(crate) use failure::{FailureKind, FaultKind};
 pub(crate) use history::Projected;
 pub use history::Projection;
 #[cfg(test)]
 pub(crate) use history::render_history;
 pub(crate) use history::{CompletedRequest, OpenedHistory, Requested};
-pub use observation::{
-    AgentActivity, Applied, ContextGauge, ContextUsage, Observation, ObservationSnapshot,
-    ObservedActivity, ObservedEvent, ObservedResponse, RuntimeEvent, Settlement, StoppedReading,
-    Views,
-};
-pub(crate) use observation::{ViewRead, live, stream};
-pub use pages::{AgentOutline, AgentSummary, AgentsPage, Answer, Page, PageFacts, TranscriptPage};
-pub use replay::{CheckpointError, ReplayError};
-pub use requests::{
-    Fact, FailureRun, RequestFailure, RequestNumber, RequestPhase, RequestRecord, ResidentLedger,
-};
+pub use observation::Observation;
+pub(crate) use observation::Sent;
 pub use schema::{ProductImage, Schema};
 pub use store::SessionStore;
-pub(crate) use store::{Journal, OutputChanges, WeakStore};
+pub(crate) use store::{Journal, OutputChanges, Posts, Responses};
 pub(crate) use store::{LiveTail, OwnSpills};
 pub(crate) use todo::{ReplaceError, TodoUpdate};
-pub use todo::{TodoItem, TodoStatus};
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -82,18 +47,21 @@ pub(crate) mod tests {
     pub(crate) use super::extension::tests::TABLES;
     use super::store::DATABASE_FILE;
     use super::*;
-    use crate::identity::{AgentId, SessionId};
-    use crate::tool::catalog::ToolDefinition;
-    use crate::tool::policy::Capability;
-    use crate::{
+    use crate::tests::TestRuntime;
+    use crate::tests::new_id;
+    use serde_json::json;
+    use skyhook_display::identity::{AgentId, SessionId};
+    use skyhook_display::session::*;
+    use skyhook_display::tool::ToolDefinition;
+    use skyhook_display::tool::policy::Capability;
+    use skyhook_display::tool::policy::ModeCapabilities;
+    use skyhook_display::{
         provider::{
             model::ModelProfile,
             protocol::{HistoryLifetime, ModelRequest, SystemSegment, Usage},
         },
         session::TurnFailure,
-        tests::TestRuntime,
     };
-    use serde_json::json;
     use skyhook_tools::target::ExecutionLocation;
     use skyhook_worker::job::JobId;
     use std::assert_matches;
@@ -119,7 +87,7 @@ pub(crate) mod tests {
         pub(crate) fn replica(&self) -> Self {
             let id = self.id();
             let state = (self.test_reads().read(|db| store::open_state(db, id))).unwrap();
-            let (db, directory) = (self.inner.db.clone(), self.directory().to_owned());
+            let (db, directory) = (self.inner.db.clone(), self.inner.shared.directory.clone());
             let journal = self.test_journal();
             // Its source owns the log they share.
             let connections = (db.clone(), journal.clone());
@@ -201,7 +169,7 @@ pub(crate) mod tests {
             self.inner.core.call(register).await??;
             match outcome.await {
                 Ok(outcome) => Ok(outcome),
-                Err(_) => Err(self.behind(|state| state.phase().refusal()).await),
+                Err(_) => Err(self.behind(|state| state.refusal()).await),
             }
         }
 
@@ -218,7 +186,7 @@ pub(crate) mod tests {
         pub(crate) fn test_reads(&self) -> Reads {
             match self.reads() {
                 Reads::Pool(_) => {
-                    let path = self.directory().join(DATABASE_FILE);
+                    let path = self.inner.shared.directory.join(DATABASE_FILE);
                     Reads::Own(Arc::new(crate::db::Own::new(
                         path,
                         db::opener(db::OpenMode::Reader),
@@ -275,10 +243,6 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn journal_failure(cause: SessionError) -> JournalFailure {
-        JournalFailure(Arc::new(cause))
-    }
-
     /// Every request `records` journal, as their rows leave it, and what folding each
     /// record decided.
     #[derive(Default)]
@@ -289,7 +253,7 @@ pub(crate) mod tests {
 
     pub(crate) fn fold(records: &[Arc<EventRecord>]) -> Folded {
         let mut ledger = ResidentLedger::default();
-        let mut agents = agent_state::AgentStates::default();
+        let mut agents = super::agent_state::AgentStates::default();
         let facts = (records.iter())
             .filter_map(|record| Some((record.sequence, agents.apply(record, &mut ledger)?)))
             .collect();
@@ -326,6 +290,12 @@ pub(crate) mod tests {
             SessionEvent::ModelContext { context } => Some(context.purpose),
             _ => None,
         }
+    }
+
+    /// Whether anything still keeps `store`'s session open.
+    pub(crate) fn kept(store: &SessionStore) -> impl Fn() -> bool + use<> {
+        let weak = Arc::downgrade(&store.inner);
+        move || weak.strong_count() > 0
     }
 
     /// A wait on `agent`'s records, those journaled so far and each applied after,
@@ -421,7 +391,9 @@ pub(crate) mod tests {
     /// Reopen the session `id` and activate it, as a reopened session's first
     /// change does, so it takes appends.
     pub(crate) async fn reopen(root: &Path, id: SessionId) -> SessionStore {
-        let store = SessionStore::open(root, id, None).await.unwrap();
+        let store = SessionStore::open(root, id, &host(), Schema::JOURNAL)
+            .await
+            .unwrap();
         store.enter(Command::Activate).await.unwrap();
         store
     }
@@ -458,13 +430,33 @@ pub(crate) mod tests {
         child
     }
 
+    /// Journal `targets` as `agent`'s, their definitions beside the record that pins them.
+    pub(crate) async fn define(
+        store: &SessionStore,
+        agent: AgentId,
+        targets: Vec<crate::target::TargetDefinition>,
+    ) {
+        let pinned = crate::target::pins(&targets);
+        let upserted = SessionEvent::TargetsUpserted { targets: pinned };
+        let plan = move |_: &CoreState| {
+            Ok::<_, SessionError>(Plan::journal(vec![(agent, upserted)]).defining(targets))
+        };
+        store.commit(Command::Journal, plan).await.unwrap();
+    }
+
+    /// The product test sessions record, as [`start_events`] names it.
+    pub(crate) fn host() -> skyhook_display::identity::HostName {
+        "test".parse().unwrap()
+    }
+
     pub(crate) fn start_events(agent: &AgentId, workspace: &Path) -> Vec<(AgentId, SessionEvent)> {
         vec![
             (
                 agent.clone(),
                 SessionEvent::SessionStarted {
-                    host: "test".parse().unwrap(),
+                    host: host(),
                     targets: Vec::new(),
+                    blocked: ModeCapabilities::empty(),
                 },
             ),
             (agent.clone(), agent_started(workspace)),
@@ -503,7 +495,7 @@ pub(crate) mod tests {
 
     pub(crate) fn record(agent: &AgentId, sequence: u64, event: SessionEvent) -> Arc<EventRecord> {
         Arc::new(EventRecord {
-            sequence: sequence.into(),
+            sequence: RecordSeq::new(sequence),
             timestamp_millis: 0,
             agent: agent.clone(),
             event,
@@ -512,20 +504,15 @@ pub(crate) mod tests {
 
     /// Job `job` created for `role` in the root workspace; only an agent job
     /// accepts input.
-    pub(crate) fn job_created(job: JobId, role: crate::job::JobRole) -> SessionEvent {
-        SessionEvent::JobCreated {
-            origin: None,
-            job,
-            parent: None,
-            tool: role.as_str().into(),
+    pub(crate) fn job_created(job: JobId, role: skyhook_display::job::JobRole) -> SessionEvent {
+        let spec = skyhook_display::job::JobSpec {
             role,
-            name: None,
             arguments: serde_json::Value::Null,
-            output_schema: None,
-            accepts_input: role == crate::job::JobRole::Agent,
-            background: false,
-            location: ExecutionLocation::root(".".into()),
-        }
+            accepts_input: role == skyhook_display::job::JobRole::Agent,
+            ..crate::tests::job_spec(role.as_str())
+        };
+        let spec = Arc::new(spec);
+        SessionEvent::JobCreated { job, spec }
     }
 
     pub(crate) fn agent_started(workspace: &Path) -> SessionEvent {
@@ -590,9 +577,9 @@ pub(crate) mod tests {
         let mut profile = profile();
         profile.name.provider = provider.parse().unwrap();
         profile.profile.model = model.parse().unwrap();
-        profile.profile.reasoning = Some(crate::provider::model::Effort::High);
+        profile.profile.reasoning = Some(skyhook_display::provider::model::Effort::High);
         SessionEvent::ModelContext {
-            context: crate::session::ModelContext {
+            context: skyhook_display::session::ModelContext {
                 purpose,
                 profile,
                 system: vec![SystemSegment {
@@ -604,7 +591,7 @@ pub(crate) mod tests {
                     description: "original description".into(),
                     input_schema: json!({"type":"object"}),
                 })],
-                response_schema: Some(crate::provider::protocol::ResponseSchema::new("answer", json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false})).unwrap()),
+                response_schema: Some(skyhook_display::provider::protocol::ResponseSchema::new("answer", json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false})).unwrap()),
             },
         }
     }
@@ -636,9 +623,12 @@ pub(crate) mod tests {
         drop(first);
         drop(held);
         drop(store);
-        let replay = runtime()
-            .unwrap()
-            .block_on(SessionStore::open(&sessions, id, None));
+        let replay = runtime().unwrap().block_on(SessionStore::open(
+            &sessions,
+            id,
+            &host(),
+            Schema::JOURNAL,
+        ));
         let last = replay.unwrap().records().pop().unwrap();
         assert_matches!(last.event, SessionEvent::AgentInterrupted);
     }
@@ -689,6 +679,28 @@ pub(crate) mod tests {
         (resume, park)
     }
 
+    /// An entry naming an agent the session has not started, another session's or a
+    /// child it never started, is refused to its caller with nothing journaled, and
+    /// the session runs on.
+    #[tokio::test]
+    async fn an_entry_naming_an_agent_the_session_has_not_started_is_refused() {
+        let (_root, store, _id, agent) = fresh().await;
+        let status = || SessionEvent::Status {
+            message: "a note".to_owned(),
+        };
+        let journaled = store.records().len();
+        for stranger in [
+            AgentId::root(SessionId::from_bytes([9; 16])),
+            agent.child(77),
+        ] {
+            let refused = store.append(stranger.clone(), status()).await;
+            assert_matches!(refused, Err(SessionError::NoAgent(named)) if named == stranger);
+        }
+        assert_eq!(store.records().len(), journaled);
+        assert!(store.read(|state| state.phase().runs()));
+        store.append(agent, status()).await.unwrap();
+    }
+
     /// The commands queued together commit as one group, which one sync makes
     /// durable, each planned against the state the ones before it leave: one its
     /// plan refuses is refused alone, and the others commit and reply in order.
@@ -702,9 +714,10 @@ pub(crate) mod tests {
         let mut first = Box::pin(store.append(agent.clone(), SessionEvent::AgentInterrupted));
         assert!(futures_util::poll!(&mut first).is_pending());
         let (seen, saw) = tokio::sync::oneshot::channel();
+        let stranger = agent.child(77);
         let refusing = move |state: &CoreState| {
             let _ = seen.send(state.next_sequence());
-            Err::<Plan<()>, _>(SessionError::WrongSession)
+            Err::<Plan<()>, _>(SessionError::NoAgent(stranger))
         };
         let mut refused = Box::pin(store.commit(Command::Journal, refusing));
         assert!(futures_util::poll!(&mut refused).is_pending());
@@ -715,7 +728,7 @@ pub(crate) mod tests {
         let first = crate::tests::bounded(first).await.unwrap();
         assert_matches!(
             crate::tests::bounded(refused).await,
-            Err(SessionError::WrongSession)
+            Err(SessionError::NoAgent(_))
         );
         let last = crate::tests::bounded(last).await.unwrap();
         assert_eq!(saw.await.unwrap(), first.sequence.next());
@@ -744,9 +757,8 @@ pub(crate) mod tests {
         else {
             panic!("the append reported success");
         };
-        assert_matches!(failure.cause(), SessionError::Unconfirmed(Some(_)));
-        let same =
-            |result| matches!(result, Err(SessionError::JournalFailed(later)) if later == failure);
+        assert_matches!(failure.as_ref(), SessionError::Unconfirmed(Some(_)));
+        let same = |result| matches!(result, Err(SessionError::JournalFailed(later)) if Arc::ptr_eq(&later, &failure));
         assert!(same(crate::tests::bounded(drained).await));
         assert!(same(crate::tests::bounded(closed).await));
     }
@@ -836,13 +848,13 @@ pub(crate) mod tests {
             let Err(SessionError::JournalFailed(failure)) = failed else {
                 panic!("expected a journal failure: {failed:?}");
             };
-            match failure.cause() {
+            match failure.as_ref() {
                 SessionError::Unconfirmed(_)
                 | SessionError::WriterLost
                 | SessionError::Database(_) => {}
                 cause => panic!("unexpected cause: {cause:?}"),
             }
-            let same = |result: Result<(), SessionError>| matches!(result, Err(SessionError::JournalFailed(later)) if later == failure);
+            let same = |result: Result<(), SessionError>| matches!(result, Err(SessionError::JournalFailed(later)) if Arc::ptr_eq(&later, &failure));
             assert!(same(crate::tests::bounded(waiting).await));
             assert!(same(
                 store.append(agent.clone(), interrupted()).await.map(drop)
@@ -858,14 +870,18 @@ pub(crate) mod tests {
             assert!(!live.load(Ordering::SeqCst), "a failed change applied live");
             assert_eq!(
                 store.read(|state| state.phase().clone()),
-                SessionPhase::Failed(failure.clone())
+                SessionPhase::Failed(
+                    SessionError::JournalFailed(failure.clone())
+                        .to_string()
+                        .into()
+                )
             );
             // An observation attached before the failure is told it no longer follows
             // the session; observing again shows what reopening does.
             let told = std::iter::from_fn(|| attached.try_recv().ok()).any(|update| {
                 matches!(
                     update.event,
-                    crate::session::RuntimeEvent::Phase(SessionPhase::Failed(_))
+                    skyhook_display::session::RuntimeEvent::Phase(SessionPhase::Failed(_))
                 )
             });
             assert!(told, "the failure is published");
@@ -885,10 +901,14 @@ pub(crate) mod tests {
             assert!(same(store.append(agent, interrupted()).await.map(drop)));
             drop(reopened);
             if let Some(committed) = first {
-                let first =
-                    SessionStore::create(&sessions, "test".parse().unwrap(), Schema::JOURNAL)
-                        .await
-                        .unwrap();
+                let first = SessionStore::create(
+                    &sessions,
+                    new_id(),
+                    "test".parse().unwrap(),
+                    Schema::JOURNAL,
+                )
+                .await
+                .unwrap();
                 let refused = (!committed).then(|| refuse(&first, "BEFORE INSERT ON entry"));
                 if committed {
                     first.fail_committed().await;
@@ -896,7 +916,7 @@ pub(crate) mod tests {
                 let start = start_events(&AgentId::root(first.id()), root.path());
                 assert!(first.append_all(start).await.is_err());
                 assert!(first.close().await.is_err());
-                assert_eq!(first.directory().exists(), committed);
+                assert_eq!(first.inner.shared.directory.exists(), committed);
                 drop(refused);
             }
         }
@@ -984,7 +1004,8 @@ pub(crate) mod tests {
         let records = reopened.records();
         assert_eq!(records.len(), 5);
         for committed in &records[2..] {
-            let crate::session::RuntimeEvent::Record(record) = events.recv().await.unwrap().event
+            let skyhook_display::session::RuntimeEvent::Record(record) =
+                events.recv().await.unwrap().event
             else {
                 panic!("only records were published");
             };
@@ -1014,13 +1035,15 @@ pub(crate) mod tests {
         let path = sessions.join(id.to_string()).join(DATABASE_FILE);
         let before = std::fs::read(&path).unwrap();
         assert!(matches!(
-            SessionStore::open(&sessions, id, None).await,
+            SessionStore::open(&sessions, id, &host(), Schema::JOURNAL).await,
             Err(SessionError::AlreadyOpen(locked)) if locked == id
         ));
         assert!(SessionStore::is_open(&sessions, id).await.unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         // Readers see committed records while the owner is live.
-        let read = SessionStore::read_records(&sessions, id).await.unwrap();
+        let read = SessionStore::read_records(&sessions, id, &host(), Schema::JOURNAL)
+            .await
+            .unwrap();
         assert_eq!(read, store.records());
         // Model a descriptor briefly inherited by a concurrently spawned process.
         let inherited_lock = store.inherit_lock().await.unwrap();
@@ -1043,17 +1066,19 @@ pub(crate) mod tests {
     /// otherwise it is idle. A child's conversation is its own.
     #[tokio::test]
     async fn summary_reads_how_the_root_would_resume() {
-        use crate::provider::protocol::{AssistantItem, ToolCall, ToolResult};
-        use crate::session::Failure;
+        use skyhook_display::provider::protocol::{AssistantItem, ToolCall, ToolResult};
+        use skyhook_display::session::Failure;
+        use skyhook_display::session::RootTurn;
         let (root, store, id, agent) = fresh().await;
         let sessions = root.path().join("sessions");
         // The core, as resume reads it, agrees with the session list throughout.
         let stopped = async || {
-            let listed = SessionStore::summary(&sessions, id, None);
-            let listed = listed.await.unwrap();
+            let listed = SessionStore::summary(&sessions, id, &host(), Schema::JOURNAL).await;
+            let listed = listed.unwrap();
             let read = store.read(|state| state.stopped_turn(&agent));
-            assert_eq!(read, listed.stopped);
-            listed.stopped
+            let turn = (read.clone()).map_or(RootTurn::Idle, RootTurn::Stopped);
+            assert_eq!(turn, listed.turn);
+            read
         };
         let append = async |event| store.append(agent.clone(), event).await.unwrap().sequence;
         let commit = async |message| append(SessionEvent::MessageCommitted { message }).await;
@@ -1063,7 +1088,7 @@ pub(crate) mod tests {
         assert_eq!(stopped().await, None);
         commit(text("prompt")).await;
         assert_eq!(stopped().await, interrupted);
-        let context = ModelContext::test(ModelPurpose::Agent, profile());
+        let context = crate::tests::model_context(ModelPurpose::Agent, profile());
         let context = append(SessionEvent::ModelContext { context }).await;
         let request = async || {
             let request = append(requested(context)).await.request();
@@ -1101,7 +1126,7 @@ pub(crate) mod tests {
         append(completed).await;
         assert_eq!(stopped().await, None);
 
-        let context = ModelContext::test(ModelPurpose::Compaction, profile());
+        let context = crate::tests::model_context(ModelPurpose::Compaction, profile());
         let context = append(SessionEvent::ModelContext { context }).await;
         let summary = append(requested(context)).await.request();
         append(attempt(summary, 1)).await;
@@ -1115,7 +1140,7 @@ pub(crate) mod tests {
                 request: summary,
                 attempt: 1,
             },
-            trigger: crate::session::CompactionTrigger::Occupancy(100),
+            trigger: skyhook_display::session::CompactionTrigger::Occupancy(100),
         };
         append(SessionEvent::Compaction { checkpoint }).await;
         assert_eq!(stopped().await, None);
@@ -1200,12 +1225,12 @@ pub(crate) mod tests {
                 .unwrap();
             }
             assert!(matches!(
-                SessionStore::open(&sessions, id, None).await,
-                Err(SessionError::UnsupportedVersion(_))
+                SessionStore::open(&sessions, id, &host(), Schema::JOURNAL).await,
+                Err(SessionError::Unsupported(Foreign::Version(_)))
             ));
             assert_matches!(
-                SessionStore::read_records(&sessions, id).await,
-                Err(SessionError::UnsupportedVersion(_))
+                SessionStore::read_records(&sessions, id, &host(), Schema::JOURNAL).await,
+                Err(SessionError::Unsupported(Foreign::Version(_)))
             );
         }
     }
@@ -1214,8 +1239,8 @@ pub(crate) mod tests {
     /// changes it, through a restart, and the next open holds only the jobs it names.
     #[tokio::test]
     async fn status_rows_name_the_jobs_reopening_holds() {
-        use crate::job::JobRole;
-        use crate::job::{JobEnd, JobTransition};
+        use skyhook_display::job::JobRole;
+        use skyhook_display::job::{JobEnd, JobTransition};
         let (root, store, id, agent) = fresh().await;
         let resident = |store: &SessionStore| {
             let sql = "SELECT job FROM job_status WHERE resident ORDER BY job";
@@ -1234,7 +1259,7 @@ pub(crate) mod tests {
             images: Vec::new(),
         };
         append(job_created(job, JobRole::Tool)).await;
-        append(moved(JobTransition::AwaitingApproval)).await;
+        append(moved(JobTransition::Pending)).await;
         append(moved(JobTransition::Running)).await;
         append(completed()).await;
         assert_eq!(resident(&store), [1]);
@@ -1289,14 +1314,19 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stored_attachments_load_by_digest_and_reject_corrupt_blobs() {
-        use crate::provider::protocol::{Message, ToolResult, UserContent};
+        use skyhook_display::provider::protocol::{Message, ToolResult, UserContent};
         use skyhook_media::{Attachment, AttachmentRef, ImageFormat, LoadError, LoadedBlobs};
         for durable in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let store = if durable {
-                SessionStore::create(root.path(), "test".parse().unwrap(), Schema::JOURNAL)
-                    .await
-                    .unwrap()
+                SessionStore::create(
+                    root.path(),
+                    new_id(),
+                    "test".parse().unwrap(),
+                    Schema::JOURNAL,
+                )
+                .await
+                .unwrap()
             } else {
                 SessionStore::create_ephemeral(root.path(), Schema::JOURNAL)
                     .await
@@ -1320,7 +1350,7 @@ pub(crate) mod tests {
             assert_eq!(image.file.as_deref(), Some("shot.png"));
             assert_eq!(image.format, ImageFormat::Png);
             let mut request = ModelRequest {
-                context: crate::provider::protocol::entries(vec![
+                context: crate::tests::entries(vec![
                     Message::User(vec![UserContent::Attachment {
                         attachment: AttachmentRef::Text(text.clone()),
                     }]),
@@ -1332,7 +1362,7 @@ pub(crate) mod tests {
                         is_error: false,
                     }]),
                 ]),
-                ..ModelRequest::test("fixture")
+                ..crate::tests::model_request("fixture")
             };
             assert_matches!(request.blobs.get(&image.blob), Err(LoadError::NotLoaded));
             let mut cache = LoadedBlobs::default();
@@ -1363,5 +1393,87 @@ pub(crate) mod tests {
                 assert_matches!(blobs.get(&image.blob), Err(LoadError::NotLoaded));
             }
         }
+    }
+
+    /// A session started with a configured target and a machine that added one with its
+    /// own password: its directory, its store and id, and the definitions it holds.
+    async fn targeted() -> (
+        tempfile::TempDir,
+        SessionStore,
+        SessionId,
+        Vec<crate::target::TargetDefinition>,
+    ) {
+        use crate::target::tests::{definition, ssh_mut};
+        use skyhook_config::target::{Password, SshAuth};
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        let store = SessionStore::create(&sessions, new_id(), host(), Schema::JOURNAL);
+        let store = store.await.unwrap();
+        let started = vec![
+            definition("build", "/build", None),
+            crate::target::tests::daemon("gpu", 7),
+        ];
+        let mut added = definition("lab", ".", None);
+        added.source = crate::target::Source::Session;
+        let password = Password::Given(skyhook_worker::secret::Credential::Literal(
+            "lab-secret".into(),
+        ));
+        ssh_mut(&mut added).user = Some("alice".parse().unwrap());
+        ssh_mut(&mut added).auth = SshAuth::Password { password };
+        let agent = AgentId::root(store.id());
+        let mut events = start_events(&agent, root.path());
+        events[0].1 = SessionEvent::SessionStarted {
+            host: host(),
+            targets: crate::target::pins(&started),
+            blocked: ModeCapabilities::empty(),
+        };
+        let defined = started.clone();
+        let plan =
+            move |_: &CoreState| Ok::<_, SessionError>(Plan::journal(events).defining(defined));
+        store.commit(Command::Journal, plan).await.unwrap();
+        define(&store, agent, vec![added.clone()]).await;
+        let id = store.id();
+        (root, store, id, [started, vec![added]].concat())
+    }
+
+    /// The session's targets are those its journal defines, whole and the same once it
+    /// is reopened as while it ran.
+    #[tokio::test]
+    async fn a_reopened_session_holds_the_targets_its_journal_defines() {
+        let (root, store, id, defined) = targeted().await;
+        let held = |store: &SessionStore| store.read(|state| state.targets.list());
+        let live = held(&store);
+        assert_eq!(live, defined);
+        store.close().await.unwrap();
+        let reopened = reopen(&root.path().join("sessions"), id).await;
+        assert_eq!(held(&reopened), live);
+    }
+
+    /// What a viewer is sent of a session's targets, as they are journaled and as they
+    /// are read back, names each target at its revision and nothing of its definition.
+    #[tokio::test]
+    async fn viewers_are_sent_only_the_names_of_a_sessions_targets() {
+        let (_root, store, id, _) = targeted().await;
+        let mut updates = store.observe().updates;
+        let agent = AgentId::root(id);
+        let added = crate::target::tests::definition("added", ".", None);
+        define(&store, agent.clone(), vec![added]).await;
+        let sent = loop {
+            if let RuntimeEvent::Record(record) = updates.recv().await.unwrap().event {
+                break record;
+            }
+        };
+        let read = store.transcript(&agent, Page::First, 10).await.unwrap();
+        let pinned = (read.records.iter()).filter(|record| !record.event.pins().is_empty());
+        let events = Vec::from_iter(pinned.map(|record| json!(record.event)));
+        assert_eq!(events.last(), Some(&json!(sent.event)));
+        assert_eq!(
+            events,
+            [
+                json!({"type": "session_started", "host": "test", "targets": [["build", 1], ["gpu", 1]], "blocked": []}),
+                json!({"type": "targets_upserted", "targets": [["lab", 1]]}),
+                json!({"type": "targets_upserted", "targets": [["added", 1]]}),
+            ]
+        );
     }
 }

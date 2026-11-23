@@ -1,12 +1,12 @@
 //! Assemble sequential tool-call fragments into calls with usable IDs.
 use super::super::{NATIVE, wire};
 use super::{Block, Decoder};
-use crate::provider::{
+use crate::provider::codec::common::{self, parse_tool_arguments};
+use serde_json::{Map, Value};
+use skyhook_display::provider::{
     ProviderError,
-    codec::common::{self, parse_tool_arguments},
     protocol::{ItemKind, ResponseEvent, ToolCall},
 };
-use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
 /// Hex digits of the digest that derived call IDs share.
@@ -211,8 +211,10 @@ pub(super) fn tool_arguments(
 mod tests {
     use super::super::tests::*;
     use crate::provider::http::transport::SseEvent;
-    use crate::provider::protocol::{AssistantItem, ItemKind, Outcome, ResponseEvent, ToolCall};
     use serde_json::{Value, json};
+    use skyhook_display::provider::protocol::{
+        AssistantItem, ItemKind, Outcome, ResponseEvent, ToolCall,
+    };
     use std::collections::BTreeSet;
 
     const SYNTHETIC: &str = "<synthetic>";

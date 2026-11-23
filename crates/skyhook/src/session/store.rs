@@ -8,17 +8,22 @@ use std::{
 };
 
 use super::{
-    Command, CoreState, EventRecord, ExtensionDb, JobRow, Plan, Reads, RecordSeq, RequestSeq,
-    Schema, SessionError, SessionEvent, SessionPhase, SessionSummary, SessionTitle, SharedDb, Wait,
+    Command, CoreState, ExtensionDb, JobRow, Plan, Reads, Schema, SessionError, SharedDb, Wait,
     core, db,
 };
 use crate::db::DbError;
-use crate::identity::{AgentId, HostName, SessionId};
-use crate::target::{Revisions, TargetRegistry};
-use crate::tool::policy::{Capability, PermissionUse, ResourceId};
+use crate::session::observation::Sent;
+use crate::target::TargetRegistry;
 use futures_util::StreamExt;
 use skyhook_base::blocking;
-use skyhook_tools::target::TargetRef;
+use skyhook_config::target::Revisions;
+use skyhook_config::target::TargetRef;
+use skyhook_display::Change;
+use skyhook_display::identity::{AgentId, HostName, SessionId};
+use skyhook_display::session::{
+    EventRecord, RecordSeq, RequestSeq, SessionEvent, SessionPhase, SessionSummary, SessionTitle,
+};
+use skyhook_display::tool::policy::{Capability, ModeCapabilities, PermissionUse, ResourceId};
 use skyhook_worker::{fs::spill::SpillFile, job::JobId};
 
 pub(super) const DATABASE_FILE: &str = "session.db";
@@ -54,14 +59,22 @@ fn lock_session(directory: &Path, id: SessionId) -> Result<SessionLock, SessionE
     Ok(SessionLock(lock))
 }
 
-/// How a store opens its session, with the schema it creates or checks.
 enum Opening {
     Create(HostName, Schema),
     /// Held in memory for its process; nothing of it survives.
     #[cfg(test)]
     Ephemeral(HostName, Schema),
-    /// A saved session, with a host's schema when that host created it.
-    Existing(Option<(HostName, Schema)>),
+    /// A saved session the product made, of the schema.
+    Existing(HostName, Schema),
+}
+
+/// Refuse the session in `db` unless `host` made it, as one of another schema is.
+pub(super) fn made_by(db: &crate::db::Db, host: &HostName) -> Result<(), SessionError> {
+    let made = db::host(db)?;
+    match made == *host {
+        true => Ok(()),
+        false => Err(SessionError::Unsupported(super::Foreign::Product(made))),
+    }
 }
 
 pub(super) struct StoreInner {
@@ -79,7 +92,7 @@ pub struct SessionStore {
 }
 
 /// Tells a session's observers when a run's captured output changes; see
-/// [`crate::session::RuntimeEvent::OutputChanged`]. It keeps nothing of the
+/// [`skyhook_display::session::RuntimeEvent::OutputChanged`]. It keeps nothing of the
 /// session alive.
 #[derive(Clone)]
 pub(crate) struct OutputChanges(std::sync::Weak<core::Shared>);
@@ -144,8 +157,8 @@ impl OwnSpills {
         own
     }
 
-    /// The file at `components` on the machine `route` ends at, the session host
-    /// when it names no target.
+    /// The file at `components` on the machine `route` ends at, the root when it
+    /// names no target.
     fn own(&mut self, route: Revisions, components: Vec<String>) {
         let target = (route.last()).map_or(TargetRef::Root, |(name, _)| name.clone().into());
         self.0
@@ -156,7 +169,7 @@ impl OwnSpills {
     /// as its run reached it.
     pub(crate) fn covers(&self, permission: &PermissionUse, targets: &TargetRegistry) -> bool {
         permission.capability == Capability::Read
-            && (self.0.get(&permission.resource)).is_some_and(|route| targets.current(route))
+            && (self.0.get(&permission.resource)).is_some_and(|route| targets.stands(route))
     }
 }
 
@@ -210,23 +223,49 @@ fn held<T, E: From<SessionError>>(
     }
 }
 
-/// A store reference that keeps neither the session's core nor its lock.
-pub(crate) struct WeakStore(std::sync::Weak<StoreInner>);
+/// Reads the responses a session's observers are told changed; see
+/// [`skyhook_display::session::RuntimeEvent::ResponseChanged`]. It keeps nothing of the
+/// session alive.
+pub(crate) struct Responses(std::sync::Weak<core::Shared>);
 
-impl WeakStore {
-    pub(crate) fn upgrade(&self) -> Option<SessionStore> {
-        self.0.upgrade().map(|inner| SessionStore { inner })
+impl Responses {
+    /// How `request`'s response changed as it streamed for a viewer that holds `sent`
+    /// of it: what streams next is news again. None once the response is gone, as its
+    /// commit or its agent's next request lets go of it, which updates of their own tell
+    /// observers, and none while the viewer holds all it would read.
+    pub(crate) fn read(&self, request: &(AgentId, RequestSeq), sent: &mut Sent) -> Option<Change> {
+        self.0.upgrade()?.observed().response(request, sent)
+    }
+
+    pub(crate) fn of(&self, agent: &AgentId, sent: &mut Sent) -> Vec<(RequestSeq, Change)> {
+        let shared = self.0.upgrade();
+        shared.map_or_else(Vec::new, |shared| shared.observed().responses(agent, sent))
+    }
+}
+
+/// Tells a session's observers of what the journal does not carry, as
+/// [`SessionStore::post`] does. It keeps nothing of the session alive.
+pub(crate) struct Posts(std::sync::Weak<core::Shared>);
+
+impl Posts {
+    pub(crate) fn post(&self, event: skyhook_display::session::RuntimeEvent) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.post(event);
+        }
     }
 }
 
 impl SessionStore {
-    /// Read a session without taking its lock; a live owner may keep writing.
+    /// Read a session `host` made, of `schema`, without taking its lock; a live owner
+    /// may keep writing.
     pub async fn read_records(
         root: &Path,
         id: SessionId,
+        host: &HostName,
+        schema: Schema,
     ) -> Result<Vec<Arc<EventRecord>>, SessionError> {
         let read = move |db: &crate::db::Db| db::decode_records(db, id, db::Entries::All);
-        Self::read_only(root, id, read).await
+        Self::read_only(root, id, host, schema, read).await
     }
 
     /// The sessions stored under `root`: every entry named as a session id. A missing
@@ -249,15 +288,15 @@ impl SessionStore {
         Ok(ids)
     }
 
-    /// `read` of every session in `root`, as the reads finish, a few overlapping.
-    pub async fn read_each<T, F: Future<Output = T>>(
-        root: &Path,
-        read: impl FnMut(SessionId) -> F,
-    ) -> Result<Vec<T>, SessionError> {
+    /// `read` of each of `sessions`, as the reads finish, a few overlapping.
+    pub async fn read_each<S, T, F: Future<Output = T>>(
+        sessions: impl IntoIterator<Item = S>,
+        read: impl FnMut(S) -> F,
+    ) -> Vec<T> {
         // Each read holds what one session's read takes.
         const CONCURRENT_READS: usize = 4;
-        let reads = futures_util::stream::iter(Self::ids(root).await?).map(read);
-        Ok(reads.buffer_unordered(CONCURRENT_READS).collect().await)
+        let reads = futures_util::stream::iter(sessions).map(read);
+        reads.buffer_unordered(CONCURRENT_READS).collect().await
     }
 
     /// Whether a store, in this process or another, holds the session open. The
@@ -282,51 +321,59 @@ impl SessionStore {
         .await
     }
 
-    /// A session list row, without decoding the session or taking its lock. Given
-    /// `owner`, one that host created is refused when [`open`](Self::open) would refuse it.
+    /// What no agent of a session `host` made, of `schema`, is granted, read without
+    /// decoding the session or taking its lock.
+    pub(crate) async fn blocked(
+        root: &Path,
+        id: SessionId,
+        host: &HostName,
+        schema: Schema,
+    ) -> Result<ModeCapabilities, SessionError> {
+        Self::read_only(root, id, host, schema, db::blocked).await
+    }
+
+    /// A session list row of a session `host` made, of `schema`, without decoding the
+    /// session or taking its lock.
     pub async fn summary(
         root: &Path,
         id: SessionId,
-        owner: Option<(&HostName, Schema)>,
+        host: &HostName,
+        schema: Schema,
     ) -> Result<SessionSummary, SessionError> {
-        let owner = owner.map(|(host, schema)| (host.clone(), schema));
-        Self::read_only(root, id, move |db| {
-            let summary = db::summary(db)?;
-            if let Some((_, schema)) = owner.filter(|(host, _)| summary.host == *host) {
-                schema.check(db)?;
-            }
-            Ok(summary)
-        })
-        .await
+        Self::read_only(root, id, host, schema, db::summary).await
     }
 
-    /// Run `read` against one snapshot of a session that may not be open here.
+    /// Run `read` against one snapshot of a session `host` made, of `schema`, that may
+    /// not be open here.
     pub(super) async fn read_only<T: Send + 'static>(
         root: &Path,
         id: SessionId,
+        host: &HostName,
+        schema: Schema,
         read: impl FnOnce(&crate::db::Db) -> Result<T, DbError> + Send + 'static,
     ) -> Result<T, SessionError> {
-        let path = root.join(id.to_string()).join(DATABASE_FILE);
+        let (path, host) = (root.join(id.to_string()).join(DATABASE_FILE), host.clone());
         blocking(move || {
             if !path.is_file() {
                 return Err(SessionError::NotFound(id));
             }
-            Ok(Reads::Own(Arc::new(crate::db::Own::new(
-                path,
-                db::opener(db::OpenMode::ReadOnly),
-            )))
-            .read(read)?)
+            let opener = db::opener(db::OpenMode::ReadOnly(schema));
+            Reads::Own(Arc::new(crate::db::Own::new(path, opener))).read(|db| {
+                made_by(db, &host)?;
+                Ok(read(db)?)
+            })
         })
         .await
     }
 
-    /// A new session of `host`, holding `schema`.
+    /// A new session of `host`, holding `schema`, kept as `id`.
     pub(crate) async fn create(
         root: &Path,
+        id: SessionId,
         host: HostName,
         schema: Schema,
     ) -> Result<Self, SessionError> {
-        Self::create_as(root, Opening::Create(host, schema)).await
+        Self::create_as(root, id, Opening::Create(host, schema)).await
     }
 
     #[cfg(test)]
@@ -334,17 +381,16 @@ impl SessionStore {
         root: &Path,
         schema: Schema,
     ) -> Result<Self, SessionError> {
-        let host = "test".parse().unwrap();
-        Self::create_as(root, Opening::Ephemeral(host, schema)).await
+        let (host, id) = ("test".parse().unwrap(), SessionId::generate()?);
+        Self::create_as(root, id, Opening::Ephemeral(host, schema)).await
     }
 
-    async fn create_as(root: &Path, opening: Opening) -> Result<Self, SessionError> {
+    async fn create_as(root: &Path, id: SessionId, opening: Opening) -> Result<Self, SessionError> {
         let root = root.to_owned();
         // One blocking task creates the directory and the store whose close
         // removes it again, so a caller that gives up leaves nothing behind.
         let create = move || {
             std::fs::create_dir_all(&root)?;
-            let id = SessionId::generate()?;
             let directory = root.join(id.to_string());
             std::fs::create_dir(&directory)?;
             Self::start(id, directory, opening)
@@ -352,23 +398,24 @@ impl SessionStore {
         blocking(create).await
     }
 
-    /// Open a saved session. Given `owner`, one that host created opens with its schema,
-    /// checked; another host's session, or any without `owner`, opens with the journal's.
     pub async fn open(
         root: &Path,
         id: SessionId,
-        owner: Option<(&HostName, Schema)>,
+        host: &HostName,
+        schema: Schema,
     ) -> Result<Self, SessionError> {
-        let directory = root.join(id.to_string());
-        let owner = owner.map(|(host, schema)| (host.clone(), schema));
-        blocking(move || Self::start(id, directory, Opening::Existing(owner))).await
+        let (directory, opening) = (
+            root.join(id.to_string()),
+            Opening::Existing(host.clone(), schema),
+        );
+        blocking(move || Self::start(id, directory, opening)).await
     }
 
     fn start(id: SessionId, directory: PathBuf, opening: Opening) -> Result<Self, SessionError> {
-        let existing = matches!(opening, Opening::Existing(_));
+        let existing = matches!(opening, Opening::Existing(..));
         let path = directory.join(DATABASE_FILE);
         let place = match opening {
-            Opening::Existing(_) if !path.is_file() => return Err(SessionError::NotFound(id)),
+            Opening::Existing(..) if !path.is_file() => return Err(SessionError::NotFound(id)),
             #[cfg(test)]
             Opening::Ephemeral(..) => crate::db::Place::Memory,
             _ => crate::db::Place::File(&path),
@@ -381,13 +428,9 @@ impl SessionStore {
             Opening::Create(host, schema) => (schema.create(place)?, host, schema),
             #[cfg(test)]
             Opening::Ephemeral(host, schema) => (schema.create(place)?, host, schema),
-            Opening::Existing(owner) => {
-                let db = db::open(&path, db::OpenMode::Open)?;
-                let host = db::host(&db)?;
-                let schema = owner
-                    .filter(|(keeper, _)| *keeper == host)
-                    .map_or(Schema::JOURNAL, |(_, schema)| schema);
-                schema.check(&db)?;
+            Opening::Existing(host, schema) => {
+                let db = db::open(&path, db::OpenMode::Open(schema))?;
+                made_by(&db, &host)?;
                 (db, host, schema)
             }
         };
@@ -420,12 +463,11 @@ impl SessionStore {
             session: id,
             reads: core_reads,
         };
-        let extension = schema
-            .has_product_tables()
-            .then(|| ExtensionDb::new(id, directory.clone(), db.clone(), reads.clone()));
-        let journal = Journal { session: id, reads };
         let connections = (db.clone(), core_journal);
         let (shared, core) = core::Core::start(id, directory, state, connections, lock)?;
+        let extension = (schema.has_product_tables())
+            .then(|| ExtensionDb::new(shared.clone(), db.clone(), reads.clone()));
+        let journal = Journal { session: id, reads };
         let inner = Arc::new(StoreInner {
             host,
             shared,
@@ -451,27 +493,37 @@ impl SessionStore {
         &self.inner.host
     }
 
-    pub fn directory(&self) -> &Path {
-        &self.inner.shared.directory
-    }
-
     /// The session's live part and the updates after it, without a gap between
     /// them. It copies nothing of the history, which pages read.
     pub fn observe(&self) -> crate::session::Observation {
+        self.observing(|_| ()).0
+    }
+
+    /// [`observe`](Self::observe), with what a viewer sent the snapshot holds of each
+    /// response streaming in it.
+    pub(crate) fn observe_streams(&self) -> (crate::session::Observation, Sent) {
+        self.observing(core::Observed::seeded)
+    }
+
+    fn observing<T>(
+        &self,
+        also: impl FnOnce(&core::Observed) -> T,
+    ) -> (crate::session::Observation, T) {
         let shared = &self.inner.shared;
         // The core publishes only under the state's write lock, and posts take
         // only `observed`: subscribing under both, then copying the committed
         // state before the read lock drops, leaves every update either in the
         // snapshot or after it.
         let state = shared.read();
-        let (posted, updates) = {
+        let (posted, also, updates) = {
             let mut observed = shared.observed();
-            (observed.posted(), shared.events.subscribe())
+            let also = also(&observed);
+            (observed.posted(), also, shared.events.subscribe())
         };
         let mut snapshot = state.snapshot(posted);
         drop(state);
         snapshot.read_phase();
-        crate::session::Observation { snapshot, updates }
+        (crate::session::Observation { snapshot, updates }, also)
     }
 
     /// The committed journal, read by index.
@@ -479,7 +531,7 @@ impl SessionStore {
         self.inner.journal.clone()
     }
 
-    /// The revision of the newest update published to observers.
+    /// The revision of the newest update a snapshot folds.
     pub fn revision(&self) -> u64 {
         self.inner.shared.observed().revision()
     }
@@ -488,33 +540,35 @@ impl SessionStore {
     /// plans reads these views, so they wait neither behind its commands nor
     /// behind readers of its state, only on the observation's lock: a commit holds
     /// it from its records' fold into these views to their publication, after COMMIT.
-    pub(crate) fn post(&self, event: crate::session::RuntimeEvent) {
+    pub(crate) fn post(&self, event: skyhook_display::session::RuntimeEvent) {
         self.inner.shared.post(event);
     }
 
     /// Fold `event`, streamed for `agent`'s `request`, as [`post`](Self::post) does.
-    /// Observers are told the response changed once until they
-    /// [read it](Self::response), however much streams meanwhile.
+    /// Observers are told the response changed once until one of them
+    /// [reads it](Responses::read), however much streams meanwhile.
     pub(crate) fn stream(
         &self,
         agent: &AgentId,
         request: RequestSeq,
-        event: crate::provider::protocol::ResponseEvent,
+        event: skyhook_display::provider::protocol::ResponseEvent,
     ) {
         self.inner.shared.stream((agent.clone(), request), event);
     }
 
-    /// `agent`'s `request` as it streamed so far, which an observer reads when told
-    /// it changed: what streams next is news again. None once the response is gone,
-    /// as its commit or the agent's next request lets go of it, which updates of its
-    /// own tell observers.
-    pub fn response(
-        &self,
-        agent: &AgentId,
-        request: RequestSeq,
-    ) -> Option<crate::session::ObservedResponse> {
-        let request = (agent.clone(), request);
-        self.inner.shared.observed().response(&request)
+    pub(crate) fn responses(&self) -> Responses {
+        Responses(Arc::downgrade(&self.inner.shared))
+    }
+
+    /// What tells, from now on, whenever what the list row of the session shows beside its
+    /// counters changed.
+    pub(crate) fn listed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.shared.listed.subscribe()
+    }
+
+    /// What [posts](Self::post) to the session's observers while the session lasts.
+    pub(crate) fn posts(&self) -> Posts {
+        Posts(Arc::downgrade(&self.inner.shared))
     }
 
     /// Read the core's state.
@@ -618,17 +672,8 @@ impl SessionStore {
         self.inner.core.call(held(jobs, register)).await??;
         match outcome.await {
             Ok(outcome) => Ok(outcome),
-            Err(_) => Err(self.behind(|state| state.phase().refusal()).await),
+            Err(_) => Err(self.behind(|state| state.refusal()).await),
         }
-    }
-
-    /// Queues changes on this session's core without keeping it open.
-    pub(crate) fn weak_core(&self) -> core::WeakCore {
-        self.inner.core.downgrade()
-    }
-
-    pub(crate) fn downgrade(&self) -> WeakStore {
-        WeakStore(Arc::downgrade(&self.inner))
     }
 
     /// Read the state behind the command that dropped a reply, which may not have
@@ -645,7 +690,7 @@ impl SessionStore {
     pub(crate) async fn drain(&self) -> Result<(), SessionError> {
         // Its reply follows the sync of every commit queued before it.
         self.inner.core.call(|_| ()).await?;
-        self.read(|state| state.phase().failed())
+        self.read(|state| state.failed())
     }
 
     /// The token whose cancellation stops everything the session runs, as its
@@ -706,7 +751,7 @@ impl SessionStore {
         spilled: Vec<SpillFile>,
     ) -> Result<(), SessionError> {
         let keep = move |writer: &mut core::Writer| {
-            writer.shared.read().phase().admits(Command::Journal)?;
+            writer.shared.read().admits(Command::Journal)?;
             writer.write(|db, _| Ok(db::keep(db, run, &route, &spilled)?))?;
             writer.change(|state| {
                 for file in spilled {
@@ -731,5 +776,39 @@ impl SessionStore {
     /// What output streams tell observers through.
     pub(crate) fn output_changes(&self) -> OutputChanges {
         OutputChanges(Arc::downgrade(&self.inner.shared))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::target::tests::{definition, remote_mut};
+    use skyhook_config::target::{Origin, Source, TargetName};
+
+    /// A spill written on `behind` while it was reached from the root is not the
+    /// session's own once a session target takes the root machine's name and `behind`
+    /// is reached through it, on another machine.
+    #[test]
+    fn a_spill_is_not_owned_once_its_route_gains_a_hop() {
+        let name = |name: &str| -> TargetName { name.parse().unwrap() };
+        let mut behind = definition("behind", ".", None);
+        behind.source = Source::Session;
+        remote_mut(&mut behind).origin = Origin::Target(name("home"));
+        let mut home = definition("home", ".", None);
+        home.source = Source::Session;
+        let registry = |definitions: Vec<_>| {
+            let mut registry = TargetRegistry::opened(definitions);
+            registry.configure(Vec::new(), Some(name("home")));
+            registry
+        };
+        let before = registry(vec![behind.clone()]);
+        let route = before.route(&name("behind")).unwrap().identity();
+        let components = vec!["/".to_owned(), "spill".to_owned()];
+        let spills = OwnSpills::opened(vec![(route, components.clone())]);
+        let target = TargetRef::Named(name("behind"));
+        let resource = ResourceId::Path { target, components };
+        let read = PermissionUse::exact(Capability::Read, resource);
+        assert!(spills.covers(&read, &before));
+        assert!(!spills.covers(&read, &registry(vec![behind, home])));
     }
 }

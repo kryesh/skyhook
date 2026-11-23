@@ -2,14 +2,20 @@
 //! and their output captured, how their paths resolve, and the facts their failures
 //! carry.
 
+#[cfg(not(target_family = "wasm"))]
 pub mod arguments;
+#[cfg(not(target_family = "wasm"))]
 pub mod builtins;
 pub mod diagnostic;
+#[cfg(not(target_family = "wasm"))]
 pub mod error;
 pub mod output;
+#[cfg(not(target_family = "wasm"))]
 pub mod path;
 pub mod schema;
+#[cfg(not(target_family = "wasm"))]
 pub mod source;
+#[cfg(not(target_family = "wasm"))]
 pub mod spec;
 pub mod target;
 

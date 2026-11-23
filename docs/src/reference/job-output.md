@@ -278,8 +278,9 @@ of a session and Skyhook never
 removes them**, neither when a session ends nor later: delete the directory when its contents
 are no longer wanted. A session opens, resumes and replays without them.
 
-The TUI's job card shows each field kept in a file, as `<field> · file on <target> · <bytes>
-bytes` with the file's path under it, to open there.
+The TUI's job card shows each field kept in a file, as `<field> · file on <machine> · <bytes>
+bytes` with the file's path under it, to open there. The machine is `the session host`, or the
+name of the target holding the file.
 
 When the directory cannot be created or written, the call that needed the file fails, and the
 session goes on: a `fetch` fails; a command's call fails with the
@@ -332,9 +333,9 @@ none, asks again. Any other `read` that names a file in a spill directory is an 
 a path outside the workspace.
 
 A file on a target is on the machine the call reached: the target, and every target its
-connection passed through, as the session defined them then. Those definitions are the
-session's own, kept through a resume whatever the configuration says since. Once `target_add`
-redefines one of them the same name may reach another machine, so a field kept in a file there
+connection passed through, as the session defined them then. Once `target_add`, or the
+configuration a session resumes under, redefines one of them the same name may reach another
+machine, so a field kept in a file there
 reads as `saved output for <field> is no longer available`, and a `fetch` body's path there is
 a path like any other.
 
@@ -344,7 +345,8 @@ a regular file, holds less than was saved, or its target cannot be reached, fail
 shows a command's stream or a referenced file from what the session holds, and a session-host
 field as empty, listed in `presentation.captures` as incomplete. The job card shows why a
 session-host file cannot be read (`not found`, `permission denied`, `not a regular file`,
-`shorter than was saved`).
+`shorter than was saved`). A session-host file that fails while a read is under way fails that
+read, preview included, the same way; the next read shows the field as empty.
 
 ## Persistence and live output
 

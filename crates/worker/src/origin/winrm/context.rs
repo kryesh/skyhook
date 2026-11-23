@@ -71,7 +71,7 @@ impl Context {
             Package::Kerberos { identity, kdc } => {
                 let config = KerberosConfig {
                     kdc_resolution: sspi::KdcResolution::KdcUrl(Some(kdc.clone())),
-                    client_computer_name: kerberos::computer_name(),
+                    client_computer_name: crate::target::computer_name(),
                 };
                 let mut client = Box::new(Kerberos::new_client_from_config(config)?);
                 let credentials = Credentials::AuthIdentity(identity.clone());

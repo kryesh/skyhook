@@ -1,5 +1,5 @@
-//! Captures a call's fields stream into, in order and with backpressure, and the
-//! producers that write them.
+//! Captures a call's fields stream into, in order and with backpressure, the producers
+//! that write them, and the output a producer finishes with.
 
 use std::{
     io::{self, Write},
@@ -8,21 +8,131 @@ use std::{
 };
 
 use serde::Serialize;
-use skyhook_base::enums::NamedEnum;
+use serde_json::Value;
 use skyhook_media::{BlobRef, Image, ImageRef};
 use skyhook_worker::op::CHUNK_BYTES;
 
-use super::{FieldPointer, FinishedOutput, TextCaptureField};
+use super::{CaptureKind, FieldPointer, Presented, StreamEnd, TextCaptureField};
 
-#[derive(Clone, Copy, Debug, Serialize, schemars::JsonSchema, PartialEq, Eq, NamedEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum CaptureKind {
-    Text,
-    Json,
+/// Producer completion selects an output.
+#[derive(Clone, Debug)]
+pub struct FinishedOutput {
+    id: CaptureId,
+    file: Option<CaptureFile>,
+}
+
+impl FinishedOutput {
+    pub fn id(&self) -> CaptureId {
+        self.id
+    }
+
+    /// The file that holds all of the capture's bytes, when it holds only their first.
+    pub fn file(&self) -> Option<&CaptureFile> {
+        self.file.as_ref()
+    }
+
+    /// This capture as the first bytes of `file`.
+    #[must_use]
+    pub fn in_file(mut self, file: CaptureFile) -> Self {
+        self.file = Some(file);
+        self
+    }
+}
+
+/// A file on the target a call ran on that holds all of a field's bytes, of which
+/// the field's capture holds only the first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureFile {
+    /// A whole stream, as the target wrote it in its spill directory.
+    Written(skyhook_worker::op::SpilledStream),
+    /// A file the call named, holding `extent` when it read it, and read as it is
+    /// whenever it is read again.
+    Named {
+        path: skyhook_worker::op::TargetPath,
+        extent: skyhook_worker::op::Extent,
+    },
+}
+
+impl CaptureFile {
+    pub fn path(&self) -> &skyhook_worker::op::TargetPath {
+        match self {
+            Self::Written(stream) => &stream.path,
+            Self::Named { path, .. } => path,
+        }
+    }
+
+    /// What the file held as its target counted it: as it wrote it, or as the call
+    /// read it.
+    pub fn extent(&self) -> skyhook_worker::op::Extent {
+        match self {
+            Self::Written(stream) => stream.extent,
+            Self::Named { extent, .. } => *extent,
+        }
+    }
+}
+
+/// A handler's value and the evidence its producer owns: the captures `C` its
+/// fields stream into, its images, whether its streams ran to their end, and the
+/// presentations its fields carry beyond those its schema declares.
+#[derive(Clone, Debug)]
+pub struct Output<C> {
+    pub value: Value,
+    pub images: Vec<ImageRef>,
+    pub captures: Vec<C>,
+    pub streams: StreamEnd,
+    pub presented: Presented,
+    /// The files it reports that its target created in its spill directory.
+    pub spilled: Vec<skyhook_worker::fs::spill::SpillFile>,
+}
+
+impl<C> Default for Output<C> {
+    fn default() -> Self {
+        Self::new(Value::Null)
+    }
+}
+
+/// Local production, before the session host imports its captures.
+pub type ProducedOutput = Output<FinishedOutput>;
+
+impl<C> Output<C> {
+    /// A native value serialized as the output.
+    pub fn serialized(value: impl Serialize) -> Result<Self, serde_json::Error> {
+        serde_json::to_value(value).map(Self::new)
+    }
+
+    #[must_use]
+    pub const fn new(value: Value) -> Self {
+        Self {
+            value,
+            images: Vec::new(),
+            captures: Vec::new(),
+            streams: StreamEnd::Finished,
+            presented: Presented::new(),
+            spilled: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_captures(mut self, captures: Vec<C>) -> Self {
+        self.captures = captures;
+        self
+    }
+
+    #[must_use]
+    pub fn with_images(mut self, images: Vec<ImageRef>) -> Self {
+        self.images = images;
+        self
+    }
+
+    #[must_use]
+    pub fn with_presented(mut self, presented: Presented) -> Self {
+        self.presented = presented;
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Abandon {
+pub(crate) enum Abandon {
     Retain,
     Discard,
 }
@@ -162,7 +272,9 @@ impl OutputContext {
                 .inner
                 .sink
                 .send(OutputEvent::Capture(CaptureEvent::Open { id, field, kind }))?;
-            Ok(PendingProducer::new(target, abandon))
+            Ok(PendingOutput {
+                writer: OutputWriter::new(target, abandon),
+            })
         })
         .await
         .map_err(io::Error::other)?
@@ -231,40 +343,12 @@ impl OutputContext {
     }
 }
 
-pub(crate) type PendingOutput = PendingProducer<EventCapture>;
-pub type OutputWriter = Producer<EventCapture>;
-pub(crate) type AsyncOutput = AsyncProducer<EventCapture>;
-
-pub struct EventCapture {
+pub(crate) struct EventCapture {
     activity: Activity,
     id: CaptureId,
 }
 
-impl AsyncOutput {
-    /// Tell the sink the latest of the stream this capture holds the first bytes of,
-    /// after the writes accepted before it.
-    pub(crate) async fn latest(
-        &mut self,
-        extent: skyhook_worker::op::Extent,
-        text: String,
-    ) -> io::Result<()> {
-        self.run(move |writer| {
-            writer.healthy()?;
-            let (sink, id) = (&writer.target.activity.inner.sink, writer.target.id);
-            let told = sink.send(OutputEvent::Capture(CaptureEvent::Latest {
-                id,
-                extent,
-                text,
-            }));
-            writer.track(told)
-        })
-        .await
-    }
-}
-
-impl CaptureTarget for EventCapture {
-    type Finished = FinishedOutput;
-
+impl EventCapture {
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.activity
             .inner
@@ -275,7 +359,7 @@ impl CaptureTarget for EventCapture {
             }))
     }
 
-    fn finish(&mut self) -> io::Result<Self::Finished> {
+    fn finish(&mut self) -> io::Result<FinishedOutput> {
         self.activity
             .inner
             .sink
@@ -330,42 +414,17 @@ impl Drop for Activity {
     }
 }
 
-pub trait CaptureTarget: Send + 'static {
-    type Finished: Send + 'static;
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
-    fn finish(&mut self) -> io::Result<Self::Finished>;
-    fn discard(&mut self) -> io::Result<()>;
-
-    fn abandon(&mut self, buffer: Vec<u8>, abandon: Abandon) {
-        match abandon {
-            Abandon::Discard => {
-                let _ = self.discard();
-            }
-            Abandon::Retain if !buffer.is_empty() => {
-                let _ = self.append(&buffer);
-            }
-            Abandon::Retain => {}
-        }
-    }
+pub struct PendingOutput {
+    writer: OutputWriter,
 }
 
-pub struct PendingProducer<T: CaptureTarget> {
-    writer: Producer<T>,
-}
-
-impl<T: CaptureTarget> PendingProducer<T> {
-    pub fn new(target: T, abandon: Abandon) -> Self {
-        Self {
-            writer: Producer::new(target, abandon),
-        }
-    }
-
-    pub fn open(self) -> Producer<T> {
+impl PendingOutput {
+    pub fn open(self) -> OutputWriter {
         self.writer
     }
 
-    pub fn open_async(self) -> AsyncProducer<T> {
-        AsyncProducer {
+    pub fn open_async(self) -> AsyncOutput {
+        AsyncOutput {
             writer: Arc::new(Mutex::new(self.writer)),
             pending: None,
         }
@@ -379,16 +438,16 @@ enum ProducerState {
 }
 
 /// Buffered append-only output with consuming finalization.
-pub struct Producer<T: CaptureTarget> {
-    target: T,
+pub struct OutputWriter {
+    target: EventCapture,
     abandon: Abandon,
     position: u64,
     buffer: Vec<u8>,
     state: ProducerState,
 }
 
-impl<T: CaptureTarget> Producer<T> {
-    fn new(target: T, abandon: Abandon) -> Self {
+impl OutputWriter {
+    fn new(target: EventCapture, abandon: Abandon) -> Self {
         Self {
             target,
             abandon,
@@ -424,7 +483,7 @@ impl<T: CaptureTarget> Producer<T> {
         self.flush()
     }
 
-    fn close(&mut self) -> io::Result<T::Finished> {
+    fn close(&mut self) -> io::Result<FinishedOutput> {
         self.flush()?;
         let result = self.target.finish();
         let finished = self.track(result)?;
@@ -432,11 +491,11 @@ impl<T: CaptureTarget> Producer<T> {
         Ok(finished)
     }
 
-    pub fn finish(mut self) -> io::Result<T::Finished> {
+    pub fn finish(mut self) -> io::Result<FinishedOutput> {
         self.close()
     }
 
-    pub fn close_nonempty(&mut self) -> io::Result<Option<T::Finished>> {
+    pub fn close_nonempty(&mut self) -> io::Result<Option<FinishedOutput>> {
         self.flush()?;
         if self.position == 0 {
             self.close_discard()?;
@@ -454,7 +513,7 @@ impl<T: CaptureTarget> Producer<T> {
     }
 }
 
-impl<T: CaptureTarget> Drop for Producer<T> {
+impl Drop for OutputWriter {
     fn drop(&mut self) {
         if matches!(self.state, ProducerState::Closed) {
             return;
@@ -468,7 +527,7 @@ impl<T: CaptureTarget> Drop for Producer<T> {
     }
 }
 
-impl<T: CaptureTarget> Write for Producer<T> {
+impl Write for OutputWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.healthy()?;
         let count = bytes.len().min(CHUNK_BYTES - self.buffer.len());
@@ -493,15 +552,15 @@ impl<T: CaptureTarget> Write for Producer<T> {
 }
 
 /// Accepted writes complete in order even when their awaiting future is dropped.
-pub struct AsyncProducer<T: CaptureTarget> {
-    writer: Arc<Mutex<Producer<T>>>,
+pub struct AsyncOutput {
+    writer: Arc<Mutex<OutputWriter>>,
     pending: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl<T: CaptureTarget> AsyncProducer<T> {
+impl AsyncOutput {
     async fn run<R: Send + 'static>(
         &mut self,
-        operation: impl FnOnce(&mut Producer<T>) -> io::Result<R> + Send + 'static,
+        operation: impl FnOnce(&mut OutputWriter) -> io::Result<R> + Send + 'static,
     ) -> io::Result<R> {
         if let Some(pending) = &mut self.pending {
             let _ = pending.await;
@@ -517,6 +576,26 @@ impl<T: CaptureTarget> AsyncProducer<T> {
         result
     }
 
+    /// Tell the sink the latest of the stream this capture holds the first bytes of,
+    /// after the writes accepted before it.
+    pub(crate) async fn latest(
+        &mut self,
+        extent: skyhook_worker::op::Extent,
+        text: String,
+    ) -> io::Result<()> {
+        self.run(move |writer| {
+            writer.healthy()?;
+            let (sink, id) = (&writer.target.activity.inner.sink, writer.target.id);
+            let told = sink.send(OutputEvent::Capture(CaptureEvent::Latest {
+                id,
+                extent,
+                text,
+            }));
+            writer.track(told)
+        })
+        .await
+    }
+
     pub async fn write_text(&mut self, text: &str) -> io::Result<()> {
         self.write_all(text.as_bytes()).await
     }
@@ -530,13 +609,13 @@ impl<T: CaptureTarget> AsyncProducer<T> {
         .await
     }
 
-    pub async fn finish_nonempty(mut self) -> io::Result<Option<T::Finished>> {
-        self.run(Producer::close_nonempty).await
+    pub async fn finish_nonempty(mut self) -> io::Result<Option<FinishedOutput>> {
+        self.run(OutputWriter::close_nonempty).await
     }
 
     /// Publish the capture, even when nothing was written.
-    pub async fn finish(mut self) -> io::Result<T::Finished> {
-        self.run(Producer::close).await
+    pub async fn finish(mut self) -> io::Result<FinishedOutput> {
+        self.run(OutputWriter::close).await
     }
 }
 

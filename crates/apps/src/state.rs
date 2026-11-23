@@ -1,7 +1,8 @@
 //! A product's saved UI state for a workspace: the remembered model and mode, and the
 //! terminal's preferences.
 use serde::{Deserialize, Deserializer, Serialize};
-use skyhook::{config::mode::ModeName, provider::model::ModelRef};
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::provider::model::ModelRef;
 use skyhook_worker::fs::{CommitMode, PermissionPolicy, StagedFile};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -55,7 +56,7 @@ impl Prefs {
     /// Read `file` of the workspace's `.skyhook` directory, independent of the shared
     /// session directory; its defaults apply where it cannot be read.
     pub fn load(workspace: &Path, file: &str) -> (Self, Option<Unreadable>) {
-        let path = skyhook::config::workspace_directory(workspace).join(file);
+        let path = crate::workspace::directory(workspace).join(file);
         let (saved, unreadable) = load(&path);
         let saved = RefCell::new(saved);
         let writer = Arc::new(Mutex::new(Writer::Idle));

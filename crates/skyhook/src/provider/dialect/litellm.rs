@@ -22,10 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{Dialect, DialectConfig, DialectError, Wire};
 use crate::provider::{
-    ProviderErrorKind,
     codec::{
-        BodyPath, CacheControl, CacheKey, Codec, CodecName, Locations, NonEmpty, StateRole,
-        ToolNames, UnsignedReasoning,
+        BodyPath, CacheControl, CacheKey, Codec, Locations, NonEmpty, StateRole, ToolNames,
+        UnsignedReasoning,
         chat_completions::{self, EmptyContent, NativeReplay, ReasoningReplay},
         common::lenient,
         header, messages, path,
@@ -33,6 +32,7 @@ use crate::provider::{
     http::Transport,
 };
 use skyhook_base::{enums::NamedEnum, string_newtype};
+use skyhook_display::provider::{CodecName, ProviderErrorKind};
 
 /// The family behind an alias.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum)]
@@ -233,7 +233,7 @@ mod tests {
     #[tokio::test]
     async fn virtual_key_session_and_tags_ride_every_request() {
         let config: Config =
-            crate::yaml::parse("{upstream: bedrock, tags: [team-a, prod]}").unwrap();
+            skyhook_config::yaml::parse("{upstream: bedrock, tags: [team-a, prod]}").unwrap();
         let chat = head(&config, CodecName::ChatCompletions, "sk-virtual").await;
         assert_eq!(chat.header("authorization"), ["Bearer sk-virtual"]);
         assert_eq!(chat.header("x-litellm-session-id"), ["ctx"]);
@@ -250,7 +250,9 @@ mod tests {
         let responses = head(&openai, CodecName::Responses, "k").await;
         assert_eq!(responses.header("x-litellm-session-id"), ["ctx"]);
         assert_eq!(Upstream::Bedrock.scope(), "litellm:bedrock");
-        assert!(crate::yaml::parse::<Config>("{upstream: openai, tags: ['a,b']}").is_err());
+        assert!(
+            skyhook_config::yaml::parse::<Config>("{upstream: openai, tags: ['a,b']}").is_err()
+        );
     }
 
     /// Chat and Responses behind OpenAI or Bedrock carry the identity in the body for the
@@ -331,7 +333,7 @@ mod tests {
     /// other upstream and codec keeps user-role state and announces no beta.
     #[tokio::test]
     async fn anthropic_behind_messages_takes_the_anthropic_dialects_conventions() {
-        let config = |yaml| crate::yaml::parse::<Config>(yaml).unwrap();
+        let config = |yaml| skyhook_config::yaml::parse::<Config>(yaml).unwrap();
         let betas = async |config: &Config, codec| {
             let sent = head(config, codec, "k").await;
             sent.header("anthropic-beta").join(",")
@@ -365,7 +367,8 @@ mod tests {
     /// type, whichever codec carried the request.
     #[test]
     fn overflow_and_spent_budget_are_read_from_proxy_errors() {
-        use crate::provider::{ProviderErrorKind, dialect::tests::rejected};
+        use crate::provider::dialect::tests::rejected;
+        use skyhook_display::provider::ProviderErrorKind;
         let overflow = serde_json::json!({"error":{"message":"litellm.ContextWindowExceededError: litellm.BadRequestError: prompt is too long","type":null,"code":"400"}});
         let spent = serde_json::json!({"error":{"message":"Budget has been exceeded!",
             "type":"budget_exceeded","param":null,"code":"400"}});

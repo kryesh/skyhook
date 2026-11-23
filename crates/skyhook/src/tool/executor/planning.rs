@@ -1,32 +1,48 @@
 //! Validate arguments, select where an invocation and its paths are, and resolve
-//! those on the session host now.
+//! those on a root in this process now.
 
 use super::resolution::{
-    CallSite, Pending, PendingSource, PlacedJob, PlannedConnection, PlannedSource, Targets,
-    invalid, refused_workspace,
+    CallSite, Pending, PendingSource, PlacedJob, PlannedConnection, PlannedSource, ResolvedJob,
+    Targets, invalid, refused_workspace,
 };
 use super::*;
-use crate::target::Route;
-use crate::tool::admission::admit_paths;
+use crate::target::{Machine, Reach};
+use crate::tool::admission::{PathPreflight, admit_paths};
 use crate::tool::authorization::{AuthorizationArguments, SourceArguments};
-use crate::tool::catalog::{JobLocation, TARGET, split_envelope};
+use crate::tool::catalog::{Admitted, JobLocation, TARGET, split_envelope};
 use skyhook_tools::target::TargetedPath;
 use skyhook_tools::{diagnostic::Cause, spec::SOURCE_ARGUMENT};
 use skyhook_worker::op::TargetPath;
 
+enum Site {
+    /// In this process, on no machine: a host tool's call.
+    Host,
+    On(Located),
+}
+
+pub(super) enum Located {
+    /// In this process: the root.
+    Here(ExecutionTarget),
+    /// Where a connection reaches: a named target, or the root its host connects.
+    Connection(Reach),
+}
+
 impl ToolExecutor {
-    fn resolve_workspace_invocation(
+    /// Where `tool`'s call is performed, and the location it is scoped to there: a
+    /// host tool's on no machine, at the root's location, and any other where its
+    /// caller works or its `explicit` target selects.
+    fn site(
         &self,
         tool: &crate::tool::RegisteredTool,
         explicit: Option<TargetRef>,
-    ) -> Result<SelectedLocation, ToolError> {
-        if tool.placement() == ToolPlacement::Host {
-            return Ok(SelectedLocation {
-                location: self.shared.root_location.clone(),
-                route: None,
-            });
+    ) -> Result<(ExecutionLocation, Site), ToolError> {
+        match tool.placement() {
+            ToolPlacement::Host => Ok((self.shared.root_location.clone(), Site::Host)),
+            ToolPlacement::InheritWorkspace | ToolPlacement::TargetedWorkspace => {
+                let SelectedLocation { location, machine } = self.select_location(explicit)?;
+                Ok((location, Site::On(machine)))
+            }
         }
-        self.select_location(explicit)
     }
 
     /// Select where a target-relative operation runs: the caller's location, or an
@@ -43,7 +59,8 @@ impl ToolExecutor {
         self.locate(explicit)
     }
 
-    /// Where the caller's own target, or an `explicit` one, runs or reads.
+    /// Where the caller's own target, or an `explicit` one, runs or reads: the root
+    /// in this process or over its connection, and a named target along its route.
     pub(super) fn locate(
         &self,
         explicit: Option<TargetRef>,
@@ -54,10 +71,11 @@ impl ToolExecutor {
                 Some(_) => self.shared.root_location.clone(),
                 None => caller.clone(),
             };
-            return Ok(SelectedLocation {
-                location,
-                route: None,
-            });
+            let machine = match self.shared.router.root() {
+                Machine::Here(local) => Located::Here(ExecutionTarget::Local(local.clone())),
+                Machine::Root(root) => Located::Connection(root.reach()),
+            };
+            return Ok(SelectedLocation { location, machine });
         };
         let route = self.shared.router.resolve(name).map_err(ToolError::from)?;
         let location = if caller.target.name() == Some(name) {
@@ -66,21 +84,20 @@ impl ToolExecutor {
             let destination = &route.destination;
             ExecutionLocation::named(destination.name.clone(), destination.workspace.clone())
         };
-        Ok(SelectedLocation {
-            location,
-            route: Some(route),
-        })
+        let machine = Located::Connection(route.into());
+        Ok(SelectedLocation { location, machine })
     }
 
     /// Select where a host tool's input places its job, before the job exists:
-    /// as the job shows it, and where its workspace resolves. On the session host
-    /// it resolves now, and the job shows it as that target spelled it; on another
-    /// target the job's connection opens in it, and the job shows it as written.
+    /// as the job shows it, and where its workspace resolves. On a root in this
+    /// process it resolves now, and the job shows it as that target spelled it; where
+    /// a connection reaches, it resolves once that is open, and the job shows it as
+    /// written.
     async fn locate_job(
         &self,
         requested: JobLocation,
         connections: &mut Vec<PlannedConnection>,
-    ) -> Result<(ExecutionLocation, Option<PlacedJob>), ToolError> {
+    ) -> Result<(ExecutionLocation, PlacedJob), ToolError> {
         let selected = self.select_location(requested.target).map_err(|error| {
             error
                 .operation(Operation::Lookup, Subject::argument([TARGET]))
@@ -92,24 +109,38 @@ impl ToolExecutor {
         if workspace.as_ref().is_some_and(TargetPath::is_empty) {
             return Err(refused_workspace("workspace cannot be empty"));
         }
-        // A remote job's workspace resolves where it runs, as its connection opens;
-        // it is journaled as written.
-        if let Some(route) = selected.route {
-            let mut segments = vec![location.workspace.clone()];
-            if let Some(workspace) = workspace {
-                segments.push(workspace.clone());
-                location.workspace = workspace;
+        let here = match selected.machine {
+            // A job's workspace over a connection resolves where it runs, once the
+            // connection is open; it is journaled as written.
+            Located::Connection(reach) => {
+                let mut segments = vec![location.workspace.clone()];
+                let root = matches!(reach, Reach::Root(_));
+                let placed = match workspace {
+                    None => PlacedJob::Connection(connect(connections, reach, segments)),
+                    Some(workspace) => {
+                        location.workspace = workspace.clone();
+                        // The root's is a path of the call; a named target's is where its
+                        // connection opens.
+                        if root {
+                            PlacedJob::Root(connect(connections, reach, segments), workspace)
+                        } else {
+                            segments.push(workspace);
+                            PlacedJob::Connection(connect(connections, reach, segments))
+                        }
+                    }
+                };
+                return Ok((location, placed));
             }
-            let placed = PlacedJob::Connection(connect(connections, route, segments));
-            return Ok((location, Some(placed)));
-        }
+            Located::Here(here) => here,
+        };
         let Some(requested) = workspace else {
-            return Ok((location, None));
+            let job = ResolvedJob::existing(here, location.clone());
+            return Ok((location, PlacedJob::Here(job, PathPreflight::default())));
         };
         let target = location.target.clone();
-        let (workspace, job, preflight) = self.resolve_job(location, requested).await?;
+        let (workspace, job, preflight) = self.resolve_job(here, location, requested).await?;
         let spelled = ExecutionLocation { target, workspace };
-        Ok((spelled, Some(PlacedJob::Root(job, preflight))))
+        Ok((spelled, PlacedJob::Here(job, preflight)))
     }
 
     pub(super) async fn plan_registered(
@@ -127,50 +158,56 @@ impl ToolExecutor {
         validate_invocation(spec, kind)?;
         let original_arguments = arguments.clone();
         let ExecutionEnvelope { launch, target } = split_envelope(spec, &tool, &mut arguments)?;
-        let selected = self
-            .resolve_workspace_invocation(&tool, target)
-            .map_err(|error| {
-                error.or(
-                    PartialContext::new(Operation::Lookup, Subject::argument([TARGET]))
-                        .at(FailureSite::Host),
-                )
-            })?;
+        let (location, site) = self.site(&tool, target).map_err(|error| {
+            error.or(
+                PartialContext::new(Operation::Lookup, Subject::argument([TARGET]))
+                    .at(FailureSite::Host),
+            )
+        })?;
         // Validation failures belong to the selected location, not the caller's.
-        let invalid = invalid(&tool, &selected.location);
-        let mut admitted = tool.admit(&arguments).map_err(&invalid)?;
-        let derived = admitted.permissions(&selected.location).map_err(&invalid)?;
+        let invalid = invalid(&tool, &location);
+        let Admitted {
+            mut work,
+            permissions: derived,
+            job,
+            source,
+            result_schema,
+        } = tool.admit(&arguments, &location).map_err(&invalid)?;
         let mut connections = Vec::new();
-        let route = selected.route.as_ref().map(Route::authorization_arguments);
-        let call = (selected.route).map(|route| {
-            let workspace = vec![selected.location.workspace.clone()];
-            connect(&mut connections, route, workspace)
-        });
-        // What resolves on the session host resolves now, even for a call that also
+        // What resolves in this process resolves now, even for a call that also
         // connects: a bad path there fails before the job exists.
-        let (job_location, job) = match admitted.job_location() {
-            Some(requested) => self.locate_job(requested, &mut connections).await?,
-            None => (selected.location.clone(), None),
-        };
-        let site = match call {
-            Some(index) => CallSite::Connection(index),
-            None => {
-                let paths = admitted.paths();
-                let preflight = admit_paths(&self.shared.root, paths, &selected.location);
-                CallSite::Root(preflight.await.map_err(&invalid)?)
+        let (route, site) = match site {
+            Site::Host => (None, CallSite::Host),
+            Site::On(Located::Here(here)) => {
+                let preflight = admit_paths(&here, work.paths(), &location).await;
+                (None, CallSite::Here(here, preflight.map_err(&invalid)?))
             }
+            Site::On(Located::Connection(reach)) => {
+                let along = reach.authorization_arguments();
+                let workspace = vec![location.workspace.clone()];
+                let index = connect(&mut connections, reach, workspace);
+                (along, CallSite::Connection(index))
+            }
+        };
+        let (job_location, job) = match job {
+            Some(requested) => {
+                let (location, job) = self.locate_job(requested, &mut connections).await?;
+                (location, Some(job))
+            }
+            None => (location.clone(), None),
         };
         // A host call connects where its input places the job, approved as its own
         // route would be.
         let route = route.or_else(|| match job {
             Some(PlacedJob::Connection(index)) => {
-                Some(connections[index].route.authorization_arguments())
+                connections[index].reach.authorization_arguments()
             }
             _ => None,
         });
-        let (source, source_arguments) = match admitted.source() {
+        let (source, source_arguments) = match source {
             None => (None, None),
             Some(source) => {
-                let planned = self.plan_source(&tool, source, &mut connections);
+                let planned = self.plan_source(&tool, &source, &mut connections);
                 let (source, arguments) = planned.await?;
                 (Some(source), Some(arguments))
             }
@@ -180,8 +217,7 @@ impl ToolExecutor {
             route,
             source: source_arguments,
         };
-        let output_schema =
-            (admitted.result_schema()).or_else(|| tool.output_schema(&self.capabilities));
+        let output_schema = result_schema.or_else(|| tool.output_schema(&self.capabilities));
         let mut call = PlannedCall {
             origin: match kind {
                 InvocationKind::Model => self.model_origin.clone(),
@@ -191,7 +227,7 @@ impl ToolExecutor {
             tool,
             authorization_arguments,
             caller_location: self.caller_location.clone(),
-            execution_location: selected.location,
+            execution_location: location,
             job_location,
             parent,
             launch,
@@ -200,7 +236,7 @@ impl ToolExecutor {
                 InvocationKind::Model | InvocationKind::Host => crate::job::output::Fit::Preview,
             },
             output_schema,
-            admitted,
+            work,
         };
         let pending = Pending {
             call: site,
@@ -209,13 +245,9 @@ impl ToolExecutor {
             derived,
         };
         let admission = match connections.is_empty() {
-            true => {
-                let root = Targets {
-                    root: &self.shared.root,
-                    connections: &[],
-                };
-                Admission::Resolved(self.resolve(&mut call, pending, root, None).await?)
-            }
+            true => Admission::Resolved(
+                (self.resolve(&mut call, pending, Targets(&[]), None, &mut None)).await?,
+            ),
             false => Admission::Routed {
                 connections,
                 pending,
@@ -225,7 +257,7 @@ impl ToolExecutor {
     }
 
     /// Plan a source argument's read where the file lives, authorized with the
-    /// call it feeds; one on the session host resolves now.
+    /// call it feeds; one in this process resolves now.
     async fn plan_source(
         &self,
         tool: &crate::tool::RegisteredTool,
@@ -235,7 +267,7 @@ impl ToolExecutor {
         if !self.capabilities.contains(&Capability::Read) {
             return Err(ToolError::unavailable(tool.name()));
         }
-        let SelectedLocation { location, route } = self
+        let SelectedLocation { location, machine } = self
             .select_location(source.target.clone())
             .map_err(|error| {
                 error.or(PartialContext::new(
@@ -250,17 +282,17 @@ impl ToolExecutor {
             route: None,
         };
         let path = source.path.clone();
-        let source = match route {
-            None => {
-                let root = self.shared.root.clone();
-                let (source, preflight) = PendingSource::resolve(root, location, path).await?;
-                PlannedSource::Root(source, preflight)
+        let source = match machine {
+            Located::Here(here) => {
+                let resolving = PendingSource::resolve(here, location, path);
+                let (source, preflight) = resolving.await?;
+                PlannedSource::Here(source, preflight)
             }
-            Some(route) => {
-                arguments.route = Some(route.authorization_arguments());
+            Located::Connection(reach) => {
+                arguments.route = reach.authorization_arguments();
                 let workspace = vec![location.workspace.clone()];
                 PlannedSource::Connection(PendingSource {
-                    target: connect(connections, route, workspace),
+                    target: connect(connections, reach, workspace),
                     location,
                     path,
                 })
@@ -270,19 +302,18 @@ impl ToolExecutor {
     }
 }
 
-/// Add the connection along `route` into `workspace` to `connections`; its index.
 fn connect(
     connections: &mut Vec<PlannedConnection>,
-    route: Route,
+    reach: Reach,
     workspace: Vec<TargetPath>,
 ) -> usize {
-    connections.push(PlannedConnection { route, workspace });
+    connections.push(PlannedConnection { reach, workspace });
     connections.len() - 1
 }
 
 pub(super) struct SelectedLocation {
     pub(super) location: ExecutionLocation,
-    pub(super) route: Option<Route>,
+    pub(super) machine: Located,
 }
 
 fn validate_invocation(
@@ -310,17 +341,21 @@ pub(super) mod tests {
     use super::*;
     use crate::target::TargetDefinition;
     use crate::tool::catalog::ToolOptions;
-    use crate::tool::policy::ResourceId;
+    use crate::tool::target_tools::register_target;
     use crate::{
         tests::RecordingPolicy,
         tool::{
             ToolRegistryBuilder,
             executor::failure_response,
-            policy::{Approval, AuthorizationRequest, Policy, PolicyDecision},
+            policy::{Approval, Policy, PolicyDecision},
         },
     };
+    use skyhook_display::tool::policy::AuthorizationRequest;
+    use skyhook_display::tool::policy::ResourceId;
     use skyhook_tools::arguments::Arguments;
+    use skyhook_tools::error::{AdmissionError, CallError};
     use skyhook_tools::path::{JobWorkspace, PathAccess, PathArgument};
+    use skyhook_tools::{output::ProducedOutput, spec::Call};
     use skyhook_worker::op::PathKind;
 
     impl InvocationPlan {
@@ -346,6 +381,12 @@ pub(super) mod tests {
 
     /// Terse host/model invocations without a parent job for tests across the crate.
     impl ToolExecutor {
+        /// An executor over `router`, whose root is in this process.
+        pub(crate) fn here(registry: ToolRegistry, jobs: JobManager, router: TargetRouter) -> Self {
+            let root = router.root().known_facts().expect("a root in this process");
+            Self::new(registry, jobs, router, root)
+        }
+
         pub(crate) async fn run_host(
             &self,
             agent: &AgentId,
@@ -385,40 +426,64 @@ pub(super) mod tests {
         path: TargetPath,
     }
 
+    /// A target tool exercising invocation-derived authorization: its result is its
+    /// input, its paths as they resolved.
+    struct NetworkTest;
+
+    impl skyhook_tools::spec::TargetTool for NetworkTest {
+        const NAME: &'static str = "network_test";
+        const DESCRIPTION: &'static str = "Exercise invocation-derived authorization";
+        type Input = NetworkArgs;
+        type Admitted = NetworkArgs;
+        type Op = skyhook_worker::op::Workspace;
+
+        fn result_schema() -> Option<Value> {
+            Some(skyhook_tools::schema::result_schema::<Value>())
+        }
+
+        fn admit(arguments: NetworkArgs) -> Result<NetworkArgs, AdmissionError> {
+            match arguments.url == "https://initial.test" {
+                true => Ok(arguments),
+                false => Err(AdmissionError::invalid_arguments("invalid test URL")),
+            }
+        }
+
+        fn paths(arguments: &mut NetworkArgs) -> Vec<PathArgument<'_>> {
+            let exact = |path, access, kind| PathArgument::new(path, access, kind).exact();
+            let upload = (arguments.body.iter_mut())
+                .map(|body| exact(&mut body.path, PathAccess::Read, PathKind::Existing));
+            let download = (arguments.save_to.iter_mut())
+                .map(|path| exact(path, PathAccess::Write, PathKind::Writable));
+            upload.chain(download).collect()
+        }
+
+        fn op(_: &mut NetworkArgs, _: &Call) -> Result<Self::Op, CallError> {
+            Ok(skyhook_worker::op::Workspace {
+                segments: Vec::new(),
+            })
+        }
+
+        async fn render<U: Into<CallError> + Send + 'static>(
+            arguments: NetworkArgs,
+            _: skyhook_worker::op::Running<Self::Op, U>,
+            _: &Call,
+        ) -> Result<ProducedOutput, CallError> {
+            Ok(ProducedOutput::serialized(arguments)?)
+        }
+    }
+
     fn network_builder() -> ToolRegistryBuilder {
         let mut builder = ToolRegistryBuilder::default();
-        builder
-            .register_product::<NetworkArgs, Value, _, _>(
-                "network_test",
-                "Exercise invocation-derived authorization",
-                ToolOptions::new(vec![Capability::Network])
-                    .placement(ToolPlacement::TargetedWorkspace)
-                    .background()
-                    .named()
-                    .argument_permissions(|location, arguments: &NetworkArgs| {
-                        if arguments.url != "https://initial.test" {
-                            return Err(skyhook_tools::error::AdmissionError::invalid_arguments(
-                                "invalid test URL",
-                            ));
-                        }
-                        Ok(vec![PermissionUse::new(
-                            Capability::Network,
-                            ResourceId::network(&location.target, "https://initial.test"),
-                        )])
-                    })
-                    .argument_paths(|arguments: &mut NetworkArgs| {
-                        let exact =
-                            |path, access, kind| PathArgument::new(path, access, kind).exact();
-                        let upload = (arguments.body.iter_mut()).map(|body| {
-                            exact(&mut body.path, PathAccess::Read, PathKind::Existing)
-                        });
-                        let download = (arguments.save_to.iter_mut())
-                            .map(|path| exact(path, PathAccess::Write, PathKind::Writable));
-                        upload.chain(download).collect()
-                    }),
-                |_, arguments| async move { Ok(ToolOutput::new(serde_json::to_value(arguments)?)) },
-            )
-            .unwrap();
+        let options = ToolOptions::new(vec![Capability::Network])
+            .placement(ToolPlacement::TargetedWorkspace)
+            .background()
+            .named();
+        let origin = |location: &ExecutionLocation, _: &NetworkArgs| {
+            let origin = ResourceId::network(&location.target, "https://initial.test");
+            vec![PermissionUse::new(Capability::Network, origin)]
+        };
+        let registered = register_target::<NetworkTest>(&mut builder, options, Some(origin), None);
+        registered.unwrap();
         builder
     }
 
@@ -426,19 +491,25 @@ pub(super) mod tests {
     fn spawning_builder() -> ToolRegistryBuilder {
         let mut builder = ToolRegistryBuilder::default();
         crate::tool::target_tools::filesystem(&mut builder).unwrap();
+        let spawn = crate::tests::producing(|context, _| async move {
+            context.create_job_workspace().await?;
+            Ok(ToolOutput::new(Value::Null))
+        });
+        let admit = move |arguments: Arguments| {
+            let workspace = (arguments.get("workspace").and_then(Value::as_str)).map(Into::into);
+            let job = Some(JobLocation {
+                target: None,
+                workspace,
+            });
+            Ok(Admitted {
+                job,
+                ..spawn(arguments)?
+            })
+        };
+        let options = ToolOptions::default().result::<Value>();
+        let description = "Start a job in a workspace";
         builder
-            .register_product::<Arguments, Value, _, _>(
-                "spawn",
-                "Start a job in a workspace",
-                ToolOptions::default().job_location(|arguments: &Arguments| JobLocation {
-                    target: None,
-                    workspace: (arguments.get("workspace").and_then(Value::as_str)).map(Into::into),
-                }),
-                |context, _| async move {
-                    context.create_job_workspace().await?;
-                    Ok(ToolOutput::new(Value::Null))
-                },
-            )
+            .register("spawn", description, options, admit)
             .unwrap();
         builder
     }
@@ -458,7 +529,7 @@ pub(super) mod tests {
     fn network_use(origin: &str) -> PermissionUse {
         PermissionUse::new(
             Capability::Network,
-            ResourceId::network(&skyhook_tools::target::TargetRef::Root, origin),
+            ResourceId::network(&skyhook_config::target::TargetRef::Root, origin),
         )
     }
 
@@ -523,11 +594,13 @@ pub(super) mod tests {
         }
         let mut builder = network_builder();
         builder
-            .register_unit::<Count, _, _>(
+            .register::<Count>(
                 "count",
                 "typed count",
                 ToolOptions::new(vec![Capability::Read]),
-                |_, _| async { panic!("inadmissible input must not reach the handler") },
+                crate::tests::completing(|_, _| async {
+                    panic!("inadmissible input must not reach the handler")
+                }),
             )
             .unwrap();
         let policy = RecordingPolicy::allowing();
@@ -560,7 +633,8 @@ pub(super) mod tests {
         let runtime = crate::tests::TestRuntime::new().await;
         let executor = runtime.executor(spawning_builder());
         let reads = |plan: &InvocationPlan, path: &std::path::Path| {
-            let resource = ResourceId::path(&skyhook_tools::target::TargetRef::Root, path);
+            let resource =
+                crate::tests::path_resource(&skyhook_config::target::TargetRef::Root, path);
             let mut permissions = plan.resolved().permissions.iter();
             permissions.any(|p| p.capability == Capability::Read && p.resource == resource)
         };
@@ -579,7 +653,10 @@ pub(super) mod tests {
         let written = crate::tests::text(runtime.root.path().join("link/.."));
         assert_eq!(spawned.call.job_location.workspace, written);
         let runs_in = crate::tests::text(elsewhere.parent().unwrap());
-        assert_eq!(spawned.resolved().job.runs_in.workspace, runs_in);
+        assert_eq!(
+            spawned.resolved().job.as_ref().unwrap().runs_in.workspace,
+            runs_in
+        );
         let child = runtime.root.path().join("child");
         std::fs::create_dir(&child).unwrap();
         let child = std::fs::canonicalize(child).unwrap();
@@ -593,7 +670,7 @@ pub(super) mod tests {
             crate::tests::text(child.join(""))
         );
         assert_eq!(
-            spawned.resolved().job.runs_in.workspace,
+            spawned.resolved().job.as_ref().unwrap().runs_in.workspace,
             crate::tests::text(&child)
         );
         let executor = executor.with_location(spawned.call.job_location.clone());
@@ -629,10 +706,36 @@ pub(super) mod tests {
         let agent = runtime.agent.clone();
         let spawned = executor.create(InvocationKind::Host, agent, "spawn", arguments, None);
         let spawned = spawned.await.unwrap();
-        assert_eq!(spawned.plan.resolved().job.creates, JobWorkspace::Exists);
+        assert_eq!(
+            spawned.plan.resolved().job.as_ref().unwrap().creates,
+            JobWorkspace::Exists
+        );
         std::fs::remove_dir(&gone).unwrap();
         executor.run(spawned).await.unwrap();
         assert!(!gone.exists());
+    }
+
+    /// A job's workspace on a root its host connects is the root's to resolve once it
+    /// is connected, and a missing one is made there as on a root in this process; the
+    /// job, which exists before the connection, shows it as written.
+    #[tokio::test]
+    async fn a_jobs_missing_workspace_is_made_on_a_connected_root() {
+        let runtime = crate::tests::TestRuntime::new().await;
+        let directory = tempfile::tempdir().unwrap();
+        let served = std::fs::canonicalize(directory.path()).unwrap();
+        let connector = crate::remote::ServingConnector::serving(&served);
+        let policy = Arc::new(crate::tool::policy::AllowAll);
+        let router = TargetRouter::connected(&runtime.jobs, connector, policy);
+        let root = skyhook_worker::local::Local::new(served.clone()).facts();
+        let (registry, jobs) = (spawning_builder().build(), runtime.jobs.clone());
+        let executor = ToolExecutor::new(registry, jobs, router.clone(), root);
+        let arguments = serde_json::json!({"workspace": "made"});
+        let spawned = executor.run_host(&runtime.agent, "spawn", arguments);
+        let spawned = crate::tests::bounded(spawned).await.unwrap();
+        assert!(served.join("made").is_dir());
+        let shown = runtime.jobs.snapshot(spawned.job).await.unwrap();
+        assert_eq!(shown.spec.location.workspace, "made".into());
+        router.shutdown().await;
     }
 
     #[tokio::test]
@@ -650,7 +753,8 @@ pub(super) mod tests {
             runtime.root.path().join("download"),
         );
         for (capability, path) in [(Capability::Read, &upload), (Capability::Write, &download)] {
-            let resource = ResourceId::path(&skyhook_tools::target::TargetRef::Root, path);
+            let resource =
+                crate::tests::path_resource(&skyhook_config::target::TargetRef::Root, path);
             assert!(
                 (plan.resolved().permissions.iter())
                     .any(|p| p.capability == capability && p.resource == resource)
@@ -680,19 +784,24 @@ pub(super) mod tests {
         let mut builder = network_builder();
         let exec = PermissionUse::new(Capability::Exec, ResourceId::session("dynamic-command"));
         let permission = exec.clone();
+        let dynamic = crate::tests::producing(|_, _| async { Ok(ToolOutput::new(Value::Null)) });
+        let admit = move |arguments: Arguments| {
+            let permissions = vec![permission.clone()];
+            Ok(Admitted {
+                permissions,
+                ..dynamic(arguments)?
+            })
+        };
+        let options = (ToolOptions::new(vec![Capability::Exec]))
+            .placement(ToolPlacement::TargetedWorkspace)
+            .result::<Value>();
+        let description = "test generic dynamic permissions";
         builder
-            .register_product::<Arguments, Value, _, _>(
-                "dynamic_exec",
-                "test generic dynamic permissions",
-                ToolOptions::new(vec![Capability::Exec])
-                    .placement(ToolPlacement::TargetedWorkspace)
-                    .argument_permissions(move |_, _| Ok(vec![permission.clone()])),
-                |_, _| async { Ok(ToolOutput::new(Value::Null)) },
-            )
+            .register("dynamic_exec", description, options, admit)
             .unwrap();
         let mut capabilities = CapabilitySet::default();
         capabilities.insert(Capability::Targets);
-        let router = TargetRouter::test(&runtime.store, build(), policy).await;
+        let router = TargetRouter::test(&runtime, build(), policy).await;
         let executor = (runtime.routed_executor(builder, router)).with_capabilities(capabilities);
         let arguments = serde_json::json!({"url":"https://initial.test", "target":"build"});
         let network = plan(&executor, &runtime.agent, "network_test", arguments).await;
@@ -701,7 +810,7 @@ pub(super) mod tests {
         assert!(pending.derived.iter().any(is_network));
         // The route is approved on its own, before anything connects.
         let routes: Vec<_> = (connections.iter())
-            .flat_map(|connection| connection.route.permissions())
+            .flat_map(|connection| connection.reach.permissions())
             .collect();
         let is_route = |p: &PermissionUse| p.capability == Capability::Targets;
         assert!(!routes.is_empty() && routes.iter().all(is_route));
@@ -716,7 +825,7 @@ pub(super) mod tests {
         let policy = RecordingPolicy::allowing();
         let mut builder = ToolRegistryBuilder::default();
         crate::tool::target_tools::register(&mut builder).unwrap();
-        let router = TargetRouter::test(&runtime.store, build(), policy).await;
+        let router = TargetRouter::test(&runtime, build(), policy).await;
         let executor = runtime.routed_executor(builder, router);
         let mut capabilities = CapabilitySet::default();
         capabilities.insert(Capability::Targets);
@@ -726,12 +835,12 @@ pub(super) mod tests {
         let remote = serde_json::json!({"path":"copy.bin", "source":{"path":"/build/out.bin", "target":"build"}});
         let plan_remote = plan(&targeted, agent, "write", remote.clone()).await;
         let (connections, pending) = plan_remote.routed();
-        assert!(matches!(pending.call, CallSite::Root(_)));
+        assert!(matches!(pending.call, CallSite::Here(..)));
         assert!(matches!(
             pending.source,
             Some(PlannedSource::Connection { .. })
         ));
-        let mut routes = connections.iter().flat_map(|c| c.route.permissions());
+        let mut routes = connections.iter().flat_map(|c| c.reach.permissions());
         assert!(routes.any(|p| p.capability == Capability::Targets));
         assert_eq!(
             plan_remote.call.authorization_arguments.document()["source"]["path"],
@@ -798,7 +907,7 @@ pub(super) mod tests {
         std::fs::write(&native, b"bytes").unwrap();
         symlink(&native, runtime.root.path().join("alias")).unwrap();
         let policy = RecordingPolicy::allowing();
-        let router = TargetRouter::test(&runtime.store, build(), policy.clone()).await;
+        let router = TargetRouter::test(&runtime, build(), policy.clone()).await;
         let mut builder = ToolRegistryBuilder::default();
         crate::tool::target_tools::register(&mut builder).unwrap();
         let mut capabilities = CapabilitySet::default();
@@ -1089,8 +1198,8 @@ pub(super) mod tests {
         std::fs::create_dir(&outside).unwrap();
         symlink(&outside, workspace.join("link")).unwrap();
         symlink(outside.join("missing"), workspace.join("dangling")).unwrap();
-        let resolved = ResourceId::path(
-            &skyhook_tools::target::TargetRef::Root,
+        let resolved = crate::tests::path_resource(
+            &skyhook_config::target::TargetRef::Root,
             outside.join("nested/file.txt"),
         );
         for deny_write in [false, true] {
@@ -1109,9 +1218,8 @@ pub(super) mod tests {
                     false => PolicyDecision::allow(),
                 }
             });
-            let router = TargetRouter::over(&runtime.store, policy.clone());
-            let jobs = runtime.jobs.clone();
-            let executor = ToolExecutor::new(builder.build(), jobs, workspace.clone(), router);
+            let router = TargetRouter::over(&runtime.jobs, &workspace, policy.clone());
+            let executor = runtime.routed_executor(builder, router);
             let write = async |path: &str| {
                 let arguments = serde_json::json!({"path": path, "content": "text"});
                 executor.run_host(&runtime.agent, "write", arguments).await
@@ -1179,9 +1287,9 @@ pub(super) mod tests {
             crate::target::tests::definition("other", "relative directory/../project", None),
         ];
         let policy = crate::tests::RecordingPolicy::allowing();
-        let router = TargetRouter::test(&session.store, targets, policy).await;
-        let jobs = session.jobs.clone();
-        let executor = ToolExecutor::new(ToolRegistry::default(), jobs, "/root".into(), router);
+        let router = TargetRouter::test(&session, targets, policy).await;
+        let executor = session.routed_executor(ToolRegistryBuilder::default(), router);
+        let root = ExecutionLocation::root(crate::tests::text(session.root.path()));
         let mut capabilities = CapabilitySet::default();
         capabilities.insert(Capability::Targets);
         let [root_target, current, other] =
@@ -1193,16 +1301,8 @@ pub(super) mod tests {
         for (caller, explicit, expected) in [
             (&build, None, build.clone()),
             (&overridden, None, overridden.clone()),
-            (
-                &build,
-                Some(&root_target),
-                ExecutionLocation::root("/root".into()),
-            ),
-            (
-                &overridden,
-                Some(&root_target),
-                ExecutionLocation::root("/root".into()),
-            ),
+            (&build, Some(&root_target), root.clone()),
+            (&overridden, Some(&root_target), root.clone()),
             // An explicit current target keeps the caller's workspace override.
             (&build, Some(&current), build.clone()),
             (
@@ -1216,10 +1316,11 @@ pub(super) mod tests {
         ] {
             let selected = select(caller, explicit, capabilities.clone()).unwrap();
             assert_eq!(selected.location, expected);
-            assert_eq!(
-                selected.route.map(|route| route.destination.name.clone()),
-                expected.target.name().cloned()
-            );
+            let reached = match selected.machine {
+                Located::Here(_) => None,
+                Located::Connection(reach) => reach.identity().last().map(|(name, _)| name.clone()),
+            };
+            assert_eq!(reached.as_ref(), expected.target.name());
         }
         // Naming any target needs the capability; inheriting one does not.
         let without = CapabilitySet::default();

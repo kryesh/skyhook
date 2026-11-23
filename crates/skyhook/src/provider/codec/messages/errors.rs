@@ -2,8 +2,9 @@
 //! `{"type": "error", "error": {"type", "message"}}`.
 use serde::Serialize;
 
-use crate::provider::{ProviderErrorKind, codec::errors::ErrorCode};
+use crate::provider::codec::errors::ErrorCode;
 use skyhook_base::enums::NamedEnum;
+use skyhook_display::provider::ProviderErrorKind;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum)]
 #[serde(rename_all = "snake_case")]

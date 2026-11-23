@@ -120,6 +120,8 @@ impl Decode for f64 {
 
 /// Null decodes as nothing, as leaving the field out does.
 impl<T: Decode> Decode for Option<T> {
+    const NAMED: bool = T::NAMED;
+
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         match node.value {
             Value::Null => Some(None),
@@ -171,10 +173,10 @@ fn entries<K: Decode, V: Decode>(node: &Node, cx: &mut Context) -> Option<Vec<(K
         cx.expected(node, "a mapping");
         return None;
     };
-    let decoded = map.iter().map(|entry| {
-        cx.within(Segment::Key(entry.key.clone()), |cx| {
+    let decoded = map.iter().map(|(key, entry)| {
+        cx.within(Segment::Key(key.clone()), |cx| {
             let key = Node {
-                value: Value::Str(entry.key.clone()),
+                value: Value::Str(key.clone()),
                 at: entry.at.clone(),
             };
             let key = K::decode(&key, cx);
@@ -186,12 +188,16 @@ fn entries<K: Decode, V: Decode>(node: &Node, cx: &mut Context) -> Option<Vec<(K
 }
 
 impl<K: Decode + Hash + Eq, V: Decode> Decode for IndexMap<K, V> {
+    const NAMED: bool = true;
+
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         entries(node, cx).map(Vec::into_iter).map(Iterator::collect)
     }
 }
 
 impl<K: Decode + Ord, V: Decode> Decode for BTreeMap<K, V> {
+    const NAMED: bool = true;
+
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         entries(node, cx).map(Vec::into_iter).map(Iterator::collect)
     }

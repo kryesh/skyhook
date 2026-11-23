@@ -2,19 +2,21 @@
 //! Every session is created from the image of this build's journal schema, a product's
 //! tables created over it.
 
-use super::db;
-use crate::db::{Db, DbError, DbResult, Place, Seeding, params};
+use std::num::NonZeroU16;
 
-/// The tables a session holds as a host creates or opens it.
+use super::db::{self, Identity};
+use crate::db::{Db, DbResult, Place, Seeding};
+use skyhook_display::identity::HostName;
+
+/// One product's sessions: the tables each holds, and the identity its header carries.
+/// A session opens only with the schema it was created with.
 #[derive(Clone, Copy, Debug)]
 pub struct Schema(Tables);
 
 #[derive(Clone, Copy, Debug)]
 enum Tables {
     Journal,
-    /// A product's tables beside the journal's. They are mutable, unlike the journal's,
-    /// and only the product's harness opens them: another host's harness opens the
-    /// session without them.
+    /// A product's tables beside the journal's. They are mutable, unlike the journal's.
     Product {
         image: ProductImage,
         /// Fills the tables' dictionaries in a new session, and checks them on an open.
@@ -22,19 +24,19 @@ enum Tables {
     },
 }
 
-/// A product's tables over the journal's schema, under a format of their own: any
-/// change to the tables is a new one, which every open by the product checks.
+/// A product's tables over the journal's schema, at a revision of their own: any change
+/// to the tables is a new one.
 #[derive(Clone, Copy, Debug)]
 pub struct ProductImage {
     ddl: &'static str,
-    format: i64,
+    revision: NonZeroU16,
 }
 
 impl ProductImage {
     /// Tables `ddl` creates over the journal's schema as each session is created, at
-    /// `format`.
-    pub const fn layered(ddl: &'static str, format: i64) -> Self {
-        Self { ddl, format }
+    /// `revision`.
+    pub const fn layered(ddl: &'static str, revision: NonZeroU16) -> Self {
+        Self { ddl, revision }
     }
 }
 
@@ -47,6 +49,29 @@ impl Schema {
         Self(Tables::Product { image, seed })
     }
 
+    /// The number its sessions carry: the journal's format, and a product's revision in
+    /// the bits above it, so a change to either is a new number.
+    pub fn version(&self) -> u32 {
+        let revision = match self.0 {
+            Tables::Journal => 0,
+            Tables::Product { image, .. } => u32::from(image.revision.get()),
+        };
+        db::journal_format() | revision << 16
+    }
+
+    /// What this build speaks for `product`, whose sessions are of this schema.
+    pub fn versions(&self, product: HostName) -> skyhook_display::wire::Versions {
+        skyhook_display::wire::Versions {
+            display: skyhook_display::wire::VERSION,
+            product,
+            sessions: self.version(),
+        }
+    }
+
+    pub(super) fn identity(&self) -> Identity {
+        Identity::session(self.version())
+    }
+
     /// Whether a product's tables are part of it.
     pub(super) fn has_product_tables(&self) -> bool {
         matches!(self.0, Tables::Product { .. })
@@ -54,43 +79,19 @@ impl Schema {
 
     /// A new session database at `place`.
     pub(super) fn create(&self, place: Place<'_>) -> DbResult<Db> {
-        let Tables::Product { image, seed } = self.0 else {
-            return db::create(place, db::IMAGE, |_| Ok(()));
-        };
-        db::create(place, db::IMAGE, |db| {
-            db.batch("CREATE TABLE extension(format INTEGER NOT NULL) STRICT;")?;
-            db.execute(
-                "INSERT INTO extension(format) VALUES (?1)",
-                params![image.format],
-            )?;
-            db.batch(image.ddl)?;
-            seed(db, Seeding::Fill)
+        db::create(place, self.identity(), |db| match self.0 {
+            Tables::Journal => Ok(()),
+            Tables::Product { image, seed } => {
+                db.batch(image.ddl)?;
+                seed(db, Seeding::Fill)
+            }
         })
     }
 
-    /// Check that a session database, whose journal its opener checked, holds these
-    /// tables.
     pub(super) fn check(&self, db: &Db) -> DbResult<()> {
-        let Tables::Product { image, seed } = self.0 else {
-            return Ok(());
-        };
-        // A session created without the tables has no `extension` table to read.
-        let installed = db
-            .query_row(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='extension'",
-                Vec::new(),
-                |_| Ok(()),
-            )?
-            .is_some();
-        let format = match installed {
-            true => db.query_row("SELECT format FROM extension", Vec::new(), |row| {
-                Ok(row.get::<i64>(0)?)
-            })?,
-            false => None,
-        };
-        match format {
-            Some(format) if format == image.format => seed(db, Seeding::Check),
-            found => Err(DbError::Extension(found.unwrap_or_default())),
+        match self.0 {
+            Tables::Journal => Ok(()),
+            Tables::Product { seed, .. } => seed(db, Seeding::Check),
         }
     }
 }

@@ -372,8 +372,9 @@ pub(super) fn draw_prompt(frame: &mut Frame, app: &mut App, layout: &PromptLayou
             ));
         }
     }
-    let (hint, color) = match app.prompts.front().map(|prompt| &prompt.kind) {
-        Some(skyhook::interaction::PromptKind::Questions { .. })
+    use skyhook_display::interaction::Asked;
+    let (hint, color) = match app.prompts.front().and_then(|prompt| prompt.asked()) {
+        Some(Asked::Questions { .. })
             if app.multiple_pages() && app.page_index() < app.question_count() =>
         {
             let (page, pages) = ("Question", "questions");
@@ -389,9 +390,9 @@ pub(super) fn draw_prompt(frame: &mut Frame, app: &mut App, layout: &PromptLayou
             );
             (hint, theme().ui.warning)
         }
-        kind => {
-            let escape = match kind {
-                Some(skyhook::interaction::PromptKind::Approval { .. }) => "dismiss",
+        asked => {
+            let escape = match asked {
+                Some(Asked::Approval(_)) => "dismiss",
                 _ => "cancel",
             };
             let tick = tick_hint(app);
@@ -544,10 +545,7 @@ fn prompt_option_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::app::tests::draft_fixture;
     use crossterm::event::Event;
-    use skyhook::interaction::{Prompt, PromptKind};
-    use tokio::sync::oneshot;
 
     fn assert_prompt_render(app: &mut App, width: u16, height: u16, answer: Option<&str>) {
         let mut terminal =
@@ -605,19 +603,16 @@ mod tests {
     /// a suggestion without one says so.
     #[tokio::test]
     async fn previews_stand_beside_wide_suggestions_and_under_narrow_ones() {
-        use crate::tui::app::tests::{asking, fixture, option, titled};
-        let (_root, mut app) = fixture().await;
+        use crate::tui::app::tests::{asking, asking_fixture, option, titled};
+        let (_root, mut app, asks) = asking_fixture().await;
         let edge = format!("{} edgemark", "x".repeat(46));
-        let previewed = skyhook::agent::QuestionOption {
+        let previewed = skyhook_display::agent::QuestionOption {
             preview: Some(format!("`shape-a`\n\n{edge}").parse().unwrap()),
             ..option("a", "First")
         };
         let options = vec![previewed, option("b", "Second")];
-        let _asked = asking(
-            &mut app,
-            false,
-            vec![titled("shape", "Which shape?", options)],
-        );
+        let batch = vec![titled("shape", "Which shape?", options)];
+        let _asked = asking(&mut app, &asks, false, batch).await;
         let rows = |app: &mut App, width| {
             let screen = crate::tui::app::tests::draw_sized(app, width, 40);
             screen.lines().map(str::to_owned).collect::<Vec<_>>()
@@ -656,20 +651,26 @@ mod tests {
     /// suggestion.
     #[tokio::test]
     async fn side_previews_scroll_only_as_far_as_they_overflow() {
-        use crate::tui::app::tests::{asking, draw_sized, fixture, option, titled};
+        use crate::tui::app::tests::{asking, asking_fixture, draw_sized, option, titled};
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let (_root, mut app) = fixture().await;
+        let (_root, mut app, asks) = asking_fixture().await;
         let tall = (0..30)
             .map(|row| format!("row {row}\n\n"))
             .collect::<String>();
-        let preview = |index, text: String| skyhook::agent::QuestionOption {
+        let preview = |index, text: String| skyhook_display::agent::QuestionOption {
             preview: Some(text.parse().unwrap()),
             ..option(&format!("choice {index}"), "Why")
         };
         let options = std::iter::once(preview(0, format!("{tall}last-row")))
             .chain((1..12).map(|index| preview(index, format!("preview-{index}"))))
             .collect();
-        let _asked = asking(&mut app, false, vec![titled("many", "Which?", options)]);
+        let _asked = asking(
+            &mut app,
+            &asks,
+            false,
+            vec![titled("many", "Which?", options)],
+        )
+        .await;
         let press = |app: &mut App, key: KeyEvent, times| {
             for _ in 0..times {
                 draw_sized(app, 120, 20);
@@ -690,9 +691,9 @@ mod tests {
     /// width, so moving between suggestions moves nothing, beside them or under them.
     #[tokio::test]
     async fn every_preview_takes_the_room_of_the_tallest() {
-        use crate::tui::app::tests::{asking, fixture, option, titled};
-        let (_root, mut app) = fixture().await;
-        let previewed = |label, preview: &str| skyhook::agent::QuestionOption {
+        use crate::tui::app::tests::{asking, asking_fixture, option, titled};
+        let (_root, mut app, asks) = asking_fixture().await;
+        let previewed = |label, preview: &str| skyhook_display::agent::QuestionOption {
             preview: Some(preview.parse().unwrap()),
             ..option(label, "Why")
         };
@@ -703,7 +704,13 @@ mod tests {
                 "```rust\nlet b = 2;\nlet c = 3;\nlet longer_name = 4;\n```",
             ),
         ];
-        let _asked = asking(&mut app, false, vec![titled("shape", "Which?", options)]);
+        let _asked = asking(
+            &mut app,
+            &asks,
+            false,
+            vec![titled("shape", "Which?", options)],
+        )
+        .await;
         for width in [120, 60] {
             let shown = |app: &mut App, choice| {
                 app.prompt_input_mut().choice = choice;
@@ -734,14 +741,14 @@ mod tests {
     /// so switching between them leaves the panel still.
     #[tokio::test]
     async fn a_batch_keeps_its_tallest_pages_height() {
-        use crate::tui::app::tests::{asking, fixture, option, titled};
-        let (_root, mut app) = fixture().await;
+        use crate::tui::app::tests::{asking, asking_fixture, option, titled};
+        let (_root, mut app, asks) = asking_fixture().await;
         let many = (0..6)
             .map(|index| option(&format!("choice {index}"), "Why"))
             .collect();
         let long = "Which?\n\n- first point\n- second point\n- third point";
         let batch = vec![titled("short", "Yes?", vec![]), titled("long", long, many)];
-        let _asked = asking(&mut app, false, batch);
+        let _asked = asking(&mut app, &asks, false, batch).await;
         let heights: Vec<_> = (0..3)
             .map(|page| {
                 app.select_page(page);
@@ -756,18 +763,10 @@ mod tests {
 
     #[tokio::test]
     async fn question_answer_and_cursor_survive_collapsed_prompt_padding() {
-        let (_root, mut app) = draft_fixture().await;
-        let (reply, _answer) = oneshot::channel();
-        let question = crate::tui::app::tests::titled("answer", "What should I call you?", vec![]);
-        app.prompt(Prompt {
-            id: 1,
-            kind: PromptKind::Questions {
-                questions: vec![question],
-                agent: app.root_agent().clone(),
-                background: false,
-                reply,
-            },
-        });
+        use crate::tui::app::tests::{asking, asking_fixture, titled};
+        let (_root, mut app, asks) = asking_fixture().await;
+        let question = titled("answer", "What should I call you?", vec![]);
+        let _asked = asking(&mut app, &asks, false, vec![question]).await;
         app.event(Event::Paste("visible answer".into()));
         for (width, height) in [(80, 9), (40, 12), (80, 24)] {
             assert_prompt_render(&mut app, width, height, Some("visible answer"));
@@ -778,15 +777,13 @@ mod tests {
 
     #[tokio::test]
     async fn rename_prompts_fit_with_optional_sections() {
-        let (_root, mut app) = draft_fixture().await;
-        let (reply, _answer) = oneshot::channel();
-        app.prompt(Prompt {
-            id: 1,
-            kind: PromptKind::Rename {
-                current: "visible title".into(),
-                reply,
-            },
+        use skyhook_display::session::{SessionTitle, TitleSource};
+        let (_root, mut app) = crate::tui::app::tests::fixture().await;
+        app.title = Some(SessionTitle {
+            text: "visible title".into(),
+            source: TitleSource::User,
         });
+        app.command(crate::tui::commands::Command::Rename);
         for (width, height) in [(80, 9), (40, 12), (80, 24)] {
             assert_prompt_render(&mut app, width, height, Some("visible title"));
         }

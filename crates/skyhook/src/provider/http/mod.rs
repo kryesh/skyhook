@@ -7,11 +7,14 @@ use futures_util::{TryStreamExt, stream};
 use reqwest::Url;
 
 use crate::provider::{
-    Provider, ProviderContext, ProviderError, ResponseStream,
-    codec::{self, BodyPath, Codec, CodecName},
-    protocol::{AssistantItem, ContextId, Message, ModelRequest, ResponseEvent, Scope},
+    Provider, ProviderContext, ResponseStream,
+    codec::{self, BodyPath, Codec},
 };
 use images::FittedImages;
+use skyhook_display::provider::{
+    CodecName, ProviderError,
+    protocol::{AssistantItem, ContextId, Message, ModelRequest, ResponseEvent, Scope},
+};
 use skyhook_media::ImageLimits;
 
 pub(crate) mod credentials;
@@ -257,21 +260,21 @@ impl transport::Batches for codec::Decoder {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::provider::protocol::entries;
-    use crate::provider::{
-        codec::{
-            chat_completions,
-            common::{
-                self,
-                tests::{Reduced, reasoning_item, reduce, request, scope, tool_result, user},
-            },
-            responses,
+    use crate::provider::codec::{
+        chat_completions,
+        common::{
+            self,
+            tests::{Reduced, reasoning_item, reduce, request, scope, tool_result, user},
         },
-        protocol::{Binding, BlockId, Outcome, ReplayFormat, TextBlock, ToolCall},
+        responses,
     };
+    use crate::tests::entries;
     use crate::tests::{Plan, Server, header_values, reply};
     use futures_util::StreamExt;
     use serde_json::{Value, json};
+    use skyhook_display::provider::protocol::{
+        Binding, BlockId, Outcome, ReplayFormat, TextBlock, ToolCall,
+    };
     use std::sync::Arc;
 
     impl Default for Timeouts {
@@ -322,7 +325,7 @@ pub(crate) mod tests {
     pub(crate) fn chat_request(model: &str, messages: Vec<Message>) -> ModelRequest {
         ModelRequest {
             context: entries(messages),
-            tools: vec![std::sync::Arc::new(crate::tool::catalog::ToolDefinition {
+            tools: vec![std::sync::Arc::new(skyhook_display::tool::ToolDefinition {
                 name: "lookup".into(),
                 description: "Find a value".into(),
                 input_schema: json!({"type":"object", "properties":{"q":{"type":"string"}}}),
@@ -401,7 +404,7 @@ pub(crate) mod tests {
             position: 1.into(),
             text: "second summary".into(),
         });
-        let expected_text = item.reasoning_text();
+        let expected_text = crate::tests::reasoning_text(&item);
         let request = ModelRequest {
             context: entries(vec![Message::Assistant(vec![item])]),
             ..request("same-model")
@@ -415,7 +418,7 @@ pub(crate) mod tests {
             unreachable!()
         };
         assert!(parts[0].replay().is_none());
-        assert_eq!(parts[0].reasoning_text(), expected_text);
+        assert_eq!(crate::tests::reasoning_text(&parts[0]), expected_text);
         // Only sealed replay is scoped: readable reasoning replays under any.
         let readable = json!({"type":"reasoning","summary":[{"type":"summary_text","text":"s"}]});
         let free = common::replay(ReplayFormat::Responses, "m", &a, readable, Binding::Free);
@@ -515,8 +518,8 @@ pub(crate) mod tests {
         use crate::provider::{
             Provider,
             dialect::{self, compatible},
-            protocol::{Message, Outcome},
         };
+        use skyhook_display::provider::protocol::{Message, Outcome};
         crate::tests::bounded(async {
             let model = "served-model";
             let first = vec![
@@ -531,7 +534,7 @@ pub(crate) mod tests {
             let (url, server) = serve(vec![first, answer.clone(), answer]).await;
             let common = dialect::tests::common(&url, Some(skyhook_worker::secret::Credential::Literal("k".into())));
             let settings = compatible::Config::default();
-            let chat = codec::CodecName::ChatCompletions;
+            let chat = skyhook_display::provider::CodecName::ChatCompletions;
             let configured = |name| dialect::tests::provider(name, &settings, chat, &common);
             let provider: Arc<dyn Provider> = Arc::new(configured("local"));
             let mut context = provider.open_context("initial".parse().unwrap()).unwrap();
@@ -580,7 +583,9 @@ pub(crate) mod tests {
         use skyhook_worker::process::CommandLine;
         use skyhook_worker::secret::Credential;
         let command = Credential::Command(CommandLine::Shell(command));
-        let key = ProducedValue::new(command, ValueField::ApiKey).with_prefix(Some("Bearer "));
+        let provider = "test".parse().unwrap();
+        let key = ProducedValue::new(provider, command, ValueField::ApiKey);
+        let key = key.with_prefix(Some("Bearer "));
         let mut composed = Headers::default();
         composed.insert(
             reqwest::header::AUTHORIZATION,
@@ -616,7 +621,8 @@ pub(crate) mod tests {
     /// expired. Either way the next request carries a fresh key.
     #[tokio::test]
     async fn unauthorized_command_keys_are_refetched_and_expire_only_after_acceptance() {
-        use crate::provider::{Provider, ProviderErrorKind::*};
+        use crate::provider::Provider;
+        use skyhook_display::provider::ProviderErrorKind::*;
         let dir = tempfile::tempdir().unwrap();
         let count = format!("'{}'", dir.path().join("count").to_str().unwrap());
         let accepted = || completed("");

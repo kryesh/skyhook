@@ -1,30 +1,13 @@
 //! One owner for a job's cached presentation and asynchronous refresh.
-use skyhook::job::{FieldFile, JobView};
-use skyhook::tool::ToolError;
+use skyhook_display::Refusal;
+use skyhook_display::job::{FieldFile, JobView};
 use skyhook_worker::job::JobId;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// A job's presented output with the files holding its fields, or why it could not
-/// be loaded.
-pub type LoadedOutput = Result<(JobView, Vec<FieldFile>), OutputFailure>;
-
-/// Why a job's output could not be loaded, as it is shown: the same failure loaded again
-/// is unchanged.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OutputFailure(Arc<str>);
-
-impl From<ToolError> for OutputFailure {
-    fn from(error: ToolError) -> Self {
-        Self(error.to_string().into())
-    }
-}
-
-impl std::fmt::Display for OutputFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+/// be loaded: the same failure loaded again is unchanged.
+pub type LoadedOutput = Result<(JobView, Vec<FieldFile>), Refusal>;
 
 /// Loads in flight at once; the cards shown first take the slots.
 pub const MAX_LOADS: usize = 6;
@@ -179,7 +162,11 @@ mod tests {
         assert_eq!(store.wanted(&[job()]), [job()]);
         assert_eq!(store.get(&job()), Some(&value("cached")));
         let failed = store.begin(job()).unwrap();
-        let failure = |message| -> LoadedOutput { Err(ToolError::failed(message).into()) };
+        let failure = |message| -> LoadedOutput {
+            Err(Refusal::Said(
+                skyhook::tool::ToolError::failed(message).to_string(),
+            ))
+        };
         assert_eq!(store.complete(failed, failure("unavailable")), Some(job()));
         assert!(store.wanted(&[job()]).is_empty());
         assert_eq!(store.get(&job()), Some(&failure("unavailable")));

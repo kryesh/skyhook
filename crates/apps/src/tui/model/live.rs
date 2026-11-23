@@ -4,10 +4,10 @@ use super::entries::{Inputs, status_entry};
 use super::{AgentDisplayState, Entry, EntryKey, EntryView, ResponseRef, Surface, Title, View};
 use crate::tui::format::Timing;
 use crate::tui::markdown::{Section, sections};
-use skyhook::identity::AgentId;
-use skyhook::provider::protocol::{BlockRef, ItemKind};
-use skyhook::session::ObservedResponse;
-use skyhook::session::{RequestPhase, RequestRecord, RequestSeq, SessionError};
+use skyhook_display::identity::AgentId;
+use skyhook_display::provider::protocol::{BlockRef, ItemKind};
+use skyhook_display::session::ObservedResponse;
+use skyhook_display::session::{RequestPhase, RequestRecord, RequestSeq};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReasoningStatus {
@@ -158,8 +158,7 @@ pub(super) fn live_tail(
     if agent.path().is_empty()
         && let Some(failure) = inputs.live.phase.failure()
     {
-        let failed = SessionError::JournalFailed(failure.clone());
-        entries.push(status_entry(EntryKey::JournalFailed, &failed));
+        entries.push(status_entry(EntryKey::JournalFailed, failure));
     }
     shown
 }
@@ -268,11 +267,11 @@ pub(super) fn response_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skyhook::provider::protocol::{
+    use skyhook_display::provider::protocol::{
         AssistantItem, BlockId, Completion, ItemId, LiveResponse, ResponseEvent, Step,
     };
-    use skyhook::session::{Failure, Settlement, TurnFailure};
-    use skyhook::session::{MessageSeq, RequestSeq};
+    use skyhook_display::session::{Failure, Settlement, TurnFailure};
+    use skyhook_display::session::{MessageSeq, RequestSeq};
 
     /// A settled answer of `text`, observed for a request that is never journaled.
     fn response(text: &str) -> ObservedResponse {

@@ -1,8 +1,9 @@
 //! The host's approval policy: what needs a person to approve, and who is asked.
-use super::{ApprovalReply, PromptKind, UiInteraction};
-use crate::tool::policy::{
-    Approval, AuthorizationRequest, Capability, PermissionUse, Policy, PolicyDecision, ResourceId,
-};
+use super::{PromptReply, UiInteraction};
+use crate::tool::policy::{Approval, Policy, PolicyDecision};
+use skyhook_display::interaction::{ApprovalMode, ApprovalReply, Asked};
+use skyhook_display::tool::policy::{AuthorizationRequest, Capability, PermissionUse, ResourceId};
+use tokio::sync::watch;
 
 fn requires_prompt(permission: &PermissionUse) -> bool {
     match permission.capability {
@@ -15,43 +16,49 @@ fn requires_prompt(permission: &PermissionUse) -> bool {
         Capability::Write => !matches!(&permission.resource, ResourceId::Workspace { .. }),
     }
 }
-/// Host approval defaults, usable without a terminal or prompt channel.
-pub enum HostApprovalPolicy {
-    /// No interface: operations needing approval are denied.
-    Unattended,
-    /// Asks `ui`, the interface that makes the session interactive.
-    Attended(UiInteraction),
+/// Asks whoever attends the session to approve what needs a person's approval, unless
+/// the session's mode allows every call. A prompt still pending once the mode becomes
+/// [`ApprovalMode::Allow`] is withdrawn and its call allowed, as an answer allowing it
+/// would.
+pub struct HostApprovalPolicy {
+    pub ui: UiInteraction,
+    pub mode: watch::Receiver<ApprovalMode>,
 }
 
 impl Policy for HostApprovalPolicy {
     fn authorize(&self, request: AuthorizationRequest) -> Approval<'_> {
-        if !request.permissions.iter().any(requires_prompt) {
+        let allowed = *self.mode.borrow() == ApprovalMode::Allow;
+        if allowed || !request.permissions.iter().any(requires_prompt) {
             return Approval::Decided(PolicyDecision::allow());
         }
-        let ui = match self {
-            Self::Unattended => {
-                return Approval::Decided(PolicyDecision::Deny {
-                    reason: "approval requires an interactive interface".into(),
-                });
-            }
-            Self::Attended(ui) => ui,
-        };
+        let mut mode = self.mode.clone();
         Approval::Ask(Box::pin(async move {
             let grants = request
                 .permissions
                 .iter()
                 .filter_map(PermissionUse::proposed_grant)
                 .collect();
-            match ui
-                .request(|reply| PromptKind::Approval { request, reply })
-                .await
-            {
-                Ok(ApprovalReply::Allow) => PolicyDecision::allow(),
-                Ok(ApprovalReply::Grant) => PolicyDecision::Allow { grants },
-                Ok(ApprovalReply::Deny) => PolicyDecision::refused(),
-                Err(why) => PolicyDecision::Deny {
-                    reason: why.to_string(),
+            let asked = Asked::Approval(request);
+            let allowed = async {
+                // A mode nobody switches any more is never switched to allow.
+                if mode
+                    .wait_for(|mode| *mode == ApprovalMode::Allow)
+                    .await
+                    .is_err()
+                {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                answer = self.ui.request(asked, PromptReply::Approval) => match answer {
+                    Ok(ApprovalReply::Allow) => PolicyDecision::allow(),
+                    Ok(ApprovalReply::Grant) => PolicyDecision::Allow { grants },
+                    Ok(ApprovalReply::Deny) => PolicyDecision::refused(),
+                    Err(why) => PolicyDecision::Deny {
+                        reason: why.to_string(),
+                    },
                 },
+                () = allowed => PolicyDecision::allow(),
             }
         }))
     }
@@ -60,15 +67,14 @@ impl Policy for HostApprovalPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::interaction::Dismissed;
     use Capability::*;
-    use std::assert_matches;
+    use skyhook_display::interaction::{Dismissed, PromptAnswer};
 
     /// A root agent's request to run `true` in the workspace.
     fn approval_request() -> AuthorizationRequest {
-        let session = crate::identity::SessionId::from_bytes([1; 16]);
+        let session = skyhook_display::identity::SessionId::from_bytes([1; 16]);
         AuthorizationRequest {
-            agent: crate::identity::AgentId::root(session),
+            agent: skyhook_display::identity::AgentId::root(session),
             job: skyhook_worker::job::JobId::new(1).unwrap(),
             parent: None,
             tool: "exec".into(),
@@ -101,8 +107,15 @@ mod tests {
         }
     }
 
+    /// A policy over a prompt channel nobody attends, in `mode`.
+    fn policy(mode: ApprovalMode) -> HostApprovalPolicy {
+        let (ui, _) = UiInteraction::new();
+        let mode = watch::channel(mode).1;
+        HostApprovalPolicy { ui, mode }
+    }
+
     #[test]
-    fn automatic_approvals_need_no_ui_and_others_ask_one_or_deny_without() {
+    fn automatic_approvals_go_unasked_and_others_are_asked_unless_allowed() {
         let automatic = [
             PermissionUse::new(Read, mcp_item("build")),
             PermissionUse::new(Agents, mcp_item("build")),
@@ -118,7 +131,7 @@ mod tests {
             PermissionUse::new(
                 Network,
                 ResourceId::network(
-                    &skyhook_tools::target::TargetRef::Root,
+                    &skyhook_config::target::TargetRef::Root,
                     "https://example.com",
                 ),
             ),
@@ -128,29 +141,24 @@ mod tests {
             ),
             PermissionUse::new(Write, mcp_item("root")),
         ];
-        let policy = HostApprovalPolicy::Unattended;
-        assert_eq!(decided(&policy, &[]), Some(PolicyDecision::allow()));
-        assert_eq!(decided(&policy, &automatic), Some(PolicyDecision::allow()));
+        let (asking, allowing) = (policy(ApprovalMode::Ask), policy(ApprovalMode::Allow));
+        assert_eq!(decided(&asking, &[]), Some(PolicyDecision::allow()));
+        assert_eq!(decided(&asking, &automatic), Some(PolicyDecision::allow()));
         for approval in &approvals {
             // An auto-allowed permission cannot mask another's need for approval.
             let permissions = [
                 PermissionUse::new(Read, workspace("root")),
                 approval.clone(),
             ];
-            let decision = decided(&policy, &permissions);
-            assert_matches!(
-                decision,
-                Some(PolicyDecision::Deny { reason }) if reason.contains("interactive")
-            );
+            assert_eq!(decided(&asking, &permissions), None);
+            let allowed = decided(&allowing, &permissions);
+            assert_eq!(allowed, Some(PolicyDecision::allow()));
         }
-        let (ui, _rx) = UiInteraction::new();
-        let exec = [PermissionUse::new(Exec, workspace("root"))];
-        assert_eq!(decided(&HostApprovalPolicy::Attended(ui), &exec), None);
     }
 
     #[tokio::test]
     async fn approval_replies_preserve_decisions_and_only_proposed_grants() {
-        use crate::tool::policy::ApprovalGrant;
+        use skyhook_display::tool::policy::ApprovalGrant;
         let mut request = approval_request();
         let grant = ApprovalGrant::exact(Exec, workspace("root"));
         request.permissions = vec![PermissionUse::exact(Exec, workspace("root"))];
@@ -158,29 +166,36 @@ mod tests {
             reason: reason.into(),
         };
         for (answer, expected) in [
-            (Ok(ApprovalReply::Allow), PolicyDecision::allow()),
-            (Ok(ApprovalReply::Deny), PolicyDecision::refused()),
             (
-                Ok(ApprovalReply::Grant),
+                PromptAnswer::Approval(ApprovalReply::Allow),
+                PolicyDecision::allow(),
+            ),
+            (
+                PromptAnswer::Approval(ApprovalReply::Deny),
+                PolicyDecision::refused(),
+            ),
+            (
+                PromptAnswer::Approval(ApprovalReply::Grant),
                 PolicyDecision::Allow {
                     grants: vec![grant.clone()],
                 },
             ),
-            (Err(Dismissed::Closed), deny("interface closed")),
+            (
+                PromptAnswer::Dismiss(Dismissed::Closed),
+                deny("interface closed"),
+            ),
         ] {
             let (ui, mut rx) = UiInteraction::new();
             let request = request.clone();
-            let policy = HostApprovalPolicy::Attended(ui);
+            let mode = watch::channel(ApprovalMode::Ask).1;
+            let policy = HostApprovalPolicy { ui, mode };
             let task = tokio::spawn(async move {
                 let Approval::Ask(asked) = policy.authorize(request) else {
                     panic!("an interactive approval asks");
                 };
                 asked.await
             });
-            let PromptKind::Approval { reply, .. } = rx.recv().await.unwrap().kind else {
-                panic!("approval");
-            };
-            assert!(reply.send(answer).is_ok());
+            assert!(rx.recv().await.unwrap().answer(answer).is_ok());
             assert_eq!(task.await.unwrap(), expected);
         }
     }

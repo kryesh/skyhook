@@ -1,7 +1,7 @@
 //! Builtin hints and generic fallbacks share one renderer.
 use super::Role;
 use serde_json::Value;
-use skyhook::tool::builtins::names::{AGENT, SCRIPT};
+use skyhook_display::tool::names::{AGENT, SCRIPT};
 use skyhook_tools::output::FieldPointer;
 use {Hint::*, Syntax::*};
 

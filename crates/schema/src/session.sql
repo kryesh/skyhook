@@ -1,5 +1,6 @@
 -- Skyhook session database. The identity below is the one place the journal's format
--- is set: every image carries it and every open checks it. Tables are STRICT;
+-- is set: every product's session identity is built from it, and every open checks
+-- its product's. Tables are STRICT;
 -- subtype rows reference entry(seq), whose kind the decoder requires them to match.
 -- The ledger is append-only because its writer offers no update or delete: only the
 -- current-state rows the folds write change. u64 values saturate to i64::MAX.
@@ -11,7 +12,7 @@
 -- schemas are JSON blobs, stored once per distinct schema.
 
 PRAGMA application_id = 1397446984; -- 0x534B5948
-PRAGMA user_version = 32;
+PRAGMA user_version = 33;
 
 -- ───────────────────────── Ledger, session, agents ─────────────────────────
 
@@ -24,6 +25,11 @@ CREATE TABLE session (
 -- Dictionaries hold stable wire names. Built-ins are seeded; host capability names
 -- are recorded as grants and mode editions use them.
 CREATE TABLE capability (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
+
+-- What no agent of the session is granted, chosen as it was created.
+CREATE TABLE session_blocked (
+  capability TEXT PRIMARY KEY REFERENCES capability(name)
+) STRICT, WITHOUT ROWID;
 
 -- 'root' has no revision rows.
 CREATE TABLE target (
@@ -89,20 +95,29 @@ CREATE TABLE winrm_tls (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 CREATE TABLE os (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 
 -- via/origin NULL means the route starts at root. The transport's settings are in the
--- target_ssh or target_winrm row its name selects.
+-- target_ssh, target_winrm or target_daemon row its name selects; a 'daemon' is a machine
+-- the session's host links and connects, with no host or route of its own.
 CREATE TABLE target_revision (
   id INTEGER PRIMARY KEY,
   target INTEGER NOT NULL REFERENCES target(id),
   entry INTEGER NOT NULL REFERENCES entry(seq),
   revision INTEGER NOT NULL CHECK (revision > 0),
   source TEXT NOT NULL REFERENCES target_source(name),
-  host TEXT NOT NULL,
+  host TEXT,
   os TEXT NOT NULL REFERENCES os(name),
   workspace TEXT NOT NULL,
   transport TEXT NOT NULL REFERENCES transport(name),
   via INTEGER REFERENCES target(id),
   origin INTEGER REFERENCES target(id),
+  CHECK ((transport = 'daemon') = (host IS NULL)),
+  CHECK (transport <> 'daemon' OR (via IS NULL AND origin IS NULL)),
   UNIQUE (target, revision)
+) STRICT;
+
+-- machine is the host's id for it, which it never gives another.
+CREATE TABLE target_daemon (
+  revision INTEGER PRIMARY KEY REFERENCES target_revision(id),
+  machine INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE target_ssh (
@@ -780,15 +795,33 @@ CREATE TABLE job_capture (
 
 -- first_line = newlines before byte_offset; chunks are contiguous from offset 0. A
 -- capture's rows hold at most the saved-field limit: past it the bytes are in a file,
--- which is never part of the session and which nothing here removes.
+-- which is never part of the session and which nothing here removes. A row names its
+-- bytes by their SHA-256.
 CREATE TABLE job_capture_chunk (
   capture INTEGER NOT NULL REFERENCES job_capture(id) ON DELETE CASCADE,
   byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0),
   first_line INTEGER NOT NULL CHECK (first_line >= 0),
-  data BLOB NOT NULL CHECK (length(data) BETWEEN 1 AND 1048576),
+  sha256 BLOB NOT NULL REFERENCES job_capture_body(sha256),
   PRIMARY KEY (capture, byte_offset)
-) STRICT;
+) STRICT, WITHOUT ROWID;
 CREATE INDEX job_capture_line ON job_capture_chunk(capture, first_line);
+CREATE INDEX job_capture_chunk_body ON job_capture_chunk(sha256);
+
+-- Chunk bytes, each distinct body once, kept while a chunk row names it. Apart from
+-- blob, whose rows are written ahead of the records that reference them and are
+-- never removed.
+CREATE TABLE job_capture_body (
+  sha256 BLOB PRIMARY KEY CHECK (length(sha256) = 32),
+  data BLOB NOT NULL CHECK (length(data) BETWEEN 1 AND 1048576)
+) STRICT;
+
+-- The one removal of a body, for every way its last row goes: directly, or by
+-- cascade from its capture.
+CREATE TRIGGER job_capture_body_unnamed AFTER DELETE ON job_capture_chunk
+WHEN NOT EXISTS (SELECT 1 FROM job_capture_chunk WHERE sha256 = OLD.sha256)
+BEGIN
+  DELETE FROM job_capture_body WHERE sha256 = OLD.sha256;
+END;
 
 -- Captures of a result's large parts, written ahead of the finish that references
 -- them; the finish removes the row, so a row left is a finish that never committed.

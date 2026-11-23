@@ -110,9 +110,13 @@ presentation?: Presentation
 ```
 
 Tool results omit absent fields and empty lists at every level. Scripts read a field the
-response's schema declares but it lacks as `null`: `r.id`, `r.state` and `r.meta` are `null` on an
-ordinary completed call, and an absent `stdout` is `null`. The model's views stay sparse. Fields
-inside a paged `jobs({job})` result are not filled, since a page may omit them.
+response's schema declares but it lacks as `null`: `r.id` and `r.meta` are `null` on an ordinary
+completed call. A field whose absence stands for a value reads as that value: an absent `state`
+reads as `"completed"`, and empty text, an empty list, a zero count or a false flag left out of a
+result reads as `""`, `[]`, `0` or `false`, so `r.result.stdout` is `""` for a command that
+printed nothing. Such a field stays out of the view's own keys and JSON: `Object.keys(r)`,
+`JSON.stringify(r)`, a copy such as `{...r}` and a returned `r` leave it out. The model's views
+stay sparse. Fields inside a paged `jobs({job})` result are not filled, since a page may omit them.
 
 A completed call with nothing more to read or resume (no truncation, page, capture, question,
 notice, or retained child that input resumes) omits `id` and `state`. `result` is the native tool payload. It is present exactly when the job

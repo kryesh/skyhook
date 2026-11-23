@@ -2,16 +2,15 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::tool::catalog::{Invocation, RegistryError, ToolOptions};
+use crate::tool::catalog::{Admitted, Invocation, RegistryError, ToolOptions};
 use crate::{
     job::{
-        JobError, JobListing, JobManager, ViewKind,
-        output::{
-            DEFAULT_LIMIT, MAX_CONTEXT, OutputArgs, OutputOptions, PageLimit, PageUnit, Selectors,
-        },
+        JobError, JobManager,
+        output::{DEFAULT_LIMIT, MAX_CONTEXT, OutputArgs, OutputOptions, PageLimit, Selectors},
     },
     tool::{ToolContext, ToolError, ToolOutput, ToolRegistryBuilder},
 };
+use skyhook_display::job::{JobListing, ViewKind, output::PageUnit};
 use skyhook_tools::{diagnostic::PartialContext, error::AdmissionError, output::FieldPointer};
 use skyhook_worker::diagnostic::{Effects, Operation, Subject};
 use skyhook_worker::job::JobId;
@@ -21,26 +20,17 @@ pub(crate) fn register(
     jobs: JobManager,
 ) -> Result<(), RegistryError> {
     let admitted = jobs.clone();
-    builder.register_checked(
+    builder.register(
         "jobs",
         "Without `job`, list this agent's active jobs, excluding this call and its containing script; `older` counts those `limit` leaves out. With `job`, read, page, search or query that job's saved output and status immediately, returning its JobView in place of this call's. Whole-output reads attach saved images; field reads return one page in preview, without images",
-        ToolOptions::default()
-            .output_schema(crate::job::JOB_VIEW_SCHEMAS.listing.clone())
-            .internal_result(|request| {
-                let schemas = &crate::job::JOB_VIEW_SCHEMAS;
-                match request {
-                    JobsRequest::List { .. } => schemas.listing.clone(),
-                    JobsRequest::Output(_) => schemas.view.clone(),
-                }
-            }),
-        |args: JobsArgs| JobsRequest::try_from(args),
-        move |request| {
-            let jobs = admitted.clone();
-            match request {
+        ToolOptions::default().output_schema(skyhook_display::job::JOB_VIEW_SCHEMAS.listing.clone()),
+        move |args: JobsArgs| {
+            let (jobs, schemas) = (admitted.clone(), &skyhook_display::job::JOB_VIEW_SCHEMAS);
+            let (schema, invocation) = match JobsRequest::try_from(args)? {
                 JobsRequest::List { all, limit } => {
-                    Invocation::new(move |context| list(jobs, context, all, limit))
+                    (&schemas.listing, Invocation::new(move |context| list(jobs, context, all, limit)))
                 }
-                JobsRequest::Output(args) => crate::tool::catalog::Invocation::job_view(move |context| async move {
+                JobsRequest::Output(args) => (&schemas.view, Invocation::job_view(move |context| async move {
                     let job = args.job;
                     let read = PartialContext::new(Operation::Read, Subject::Job(job));
                     let presented = jobs.present_output_with(
@@ -57,18 +47,18 @@ pub(crate) fn register(
                     let presented = presented.await.map_err(|error| error.or(read))?;
                     context.read(presented.acknowledges).await;
                     Ok(presented)
-                }),
-            }
+                })),
+            };
+            Ok(Admitted::host(invocation).with_result_schema(schema.clone()))
         },
     )?;
-    builder.register_checked(
+    builder.register(
         "control",
         "Send input to a job or cancel it",
         ToolOptions::default(),
-        |args: ControlArgs| Control::try_from(args),
-        move |action| {
+        move |args: ControlArgs| {
             let jobs = jobs.clone();
-            match action {
+            Ok(Admitted::host(match Control::try_from(args)? {
                 Control::Send { job, value } => Invocation::unit(move |_| async move {
                     (jobs.send(job, value).await)
                         .map_err(|error| job_failure(error, Operation::Send, job))
@@ -78,7 +68,7 @@ pub(crate) fn register(
                         .map(drop)
                         .map_err(|error| job_failure(error, Operation::Terminate, job))
                 }),
-            }
+            }))
         },
     )?;
     Ok(())
@@ -112,12 +102,12 @@ async fn list(
         .snapshot(context.job())
         .await
         .map_err(|error| job_failure(error, Operation::Inspect, context.job()))?;
-    let containing_script = if let Some(parent) = current.parent {
+    let containing_script = if let Some(parent) = current.spec.parent {
         let parent = jobs
             .snapshot(parent)
             .await
             .map_err(|error| job_failure(error, Operation::Inspect, parent))?;
-        (parent.role == crate::job::JobRole::Script).then_some(parent.id)
+        (parent.spec.role == skyhook_display::job::JobRole::Script).then_some(parent.id)
     } else {
         None
     };
@@ -275,12 +265,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::job::JobRole;
     use crate::{
-        job::{JobOutcome, JobSpec},
+        job::JobOutcome,
         tests::{TestRuntime, tool_executor},
         tool::{ToolOutput, ToolRegistryBuilder},
     };
+    use skyhook_display::job::JobRole;
+    use skyhook_display::job::JobSpec;
     use skyhook_tools::diagnostic::Cause;
 
     fn ids(listing: &Value) -> Vec<Value> {
@@ -395,15 +386,15 @@ mod tests {
         // Leases stay alive: dropping startup ownership cancels a job.
         let spec = |tool: &str| JobSpec {
             background: true,
-            ..JobSpec::test(agent.clone(), tool)
+            ..crate::tests::job_spec(tool)
         };
         let pending_lease = jobs
-            .create(JobSpec::test(agent.clone(), "pending"))
+            .create(agent, crate::tests::job_spec("pending"))
             .await
             .unwrap();
-        let pending_lease = pending_lease.await_approval().await.unwrap();
+        let pending_lease = pending_lease.pending().await.unwrap();
         let pending = pending_lease.id();
-        let completed_lease = jobs.create(spec("completed")).await.unwrap();
+        let completed_lease = jobs.create(agent, spec("completed")).await.unwrap();
         let completed = completed_lease.id();
         let finished = JobOutcome::Completed(ToolOutput::new(Value::Null).into());
         jobs.finish(completed, finished).await.unwrap();
@@ -431,9 +422,9 @@ mod tests {
             accepts_input: true,
             background: true,
             role: JobRole::Script,
-            ..JobSpec::test(agent.clone(), "container")
+            ..crate::tests::job_spec("container")
         };
-        let script_lease = jobs.create(spec).await.unwrap();
+        let script_lease = jobs.create(agent, spec).await.unwrap();
         let script = script_lease.id();
         let nested = executor
             .execute(agent.clone(), "jobs", json!({}), Some(script))
@@ -474,11 +465,12 @@ mod tests {
         let (agent, jobs) = (&runtime.agent, &runtime.jobs);
         let mut spec = JobSpec {
             background: true,
-            ..JobSpec::test(agent.clone(), "exec")
+            ..crate::tests::job_spec("exec")
         };
         let ends = json!({"type": "string", skyhook_tools::output::PREVIEW: "ends"});
-        spec.output_schema = Some(json!({"type": "object", "properties": {"stdout": ends}}));
-        let target = jobs.test_create(spec).await;
+        let schema = json!({"type": "object", "properties": {"stdout": ends}});
+        spec.output_schema = Some(std::sync::Arc::new(schema));
+        let target = jobs.test_create(agent, spec).await;
         let stdout: String = (1..=5000).map(|line| format!("line {line}\n")).collect();
         let finished = JobOutcome::Completed(ToolOutput::new(json!({"stdout": stdout})).into());
         jobs.finish(target, finished).await.unwrap();
@@ -488,9 +480,9 @@ mod tests {
         let spec = JobSpec {
             background: true,
             role: JobRole::Script,
-            ..JobSpec::test(agent.clone(), "script")
+            ..crate::tests::job_spec("script")
         };
-        let script = jobs.create(spec).await.unwrap();
+        let script = jobs.create(agent, spec).await.unwrap();
         let read = |job: JobId| json!({"job": job});
         let model = executor
             .run_model(agent, "jobs", read(target))
@@ -521,9 +513,9 @@ mod tests {
         let (agent, jobs) = (&runtime.agent, &runtime.jobs);
         let spec = JobSpec {
             background: true,
-            ..JobSpec::test(agent.clone(), "done")
+            ..crate::tests::job_spec("done")
         };
-        let done = jobs.test_create(spec).await;
+        let done = jobs.test_create(agent, spec).await;
         let finished = JobOutcome::Completed(ToolOutput::new(json!("result")).into());
         jobs.finish(done, finished).await.unwrap();
         let mut builder = ToolRegistryBuilder::default();

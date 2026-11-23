@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-use crate::provider::protocol::{Message, ModelRequest, UserContent};
+use skyhook_display::provider::protocol::{Message, ModelRequest, UserContent};
 
 /// State the service issues during a turn and expects back within it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,11 +62,8 @@ fn continues_turn(request: &ModelRequest) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{
-        codec::common::tests::scope,
-        http::tests::reasoning_tool_request,
-        protocol::{AssistantItem, UserContent},
-    };
+    use crate::provider::{codec::common::tests::scope, http::tests::reasoning_tool_request};
+    use skyhook_display::provider::protocol::{AssistantItem, UserContent};
 
     #[test]
     fn turn_state_is_replayed_within_its_turn_only() {
@@ -121,9 +118,7 @@ mod tests {
         let mut request = reasoning_tool_request(&scope());
         request.context.clear();
         for (step, received, expected) in steps {
-            request
-                .context
-                .extend(crate::provider::protocol::entries(step));
+            request.context.extend(crate::tests::entries(step));
             let sent = state.prepare(&session, &request);
             assert_eq!(
                 sent.map(|(_, value)| value.to_str().unwrap().to_owned()),

@@ -1,11 +1,12 @@
-use super::{App, Pane};
+use super::{App, Pane, Work};
 use crate::tui::editor::{Editor, TextField};
 use crate::tui::viewport::Viewport;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
-use skyhook::agent::{Question, QuestionAnswer, QuestionReply};
-use skyhook::interaction::{ApprovalReply, Dismissed, Prompt, PromptKind};
+use skyhook_display::Answer;
+use skyhook_display::agent::{Question, QuestionAnswer, QuestionReply};
+use skyhook_display::interaction::{ApprovalReply, Asked, Dismissed, PromptAnswer, PromptId};
 use std::collections::VecDeque;
-use std::ops::Deref;
+use std::sync::Arc;
 
 /// Editor and view travel with their prompt (and with each question page).
 #[derive(Default)]
@@ -161,15 +162,41 @@ impl Batch {
     fn missing(&self) -> Option<usize> {
         self.drafts.iter().position(|draft| draft.answer.is_none())
     }
-    fn reply(&mut self, questions: Vec<Question>) -> QuestionReply {
-        (questions.into_iter().zip(&mut self.drafts))
+    fn reply(&mut self, questions: &[Question]) -> QuestionReply {
+        (questions.iter().zip(&mut self.drafts))
             .map(|(question, draft)| {
                 (
-                    question.header,
+                    question.header.clone(),
                     draft.answer.take().expect("confirmed answer"),
                 )
             })
             .collect()
+    }
+}
+
+/// Which prompt one is: one of those the session asks whoever attends it, or the
+/// terminal's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKey {
+    Session(PromptId),
+    /// The user renaming the session, which the terminal asks and answers itself.
+    Rename,
+}
+
+enum Asker {
+    /// The session, of whoever attends it.
+    Session(PromptId, Arc<Asked>),
+    /// The user, renaming the session.
+    User,
+}
+
+impl Asker {
+    /// What the session asks; none for the terminal's own prompt.
+    fn asked(&self) -> Option<&Asked> {
+        match self {
+            Self::Session(_, asked) => Some(asked),
+            Self::User => None,
+        }
     }
 }
 
@@ -179,40 +206,48 @@ enum PromptState {
     Rename(PromptInput),
 }
 pub struct UiPrompt {
-    request: Prompt,
+    asker: Asker,
     state: PromptState,
     /// In view in place of the composer; dismissing it keeps it pending.
     shown: bool,
     /// The focus of an ordinary prompt suspended by a preempting one.
     resume: Option<Pane>,
 }
-// Read-only projection preserves request consumers without exposing a way to
-// replace its category/fields independently of the associated draft.
-impl Deref for UiPrompt {
-    type Target = Prompt;
-    fn deref(&self) -> &Prompt {
-        &self.request
-    }
-}
 impl UiPrompt {
-    fn new(request: Prompt, shown: bool) -> Self {
-        let state = match &request.kind {
-            PromptKind::Approval { .. } => PromptState::Approval(PromptInput::default()),
-            PromptKind::Questions { questions, .. } => {
+    /// The session's prompt `id`, with nothing answered yet.
+    fn session(id: PromptId, asked: Arc<Asked>, shown: bool) -> Self {
+        let state = match &*asked {
+            Asked::Approval(_) => PromptState::Approval(PromptInput::default()),
+            Asked::Questions { questions, .. } => {
                 PromptState::Questions(Box::new(Batch::new(questions)))
-            }
-            PromptKind::Rename { current, .. } => {
-                let mut input = PromptInput::default();
-                input.editor.set(current.clone());
-                PromptState::Rename(input)
             }
         };
         Self {
-            request,
+            asker: Asker::Session(id, asked),
             state,
             shown,
             resume: None,
         }
+    }
+    fn rename(current: String) -> Self {
+        let mut input = PromptInput::default();
+        input.editor.set(current);
+        Self {
+            asker: Asker::User,
+            state: PromptState::Rename(input),
+            shown: false,
+            resume: None,
+        }
+    }
+    pub fn key(&self) -> PromptKey {
+        match &self.asker {
+            Asker::Session(id, _) => PromptKey::Session(*id),
+            Asker::User => PromptKey::Rename,
+        }
+    }
+    /// What the session asks with it; none for the terminal's own prompt.
+    pub fn asked(&self) -> Option<&Asked> {
+        self.asker.asked()
     }
     fn input(&self) -> &PromptInput {
         match &self.state {
@@ -227,8 +262,8 @@ impl UiPrompt {
         }
     }
     fn batch(&self) -> Option<(&[Question], &Batch)> {
-        match (&self.request.kind, &self.state) {
-            (PromptKind::Questions { questions, .. }, PromptState::Questions(state)) => {
+        match (self.asked(), &self.state) {
+            (Some(Asked::Questions { questions, .. }), PromptState::Questions(state)) => {
                 Some((questions, state))
             }
             _ => None,
@@ -255,14 +290,11 @@ impl UiPrompt {
     /// comment or written answer, or a title. Approvals and the review page are
     /// answered by choice alone.
     pub fn takes_text(&self) -> bool {
-        match &self.request.kind {
-            PromptKind::Rename { .. } => true,
-            PromptKind::Approval { .. } => false,
-            PromptKind::Questions { .. } => matches!(self.page(), Some(QuestionPage::Question(..))),
+        match &self.state {
+            PromptState::Rename(_) => true,
+            PromptState::Approval(_) => false,
+            PromptState::Questions(_) => matches!(self.page(), Some(QuestionPage::Question(..))),
         }
-    }
-    pub(super) fn reject(self, why: Dismissed) {
-        self.request.reject(why);
     }
     /// Clear the typed text as one undoable edit.
     pub(super) fn clear_input(&mut self) {
@@ -352,7 +384,7 @@ enum ApprovalAction {
     Grant,
 }
 fn approval_items(
-    request: &skyhook::tool::policy::AuthorizationRequest,
+    request: &skyhook_display::tool::policy::AuthorizationRequest,
 ) -> Vec<(ApprovalAction, &'static str)> {
     let mut items = vec![
         (ApprovalAction::Allow, "Allow once"),
@@ -518,23 +550,50 @@ impl App {
     pub fn prompt_takes_text(&self) -> bool {
         self.prompts.front().is_some_and(UiPrompt::takes_text)
     }
-    pub fn prompt(&mut self, prompt: Prompt) {
-        if prompt.preempts() {
-            // Ordinary state stays attached to its own queued request, including every page.
-            if let Some(previous) = self.prompts.front_mut() {
-                previous.resume = Some(self.focus);
-            }
-            self.prompts.push_front(UiPrompt::new(prompt, false));
-            self.activate_prompt();
-        } else {
-            let shown = self.prompts.is_empty();
-            self.prompts.push_back(UiPrompt::new(prompt, shown));
-            if shown {
-                self.leader = None;
-            }
+    /// The session asks `asked` as its prompt `id`: it waits behind those already
+    /// asked, or is shown if there is none.
+    pub(super) fn asked(&mut self, id: PromptId, asked: Arc<Asked>) {
+        let key = PromptKey::Session(id);
+        if self.prompts.iter().any(|prompt| prompt.key() == key) {
+            return;
         }
-        self.refresh_menu();
+        let shown = self.prompts.is_empty();
+        self.prompts.push_back(UiPrompt::session(id, asked, shown));
+        if shown {
+            self.leader = None;
+        }
         self.dirty = true;
+    }
+    /// Ask the user for the session's title, starting from `current`: shown at once,
+    /// ahead of what the session asks, which keeps its own state, every page of it.
+    pub(super) fn ask_rename(&mut self, current: String) {
+        if let Some(previous) = self.prompts.front_mut() {
+            previous.resume = Some(self.focus);
+        }
+        self.prompts.push_front(UiPrompt::rename(current));
+        self.activate_prompt();
+        self.dirty = true;
+    }
+    /// Show what the session asks as the live slice just observed holds it: the
+    /// prompts it no longer asks go, and those not shown yet join the rest.
+    pub(super) fn sync_prompts(&mut self) {
+        let held = self.snapshot.views.prompts.clone();
+        let closed = |prompt: &UiPrompt| matches!(prompt.key(), PromptKey::Session(id) if !held.contains_key(&id));
+        self.take_prompts(closed);
+        for (id, asked) in held {
+            self.asked(id, asked);
+        }
+    }
+    pub(super) fn observe_prompt(&mut self, event: &skyhook_display::session::RuntimeEvent) {
+        use skyhook_display::session::RuntimeEvent;
+        match event {
+            RuntimeEvent::Asked { prompt, asked } => self.asked(*prompt, asked.clone()),
+            RuntimeEvent::Unasked(prompt) => {
+                let key = PromptKey::Session(*prompt);
+                self.take_prompts(|prompt| prompt.key() == key);
+            }
+            _ => {}
+        }
     }
     /// Take out the prompts `remove` picks. A new front prompt restores the
     /// focus it was suspended with, or else stays in view if the old one was.
@@ -542,18 +601,15 @@ impl App {
         &mut self,
         remove: impl Fn(&UiPrompt) -> bool,
     ) -> VecDeque<UiPrompt> {
-        let front = self.prompts.front().map(|prompt| (prompt.id, prompt.shown));
+        let front = (self.prompts.front()).map(|prompt| (prompt.key(), prompt.shown));
         let prompts = std::mem::take(&mut self.prompts).into_iter();
         let (removed, kept): (VecDeque<_>, _) = prompts.partition(|prompt| remove(prompt));
         self.prompts = kept;
-        if !removed.is_empty() {
-            self.refresh_menu();
-        }
-        let Some((id, shown)) = front else {
+        let Some((key, shown)) = front else {
             return removed;
         };
         match self.prompts.front_mut() {
-            Some(prompt) if prompt.id == id => return removed,
+            Some(prompt) if prompt.key() == key => return removed,
             Some(prompt) => match prompt.resume.take() {
                 Some(focus) => self.focus = focus,
                 None => prompt.shown = shown,
@@ -563,28 +619,40 @@ impl App {
         self.dirty = true;
         removed
     }
+    /// Give the session's prompt `prompt` its answer. The session takes the first
+    /// answer to reach it from any of its viewers: one it refuses, as another reached
+    /// it first, is said here only.
+    fn send_answer(&self, prompt: PromptId, answer: PromptAnswer) {
+        self.call(Answer { prompt, answer }, |answered| {
+            Some(Work::Toast(answered.err()?.to_string()))
+        });
+    }
     pub(super) fn cancel_prompt(&mut self) {
-        let error = match self.prompts.front().map(|prompt| &prompt.kind) {
-            Some(PromptKind::Rename { .. }) => Dismissed::Rename,
-            Some(PromptKind::Questions {
-                background: true, ..
-            }) => Dismissed::Questions,
-            // Dismissal is not cancellation: request and owned draft persist.
-            Some(_) => {
-                self.prompts[0].shown = false;
-                return;
-            }
-            None => return,
+        let Some(front) = self.prompts.front() else {
+            return;
         };
-        let front = self.prompts[0].id;
-        for prompt in self.take_prompts(|prompt| prompt.id == front) {
-            prompt.reject(error);
+        let key = front.key();
+        let cancels = match front.asked() {
+            None => true,
+            Some(Asked::Questions { background, .. }) => *background,
+            Some(Asked::Approval(_)) => false,
+        };
+        if !cancels {
+            // Dismissal is not cancellation: request and owned draft persist.
+            self.prompts[0].shown = false;
+            return;
+        }
+        self.take_prompts(|prompt| prompt.key() == key);
+        if let PromptKey::Session(id) = key {
+            self.send_answer(id, PromptAnswer::Dismiss(Dismissed::Questions));
         }
     }
     pub(super) fn reject_pending_questions(&mut self) {
-        let questions = |prompt: &UiPrompt| matches!(prompt.kind, PromptKind::Questions { .. });
+        let questions = |prompt: &UiPrompt| matches!(prompt.asked(), Some(Asked::Questions { .. }));
         for prompt in self.take_prompts(questions) {
-            prompt.reject(Dismissed::Superseded);
+            if let PromptKey::Session(id) = prompt.key() {
+                self.send_answer(id, PromptAnswer::Dismiss(Dismissed::Superseded));
+            }
         }
     }
     pub(super) fn activate_prompt(&mut self) {
@@ -620,9 +688,9 @@ impl App {
         fn labels<T>(items: Vec<(T, &str)>) -> Vec<&str> {
             items.into_iter().map(|(_, label)| label).collect()
         }
-        match &prompt.kind {
-            PromptKind::Approval { request, .. } => labels(approval_items(request)),
-            PromptKind::Questions { .. } => match prompt.page() {
+        match prompt.asked() {
+            Some(Asked::Approval(request)) => labels(approval_items(request)),
+            Some(Asked::Questions { .. }) => match prompt.page() {
                 Some(QuestionPage::Question(question, ..)) => (question.options.iter())
                     .map(|option| option.label.as_str())
                     .chain([WRITE_ANSWER])
@@ -630,7 +698,7 @@ impl App {
                 Some(QuestionPage::Review(_)) => labels(REVIEW_ITEMS.to_vec()),
                 None => unreachable!("a question prompt has a page"),
             },
-            PromptKind::Rename { .. } => vec![],
+            None => vec![],
         }
     }
     /// The prompt's plain text; a question page's own prompt is Markdown the panel
@@ -639,24 +707,28 @@ impl App {
         let Some(prompt) = self.prompts.front() else {
             return String::new();
         };
-        match &prompt.kind {
-            PromptKind::Approval { request: r, .. } => format!(
-                "Permission · agent {} · {}\n{}",
-                r.agent.label(),
-                r.tool,
-                approval_preview(&r.arguments)
-            ),
-            PromptKind::Questions { agent, .. } => question_header(agent),
-            PromptKind::Rename { .. } => {
-                "Rename session\nLeave empty to use the automatic title".into()
+        match prompt.asked() {
+            Some(Asked::Approval(r)) => {
+                let declared = &self.catalog().profile.capabilities;
+                let header = format!("Permission · agent {} · {}", r.agent.label(), r.tool);
+                let asks = r
+                    .permissions
+                    .iter()
+                    .map(|permission| permission.sentence(declared));
+                let lines: Vec<_> = (std::iter::once(header).chain(asks))
+                    .chain([approval_preview(&r.arguments)])
+                    .collect();
+                lines.join("\n")
             }
+            Some(Asked::Questions { agent, .. }) => question_header(agent),
+            None => "Rename session\nLeave empty to use the automatic title".into(),
         }
     }
     /// What heads the front question batch's pages.
     pub fn question_header(&self) -> Option<String> {
-        match &self.prompts.front()?.kind {
-            PromptKind::Questions { agent, .. } => Some(question_header(agent)),
-            _ => None,
+        match self.prompts.front()?.asked()? {
+            Asked::Questions { agent, .. } => Some(question_header(agent)),
+            Asked::Approval(_) => None,
         }
     }
     /// The front question batch's question pages, as each would be shown.
@@ -743,25 +815,31 @@ impl App {
             return;
         };
         // Readiness changes only this prompt. A ready prompt is then removed,
-        // and its category-specific reply is consumed exactly once below.
-        match (&prompt.request.kind, &mut prompt.state) {
-            (PromptKind::Approval { request, .. }, PromptState::Approval(input)) => {
+        // and answered once below.
+        let UiPrompt { asker, state, .. } = prompt;
+        match (asker.asked(), state) {
+            (Some(Asked::Approval(request)), PromptState::Approval(input)) => {
                 let Some(&(action, _)) = approval_items(request).get(input.choice) else {
                     return;
                 };
                 if action == ApprovalAction::Details {
+                    // The prompt is borrowed, so the catalog is read beside it.
+                    let catalog = self.phase.catalog(&self.drafts);
+                    let declared = &catalog.profile.capabilities;
+                    let permissions = (request.permissions.iter())
+                        .map(|permission| format!("- {}", permission.detail(declared)));
                     let text = format!(
-                        "Agent {}\nTool {}\nArguments\n{}\nPermissions\n{:#?}",
+                        "Agent {}\nTool {}\nArguments\n{}\nPermissions\n{}",
                         request.agent,
                         request.tool,
                         crate::tui::format::pretty(&request.arguments),
-                        request.permissions
+                        permissions.collect::<Vec<_>>().join("\n")
                     );
                     self.info("Permission details", text);
                     return;
                 }
             }
-            (PromptKind::Questions { questions, .. }, PromptState::Questions(state)) => {
+            (Some(Asked::Questions { questions, .. }), PromptState::Questions(state)) => {
                 match state.page {
                     BatchPage::Question(index) => {
                         let draft = &mut state.drafts[index];
@@ -795,36 +873,31 @@ impl App {
                     return;
                 }
             }
-            (PromptKind::Rename { .. }, PromptState::Rename(_)) => {}
-            _ => unreachable!("request and draft are constructed together and cannot be replaced"),
+            (None, PromptState::Rename(_)) => {}
+            _ => unreachable!("what a prompt asks and its draft are made together"),
         }
-        let front = self.prompts[0].id;
-        let removed = self.take_prompts(|prompt| prompt.id == front);
+        let front = self.prompts[0].key();
+        let removed = self.take_prompts(|prompt| prompt.key() == front);
         let UiPrompt {
-            request, mut state, ..
+            asker, mut state, ..
         } = removed.into_iter().next().unwrap();
-        match (request.kind, &mut state) {
-            (PromptKind::Approval { request, reply }, PromptState::Approval(input)) => {
-                let answer = match approval_items(&request)[input.choice].0 {
+        let answer = match (asker.asked(), &mut state) {
+            (Some(Asked::Approval(request)), PromptState::Approval(input)) => {
+                PromptAnswer::Approval(match approval_items(request)[input.choice].0 {
                     ApprovalAction::Allow => ApprovalReply::Allow,
                     ApprovalAction::Deny => ApprovalReply::Deny,
                     ApprovalAction::Grant => ApprovalReply::Grant,
                     ApprovalAction::Details => unreachable!("details does not finish a prompt"),
-                };
-                let _ = reply.send(Ok(answer));
+                })
             }
-            (
-                PromptKind::Questions {
-                    questions, reply, ..
-                },
-                PromptState::Questions(state),
-            ) => {
-                let _ = reply.send(Ok(state.reply(questions)));
+            (Some(Asked::Questions { questions, .. }), PromptState::Questions(state)) => {
+                PromptAnswer::Questions(state.reply(questions))
             }
-            (PromptKind::Rename { reply, .. }, PromptState::Rename(input)) => {
-                let _ = reply.send(Ok(input.editor.text().to_owned()));
-            }
-            _ => unreachable!("request and draft are constructed together"),
+            (None, PromptState::Rename(input)) => return self.rename(input.editor.text()),
+            _ => unreachable!("what a prompt asks and its draft are made together"),
+        };
+        if let PromptKey::Session(id) = front {
+            self.send_answer(id, answer);
         }
     }
 }
@@ -840,7 +913,7 @@ fn review(questions: &[Question], batch: &Batch) -> String {
 }
 
 /// What heads a question batch from `agent`.
-fn question_header(agent: &skyhook::identity::AgentId) -> String {
+fn question_header(agent: &skyhook_display::identity::AgentId) -> String {
     format!("Agent {}", agent.label())
 }
 
@@ -855,6 +928,7 @@ pub enum TabState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::played::observe_until;
     use super::super::tests::*;
     use super::*;
     use crate::tui::app::input::InputTarget;
@@ -863,15 +937,15 @@ mod tests {
     use crossterm::event::Event;
     use crossterm::event::KeyCode;
     use crossterm::event::KeyModifiers as M;
-    use skyhook::session::SessionEvent;
+    use skyhook_display::session::{SessionEvent, TitleSource};
 
     /// A root agent's request to run `true` in the workspace.
-    fn approval_request() -> skyhook::tool::policy::AuthorizationRequest {
-        use skyhook::tool::policy::{Capability, PermissionUse, ResourceId};
-        let session = skyhook::identity::SessionId::from_bytes([1; 16]);
+    fn approval_request() -> skyhook_display::tool::policy::AuthorizationRequest {
+        use skyhook_display::tool::policy::{Capability, PermissionUse, ResourceId};
+        let session = skyhook_display::identity::SessionId::from_bytes([1; 16]);
         let item = ResourceId::workspace(&"root".parse().unwrap(), &"item".into());
-        skyhook::tool::policy::AuthorizationRequest {
-            agent: skyhook::identity::AgentId::root(session),
+        skyhook_display::tool::policy::AuthorizationRequest {
+            agent: skyhook_display::identity::AgentId::root(session),
             job: skyhook_worker::job::JobId::new(1).unwrap(),
             parent: None,
             tool: "exec".into(),
@@ -899,20 +973,10 @@ mod tests {
     fn paste(app: &mut App, text: &str) {
         app.event(Event::Paste(text.into()));
     }
-    /// A rename prompt, which preempts ordinary prompts.
-    fn rename(app: &mut App, id: u64) -> oneshot::Receiver<Result<String, Dismissed>> {
-        let (reply, response) = oneshot::channel();
-        let kind = PromptKind::Rename {
-            current: String::new(),
-            reply,
-        };
-        app.prompt(Prompt { id, kind });
-        response
-    }
 
     #[tokio::test]
     async fn questions_open_and_accept_answers_while_inspecting_agents() {
-        let (_root, mut app) = fixture().await;
+        let (_root, mut app, asks) = asking_fixture().await;
         let child = app.root_agent().child(1);
         app.select(child.clone());
         app.editor.set("preserved draft".into());
@@ -920,7 +984,7 @@ mod tests {
         for focus in [Pane::Tree, Pane::Content] {
             app.focus = focus;
             let option = option("Continue", "Keep working");
-            let answer = question(&mut app, "Choose a direction".into(), vec![option]);
+            let answer = question(&mut app, &asks, "Choose a direction".into(), vec![option]).await;
             assert!(app.prompt_shown());
             let screen = draw(&mut app);
             assert!(app.render.tree_rect.height > 0);
@@ -939,7 +1003,7 @@ mod tests {
     /// suggestion comments on the ticked ones.
     #[tokio::test]
     async fn space_ticks_several() {
-        let (_root, mut app) = fixture().await;
+        let (_root, mut app, asks) = asking_fixture().await;
         let recommended = |label, recommended| QuestionOption {
             recommended,
             ..option(label, "Why")
@@ -958,7 +1022,7 @@ mod tests {
         let selected = |answers: &[&str]| answers.iter().map(|answer| answer.to_string()).collect();
         let reply = |answer| QuestionReply::from([("several".parse().unwrap(), answer)]);
         // Nothing starts ticked; Space ticks `a` and `b`; written text is another answer.
-        let answer = asking(&mut app, false, vec![several()]);
+        let answer = asking(&mut app, &asks, false, vec![several()]).await;
         let screen = draw(&mut app);
         assert!(screen.contains("[ ] 2: b (recommended)"), "{screen}");
         assert!(screen.contains("Space tick"), "{screen}");
@@ -971,7 +1035,7 @@ mod tests {
         let expected = QuestionAnswer::Selected(selected(&["a", "b", "d e"]));
         assert_eq!(answer.await.unwrap().unwrap(), reply(expected));
         // Typed on a suggestion, text is a comment, and Space is part of it.
-        let answer = asking(&mut app, false, vec![several()]);
+        let answer = asking(&mut app, &asks, false, vec![several()]).await;
         press(&mut app, &[Char(' '), Char('n'), Char(' '), Char('b')]);
         key(&mut app, Enter, M::NONE);
         let expected = QuestionAnswer::SelectedCommented {
@@ -985,12 +1049,12 @@ mod tests {
     /// those still open, then review.
     #[tokio::test]
     async fn a_batch_shows_its_questions_as_tabs() {
-        let (_root, mut app) = fixture().await;
+        let (_root, mut app, asks) = asking_fixture().await;
         let batch = vec![
             ("auth", "How?", suggestions()),
             ("deploy", "Where?", suggestions()),
         ];
-        let _answer = questions(&mut app, false, batch);
+        let _answer = questions(&mut app, &asks, false, batch).await;
         let tabs = |states: [TabState; 3]| {
             let headers = ["auth", "deploy", "Review"].map(str::to_owned);
             headers.into_iter().zip(states).collect::<Vec<_>>()
@@ -1003,13 +1067,13 @@ mod tests {
 
     #[tokio::test]
     async fn question_navigation_preserves_unanswered_drafts_and_clamps() {
-        let (_root, mut app) = fixture().await;
+        let (_root, mut app, asks) = asking_fixture().await;
         let batch = vec![
             ("answer", "Choose", suggestions()),
             ("middle", "middle", vec![]),
             ("last", "last", vec![]),
         ];
-        let mut response = questions(&mut app, false, batch);
+        let _response = questions(&mut app, &asks, false, batch).await;
 
         key(&mut app, Left, M::NONE);
         assert_eq!(app.page_index(), 0);
@@ -1047,11 +1111,9 @@ mod tests {
         assert_eq!(app.page_index(), 2);
         assert!(app.prompt_input_mut().editor.text().is_empty());
         assert!(confirmed_answers(&app).is_empty());
-        assert!(pending(&mut response));
         key(&mut app, Esc, M::NONE);
         assert!(!app.prompt_shown());
         assert_eq!(app.prompts.len(), 1);
-        assert!(pending(&mut response));
         chord(&mut app, KeyCode::Char('r'));
         assert!(app.prompt_shown());
         assert_eq!(app.page_index(), 2);
@@ -1066,9 +1128,9 @@ mod tests {
 
     #[tokio::test]
     async fn question_navigation_enter_wraps_skips_before_review_and_submit() {
-        let (_root, mut app) = fixture().await;
+        let (_root, mut app, asks) = asking_fixture().await;
         let batch = vec![("answer", "First", vec![]), ("last", "Last", vec![])];
-        let mut response = questions(&mut app, false, batch);
+        let response = questions(&mut app, &asks, false, batch).await;
 
         app.select_page(2); // Review is a bounded page, not an invalid question index.
         app.prompt_input_mut().choice = 2;
@@ -1078,7 +1140,7 @@ mod tests {
         app.answer(); // Submit returns to the first missing answer instead.
         assert_eq!(app.page_index(), 0);
         assert!(confirmed_answers(&app).is_empty());
-        assert!(pending(&mut response));
+        assert_eq!(app.prompts.len(), 1);
         app.prompt_input_mut().editor.set(String::new());
 
         key(&mut app, Right, M::NONE);
@@ -1088,13 +1150,12 @@ mod tests {
         assert_eq!(confirmed_answers(&app).len(), 1);
         key(&mut app, Enter, M::NONE); // Empty free-batch stays unanswered.
         assert_eq!(app.page_index(), 0);
-        assert!(pending(&mut response));
+        assert_eq!(app.prompts.len(), 1);
         paste(&mut app, "first");
         key(&mut app, Enter, M::NONE);
         assert_eq!(app.prompt_input_mut().editor.text(), "second");
         key(&mut app, Enter, M::NONE);
         assert_eq!(app.page_index(), 2); // Review, not submission.
-        assert!(pending(&mut response));
         key(&mut app, Right, M::NONE);
         assert_eq!(app.page_index(), 2);
         key(&mut app, Left, M::NONE); // Review can return to last question.
@@ -1113,8 +1174,8 @@ mod tests {
 
     #[tokio::test]
     async fn single_question_editing_is_plain_text() {
-        let (_root, mut app) = fixture().await;
-        let response = question(&mut app, "Single".into(), vec![]);
+        let (_root, mut app, asks) = asking_fixture().await;
+        let response = question(&mut app, &asks, "Single".into(), vec![]).await;
         paste(&mut app, "abc");
         key(&mut app, Left, M::NONE);
         assert_eq!(app.prompt_input_mut().editor.cursor(), 2);
@@ -1126,19 +1187,39 @@ mod tests {
         assert!(app.prompts.is_empty());
     }
 
+    /// The session takes the first answer to reach it. One this terminal sends after
+    /// another viewer's is refused, which it says in a toast: whoever asked is told
+    /// the other viewer's answer.
+    #[tokio::test]
+    async fn an_answer_another_viewer_beat_is_said_in_a_toast() {
+        let (_root, mut app, asks) = asking_fixture().await;
+        let mut work = capture_work(&mut app);
+        let response = question(&mut app, &asks, "Question".into(), suggestions()).await;
+        let prompt = *app.snapshot.views.prompts.keys().next().unwrap();
+        let answer = PromptAnswer::Dismiss(Dismissed::Questions);
+        let theirs = app.viewer().unwrap().call(Answer { prompt, answer });
+        bounded(theirs).await.unwrap();
+        key(&mut app, Enter, M::NONE);
+        assert!(app.prompts.is_empty());
+        while app.toast.is_none() {
+            let refused = recv(&mut work).await;
+            app.work(refused);
+        }
+        assert!(response.await.unwrap().is_err());
+    }
+
     /// Ctrl+c clears a prompt's text as it clears the composer's, then backs out of
     /// the empty prompt; the composer's draft is never touched.
     #[tokio::test]
     async fn ctrl_c_clears_prompt_text_then_cancels() {
         let (_root, mut app) = fixture().await;
         paste(&mut app, "composer draft");
-        let title = rename(&mut app, 100);
+        app.rename_session();
         paste(&mut app, "title");
         key(&mut app, Char('c'), M::CONTROL);
         assert!(app.prompt_input().editor.text().is_empty());
         assert_eq!(app.prompts.len(), 1);
         key(&mut app, Char('c'), M::CONTROL);
-        assert!(title.await.unwrap().is_err());
         assert!(app.prompts.is_empty());
         assert_eq!(app.editor.text(), "composer draft");
     }
@@ -1148,7 +1229,7 @@ mod tests {
     /// title, or clears it when empty.
     #[tokio::test]
     async fn rename_prompt_edits_the_title() {
-        use skyhook::session::{SessionTitle, TitleSource};
+        use skyhook_display::session::SessionTitle;
         let (_root, mut app) = fixture().await;
         let title = |text: &str, source| {
             let text = text.into();
@@ -1185,12 +1266,12 @@ mod tests {
 
     #[tokio::test]
     async fn question_comments_survive_batch_review() {
-        let (_root, mut app) = fixture().await;
+        let (_root, mut app, asks) = asking_fixture().await;
         let batch = vec![
             ("answer", "Choose", suggestions()),
             ("next", "Anything else?", vec![]),
         ];
-        let response = questions(&mut app, false, batch);
+        let response = questions(&mut app, &asks, false, batch).await;
 
         key(&mut app, Down, M::NONE);
         paste(&mut app, "my comment");
@@ -1217,57 +1298,53 @@ mod tests {
         assert_eq!(response.await.unwrap().unwrap(), expected);
         // A blank comment is dropped, free-batch text is untrimmed and
         // whitespace-only free-batch input never confirms.
-        let response = question(&mut app, "Choose".into(), suggestions());
+        let response = question(&mut app, &asks, "Choose".into(), suggestions()).await;
         app.prompt_input_mut().choice = 2;
         app.prompt_input_mut().editor.set(" free batch ".into());
         app.answer();
         let reply = response.await.unwrap().unwrap();
         assert_eq!(reply, texts(&[("answer", " free batch ")]));
-        let mut response = question(&mut app, "Write".into(), vec![]);
+        let _response = question(&mut app, &asks, "Write".into(), vec![]).await;
         app.prompt_input_mut().editor.set(" ".into());
         app.answer();
         assert!(confirmed_answers(&app).is_empty());
-        assert!(pending(&mut response));
+        assert_eq!(app.prompts.len(), 1);
     }
 
     #[tokio::test]
     async fn rename_preempts_overlays_and_restores_partial_question_batches() {
-        let (_root, mut app) = fixture().await;
-        for finish in 0..3 {
+        let (_root, mut app, asks) = asking_fixture().await;
+        for saved in [true, false] {
             app.editor.set("composer draft".into());
             app.focus = Pane::Tree;
             let batch = vec![
                 ("answer", "First question", vec![]),
                 ("second", "Second question", vec![]),
             ];
-            let answer = questions(&mut app, false, batch);
+            let answer = questions(&mut app, &asks, false, batch).await;
             paste(&mut app, "first answer");
             key(&mut app, Enter, M::NONE);
             paste(&mut app, "unfinished answer");
             let input = app.prompt_input_mut();
             (input.body.top, input.options.top, input.options_scrolled) = (3, 2, true);
             app.info("Details", "An open menu".into());
-            let response = rename(&mut app, 100);
+            app.rename_session();
             assert!(matches!(app.input_target(), InputTarget::Prompt));
             assert!(app.menu.is_none());
-            assert_eq!(app.prompts.front().unwrap().id, 100);
+            assert_eq!(app.prompts.front().unwrap().key(), PromptKey::Rename);
             assert!(app.prompt_input_mut().editor.text().is_empty());
             assert!(confirmed_answers(&app).is_empty());
             paste(&mut app, "new title");
             assert!(draw(&mut app).contains("Rename session"));
-            match finish {
-                0 => {
-                    key(&mut app, Enter, M::NONE);
-                    assert_eq!(response.await.unwrap().unwrap(), "new title");
-                }
-                1 => {
-                    key(&mut app, Esc, M::NONE);
-                    assert!(response.await.unwrap().is_err());
-                }
-                _ => {
-                    drop(response);
-                    app.tick();
-                }
+            if saved {
+                key(&mut app, Enter, M::NONE);
+                let renamed = SessionEvent::TitleSet {
+                    title: "new title".into(),
+                    source: TitleSource::User,
+                };
+                assert_eq!(next_title_change(&mut app).await, renamed);
+            } else {
+                key(&mut app, Esc, M::NONE);
             }
             assert!(app.prompt_shown() && app.focus == Pane::Tree);
             assert_eq!(app.page_index(), 1);
@@ -1292,18 +1369,18 @@ mod tests {
 
     #[tokio::test]
     async fn rename_takes_priority_over_dismissed_requests() {
-        let (_root, mut app) = fixture().await;
-        let answer = question(&mut app, "Question".into(), vec![]);
+        let (_root, mut app, asks) = asking_fixture().await;
+        let answer = question(&mut app, &asks, "Question".into(), vec![]).await;
         paste(&mut app, "saved answer");
         key(&mut app, Esc, M::NONE);
-        let title = rename(&mut app, 100);
+        app.rename_session();
         assert!(app.prompt_shown());
-        assert_eq!(
-            app.prompts.iter().map(|p| p.id).collect::<Vec<_>>(),
-            [100, 1]
-        );
+        let keys: Vec<_> = app.prompts.iter().map(UiPrompt::key).collect();
+        assert!(matches!(
+            keys[..],
+            [PromptKey::Rename, PromptKey::Session(_)]
+        ));
         key(&mut app, Esc, M::NONE);
-        assert!(title.await.unwrap().is_err());
         assert!(!app.prompt_shown());
         assert_eq!(app.prompt_input_mut().editor.text(), "saved answer");
         chord(&mut app, KeyCode::Char('r'));
@@ -1314,27 +1391,27 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_suspended_questions_do_not_leak_into_later_prompts() {
-        let (_root, mut app) = fixture().await;
-        let answer = question(&mut app, "Question".into(), vec![]);
+        let (_root, mut app, asks) = asking_fixture().await;
+        let answer = question(&mut app, &asks, "Question".into(), vec![]).await;
         paste(&mut app, "abandoned answer");
-        let response = rename(&mut app, 100);
-        drop(answer);
-        app.tick();
+        app.rename_session();
+        // Whoever asked gives up: the session withdraws the question under the rename.
+        answer.abort();
+        observe_until(&mut app, |app| app.prompts.len() == 1).await;
         key(&mut app, Esc, M::NONE);
-        assert!(response.await.unwrap().is_err());
         assert!(!has_suspended_prompt(&app));
         assert!(app.prompts.is_empty());
         // Closing the only prompt redraws.
-        drop(question(&mut app, "Question".into(), vec![]));
+        let answer = question(&mut app, &asks, "Question".into(), vec![]).await;
         app.dirty = false;
-        app.tick();
-        assert!(app.prompts.is_empty());
+        answer.abort();
+        observe_until(&mut app, |app| app.prompts.is_empty()).await;
         assert!(app.dirty);
         let batch = vec![
             ("answer", "Background question", vec![]),
             ("second", "Second question", vec![]),
         ];
-        let cancelled = questions(&mut app, true, batch);
+        let cancelled = questions(&mut app, &asks, true, batch).await;
         paste(&mut app, "partial answer");
         key(&mut app, Enter, M::NONE);
         assert_eq!(confirmed_answers(&app).len(), 1);
@@ -1344,7 +1421,7 @@ mod tests {
         assert!(confirmed_answers(&app).is_empty());
         chord(&mut app, KeyCode::Char('r'));
         assert!(!app.prompt_shown());
-        let rejected = question(&mut app, "Next question".into(), vec![]);
+        let rejected = question(&mut app, &asks, "Next question".into(), vec![]).await;
         assert!(app.prompt_input_mut().editor.text().is_empty());
         key(&mut app, Esc, M::NONE);
         app.paused = Some(Paused::Stopped);
@@ -1374,37 +1451,33 @@ mod tests {
         );
     }
 
+    /// A request that proposes a grant, as writing a file outside the workspace does, is
+    /// offered it beside the checked actions; one that proposes none, as a command, is
+    /// not.
     #[tokio::test]
     async fn approval_dispatch_uses_checked_actions_and_only_offers_proposed_grants() {
-        use skyhook::tool::policy::ApprovalCoverage;
-        let (_root, mut app) = draft_fixture().await;
-        let original = approval_request();
+        let (_root, mut app, _model, session) = super::super::played::attended_fixture().await;
+        let outside = tempfile::tempdir().unwrap();
+        let path = outside.path().join("written");
+        let write = format!("return await tool.write({{path: {path:?}, content: ''}});");
         for proposed in [false, true] {
-            let mut request = original.clone();
-            for permission in &mut request.permissions {
-                permission.proposed = None;
-            }
-            if proposed {
-                request.permissions[0].proposed = Some(ApprovalCoverage::Exact);
-            }
-            let (reply, mut response) = oneshot::channel();
-            let kind = PromptKind::Approval { request, reply };
-            app.prompt(Prompt { id: 20, kind });
+            let source = match proposed {
+                true => write.clone(),
+                false => "return await tool.exec({command: ['true']});".to_owned(),
+            };
+            let session = session.clone();
+            let ran = tokio::spawn(async move { session.run_script(source).await });
+            asked(&mut app).await;
             assert_eq!(app.prompt_options().len(), if proposed { 4 } else { 3 });
             app.prompt_input_mut().choice = 2;
             app.answer();
             assert!(app.menu.is_some());
             assert_eq!(app.prompts.len(), 1);
-            assert!(pending(&mut response));
             app.menu = None;
             app.prompt_input_mut().choice = if proposed { 3 } else { 1 };
             app.answer();
-            let expected = if proposed {
-                ApprovalReply::Grant
-            } else {
-                ApprovalReply::Deny
-            };
-            assert_eq!(response.await.unwrap().unwrap(), expected);
+            bounded(ran).await.unwrap().unwrap();
+            assert_eq!(path.exists(), proposed);
             assert!(app.prompts.is_empty());
         }
     }

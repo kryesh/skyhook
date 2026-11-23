@@ -12,11 +12,77 @@ use std::{
 };
 
 pub use atomic::AtomicWriteStage;
+pub use atomic::StagedWriter;
 pub use atomic::{AtomicWriteError, CommitMode, PermissionPolicy, StagedFile, sync_directory};
-pub(crate) use atomic::{Contents, StagedWriter, atomic_write};
-pub use guarded::{OpenFile, open_regular_blocking, read_regular};
+pub(crate) use atomic::{Contents, atomic_write};
+pub use guarded::{AsyncFile, OpenFile, open_regular_blocking, read_regular};
 pub use guarded::{admit_regular, open_regular, read_to_limit};
-pub(crate) use guarded::{remove_file_unless_live, remove_tree_unless_live};
+pub use guarded::{remove_file_unless_live, remove_tree_unless_live};
+
+/// This machine's Skyhook cache directory, when its user has a cache directory:
+/// `$XDG_CACHE_HOME/skyhook`, else `~/.cache/skyhook`; on Windows `%LOCALAPPDATA%\skyhook`,
+/// whose inherited access is the user's alone.
+pub fn cache() -> Option<PathBuf> {
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let cache = match cfg!(windows) {
+        true => PathBuf::from(set("LOCALAPPDATA")?),
+        false => match set("XDG_CACHE_HOME") {
+            Some(cache) => PathBuf::from(cache),
+            None => std::env::home_dir()?.join(".cache"),
+        },
+    };
+    Some(cache.join("skyhook"))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Unprivate {
+    /// It exists as something others could have made or can use.
+    #[error("not a directory only its user can use")]
+    Shared,
+    #[error(transparent)]
+    At(io::Error),
+}
+
+impl From<Unprivate> for io::Error {
+    fn from(unprivate: Unprivate) -> Self {
+        match unprivate {
+            Unprivate::At(error) => error,
+            shared => Self::new(io::ErrorKind::PermissionDenied, shared),
+        }
+    }
+}
+
+impl From<Unprivate> for crate::diagnostic::Fault {
+    fn from(unprivate: Unprivate) -> Self {
+        match unprivate {
+            Unprivate::Shared => Self::NotPrivate,
+            Unprivate::At(error) => Self::Os(error.into()),
+        }
+    }
+}
+
+/// Make `directory`, and those missing above it, for its user alone. One already there is
+/// used only as this user's own private directory, never a link to another or one others
+/// can enter. On Windows a directory takes its parent's inherited access, which in the
+/// Skyhook cache directory is the user's alone.
+pub fn private_directory(directory: &Path) -> Result<(), Unprivate> {
+    let mut create = fs::DirBuilder::new();
+    create.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut create, 0o700);
+    create.create(directory).map_err(Unprivate::At)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let found = fs::symlink_metadata(directory).map_err(Unprivate::At)?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let own = found.uid() == unsafe { libc::geteuid() };
+        if !(found.is_dir() && own && found.mode() & 0o077 == 0) {
+            return Err(Unprivate::Shared);
+        }
+    }
+    Ok(())
+}
 
 /// `path` with every link resolved, as [`fs::canonicalize`] finds it, spelled as
 /// Windows programs spell it.

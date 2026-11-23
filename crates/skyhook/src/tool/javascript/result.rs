@@ -2,8 +2,9 @@
 
 use std::borrow::Cow;
 
-use schemars::{JsonSchema, Schema, SchemaGenerator};
+use schemars::{JsonSchema, Schema, SchemaGenerator, transform::Transform};
 use serde_json::{Map, Value};
+use skyhook_tools::schema::Absence;
 
 use crate::{job::output::CompletedCapture, tool::ToolOutput};
 
@@ -33,12 +34,14 @@ impl JsonSchema for ScriptResult {
     }
 
     fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        let mut console = schemars::json_schema!({"type": "string"});
+        Absence::Text.transform(&mut console);
         // Arbitrary JSON is `{}`; the schema has no title.
         schemars::json_schema!({
             "type": "object",
             "properties": {
                 "value": {},
-                "console": {"type": "string"},
+                "console": console,
                 "failure": {"type": "object"}
             },
             "required": ["value"],

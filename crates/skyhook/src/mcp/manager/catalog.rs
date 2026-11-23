@@ -83,9 +83,9 @@ pub(super) async fn discover(client: &Client) -> Result<Vec<Tool>, StartupError>
 
 #[cfg(test)]
 mod tests {
+    use super::super::McpError;
     use super::super::tests::assert_process_reaped;
-    use super::super::tests::{Fixture, failure, shutdown};
-    use super::super::{McpError, McpManager};
+    use super::super::tests::{Fixture, failure, shutdown, start};
     use super::*;
     use crate::tests::bounded;
     use rmcp::ServiceExt;
@@ -171,13 +171,8 @@ mod tests {
             crate::mcp::manager::tests::server(config),
         )]
         .into();
-        let manager = McpManager::connect(
-            &configs,
-            &Default::default(),
-            &std::env::temp_dir(),
-            Default::default(),
-        )
-        .await;
+        let (capabilities, workspace) = (Default::default(), std::env::temp_dir());
+        let manager = start(&configs, &capabilities, &workspace, Default::default()).await;
         assert!(manager.catalog().is_empty());
         let limit = DiscoveryLimit::RepeatedCursor;
         assert_matches!(*failure(&manager, repeated), StartupError::Limit(l) if l == limit);

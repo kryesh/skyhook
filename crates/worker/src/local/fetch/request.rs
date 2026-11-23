@@ -112,7 +112,7 @@ pub(super) fn apply_body(
 /// HTTP, TLS, resolver and I/O error displays can contain URLs, credentials,
 /// response data or local paths, so none is copied: a transport failure carries
 /// a typed I/O kind and OS code, or only its class.
-pub(super) fn transport_error(error: reqwest::Error) -> Fault {
+pub fn transport_error(error: reqwest::Error) -> Fault {
     // io::Error::source skips the error it wraps, so descend through get_ref.
     let chain =
         std::iter::successors(Some(&error as &(dyn Error + 'static)), |&error| match error

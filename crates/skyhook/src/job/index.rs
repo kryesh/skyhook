@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::*;
 use crate::session::Dirty;
+use skyhook_display::session::ModelCallOrigin;
 
 pub(super) mod issuing;
 
@@ -25,7 +26,10 @@ pub(crate) struct Jobs {
     /// The highest id created so far.
     last: u64,
     pub(super) stamps: Stamps,
-    calls: Calls,
+    /// Per parent job, its issued calls whose jobs are not published yet.
+    issuing: HashMap<JobId, usize>,
+    /// Live only: per agent, its newest response with a call that has ended.
+    pub(super) answered: HashMap<AgentId, MessageSeq>,
     dirty: Dirty,
     /// Jobs whose status changed since the last take, which their transaction writes.
     changed: BTreeSet<JobId>,
@@ -55,27 +59,6 @@ pub(crate) struct JobSeeds {
     /// Every launched child, the job it answers through, that job's owner and name,
     /// in job order.
     pub(crate) launches: Vec<(AgentId, JobId, AgentId, Option<JobName>)>,
-    /// Per owner, the latest response it holds jobs of, and how many jobs that
-    /// response's calls created.
-    pub(crate) ended: Vec<(AgentId, MessageSeq, usize)>,
-}
-
-/// Live only: model and script calls between their issue and their outcome, as
-/// a `wait` beside them needs to know them.
-#[derive(Default)]
-struct Calls {
-    /// Per parent job, its issued calls whose jobs are not published yet.
-    issuing: HashMap<JobId, usize>,
-    /// Per agent, its latest response with a call that ended without a job: a
-    /// response's calls all end before the next one commits.
-    jobless: HashMap<AgentId, MessageSeq>,
-    /// Per agent, its latest response with jobs, and how many jobs it created.
-    ended: HashMap<AgentId, Ended>,
-}
-
-struct Ended {
-    response: MessageSeq,
-    jobs: usize,
 }
 
 /// What the indexes hold of one job: where it stands with its owner, unless
@@ -184,14 +167,6 @@ impl Jobs {
     /// Add job `id`, which its creation record describes.
     pub(super) fn create(&mut self, id: JobId, entry: JobFacts) {
         self.last = self.last.max(id.get());
-        if let Some(response) = entry.origin.as_ref().map(|origin| origin.message) {
-            let ended = self.calls.ended.entry(entry.agent.clone());
-            let ended = ended.or_insert(Ended { response, jobs: 0 });
-            if ended.response < response {
-                *ended = Ended { response, jobs: 0 };
-            }
-            ended.jobs += usize::from(ended.response == response);
-        }
         self.changed.insert(id);
         self.hold(id, entry);
     }
@@ -211,12 +186,12 @@ impl Jobs {
 
     /// Whether `entry`'s own end or its parent's request implies its cancellation.
     fn cancel_implied(&self, entry: &JobFacts) -> bool {
-        let parent = entry.parent.and_then(|parent| self.get(parent));
+        let parent = entry.spec.parent.and_then(|parent| self.get(parent));
         entry.end() == Some(JobEnd::Cancelled) || parent.is_some_and(JobFacts::cancel_requested)
     }
 
     fn hold(&mut self, id: JobId, entry: JobFacts) {
-        self.index.adopt(entry.parent, id);
+        self.index.adopt(entry.spec.parent, id);
         self.index.add(id, &entry.agent, &Footprint::of(&entry));
         self.dirty.job(id);
         self.dirty.agent(&entry.agent);
@@ -271,7 +246,7 @@ impl Jobs {
                 self.requested.insert(id);
             }
             self.index.remove(id, &entry.agent, &Footprint::of(&entry));
-            if let Some(parent) = entry.parent
+            if let Some(parent) = entry.spec.parent
                 && let Some(children) = self.index.children.get_mut(&parent)
             {
                 children.remove(&id);
@@ -315,25 +290,18 @@ impl Jobs {
     /// Hold what an open reads in place of folding the whole journal: the `resident`
     /// jobs with their ancestors, and what the folds count across it.
     pub(crate) fn open(&mut self, seeds: JobSeeds, resident: Settled) {
-        let JobSeeds {
-            last,
-            launches,
-            ended,
-        } = seeds;
+        let JobSeeds { last, launches } = seeds;
         self.last = last;
         for (child, job, owner, name) in launches {
             self.record_launch(child, job, owner, name);
         }
-        let ended =
-            (ended.into_iter()).map(|(owner, response, jobs)| (owner, Ended { response, jobs }));
-        self.calls.ended.extend(ended);
         (resident.into_iter()).for_each(|(id, entry)| self.hold(id, entry));
     }
 
     /// Record that agent job `job` launched `child`, unless it launched another.
     pub(super) fn launch(&mut self, job: JobId, child: &AgentId) {
         let launched = self.modify(job, |entry, _| {
-            let (owner, name) = (entry.agent.clone(), entry.name.clone());
+            let (owner, name) = (entry.agent.clone(), entry.spec.name.clone());
             let installed = (child.parent().as_ref() == Some(&owner))
                 .then(|| entry.child_mut())
                 .flatten()
@@ -445,21 +413,6 @@ impl Jobs {
         trees
     }
 
-    /// How many jobs the calls of `owner`'s `response` launched are no longer live,
-    /// while it is `owner`'s latest response with jobs: a live job is held.
-    pub(super) fn ended_from(&self, owner: &AgentId, response: MessageSeq) -> usize {
-        let Some(ended) = (self.calls.ended.get(owner)).filter(|ended| ended.response == response)
-        else {
-            return 0;
-        };
-        let of = |(_, entry): &(JobId, &JobFacts)| {
-            (entry.origin.as_ref()).is_some_and(|origin| origin.message == response)
-        };
-        ended
-            .jobs
-            .saturating_sub(self.live(owner).filter(of).count())
-    }
-
     /// The job of `owner` whose installed child holds `name`.
     pub(super) fn named(&self, owner: &AgentId, name: &JobName) -> Option<JobId> {
         self.names.get(owner)?.get(name).copied()
@@ -519,27 +472,25 @@ impl Jobs {
         std::mem::take(&mut self.dirty)
     }
 
+    /// Note that `agent`'s call `call` has its result: it has ended, unless its job runs
+    /// on in the background.
+    pub(crate) fn answer(&mut self, agent: &AgentId, call: ModelCallOrigin) {
+        let of = |entry: &JobFacts| entry.spec.origin.as_ref() == Some(&call);
+        if !self.live(agent).any(|(_, entry)| of(entry)) {
+            self.answered.insert(agent.clone(), call.message);
+        }
+    }
+
     /// Whether every call `parent` issued has its job published.
     pub(super) fn published(&self, parent: JobId) -> Option<()> {
-        (!self.calls.issuing.contains_key(&parent)).then_some(())
-    }
-
-    /// Record that a call of `agent`'s response committed at `response` ended
-    /// without a job.
-    pub(super) fn settled_jobless(&mut self, agent: AgentId, response: MessageSeq) {
-        self.dirty.agent(&agent);
-        self.calls.jobless.insert(agent, response);
-    }
-
-    /// The latest response of `agent` with a call that ended without a job.
-    pub(super) fn jobless(&self, agent: &AgentId) -> Option<MessageSeq> {
-        self.calls.jobless.get(agent).copied()
+        (!self.issuing.contains_key(&parent)).then_some(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job::tests::continued;
     use std::assert_matches;
 
     /// `continue` and input restart an interruption while something can.
@@ -553,9 +504,9 @@ mod tests {
         let spec = JobSpec {
             accepts_input: true,
             role: JobRole::Agent,
-            ..JobSpec::test(agent.clone(), "agent")
+            ..crate::tests::job_spec("agent")
         };
-        let id = jobs.test_running(spec).await.into_test_id();
+        let id = jobs.test_running(&agent, spec).await.into_test_id();
         let handler: ResumeHandler = Arc::new(|_, mut input| {
             Box::pin(async move {
                 input.recv().await;
@@ -567,26 +518,18 @@ mod tests {
             let interrupted = ToolError::interrupted().into();
             jobs.finish(id, interrupted).await.unwrap();
         };
-        let continued = async |jobs: &JobManager| {
-            let manager = jobs.clone();
-            let plan = move |state: &CoreState| {
-                let (running, restart) = manager.continue_resumable(state);
-                Ok::<_, SessionError>(Plan::new(running, move |state, _| restart(state)))
-            };
-            jobs.store().commit(Command::Start, plan).await.unwrap()
-        };
         let running = async |jobs: &JobManager| {
             assert_eq!(jobs.snapshot(id).await.unwrap().state, JobState::Running);
         };
         interrupted(&jobs).await;
-        assert_eq!(continued(&jobs).await, 1);
+        assert_eq!(continued(&jobs).await, [id]);
         running(&jobs).await;
         interrupted(&jobs).await;
         jobs.send(id, Value::Null).await.unwrap();
         running(&jobs).await;
         interrupted(&jobs).await;
         let restored = super::super::tests::reopen(jobs, root.path()).await;
-        assert_eq!(continued(&restored).await, 0);
+        assert_eq!(continued(&restored).await, []);
         assert_matches!(
             restored.send(id, Value::Null).await,
             Err(JobError::InputUnavailable {

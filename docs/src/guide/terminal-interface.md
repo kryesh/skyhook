@@ -23,27 +23,32 @@ inherits the caller's target. Completed final replies identify the model that an
 footer below the reply, with how long that response took and, when tool rounds came first, how
 long the whole turn took.
 
-The composer always sends to the root agent. While root is busy, Enter queues a follow-up
+The composer always sends to the root agent. While root is busy, Enter queues the prompt
 for its next model request, without interrupting the current request or tools. It does not wait
 for the entire turn to finish. `/queue` edits/removes input that has not yet been consumed.
-Selecting a queued message to edit pauses automatic queue delivery and moves it into the
+Selecting a queued prompt to edit pauses automatic queue delivery and moves it into the
 composer; merely opening the queue or deleting an item does not pause it. While the edit is open,
-nothing queued is sent, including messages held for `/retry`, whatever else happens. Submitting
-the edit puts it back in its place, however the messages around it change meanwhile, and the
-messages behind it go with it when the queue resumes; Enter on an empty draft, or `/resume`,
-discards the edit and leaves the message as it was. Interruption, a
-failed turn, submission or delivery errors, and session-start failures also pause queue delivery;
-a failed turn's error is shown in the conversation. `/resume` clears that pause, as does normal
-composer Enter (even with an empty draft); slash commands do not automatically resume the queue.
+nothing more is sent, whatever else happens, though `/retry` still continues what the session
+holds without it. Submitting the edit queues it behind every other message, where the queue
+shows it; Enter on an empty draft, or `/resume`, discards the edit and queues the message as it
+was, behind the others. Messages being sent are listed as such until the session shows them.
+Interruption, a failed turn, a message that could not reach the session, and session-start
+failures pause queue delivery; a failed turn's error is shown in the conversation. `/resume` clears that
+pause and sends what waits, as does Enter, which on an empty draft sends nothing more; slash
+commands do not automatically resume the queue.
 If Skyhook cannot write a session's journal, that session stops as if the process had crashed:
 its queued input is dropped and its conversation shows why. It stays open to read until you close
-it, and reopening it continues from what was saved.
-Queued input lives only in the running interface. Each open session keeps its own queue, which
-keeps delivering while you look at another session and is discarded when its session is closed.
+it, and reopening it continues from what was saved. A session that closes under the terminal,
+because something else stopped or deleted it or its server is stopping, says why in its
+conversation, and the terminal reads no more of it; open it again to look again.
+Queued input belongs to the open session, not to one terminal: every terminal viewing the session
+shows the same queue and can edit or remove any message in it. A session holding messages for
+`/retry` stays open while nobody views it; closing the session, or stopping what hosts it,
+discards them.
 
-`/retry` continues failed or interrupted turns without duplicating their original prompts, and
-resends, as one batch on the bottom bar's model and mode, queued messages a failure or interrupt
-paused; a queue paused while you edit a message stays paused.
+`/retry` continues failed or interrupted turns without duplicating their original prompts,
+taking, as one batch on the bottom bar's model and mode, the queued messages a failure or
+interrupt held, after any the session refused; a message you are editing stays out of it.
 After a session interruption it resumes all interrupted children automatically, regardless of
 which agent is selected. Parents with pending waits stay in those waits. On a reopened session
 that has not run anything yet, `/retry` always starts it and continues whatever it left
@@ -121,26 +126,40 @@ A batch is saved whole or not at all: if the session cannot take its model, mode
 the turn it reached fails with why, queue delivery pauses, and every message in it stays queued
 for `/retry`, which tries the batch again on the model and mode the bottom bar shows, in place
 of the ones the messages captured; messages already on their way join the batch.
-Removing a message from the queue withdraws it, unless `/retry` is already submitting it. Once
+Removing a message from the queue withdraws it, unless a request is already submitting it. Once
 every held message is withdrawn, the batch no longer waits: a turn the batch began rests with
 nothing to continue, while one it stopped mid tool loop stays failed and `/retry` continues it
-without the batch. Interrupting while `/retry` sends the batch returns its messages to the queue,
-paused: nothing is sent until you resume the queue, submit another message, or `/retry`. A
-session closed before then drops the batch.
+without the batch. Interrupting while `/retry` sends the batch holds it again. A failure or an
+interrupt holds the queue, the root's or a background agent's alike, and the status line says
+so. A message you send once the terminal shows that is a new prompt: it runs after what is
+held, in one request, breaking the links the interrupt kept, or, where the session would
+refuse that, is not sent: it stays in the composer, the terminal shows why, and nothing is
+recorded. One you sent before the terminal showed the stop waits with what is held.
 Tool follow-ups, retries, compaction, and `/retry` retain the active turn's model. The bottom bar
 shows the choice for the next message; reply footers identify the model that actually answered.
 Resumed sessions retain their last applied model, unless `--model` names another: the session
-switches to it at startup, before any message or startup script, rather than for the next message
-as `/model` does. `/models` is an alias for `/model`.
+switches to it at startup rather than for the next message as `/model` does, before any message or
+startup script. A session resumed in the middle of a turn opens at once, its turn shown, and
+switches with the next message or other work its root takes, not when that turn ends; a message
+that names its own model goes on that one, and from then on so does what names none. A message
+sent meanwhile goes on the named
+model and joins the turn, and a startup script is refused while the turn runs. If the session
+cannot run on the named model, such as a text-only model over a history that holds an image, that
+next work is refused, as a message sent on that model would be. `/models` is an alias for `/model`.
 A session whose recorded model is no longer configured still opens, with a startup warning, and
 is never moved to another model on its own. A message sent to it stays queued and the model
 picker opens: the model chosen there becomes the session's, then the message is sent. Children
 whose own model is gone restart on it too.
 
+The approval mode chosen is the terminal's for its run: each time it starts, it is the
+configuration's `default_approvals` (for a tethered terminal, the server's); a new session, the
+first message's or one `Ctrl+X N` starts, opens in it, and a draft's footer shows it. An open
+session's footer shows that session's own mode, which another of its viewers may have
+switched. The choice is never saved.
+
 The interface stores the last submitted model and mode and the sidebar setting in the workspace's
 `.skyhook/state.json` (`skyhook-security` in `.skyhook/security-state.json`), beside its sessions,
-without changing the model configuration.
-Session titles are saved with their history.
+without changing the model configuration. Session titles are saved with their history.
 
 A sidebar beside the conversation shows the application's name, then the session's title; click
 the title to rename the session. Below, it lists the MCP servers the viewed agent can use, with their startup status,
@@ -151,9 +170,8 @@ runs, including its own mode after the configuration redefined it, previews the 
 `+` marks a server that mode would add, and a server it would remove is greyed out. A section with
 nothing to list is left out, title included. The sidebar is shown by default; `Ctrl+X B` or
 `/sidebar` toggles it.
-Host-defined capabilities show the titles their product declares; a foreign session's recorded
-capabilities fall back to their namespaced names. Long labels are shortened with `…`. A foreign view-only session shows **Recorded capabilities**, not grants
-from the current product's modes or MCP configuration, and its title cannot be renamed.
+Host-defined capabilities show the titles their product declares; one it no longer declares
+falls back to its namespaced name. Long labels are shortened with `…`.
 Terminals narrower than 100 columns hide it without changing the saved setting.
 
 The bottom bar uses this format:
@@ -163,8 +181,7 @@ default · openai/fast (gpt-5-mini) · 3f9c2a7d…       8.4k · 200k(31.2k) · 
 ```
 
 The left side is the mode, the configured `provider/model` name with its API model ID in
-parentheses when the two differ, the working directory (prefixed `view-only` for another
-product's session), and the session ID. The statistics are session output tokens,
+parentheses when the two differ, the working directory, and the session ID. The statistics are session output tokens,
 session total input tokens (uncached input), and the selected agent's context occupancy as the
 last response that reported its prompt counted it
 (tokens/model capacity). Session totals include children and compaction; a count a provider did
@@ -183,7 +200,7 @@ The command palette and `/help` also list these shortcuts. `Ctrl+X` is a leader:
 | `Ctrl+X L`, `/rename` | Rename the session |
 | `Ctrl+X M`, `/model` | Model for subsequent user messages |
 | `Ctrl+X A` | Agent picker |
-| `Ctrl+X I`, `/queue` | Edit queued follow-ups |
+| `Ctrl+X I`, `/queue` | Edit queued prompts |
 | `Ctrl+X C`, `/retry` | Continue failed or interrupted turns |
 | `Ctrl+X T`, `/details` | Toggle tool details |
 | `Ctrl+X F`, `@` | Attach a workspace file |
@@ -196,6 +213,7 @@ The command palette and `/help` also list these shortcuts. `Ctrl+X` is a leader:
 | `Ctrl+X Y`, `Ctrl+X X` | Copy message/selection, export conversation |
 | `Tab`, `Shift+Tab` | Next/previous [mode](permissions.md#modes) in the composer; next/previous row in the tree or conversation. With a fixed root mode, `Shift+Tab` moves between a draft's scope panel fields and the composer, scrolling the panel into view |
 | `Ctrl+X P`, `/mode` | Choose the mode from a list |
+| `Ctrl+X V`, `/approvals` | Choose the [approval mode](permissions.md#approval-policy), Ask or Allow: the session's, for every viewer of it, and that of every new session the terminal starts until it quits; the footer shows it after the mode |
 | Click a pane | Focus composer, tree, or conversation |
 | `Enter` | Send/queue, select, expand |
 | `Alt+Enter`, `Ctrl+J`, supported `Shift+Enter` | Newline |
@@ -221,7 +239,9 @@ agents and inspector tabs. Click the conversation, or pick an agent with `Ctrl+X
 Menus use arrows, mouse hover, the mouse wheel, or `Ctrl+P/N`, and `PageUp`/`PageDown` move the
 selection a page of the rows shown, keeping its place on screen; Enter or Tab activates
 the selected item. Quitting or closing a session while work is running, and cancelling a job,
-first ask a Yes/No question that starts on No, so only choosing Yes goes ahead.
+first ask a Yes/No question that starts on No, so only choosing Yes goes ahead. Once it has
+quit it gives the shell its screen back and stops its sessions' work in order, however long
+that takes; `Ctrl+C`, `SIGTERM`, `SIGINT` or `SIGHUP` meanwhile ends it at once.
 The Agents palette labels its Status column and its Output, Input (uncached),
 Context, and Time statistics. The composer
 wraps at word boundaries and grows with its draft up to half the space between the top and

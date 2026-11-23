@@ -7,7 +7,8 @@ use std::fmt;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 
 use super::headers::{Headers, ProducedValue, Value, header_value, prefixed};
-use crate::provider::{ProviderError, codec::CodecName};
+use skyhook_display::provider::model::ProviderName;
+use skyhook_display::provider::{CodecName, ProviderError};
 use skyhook_worker::secret::{Credential, CredentialKind, ResolveError, SourceProblem};
 
 /// The setting a configured value belongs to.
@@ -34,12 +35,13 @@ pub struct ValueError {
     pub problem: ValueProblem,
 }
 
-/// `api_key: env KEY is not a valid header value`, but `api_key from env KEY: not set`.
+/// `api_key: must not be blank`, but a value that could not be read or sent is told as
+/// the credential's own failure, naming neither the field nor the source.
 impl fmt::Display for ValueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.problem {
-            ValueProblem::Unreadable(error) => write!(f, "{} {error}", self.field),
-            problem => write!(f, "{}: {problem}", self.field),
+            ValueProblem::Source(problem) => write!(f, "{}: {problem}", self.field),
+            problem => problem.fmt(f),
         }
     }
 }
@@ -48,25 +50,24 @@ impl fmt::Display for ValueError {
 pub enum ValueProblem {
     #[error(transparent)]
     Source(#[from] SourceProblem),
-    /// Named by its source alone: the credential is redacted.
-    #[error("{0} is not a valid header value")]
-    InvalidHeaderValue(Credential),
+    #[error("its credential is not a valid header value")]
+    InvalidHeaderValue,
     #[error(transparent)]
     Unreadable(#[from] ResolveError),
 }
 
-/// Check the credential `field` is configured with, read on this host, without reading
-/// the environment, running a command or opening a file; a literal must already be a
-/// header value.
+/// Check the form of the credential `field` is configured with, which holds wherever it
+/// is read, without reading the environment, running a command or opening a file; a
+/// literal must already be a header value.
 pub(crate) fn admit(credential: &Credential, field: ValueField) -> Result<(), ValueError> {
-    let problem = match credential.admit(skyhook_worker::target::Platform::current().os) {
+    let problem = match credential.check() {
         Err(source) => ValueProblem::Source(source),
         Ok(())
             if credential
                 .literal()
                 .is_some_and(|text| header_value(text).is_none()) =>
         {
-            ValueProblem::InvalidHeaderValue(credential.redacted())
+            ValueProblem::InvalidHeaderValue
         }
         Ok(()) => return Ok(()),
     };
@@ -113,7 +114,11 @@ enum Raw {
 }
 
 impl Sources {
-    pub(crate) fn read(&mut self, pending: Pending) -> Result<Value, ValueError> {
+    pub(crate) fn read(
+        &mut self,
+        provider: &ProviderName,
+        pending: Pending,
+    ) -> Result<Value, ValueError> {
         let (credential, field, prefix) = match pending {
             Pending::Ready(value) => return Ok(value),
             Pending::Credential {
@@ -125,7 +130,7 @@ impl Sources {
         let raw = match self.0.iter().find(|(read, _)| *read == field) {
             Some((_, raw)) => raw.clone(),
             None => {
-                let raw = read(credential, &field)?;
+                let raw = read(provider, credential, &field)?;
                 self.0.push((field, raw.clone()));
                 raw
             }
@@ -140,16 +145,21 @@ impl Sources {
 /// Credentials are never logged, whatever their source; other values only when
 /// written literally in the file. What reads without running anything is read
 /// here; commands and files stay lazy.
-fn read(credential: Credential, field: &ValueField) -> Result<Raw, ValueError> {
+fn read(
+    provider: &ProviderName,
+    credential: Credential,
+    field: &ValueField,
+) -> Result<Raw, ValueError> {
     let Some(read) = credential.read_now() else {
-        return Ok(Raw::Produced(ProducedValue::new(credential, field.clone())));
+        let produced = ProducedValue::new(provider.clone(), credential, field.clone());
+        return Ok(Raw::Produced(produced));
     };
     let problem = |problem| ValueError {
         field: field.clone(),
         problem,
     };
     let text = read.map_err(|error| problem(error.into()))?;
-    let invalid = || problem(ValueProblem::InvalidHeaderValue(credential.redacted()));
+    let invalid = || problem(ValueProblem::InvalidHeaderValue);
     let mut value = header_value(&text).ok_or_else(invalid)?;
     value.set_sensitive(
         *field == ValueField::ApiKey || credential.kind() != CredentialKind::Literal,
@@ -236,6 +246,10 @@ impl ConfiguredHeaders {
         Ok(Self(admitted))
     }
 
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &(HeaderName, Credential)> {
+        self.0.iter()
+    }
+
     /// The headers, each read once composition shows it is sent.
     pub(crate) fn pending(&self) -> Headers<Pending> {
         let mut headers = Headers::default();
@@ -288,10 +302,11 @@ impl Scheme {
 }
 
 impl Headers<Pending> {
-    /// Read every value as one request sends it, with credentials of its own.
-    pub(crate) async fn read(self) -> Result<HeaderMap, BuildError> {
+    /// Read every value as one request of `provider`'s sends it, with credentials of its
+    /// own.
+    pub(crate) async fn read(self, provider: &ProviderName) -> Result<HeaderMap, BuildError> {
         let mut sources = Sources::default();
-        let headers = self.try_map(|pending| sources.read(pending))?;
+        let headers = self.try_map(|pending| sources.read(provider, pending))?;
         Ok(headers.resolve().await?.map())
     }
 }
@@ -303,7 +318,7 @@ mod tests {
 
     #[test]
     fn literals_are_header_values_and_credentials_stay_sensitive() {
-        let parse = |text: &str| crate::yaml::parse::<Credential>(text).unwrap();
+        let parse = |text: &str| skyhook_config::yaml::parse::<Credential>(text).unwrap();
         let problem = |text| {
             admit(&parse(text), ValueField::ApiKey)
                 .err()
@@ -313,18 +328,21 @@ mod tests {
             problem("{env: A=B}"),
             Some(ValueProblem::Source(SourceProblem::InvalidEnvName))
         );
+        // A path is judged by the machine that reads it.
+        assert_eq!(problem(r"{file: 'C:\Secrets\token'}"), None);
         // A block scalar keeps its trailing newline, which no header carries.
         assert_eq!(
             problem("|\n  sk-key\n"),
-            Some(ValueProblem::InvalidHeaderValue(Credential::Literal(
-                "literal".into()
-            )))
+            Some(ValueProblem::InvalidHeaderValue)
         );
         let fixed = |text: &str, field: ValueField, prefix| {
             let credential = parse(text);
             admit(&credential, field.clone()).unwrap();
             match Sources::default()
-                .read(pending(&credential, field, prefix))
+                .read(
+                    &"test".parse().unwrap(),
+                    pending(&credential, field, prefix),
+                )
                 .unwrap()
             {
                 Value::Fixed(value) => value,

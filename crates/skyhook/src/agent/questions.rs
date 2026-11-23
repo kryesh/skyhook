@@ -9,13 +9,14 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-use crate::identity::AgentId;
 use crate::{
-    agent::{Question, QuestionError, QuestionHandler, QuestionHeader, QuestionReply},
+    agent::QuestionHandler,
     job::{AskPhase, Asked, JobManager},
     session::{CoreState, Key, Wait},
     tool::ToolError,
 };
+use skyhook_display::agent::{Question, QuestionHeader, QuestionReply};
+use skyhook_display::identity::AgentId;
 use skyhook_worker::diagnostic::{Effects, Operation, Subject};
 use skyhook_worker::job::JobId;
 
@@ -63,12 +64,11 @@ impl QuestionCoordinator {
         question: Question,
     ) -> Result<serde_json::Value, crate::tool::ToolError> {
         let subject = question_subject(&question);
-        // Enforce before batching or waiting on a job input channel: omitting the
-        // host handler alone would leave background root questions waiting forever.
+        // Enforced before batching or waiting on a job input channel.
         if context.agent().parent().is_none()
             && !context
                 .capabilities()
-                .contains(&crate::tool::policy::Capability::Interactive)
+                .contains(&skyhook_display::tool::policy::Capability::Interactive)
         {
             return Err(crate::tool::ToolError::denied(
                 "root questions require the interactive capability",
@@ -146,14 +146,20 @@ impl QuestionCoordinator {
                 return;
             }
         }
-        if agent.parent().is_some() {
-            self.present_child_questions(batch).await;
-        } else {
-            self.present_root_questions(agent, batch).await;
+        // A root asks only holding `interactive`, which a session holds only with a
+        // handler.
+        match (agent.parent(), &self.handler) {
+            (None, Some(handler)) => self.present_root_questions(handler, agent, batch).await,
+            _ => self.present_child_questions(batch).await,
         }
     }
 
-    async fn present_root_questions(&self, agent: AgentId, batch: Vec<PendingAsk>) {
+    async fn present_root_questions(
+        &self,
+        handler: &Arc<dyn QuestionHandler>,
+        agent: AgentId,
+        batch: Vec<PendingAsk>,
+    ) {
         let questions: Vec<_> = batch.iter().map(|ask| ask.question.clone()).collect();
         let headers = questions.iter().map(|question| &question.header);
         if let Some(duplicate) = duplicate_header(headers) {
@@ -191,33 +197,9 @@ impl QuestionCoordinator {
         let mut pending = batch.into_iter().map(Some).collect::<Vec<_>>();
         // Retain the normal host UI, but also allow a background ask to be
         // answered through its durable job's input channel.
-        let answer = async {
-            match &self.handler {
-                Some(handler) => handler
-                    .ask(agent, questions, background)
-                    .await
-                    .map_err(|error| error.to_string()),
-                None => std::future::pending().await,
-            }
-        };
+        let answer = handler.ask(agent, questions, background);
+        let answer = async { answer.await.map_err(|error| error.to_string()) };
         tokio::pin!(answer);
-        if self.handler.is_none() {
-            for item in &mut pending {
-                if let Some(ask) = item.as_ref()
-                    && !self
-                        .jobs
-                        .is_background(ask.context.job())
-                        .await
-                        .unwrap_or(false)
-                {
-                    item.take().unwrap().finish(
-                        Err(ToolError::failed(QuestionError::Unavailable.to_string())
-                            .effects(Effects::NotStarted)),
-                        Operation::Prepare,
-                    );
-                }
-            }
-        }
         while pending.iter().any(Option::is_some) {
             tokio::select! {
                 answer = &mut answer => {
@@ -305,13 +287,10 @@ fn split_answers(
 mod tests {
     use super::split_answers;
     use crate::agent::tests::*;
+    use crate::tool::ToolContext;
     use crate::tool::catalog::InvocationKind;
-    use crate::tool::policy::Capability;
-    use crate::{
-        job::{JobSpec, JobState},
-        tool::ToolContext,
-    };
     use serde_json::json;
+    use skyhook_display::job::{JobSpec, JobState};
     use std::assert_matches;
 
     type Batches = Arc<StdMutex<Vec<Vec<Question>>>>;
@@ -319,7 +298,7 @@ mod tests {
 
     #[test]
     fn split_answers_keeps_each_answers_wire_shape_and_reports_missing_ids() {
-        use crate::agent::QuestionAnswer;
+        use skyhook_display::agent::QuestionAnswer;
         let commented = QuestionAnswer::Commented {
             answer: "Use the default".into(),
             comment: "  Keep the existing settings.\n".into(),
@@ -340,7 +319,7 @@ mod tests {
     }
 
     fn question(header: &str) -> Question {
-        Question::test(header)
+        crate::tests::question(header)
     }
 
     fn ask(header: &str, index: u32) -> AssistantItem {
@@ -360,7 +339,7 @@ mod tests {
     ) -> (ToolContext, crate::job::JobWorker) {
         let jobs = &session.runtime.jobs;
         let parent = spec.parent;
-        let lease = jobs.test_running(spec).await;
+        let lease = jobs.test_running(&session.root, spec).await;
         let here = skyhook_tools::target::ExecutionLocation::root(crate::tests::text(workspace));
         let subject = crate::tool::authorization::AuthorizationSubject {
             agent: session.root.clone(),
@@ -393,11 +372,11 @@ mod tests {
             answer: answer.into(),
             cancel,
         };
-        let harness = test_builder(root, &root.join("sessions"), provider, false)
-            .question_handler(Arc::new(handler))
-            .build()
-            .await
-            .unwrap();
+        let harness = Harness::new(HarnessConfig {
+            questions: Some(Arc::new(handler)),
+            ..test_config(root, &root.join("sessions"), provider, false)
+        });
+        let harness = harness.await.unwrap();
         (ephemeral_session(&harness).await, batches, backgrounds)
     }
 
@@ -420,7 +399,7 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(ids, ["first", "second"]);
             let requests = requests.lock().unwrap();
-            let crate::provider::protocol::Message::Tool(results) =
+            let skyhook_display::provider::protocol::Message::Tool(results) =
                 requests[1].messages().last().unwrap()
             else {
                 panic!("missing tool results")
@@ -437,7 +416,7 @@ mod tests {
                 "async function ask(id, bg) {{ try {{ const answer = await tool.ask({{header:id,prompt:'Question?',bg}}); return bg ? {{job:answer.id}} : {{answer:answer.unwrap()}}; }} catch (error) {{ return {{error:String(error)}}; }} }} return await Promise.all([ask('first',false), ask('second',{ask_background})]);"
             );
             let arguments = json!({"source": source, "bg": script_background});
-            let script = (session.runtime.executor).run_model(&session.root, "script", arguments);
+            let script = (session.runtime.executor()).run_model(&session.root, "script", arguments);
             let script = bounded(script).await.unwrap();
             let output = terminal(session, script.job).await.output.unwrap();
             for ask in output["value"].as_array().unwrap() {
@@ -482,14 +461,18 @@ mod tests {
         let (session, batches, _) = mode_session(root.path(), provider, "yes", false).await;
         let spec = || JobSpec {
             accepts_input: true,
-            role: crate::job::JobRole::Question,
-            ..JobSpec::test(session.root.clone(), "ask")
+            role: skyhook_display::job::JobRole::Question,
+            ..crate::tests::job_spec("ask")
         };
         let (context, worker) = ask_context(&session, root.path(), spec()).await;
-        let sibling = session.runtime.jobs.test_running(spec()).await;
+        let sibling = session
+            .runtime
+            .jobs
+            .test_running(&session.root, spec())
+            .await;
         let questions = &session.runtime.questions;
         let script = (session.runtime.jobs)
-            .test_running(JobSpec::test(session.root.clone(), "script"))
+            .test_running(&session.root, crate::tests::job_spec("script"))
             .await;
         let scripted = JobSpec {
             parent: Some(script.id()),
@@ -539,11 +522,15 @@ mod tests {
         let (session, batches, _) = mode_session(root.path(), provider, "yes", false).await;
         let spec = || JobSpec {
             accepts_input: true,
-            role: crate::job::JobRole::Question,
-            ..JobSpec::test(session.root.clone(), "ask")
+            role: skyhook_display::job::JobRole::Question,
+            ..crate::tests::job_spec("ask")
         };
         let (context, worker) = ask_context(&session, root.path(), spec()).await;
-        let sibling = session.runtime.jobs.test_running(spec()).await;
+        let sibling = session
+            .runtime
+            .jobs
+            .test_running(&session.root, spec())
+            .await;
         let (late, late_worker) = ask_context(&session, root.path(), spec()).await;
         let questions = session.runtime.questions.clone();
         let first = context.job();
@@ -557,10 +544,10 @@ mod tests {
         let late = questions.coordinate_question(late, question("late"));
         assert!(stopped(bounded(late).await.unwrap_err()));
         assert!(batches.lock().unwrap().is_empty());
-        let store = session.runtime.store.downgrade();
+        let kept = crate::session::tests::kept(&session.runtime.store);
         drop((session, questions, worker, sibling, late_worker));
         bounded(async {
-            while store.upgrade().is_some() {
+            while kept() {
                 tokio::task::yield_now().await;
             }
         })
@@ -576,7 +563,7 @@ mod tests {
         let session = hanging_session(&root).await;
         let owner = owner(&session, false).await;
         start_child(&session, 1, Some(owner)).await;
-        let (executor, jobs) = (&session.runtime.executor, &session.runtime.jobs);
+        let (executor, jobs) = (session.runtime.executor(), &session.runtime.jobs);
         let asked = move |state: &CoreState| crate::job::tests::asked(state, owner);
         let waiting_with = async |count: usize| {
             let asked = move |state: &CoreState| asked(state).filter(|ids| ids.len() == count);
@@ -604,7 +591,6 @@ mod tests {
         for scripted in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let requests = Requests::default();
-            let batches = Batches::default();
             let call = if scripted {
                 let source =
                     "return (await tool.ask({header:'child', prompt:'parent question'})).result;";
@@ -612,21 +598,13 @@ mod tests {
             } else {
                 ask("child", 0)
             };
-            let mut capabilities = CapabilitySet::default();
-            capabilities.remove(&Capability::Interactive);
             let provider = scripted_provider(&requests, [response(vec![call]), answer("done")]);
-            let handler = RecordingQuestions {
-                batches: batches.clone(),
-                answer: "host-answer".into(),
-                ..Default::default()
-            };
-            let harness = test_builder(root.path(), &root.path().join("sessions"), provider, false)
-                .max_child_depth(1)
-                .capabilities(capabilities)
-                .question_handler(Arc::new(handler))
-                .build()
-                .await
-                .unwrap();
+            let harness = Harness::new(HarnessConfig {
+                max_child_depth: 1,
+                questions: None,
+                ..test_config(root.path(), &root.path().join("sessions"), provider, false)
+            });
+            let harness = harness.await.unwrap();
             let session = ephemeral_session(&harness).await;
             // The idle root is told about its background child's question and would
             // spend a scripted response on it; this test answers through scripts.
@@ -648,8 +626,6 @@ mod tests {
                 let messages = rendered(&requests[1]);
                 assert!(messages.contains("parent-answer"));
             }
-            // Child asks must not reach the host handler.
-            assert!(batches.lock().unwrap().is_empty());
             drop(root_inbox);
             shutdown_session(session).await;
         }
@@ -658,27 +634,19 @@ mod tests {
     #[tokio::test]
     async fn question_coordinator_rechecks_root_gate_before_waiting_for_input() {
         let root = tempfile::tempdir().unwrap();
-        let batches = Batches::default();
-        let mut capabilities = CapabilitySet::default();
-        capabilities.remove(&Capability::Interactive);
         let (provider, sessions) = (Arc::new(HangingProvider), root.path().join("sessions"));
-        let handler = RecordingQuestions {
-            batches: batches.clone(),
-            ..Default::default()
-        };
-        let harness = test_builder(root.path(), &sessions, provider, false)
-            .capabilities(capabilities)
-            .question_handler(Arc::new(handler))
-            .build()
-            .await
-            .unwrap();
+        let harness = Harness::new(HarnessConfig {
+            questions: None,
+            ..test_config(root.path(), &sessions, provider, false)
+        });
+        let harness = harness.await.unwrap();
         let session = ephemeral_session(&harness).await;
         let (jobs, questions) = (&session.runtime.jobs, &session.runtime.questions);
         for background in [false, true] {
             let spec = JobSpec {
                 accepts_input: true,
                 background,
-                ..JobSpec::test(session.root.clone(), "ask")
+                ..crate::tests::job_spec("ask")
             };
             let (context, _worker) = ask_context(&session, root.path(), spec).await;
             let job = context.job();
@@ -692,7 +660,6 @@ mod tests {
             assert_ne!(state, JobState::WaitingInput);
             jobs.cancel(job).await.unwrap();
         }
-        assert!(batches.lock().unwrap().is_empty());
         shutdown_session(session).await;
     }
 }

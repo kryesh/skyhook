@@ -1,5 +1,7 @@
-//! The terminal UI: one or more sessions of a product, opened through the host's launch.
+//! The terminal UI: one or more sessions of a product, opened and read through the
+//! display interface.
 mod app;
+pub(crate) use app::StartOn;
 mod commands;
 mod composer;
 mod editor;
@@ -9,15 +11,14 @@ mod markdown;
 mod model;
 mod render;
 mod shell;
-mod status;
 mod theme;
 pub use theme::{Color, Look, Palette, SyntaxPalette, Theme};
 mod tool_view;
 mod viewport;
 mod wrapping;
 
-use crate::args::{ConfigArgs, ProductArgs};
-use crate::{signals::Signals, state::Prefs};
+use crate::args::{ProductArgs, SourceArgs};
+use crate::tether::{Mode, Opened};
 use app::App;
 use crossterm::{
     event::{
@@ -31,12 +32,14 @@ use crossterm::{
     },
 };
 use futures_util::StreamExt;
-use skyhook::config::mode::ModeName;
-use skyhook::launch::{
-    request::{ExecutionRequest, InitialInput, PermissionRequest},
-    startup,
-};
-use skyhook::product::{Attendance, Identity, Opening, Product};
+use skyhook::launch::request::{ExecutionRequest, InitialInput};
+use skyhook::product::Product;
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::product::Profile;
+use skyhook_display::provider::model::ModelRef;
+use skyhook_display::tool::policy::ModeCapabilities;
+use skyhook_display::{Attendance, Opening};
+use skyhook_link::stop::{Asked, StopRequests};
 use std::{
     io::{self, IsTerminal, Write},
     task::Poll,
@@ -103,12 +106,12 @@ fn discard_input() {
 }
 
 /// Refuse to start without an interactive terminal on stdin and stdout.
-fn check_terminal(identity: &Identity) -> Result<(), String> {
+fn check_terminal(profile: &Profile) -> Result<(), String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(format!(
             "{} requires an interactive terminal. Run {} in a terminal; redirected input/output is not supported.",
-            identity.display_name,
-            identity.name()
+            profile.display_name,
+            profile.name()
         ));
     }
     Ok(())
@@ -118,75 +121,95 @@ fn check_terminal(identity: &Identity) -> Result<(), String> {
 /// always runs in a configured mode; an explicit name may be one only the resumed session
 /// still knows.
 pub struct InteractiveRequest<A> {
-    pub(crate) config: ConfigArgs,
+    pub(crate) config: SourceArgs,
     pub(crate) execution: ExecutionRequest,
+    /// The model a new session starts on, and a resumed one is switched to.
+    pub(crate) model: Option<ModelRef>,
     pub(crate) mode: Option<ModeName>,
+    /// What each session the terminal creates blocks.
+    pub(crate) blocked: ModeCapabilities,
     pub(crate) input: Option<InitialInput>,
     pub(crate) options: A,
 }
 
-/// Refuse a non-terminal, configure `product` for `request`, its UI state in `state_file`,
-/// then run the terminal with `look` until the user quits.
-pub async fn run<P: Product>(
+/// Refuse a non-terminal, configure `product` for `request` as `mode` says, its UI
+/// state in `state_file`, then run the terminal with `look` until the user quits.
+pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
     product: &P,
-    request: InteractiveRequest<impl ProductArgs<P::Options>>,
+    request: InteractiveRequest<impl ProductArgs<P::Launch>>,
     state_file: &str,
     look: Look,
+    mode: &Mode,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let InteractiveRequest {
         config,
         execution: request,
+        model: named,
         mode: explicit,
+        blocked,
         input: initial_input,
         options,
     } = request;
-    check_terminal(&product.identity())?;
-    let attendance = Attendance::Attended;
-    let catalog = crate::shims::catalog()?;
-    let configured = crate::config::configure(product, options, &config, &request, attendance);
-    let (host, warnings) = configured.await?;
+    let profile = product.profile();
+    check_terminal(&profile)?;
+    let opened = mode.open(product, options, (&config, &request), state_file);
+    let Opened {
+        sessions: launched,
+        workspace,
+        warnings,
+        prefs,
+        unreadable,
+        mut lost,
+        unopened,
+    } = opened.await?;
     theme::install(look);
-    let name = host.identity.host.clone();
-    let permissions = PermissionRequest::Mode(explicit.clone());
-    let (mut prefs, unreadable) = Prefs::load(host.workspace(), state_file);
-    let saved = prefs.saved.get_mut();
-    let remembered = (saved.model.as_ref(), saved.mode.as_ref());
-    let launched = startup::prepare(host, &request, &permissions, remembered, catalog);
-    let (ui, prompts) = shell::prompts();
-    let opened = async {
-        let launch = launched?;
-        let signals = Signals::watch()?;
+    let name = profile.host.clone();
+    let sessions = launched.inspect_err(|_| unshown(&name, &warnings))?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    // The terminal runs on the model the command line names: a new session starts on it,
+    // and a resumed one is switched to it as it opens, or with the next work its root
+    // takes if a turn is running. An explicit mode outranks the one a resumed session was
+    // last in.
+    let model = named.clone();
+    let mut signals = StopRequests::watch(Asked::TERMINAL)?;
+    let started = async {
+        let drafts = app::Drafts::ask(&sessions, &name, blocked).await;
+        let drafts = drafts.map_err(|refusal| unopened(&name, refusal))?;
+        let start = StartOn::offered(&drafts.catalog().catalog, model, explicit.as_ref())?;
         let observation = match request.resume {
-            Some(id) => {
-                let opening = Opening::Resume(id);
-                Some(shell::open(&launch, &ui, opening, request.model.as_ref()).await?)
+            Some(session) => {
+                let opening = Opening::resume(session, Attendance::Attended);
+                let model = named.clone();
+                Some(app::PreparedObservation::open(&sessions, opening, model).await?)
             }
             None => None,
         };
-        Ok::<_, Box<dyn std::error::Error>>((launch, signals, observation))
+        let saved = prefs.saved.borrow().clone();
+        let selection = (saved.model.as_ref(), saved.mode.as_ref());
+        let (prefs, workspace) = (std::rc::Rc::new(prefs), workspace.into());
+        let mut app = App::new(
+            observation,
+            sessions.clone(),
+            workspace,
+            selection,
+            prefs,
+            drafts,
+            tx,
+        );
+        app.start_on(start);
+        Ok::<_, Box<dyn std::error::Error>>(app)
     };
-    let (launch, mut signals, observation) = match opened.await {
-        Ok(opened) => opened,
-        Err(error) => {
-            // With no screen to show them on, they precede the error that ends startup.
-            for warning in &warnings {
-                let warning = skyhook_tools::diagnostic::escape_controls(warning);
-                eprintln!("{name} config: {warning}");
-            }
-            return Err(error);
+    let mut app = match signals.unless(started).await {
+        Ok(Ok(app)) => app,
+        left => {
+            // What this process roots stops as it leaves; a view of a session rooted
+            // elsewhere was only left.
+            signals.then_exit(format!("{name}: asked again to stop; exiting at once"));
+            sessions.close().await;
+            unshown(&name, &warnings);
+            return left.ok().transpose().map(drop);
         }
     };
-    let (tx, rx) = mpsc::unbounded_channel();
-    let mode = launch.mode().cloned();
-    let prefs = std::rc::Rc::new(prefs);
-    let mut app = App::new(observation, launch, ui, mode.as_ref(), prefs, tx);
-    // An explicit mode outranks the one a resumed session was last in, if the
-    // session has it.
-    if let Some(mode) = explicit
-        && !app.select_mode(&mode)
-    {
-        app.local_notice(format!("Unknown mode: {mode}"));
-    }
     app.show_startup(warnings, unreadable);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -206,7 +229,9 @@ pub async fn run<P: Product>(
         Some(InitialInput::Prompt { text, images }) => app.start_prompt(text, images).await,
         None => {}
     }
-    let mut host = shell::Host::new(app, rx, prompts);
+    let mut host = shell::Host::new(app, rx);
+    // Why the terminal lost its server, which ends it.
+    let mut ended = None;
     let result: io::Result<()> = async {
         // A menu an event opened is drawn before the next event: its rows are what
         // it pages by.
@@ -241,7 +266,11 @@ pub async fn run<P: Product>(
                 _ = ticks.tick() => host.tick(),
                 written = writer.written(), if busy => written?,
                 _ = tokio::time::sleep_until(budget.unwrap_or(now)), if budget.is_some() => {},
-                _ = signals.recv() => host.quit(),
+                _ = signals.next() => host.quit(),
+                message = &mut lost, if ended.is_none() => {
+                    ended = Some(message);
+                    host.quit();
+                }
             }
         }
         Ok(())
@@ -254,15 +283,45 @@ pub async fn run<P: Product>(
     let written = writer.join();
     drop(input);
     drop(guard);
-    if host.quitting() {
-        host.wind_down().await;
-    }
-    let closed = host.close().await;
+    // Its sessions stop in order, however long that takes, on the shell's screen; a stop
+    // signal meanwhile, Ctrl+C now among them, ends it at once.
+    signals.then_exit(format!("{name}: asked again to stop; exiting at once"));
+    let closing = async {
+        if host.quitting() {
+            host.wind_down().await;
+        }
+        host.close().await
+    };
+    // Losing the server while its sessions stop leaves nothing to wait for, and is
+    // told as losing it at any other time is.
+    let closed = match ended {
+        Some(_) => closing.await,
+        None => tokio::select! {
+            biased;
+            message = &mut lost => {
+                ended = Some(message);
+                Ok(())
+            }
+            closed = closing => closed,
+        },
+    };
     discard_input();
+    if let Some(ended) = ended {
+        return Err(ended.into());
+    }
     closed?;
     result?;
     written?;
     Ok(())
+}
+
+/// Report `warnings` the configuration of `name`'s sessions gave: with no screen to show
+/// them on, they precede the error that ends start-up.
+fn unshown(name: &skyhook_display::identity::HostName, warnings: &[String]) {
+    for warning in warnings {
+        let warning = skyhook_tools::diagnostic::escape_controls(warning);
+        eprintln!("{name} config: {warning}");
+    }
 }
 
 /// Input continuing a gesture (pointer motion, drags, wheel steps) repaints within

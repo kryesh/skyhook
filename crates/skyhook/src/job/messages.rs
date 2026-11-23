@@ -2,7 +2,7 @@
 //! lifecycle delivery.
 use super::delivery::MESSAGE_BATCH_BYTES;
 use super::*;
-use crate::session::Message;
+use skyhook_display::session::Message;
 
 const MESSAGE_BATCH_COUNT: usize = 128;
 
@@ -20,7 +20,7 @@ impl Reply {
             return None;
         };
         Some(Self {
-            text: crate::provider::protocol::visible_text(items),
+            text: skyhook_display::provider::protocol::visible_text(items),
             progress: items.iter().any(|item| item.call().is_some()),
         })
     }
@@ -50,7 +50,7 @@ impl JobFacts {
         at: i64,
         stamps: &Stamps,
     ) {
-        let name = self.name.clone();
+        let name = self.spec.name.clone();
         let finished = self.end().is_some();
         // A foreground call that returned its result carries nothing more.
         let returned = finished && !self.background && !self.unacknowledged();
@@ -171,7 +171,8 @@ impl Jobs {
 
 fn message_size(message: &AgentMessage) -> usize {
     // Include the runtime kind discriminator and JSON array separator.
-    serde_json::to_vec(message).map_or(MESSAGE_BATCH_BYTES, |bytes| bytes.len().saturating_add(18))
+    serde_json::to_vec(&message.sent())
+        .map_or(MESSAGE_BATCH_BYTES, |bytes| bytes.len().saturating_add(18))
 }
 
 /// Presented size of a whole reply batch.
@@ -208,9 +209,9 @@ pub(super) fn pending_messages(jobs: &Jobs, owner: &AgentId) -> Vec<AgentMessage
 mod tests {
     use super::*;
     use crate::job::tests::{commit, job_events};
-    use crate::provider::protocol::AssistantItem;
-    use crate::session::JobEvent;
     use crate::tests::TestRuntime;
+    use skyhook_display::provider::protocol::AssistantItem;
+    use skyhook_display::session::JobEvent;
     use skyhook_tools::output::FieldPointer;
 
     use crate::job::delivery::LIFECYCLE_BATCH_BYTES;
@@ -234,9 +235,9 @@ mod tests {
         let spec = JobSpec {
             background,
             role: JobRole::Agent,
-            ..JobSpec::test(owner.clone(), "agent")
+            ..crate::tests::job_spec("agent")
         };
-        let job = session.jobs.test_running(spec).await.into_test_id();
+        let job = session.jobs.test_running(owner, spec).await.into_test_id();
         let (store, workspace) = (&session.store, session.root.path());
         let child = crate::session::tests::start_child(store, owner, index, Some(job), workspace);
         (child.await, job)
@@ -246,9 +247,9 @@ mod tests {
     async fn tool_job(manager: &JobManager, owner: &AgentId) -> JobId {
         let spec = JobSpec {
             background: true,
-            ..JobSpec::test(owner.clone(), "exec")
+            ..crate::tests::job_spec("exec")
         };
-        manager.test_running(spec).await.into_test_id()
+        manager.test_running(owner, spec).await.into_test_id()
     }
 
     fn envelope_ids(receipt: &Notification) -> Vec<JobId> {
@@ -342,18 +343,19 @@ mod tests {
         assert!(shown < texts.len(), "{result}");
         // Paging continues the field it reads, from the first reply not shown.
         let messages: FieldPointer = "/result/messages".parse().unwrap();
-        let first = Some((shown + 1, output::PageUnit::Elements));
+        let first = Some((shown + 1, skyhook_display::job::output::PageUnit::Elements));
         let (mut read, mut start) = (Vec::new(), first);
         while let Some((at, unit)) = start {
             let mut args = output::OutputArgs::new(job);
             (args.field, args.start, args.unit) = (Some(messages.clone()), Some(at), Some(unit));
             let page = present(args).await;
             let preview = page.presentation.as_ref().and_then(|p| p.preview.as_ref());
-            let Some(output::OutputPreview::Elements(page_of)) = preview else {
+            let Some(skyhook_display::job::output::OutputPreview::Elements(page_of)) = preview
+            else {
                 panic!("{page:?}");
             };
             read.extend(page_of.elements.iter().map(|reply| reply["text"].clone()));
-            let next = preview.and_then(output::OutputPreview::continuation);
+            let next = preview.and_then(skyhook_display::job::output::OutputPreview::continuation);
             start = next.map(|next| (next.start, next.unit));
         }
         assert_eq!(read, texts[shown..]);
@@ -404,7 +406,7 @@ mod tests {
         drop(manager.pending_delivery(&owner).await.unwrap());
         let mut receipt = manager.pending_delivery(&owner).await.unwrap();
         let message = notification(receipt.messages(), receipt.envelopes());
-        receipt.owner = AgentId::root(crate::identity::SessionId::generate().unwrap());
+        receipt.owner = AgentId::root(skyhook_display::identity::SessionId::generate().unwrap());
         assert!(receipt.commit(Vec::new(), message).await.is_err());
         for state in [manager.clone(), manager.test_replay()] {
             let receipt = state.pending_delivery(&owner).await.unwrap();
@@ -505,7 +507,7 @@ mod tests {
         let admitted = envelope_ids(&receipt);
         assert!(!admitted.is_empty());
         assert!(admitted.len() < jobs.len(), "admitted {admitted:?}");
-        let capabilities = crate::tool::policy::CapabilitySet::default();
+        let capabilities = skyhook_display::tool::policy::CapabilitySet::default();
         let mut presented = 0;
         for job in &admitted {
             let view = manager

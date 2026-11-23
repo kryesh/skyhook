@@ -3,18 +3,15 @@ use std::io;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
-use skyhook::config::{Refused, undeclared_capabilities, workspace_session_root};
-use skyhook::identity::SessionId;
-use skyhook::product::{Error, Identity, Product, text::Table};
-use skyhook::tool::policy::HostCapabilityDeclaration;
+use skyhook::product::Product;
 use skyhook_apps::args::{self, Invocation, ProductArgs, named};
-use skyhook_apps::config::{LayerResolutionError, LayeredConfig, ResolvedConfig, resolve_layers};
+use skyhook_apps::config::{Absent, ConfigFile};
+use skyhook_apps::pages::{self, Shown};
+use skyhook_apps::tether::{self, Mode};
 use skyhook_apps::tui::{self, Color, Look, Palette, SyntaxPalette, Theme};
-use skyhook_apps::{auth, batch, dump, exit_on, stats, text};
-use skyhook_security::{
-    LivePolicy, Options, Security, SecurityConfig, Severity, Store, run_page, runs,
-};
-use skyhook_tools::diagnostic::escape_controls;
+use skyhook_apps::{auth, batch, dump, exit_on, stats};
+use skyhook_display::identity::SessionId;
+use skyhook_security::{RunRequest, Security, Severity};
 
 #[cfg(not(windows))]
 #[global_allocator]
@@ -40,93 +37,83 @@ const LOOK: Look = Look {
 };
 
 fn main() {
-    let identity = Security.identity();
+    let profile = Security.profile();
     let invocation = args::parse::<Args, Command, _>(&Security, ABOUT);
+    let name = profile.name();
+    let mode = exit_on(name, Mode::of(invocation.config()));
     // SAFETY: no threads or runtime have been started.
-    let runtime = unsafe { skyhook_apps::start(&identity) };
-    let name = identity.name();
+    let runtime = unsafe { skyhook_apps::start(&profile, &mode) };
     runtime.block_on(async {
         match invocation {
             Invocation::Product(Command::Runs { workspace, session }) => {
-                exit_on(name, list_runs(&workspace, session, &identity).await)
+                // A run's one view is its Research page.
+                let shown =
+                    session.map_or(Shown::Survey, |session| Shown::Inspect { session, view: 0 });
+                let output = &mut io::stdout();
+                let print =
+                    pages::print(&Security, Args::default(), workspace, shown, &mode, output);
+                exit_on(name, print.await)
             }
-            Invocation::Auth(command) => {
-                exit_on(&format!("{name} auth"), auth::run(command, &identity).await)
-            }
+            Invocation::Auth(command) => exit_on(
+                &format!("{name} auth"),
+                auth::run(&Security, command, &mode).await,
+            ),
             Invocation::Dump(request) => exit_on(
                 &format!("{name} dump"),
-                dump::run(&Security, request, &mut io::stdout()).await,
+                dump::run(&Security, request, &mode, &mut io::stdout()).await,
+            ),
+            Invocation::Register(config) => exit_on(
+                &format!("{name} register"),
+                tether::register(&profile, &mode, config.as_deref()).await,
             ),
             Invocation::Stats(request) => exit_on(
                 &format!("{name} stats"),
-                stats::run(request, &identity, &mut io::stdout().lock()).await,
+                stats::run(&Security, request, &mode, &mut io::stdout().lock()).await,
             ),
-            Invocation::Batch(job) => exit_on(
-                name,
-                batch::run(&Security, job, STATE, &mut io::stdout(), &mut io::stderr()).await,
-            ),
+            Invocation::Batch(job) => {
+                let (announce, warn) = (&mut io::stdout(), &mut io::stderr());
+                exit_on(
+                    name,
+                    batch::run(&Security, job, STATE, &mode, announce, warn).await,
+                )
+            }
             // The Research tab and the scope form come with `Security`'s sessions: its
             // factory's form and its extension's views, as any host gets them.
             Invocation::Interactive(session) => {
-                exit_on(name, tui::run(&Security, session, STATE, LOOK).await)
+                exit_on(name, tui::run(&Security, session, STATE, LOOK, &mode).await)
             }
         }
     });
 }
 
-#[derive(clap::Args)]
+#[derive(Default, clap::Args)]
 struct Args {
-    /// Whether a new run's agents work against a running target: probing it and demonstrating
-    /// findings (interactive: ask; batch: no). A resumed run keeps its own.
-    #[arg(long, group = "new", value_parser = named::<LivePolicy>())]
-    live: Option<LivePolicy>,
     /// Shortlist threshold for a new run: the lowest severity a review judges in full.
     #[arg(long, group = "new", value_parser = named::<Severity>())]
     shortlist: Option<Severity>,
     /// How many agents the orchestrator's scheduler runs at once.
-    #[arg(long)]
+    #[arg(long, group = "new")]
     workers: Option<NonZeroU16>,
     /// Explicit security.yaml; independent of --config.
     #[arg(long)]
     security_config: Option<PathBuf>,
 }
 
-impl ProductArgs<Options> for Args {
-    async fn load(self, workspace: &Path) -> Result<ResolvedConfig<Options>, LayerResolutionError> {
-        let declared = Security.identity().capabilities;
-        let explicit = self.security_config.as_deref();
-        let resolved = resolve_layers::<File>(workspace, explicit, &declared).await?;
-        let (File(mut config), report) = (resolved.config, resolved.report);
-        let last = report.sources.last().cloned();
-        config.file = Some(last.unwrap_or_else(|| File::FILE_NAME.into()));
-        let options = Options {
-            live: self.live,
+impl ProductArgs<RunRequest> for Args {
+    const SETTINGS: Option<ConfigFile> = Some(ConfigFile {
+        name: "security.yaml",
+        absent: Absent::Defaults,
+    });
+
+    fn settings(&self) -> Option<&Path> {
+        self.security_config.as_deref()
+    }
+
+    fn launch(self) -> RunRequest {
+        RunRequest {
             shortlist: self.shortlist,
             workers: self.workers,
-            config,
-        };
-        Ok(ResolvedConfig {
-            config: options,
-            report,
-        })
-    }
-}
-
-/// `security.yaml`, layered as `config.yaml` is: the product's settings, each MCP server
-/// working where its file says and each model assignment where it is written.
-#[derive(skyhook_base::decode::Decode)]
-#[decode(transparent)]
-struct File(SecurityConfig);
-
-impl LayeredConfig for File {
-    type Context<'a> = &'a [HostCapabilityDeclaration];
-
-    const FILE_NAME: &'static str = "security.yaml";
-    const NAMED_ENTRIES: &'static [&'static str] = &["models", "modes", "mcp"];
-    const OPTIONAL: bool = true;
-
-    fn check(&self, declared: Self::Context<'_>, _complete: bool) -> Vec<Refused> {
-        undeclared_capabilities(&self.0.modes, &self.0.mcp, declared)
+        }
     }
 }
 
@@ -139,52 +126,4 @@ enum Command {
         workspace: PathBuf,
         session: Option<SessionId>,
     },
-}
-
-/// Every run in `workspace`'s sessions as a table, or `session`'s run as its Research page.
-async fn list_runs(
-    workspace: &Path,
-    session: Option<SessionId>,
-    identity: &Identity,
-) -> Result<(), Error> {
-    let root = workspace_session_root(workspace);
-    if let Some(session) = session {
-        let store = Store::inspect(&root, session).await?;
-        let page = tokio::task::spawn_blocking(move || run_page(&store)).await??;
-        let mut output = String::new();
-        text::page(&page, &mut output);
-        print!("{output}");
-        return Ok(());
-    }
-    let runs = runs(&root, identity).await?;
-    if runs.is_empty() {
-        println!("No security runs.");
-        return Ok(());
-    }
-    let mut table = Table {
-        header: &["Session", "Created", "Findings"],
-        numeric_from: 2,
-        rows: Vec::new(),
-    };
-    let mut unavailable = Vec::new();
-    for (id, run) in runs {
-        match run {
-            Ok((run, findings)) => {
-                table.rows.push(vec![
-                    run.id.to_string(),
-                    run.created.to_rfc3339(),
-                    findings.to_string(),
-                ]);
-            }
-            Err(error) => unavailable.push(format!(
-                "{id}  unavailable: {}",
-                escape_controls(error.to_string())
-            )),
-        }
-    }
-    let mut output = String::new();
-    text::table(&table, &mut output);
-    output.extend(unavailable.iter().map(|line| format!("{line}\n")));
-    print!("{output}");
-    Ok(())
 }

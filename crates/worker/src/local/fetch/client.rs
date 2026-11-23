@@ -8,37 +8,55 @@ use reqwest::Client;
 use crate::diagnostic::Fault;
 use crate::op::ClientIdentity;
 
-/// How many clients of distinct settings are kept before the cache starts over.
-const CLIENTS: usize = 8;
-
-static CLIENTS_BUILT: Mutex<Vec<(ClientIdentity, Client)>> = Mutex::new(Vec::new());
-
-fn clients() -> MutexGuard<'static, Vec<(ClientIdentity, Client)>> {
-    CLIENTS_BUILT.lock().unwrap_or_else(PoisonError::into_inner)
+/// HTTP clients by the settings `K` they are built from, each shared by every call with
+/// the same settings, with the connections it keeps open.
+pub struct Clients<K, E> {
+    kept: Mutex<Vec<(K, Client)>>,
+    build: fn(&K) -> Result<Client, E>,
 }
 
-/// The client for `identity`, with the connections it keeps open. A miss builds one
-/// off the async workers, since the first build reads this machine's trusted roots;
-/// calls that miss together each build one, and the first built is kept.
+impl<K: Clone + PartialEq + Send + 'static, E: Send + 'static> Clients<K, E> {
+    /// How many clients of distinct settings are kept before the cache starts over.
+    const KEPT: usize = 8;
+
+    pub const fn new(build: fn(&K) -> Result<Client, E>) -> Self {
+        let kept = Mutex::new(Vec::new());
+        Self { kept, build }
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Vec<(K, Client)>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The client for `settings`. A miss builds one off the async workers, since the
+    /// first build reads this machine's trusted roots; calls that miss together each
+    /// build one, and the first built is kept.
+    pub async fn client(&self, settings: &K) -> Result<Client, E> {
+        let built = |clients: &[(K, Client)]| {
+            let found = clients.iter().find(|(built, _)| built == settings);
+            found.map(|(_, client)| client.clone())
+        };
+        if let Some(client) = built(&self.kept()) {
+            return Ok(client);
+        }
+        let (build, building) = (self.build, settings.clone());
+        let client = skyhook_base::blocking(move || build(&building)).await?;
+        let mut clients = self.kept();
+        if let Some(kept) = built(&clients) {
+            return Ok(kept);
+        }
+        if clients.len() == Self::KEPT {
+            clients.clear();
+        }
+        clients.push((settings.clone(), client.clone()));
+        Ok(client)
+    }
+}
+
+static FETCHING: Clients<ClientIdentity, Fault> = Clients::new(build);
+
 pub(super) async fn client(identity: &ClientIdentity) -> Result<Client, Fault> {
-    let built = |clients: &[(ClientIdentity, Client)]| {
-        let found = clients.iter().find(|(built, _)| built == identity);
-        found.map(|(_, client)| client.clone())
-    };
-    if let Some(client) = built(&clients()) {
-        return Ok(client);
-    }
-    let building = identity.clone();
-    let client = skyhook_base::blocking(move || build(&building)).await?;
-    let mut clients = clients();
-    if let Some(kept) = built(&clients) {
-        return Ok(kept);
-    }
-    if clients.len() == CLIENTS {
-        clients.clear();
-    }
-    clients.push((identity.clone(), client.clone()));
-    Ok(client)
+    FETCHING.client(identity).await
 }
 
 fn build(identity: &ClientIdentity) -> Result<Client, Fault> {

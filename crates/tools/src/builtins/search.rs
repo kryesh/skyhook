@@ -1,5 +1,6 @@
 use crate::diagnostic::PartialContext;
 use crate::output::ProducedOutput;
+use crate::schema::Absence;
 use crate::spec::TargetTool;
 use crate::{
     error::{AdmissionError, CallError},
@@ -105,7 +106,6 @@ impl TargetTool for Search {
     type Input = SearchArgs;
     type Admitted = SearchArgs;
     type Op = op::Search;
-    type Rendering = op::TargetPath;
 
     fn result_schema() -> Option<serde_json::Value> {
         Some(crate::schema::result_schema::<SearchOutput>())
@@ -137,12 +137,8 @@ impl TargetTool for Search {
         })
     }
 
-    fn rendering(args: SearchArgs) -> op::TargetPath {
-        args.path
-    }
-
     async fn render<U: Into<CallError> + Send + 'static>(
-        root: op::TargetPath,
+        SearchArgs { path: root, .. }: SearchArgs,
         running: op::Running<op::Search, U>,
         call: &Call,
     ) -> Result<ProducedOutput, CallError> {
@@ -206,7 +202,6 @@ impl TargetTool for Glob {
     type Input = GlobArgs;
     type Admitted = GlobArgs;
     type Op = op::Glob;
-    type Rendering = op::TargetPath;
 
     fn result_schema() -> Option<serde_json::Value> {
         Some(crate::schema::result_schema::<GlobOutput>())
@@ -234,12 +229,8 @@ impl TargetTool for Glob {
         })
     }
 
-    fn rendering(args: GlobArgs) -> op::TargetPath {
-        args.path
-    }
-
     async fn render<U: Into<CallError> + Send + 'static>(
-        root: op::TargetPath,
+        GlobArgs { path: root, .. }: GlobArgs,
         running: op::Running<op::Glob, U>,
         call: &Call,
     ) -> Result<ProducedOutput, CallError> {
@@ -376,6 +367,7 @@ struct SearchOutput {
     matches: BTreeMap<String, Vec<String>>,
     /// Files the search could not cover; when present, `matches` is incomplete
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(transform = Absence::List)]
     skipped: Vec<Skipped>,
 }
 
@@ -411,6 +403,11 @@ mod tests {
     use skyhook_worker::op::IoKind;
     use skyhook_worker::target::Target as _;
     use std::sync::Arc;
+
+    /// A search's admitted input rooted at `path`.
+    fn under(path: &std::path::Path) -> SearchArgs {
+        serde_json::from_value(json!({"pattern": "needle", "path": path})).unwrap()
+    }
 
     #[tokio::test]
     async fn invalid_patterns_identify_their_arguments() {
@@ -477,7 +474,7 @@ mod tests {
             };
             let running = local.run(search).await.unwrap();
             let call = crate::spec::tests::call(root.path(), output.clone(), Default::default());
-            let rendered = Search::render(crate::tests::text(&input), running, &call).await;
+            let rendered = Search::render(under(&input), running, &call).await;
             let diagnostic = rendered.unwrap_err().diagnostic();
             assert_eq!(diagnostic.context.operation, failure);
             assert_eq!(
@@ -532,8 +529,9 @@ mod tests {
         let output = crate::output::OutputContext::new(sink.clone());
         let root = tempfile::tempdir().unwrap();
         let call = crate::spec::tests::call(root.path(), output.clone(), Default::default());
-        let root = crate::tests::text(root.path());
-        Search::render(root, running, &call).await.unwrap();
+        Search::render(under(root.path()), running, &call)
+            .await
+            .unwrap();
         crate::tests::bounded(output.settle()).await.unwrap();
         let matches: BTreeMap<String, Vec<String>> = serde_json::from_slice(&sink.bytes()).unwrap();
         for name in ["a", "b"] {

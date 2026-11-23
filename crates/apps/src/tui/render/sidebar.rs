@@ -11,8 +11,8 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use skyhook::tool::policy::CapabilitySet;
-use skyhook::{config::mode::ModeName, mcp::McpServerStatus, session::TodoStatus};
+use skyhook_display::tool::policy::CapabilitySet;
+use skyhook_display::{mcp::McpServerStatus, session::TodoStatus};
 use unicode_width::UnicodeWidthStr;
 
 /// The narrowest terminal that leaves room for a side column.
@@ -46,19 +46,10 @@ impl Sidebar {
         if !app.prefs.saved.borrow().sidebar || width < SIDEBAR_MIN_TERMINAL {
             return None;
         }
-        // The session is asked again only once the key changes, so a draw waits on no
-        // commit holding the session's state.
-        let key = (
-            app.selected.clone(),
-            app.mode.clone(),
-            app.projection.contract,
-        );
-        if (app.render.grants.as_ref()).is_none_or(|(read, _)| *read != key) {
-            app.render.grants = Some((key, Grants::of(app)));
-        }
-        let (_, grants) = app.render.grants.as_ref().expect("read above");
+        app.read_grants();
+        let grants = Grants::of(app);
         let capabilities = grants.shown().cloned().unwrap_or(CapabilitySet::empty());
-        let servers = mcp_servers(app, grants);
+        let servers = mcp_servers(app, &grants);
         Some(Self {
             width: sidebar_width(width),
             capabilities,
@@ -89,7 +80,9 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, sidebar: Sidebar, r
                 ("✗", format!("failed: {error}"), theme().ui.warning)
             }
             Some(McpServerStatus::Skipped) => ("○", "skipped".into(), theme().ui.muted),
-            None => ("○", "not started".into(), theme().ui.muted),
+            Some(McpServerStatus::Unstarted) | None => {
+                ("○", "not started".into(), theme().ui.muted)
+            }
         };
         let (mark, color, text) = match availability {
             Availability::Available => (mark, color, theme().ui.fg),
@@ -137,15 +130,10 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, sidebar: Sidebar, r
     }
     let lines = sections.join(&SidebarLine::Blank);
 
-    // Host capabilities take this product's titles; another host's keep their names.
-    let declared = &app.launch.identity().capabilities;
+    // Host capabilities take this product's titles; undeclared ones keep their names.
+    let declared = &app.catalog().profile.capabilities;
     let granted = (sidebar.capabilities.iter()).map(|capability| capability.title(declared));
-    let title = if app.is_view_only() {
-        "Recorded capabilities"
-    } else {
-        "Capabilities"
-    };
-    let mut pinned = vec![SidebarLine::Title(title.into())];
+    let mut pinned = vec![SidebarLine::Title("Capabilities".into())];
     pinned.extend(granted.map(|label| {
         let line = clipped(
             Line::from(format!("· {label}")),
@@ -162,7 +150,7 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, sidebar: Sidebar, r
     fill(frame, rect, theme().ui.panel);
     // The product's name heads the column, then one row of padding above and below
     // what the session shows.
-    let name = app.launch.identity().display_name;
+    let name = &app.catalog().profile.display_name;
     let name_width = (name.width() as u16).min(rect.width.saturating_sub(2));
     text(
         frame,
@@ -173,7 +161,7 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, sidebar: Sidebar, r
             1,
         ),
         clipped(
-            Line::styled(name, Style::default().add_modifier(Modifier::BOLD)),
+            Line::styled(name.clone(), Style::default().add_modifier(Modifier::BOLD)),
             name_width as usize,
         ),
         theme().ui.strong,
@@ -193,9 +181,7 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, sidebar: Sidebar, r
             let title = Line::styled(title, Style::default().add_modifier(Modifier::BOLD));
             let title = clipped(title, row.width as usize);
             text(frame, row, title, theme().ui.emphasis, theme().ui.panel);
-            if !app.is_view_only() {
-                app.render.hits.push((row, Hit::SessionTitle));
-            }
+            app.render.hits.push((row, Hit::SessionTitle));
             r(
                 rect.x,
                 rect.y + 2,
@@ -225,60 +211,46 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, sidebar: Sidebar, r
     );
 }
 
-/// What grants are read for: the viewed agent, the chosen mode, and the newest start
-/// or mode change the projection folded.
-pub(super) type GrantsKey = (
-    skyhook::identity::AgentId,
-    ModeName,
-    skyhook::session::RecordSeq,
-);
-
 /// What the viewed agent holds now, and what the root agent's next message
 /// would hold when it goes out in another mode. A draft has no agent yet, so
 /// only its chosen mode counts.
-pub(super) struct Grants {
-    running: Option<CapabilitySet>,
-    pending: Option<CapabilitySet>,
+struct Grants<'a> {
+    running: Option<&'a CapabilitySet>,
+    pending: Option<std::borrow::Cow<'a, CapabilitySet>>,
 }
 
-impl Grants {
-    fn of(app: &App) -> Self {
-        let agent = app.projection.agents.iter().find(|a| a.id == app.selected);
-        if app.is_view_only() {
+impl<'a> Grants<'a> {
+    fn of(app: &'a App) -> Self {
+        static NONE: CapabilitySet = CapabilitySet::empty();
+        if app.viewer().is_none() {
+            let catalog = app.catalog();
+            let mode = catalog.modes.get(&app.mode);
+            let new_root = mode.map_or(&NONE, |mode| &mode.new_root);
             return Self {
-                running: agent.map(|agent| agent.outline.capabilities.clone()),
-                pending: None,
+                running: None,
+                pending: Some(std::borrow::Cow::Owned(new_root.clone())),
             };
         }
-        // A session also knows when the configuration redefined the root's mode.
-        let pending = app.selected.path().is_empty()
-            && app
-                .session()
-                .is_none_or(|session| session.changes_mode(&app.mode));
-        Self {
-            // The journal can overstate a reopened session's agents; ask the session.
-            running: (app.session()).and_then(|session| session.agent_capabilities(&app.selected)),
-            pending: pending
-                .then(|| mode_capabilities(app, &app.mode).unwrap_or(CapabilitySet::empty())),
+        match app.grants() {
+            Some(grants) => Self {
+                running: grants.running.as_ref(),
+                pending: grants.sent.get(&app.mode).map(std::borrow::Cow::Borrowed),
+            },
+            // Until the session answers: what the journal recorded, which can
+            // overstate a reopened session's agents.
+            None => {
+                let agent = app.projection.agents.iter().find(|a| a.id == app.selected);
+                Self {
+                    running: agent.map(|agent| &agent.outline.capabilities),
+                    pending: None,
+                }
+            }
         }
     }
 
     /// A pending choice shows what that mode grants instead of what is running.
     fn shown(&self) -> Option<&CapabilitySet> {
-        self.pending.as_ref().or(self.running.as_ref())
-    }
-}
-
-/// What sending the root agent into `mode` would grant it under the launch's
-/// ceiling; without depth to give, it cannot start children.
-fn mode_capabilities(app: &App, mode: &ModeName) -> Option<CapabilitySet> {
-    match app.session() {
-        Some(session) => session.root_grants(mode),
-        None => {
-            let config = app.launch.model().config().config();
-            let ceiling = (app.launch).ceiling(false, skyhook::product::Attendance::Attended);
-            Some((config.modes.get(mode)?).grants(&ceiling, config.max_child_depth))
-        }
+        self.pending.as_deref().or(self.running)
     }
 }
 
@@ -298,22 +270,25 @@ struct McpRow {
     availability: Availability,
 }
 
-/// Configured servers the shown `grants` permit, plus, while a mode choice is
-/// pending for a running agent, those it would lose.
+/// The session's servers, a draft's those it would get, that the shown `grants`
+/// permit, plus, while a mode choice is pending for a running agent, those it would lose.
 fn mcp_servers(app: &App, grants: &Grants) -> Vec<McpRow> {
-    if app.is_view_only() {
-        return Vec::new();
-    }
-    let mut statuses = app
-        .session()
-        .map(|session| session.mcp_servers())
-        .unwrap_or_default();
-    let configured = &app.launch.model().config().config().mcp;
-    let rows = configured.iter().filter_map(|(name, config)| {
-        let permits = |granted: &Option<CapabilitySet>| {
-            granted.as_ref().map(|granted| config.permitted_by(granted))
+    let statuses = app.facts().map(|_| &app.snapshot.mcp);
+    let drafted = app.catalog().default_mcp();
+    let gets =
+        |name: &String| statuses.map_or(drafted.contains(name), |got| got.contains_key(name));
+    let catalog = app.catalog();
+    let servers = catalog.mcp.iter().filter(|(name, _)| gets(name));
+    let rows = servers.filter_map(|(name, server)| {
+        let permits = |granted: Option<&CapabilitySet>| {
+            granted.map(|granted| {
+                server
+                    .requires
+                    .iter()
+                    .all(|needed| granted.contains(needed))
+            })
         };
-        let availability = match (permits(&grants.running), permits(&grants.pending)) {
+        let availability = match (permits(grants.running), permits(grants.pending.as_deref())) {
             (Some(false), Some(true)) => Availability::Added,
             (Some(true), Some(false)) => Availability::Removed,
             (_, Some(true)) | (Some(true), None) => Availability::Available,
@@ -321,7 +296,7 @@ fn mcp_servers(app: &App, grants: &Grants) -> Vec<McpRow> {
         };
         Some(McpRow {
             name: name.clone(),
-            status: statuses.remove(name),
+            status: statuses.and_then(|statuses| statuses.get(name).cloned()),
             availability,
         })
     });
@@ -413,7 +388,7 @@ fn draw_rows(frame: &mut Frame, rect: Rect, rows: &[(u16, SidebarLine)]) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use skyhook::tool::policy::Capability;
+    use skyhook_display::tool::policy::Capability;
 
     #[test]
     fn capability_labels_fit_one_row_of_the_narrowest_sidebar() {
@@ -449,46 +424,38 @@ pub(crate) mod tests {
         let (_root, mut app) = draft_fixture().await;
         app.prefs.saved.borrow_mut().sidebar = true;
         let mut product = Fixture::default();
-        product.identity.capabilities = vec![skyhook::tool::policy::HostCapabilityDeclaration {
-            name: "example.review".parse().unwrap(),
-            title: "Review findings",
-        }];
+        product.profile.capabilities =
+            vec![skyhook_display::tool::policy::HostCapabilityDeclaration {
+                name: "example.review".parse().unwrap(),
+                title: "Review findings".into(),
+            }];
         let yaml =
             format!("{CONFIG}modes:\n  general:\n    capabilities: [read, example.review]\n");
-        let mode = skyhook::launch::request::PermissionRequest::Mode(None);
-        app.relaunch(&product, &yaml, mode).await;
+        app.relaunch(&product, &yaml).await;
         let screen = draw_sized(&mut app, 120, 30);
         assert!(screen.contains("· Review findings"), "{screen}");
-    }
-
-    /// The capability names the sidebar shows for `app`'s viewed agent.
-    pub(crate) fn recorded_capabilities(app: &App) -> Vec<String> {
-        let grants = Grants::of(app);
-        assert!(grants.pending.is_none());
-        assert!(mcp_servers(app, &grants).is_empty());
-        let shown = grants.shown().unwrap();
-        shown
-            .iter()
-            .map(|capability| capability.to_string())
-            .collect()
     }
 
     #[tokio::test]
     async fn mcp_servers_follow_the_chosen_mode_and_mark_pending_changes() {
         use crate::tests::CONFIG;
-        use crate::tui::app::tests::{attach, draft_fixture};
+        use crate::tui::app::tests::{attach, draft_fixture, grants_read, shut_down, shutdown};
         use Availability::*;
-        use skyhook::launch::request::PermissionRequest;
         let (_root, mut app) = draft_fixture().await;
-        let missing = app.launch.workspace().join("missing-mcp-server");
+        let missing = app.workspace.join("missing-mcp-server");
         let missing = serde_json::to_string(&missing.to_string_lossy()).unwrap();
-        let mode = |name: &str| PermissionRequest::Mode(Some(name.parse().unwrap()));
-        let configure = async |app: &mut App, general: &str, tools: &str, root| {
-            let yaml = format!(
-                "{CONFIG}modes:\n  general:\n    capabilities: [{general}]\n  tools:\n    capabilities: [{tools}]\nmcp:\n  reader:\n    transport: stdio\n    start_command: [{missing}]\n    capabilities: [read]\n  writer:\n    transport: stdio\n    start_command: [{missing}]\n    capabilities: [write]\n"
-            );
-            app.relaunch(&skyhook::product::Skyhook, &yaml, root).await;
-        };
+        let mode = |name: &str| Some(name.parse().unwrap());
+        let configure =
+            async |app: &mut App,
+                   general: &str,
+                   tools: &str,
+                   root: Option<skyhook_display::config::mode::ModeName>| {
+                let yaml = format!(
+                    "{CONFIG}modes:\n  general:\n    capabilities: [{general}]\n  tools:\n    capabilities: [{tools}]\nmcp:\n  reader:\n    transport: stdio\n    start_command: [{missing}]\n    capabilities: [read]\n  writer:\n    transport: stdio\n    start_command: [{missing}]\n    capabilities: [write]\n"
+                );
+                app.relaunch(&skyhook::product::Skyhook, &yaml).await;
+                app.mode = root.unwrap();
+            };
         let listed = |app: &mut App, mode: &str| {
             app.mode = mode.parse().unwrap();
             let rows = mcp_servers(app, &Grants::of(app)).into_iter();
@@ -500,7 +467,8 @@ pub(crate) mod tests {
         // A draft lists what its chosen mode permits; no mode grants `writer`.
         assert!(listed(&mut app, "general").is_empty());
         assert_eq!(listed(&mut app, "tools"), reader(Available, false));
-        // A running agent keeps its servers listed; a pending choice marks changes.
+        // A running agent keeps its servers listed; a pending choice marks changes,
+        // whichever mode is chosen once the session has said what each would grant.
         let cases = [
             ("general", vec![], "tools", reader(Added, true)),
             (
@@ -512,59 +480,35 @@ pub(crate) mod tests {
         ];
         for (running, kept, pending, changed) in cases {
             configure(&mut app, "read", "read, mcp", mode(running)).await;
-            let session = app
-                .create(skyhook::product::Opening::New(None))
-                .await
-                .unwrap()
-                .session;
-            attach(&mut app, session).await;
+            let viewer = app.create().await;
+            attach(&mut app, viewer).await;
+            grants_read(&mut app).await;
             assert_eq!(listed(&mut app, running), kept, "{running}");
             assert_eq!(listed(&mut app, pending), changed, "{running}");
-            app.session().unwrap().shutdown().await.unwrap();
+            // The capabilities shown are those the pending mode would grant.
+            let grants = Grants::of(&app);
+            let shown = grants.shown().unwrap();
+            assert_eq!(shown.contains(&Capability::Mcp), pending == "tools");
+            shut_down(&app).await;
         }
 
-        // Reopened sessions: one started with exact capabilities records no mode; in
-        // the other the configuration redefined `tools` without mcp, while `general`
-        // grants it instead. How the configuration narrows what a resumed session may
-        // use is the library's.
-        let exact = PermissionRequest::Exact(vec![Capability::Read, Capability::Mcp]);
-        let cases = [
-            (exact, "read", "read, mcp"),
-            (mode("tools"), "read, mcp", "read"),
-        ];
-        let mut reopened = Vec::new();
-        for (created, general, tools) in cases {
-            configure(&mut app, "read", "read, mcp", created).await;
-            let session = app
-                .create(skyhook::product::Opening::New(None))
-                .await
-                .unwrap()
-                .session;
-            let id = session.id();
-            session.shutdown().await.unwrap();
-            session.close().await.unwrap();
-            drop(session);
-            configure(&mut app, general, tools, mode("general")).await;
-            let session = app
-                .create(skyhook::product::Opening::Resume(id))
-                .await
-                .unwrap()
-                .session;
-            attach(&mut app, session).await;
-            reopened.push((listed(&mut app, "tools"), listed(&mut app, "general")));
-            app.session().unwrap().shutdown().await.unwrap();
-        }
-        // Without a recorded mode, any chosen mode is a pending change.
-        assert_eq!(
-            reopened[0],
-            (reader(Available, true), reader(Removed, true))
-        );
+        // A reopened session whose configuration redefined `tools` without mcp, while
+        // `general` grants it instead. How the configuration narrows what a resumed
+        // session may use is the library's.
+        configure(&mut app, "read", "read, mcp", mode("tools")).await;
+        let viewer = app.create().await;
+        let id = viewer.facts().id;
+        shutdown(&viewer).await;
+        drop(viewer);
+        configure(&mut app, "read, mcp", "read", mode("general")).await;
+        let viewer = app.resume(id).await;
+        attach(&mut app, viewer).await;
+        grants_read(&mut app).await;
         // Still able to use mcp, the root would lose it on its next message in the
         // redefined `tools`, whose name it already runs under.
-        assert_eq!(
-            reopened[1],
-            (reader(Removed, true), reader(Available, true))
-        );
+        let reopened = (listed(&mut app, "tools"), listed(&mut app, "general"));
+        assert_eq!(reopened, (reader(Removed, true), reader(Available, true)));
+        shut_down(&app).await;
     }
 
     #[tokio::test]

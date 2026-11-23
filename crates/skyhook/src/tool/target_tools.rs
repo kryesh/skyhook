@@ -1,15 +1,21 @@
 //! The target tools, what each call of them may do, and the machine each runs on:
 //! a call's operation runs there and its output is imported into the call's job.
-use crate::remote::{Flown, PreparedConnection, RemoteError};
-use crate::tool::catalog::{Flight, Invocation, RegistryError, ToolOptions, ToolPlacement};
-use crate::tool::policy::{Capability, PermissionUse, ResourceId};
+use crate::remote::{Flown, Landed, PreparedConnection, RemoteError};
+use crate::tool::catalog::{
+    Admitted, Invocation, RegistryError, TARGET, ToolOptions, ToolPlacement, Work,
+};
 use crate::tool::{ToolContext, ToolError, ToolOutput, ToolRegistryBuilder};
+use futures_util::future::BoxFuture;
+use skyhook_display::tool::policy::{Capability, PermissionUse, ResourceId};
 use skyhook_tools::{
+    arguments::{Arguments, deserialize_arguments},
     builtins::{Fetch, Glob, Read, RemoveEntry, ReplaceText, RunCommand, Search, WriteFile},
     error::AdmissionError,
     output::{OutputContext, OutputEvent, OutputSink},
-    spec::{Call, Spills, TargetTool},
-    target::ExecutionLocation,
+    path::PathArgument,
+    schema::input_schema_for,
+    spec::{Call, TargetTool},
+    target::{ExecutionLocation, TargetedPath},
 };
 use skyhook_worker::{
     local::Local,
@@ -18,7 +24,7 @@ use skyhook_worker::{
     target::Target,
 };
 
-/// The machine a call runs on: the session's own, or one a connection reaches.
+/// The machine a call runs on: this process's own, or one a connection reaches.
 #[derive(Clone)]
 pub(crate) enum ExecutionTarget {
     Local(Local),
@@ -35,8 +41,8 @@ impl ExecutionTarget {
     }
 
     /// Each target on the route the machine was reached along, at the revision its
-    /// connection was admitted at: none for the session's own.
-    pub(crate) fn route(&self) -> crate::target::Revisions {
+    /// connection was admitted at: none for the root, wherever it is.
+    pub(crate) fn route(&self) -> skyhook_config::target::Revisions {
         match self {
             Self::Local(_) => Vec::new(),
             Self::Remote(remote) => remote.admitted().clone(),
@@ -113,26 +119,33 @@ pub(crate) fn register(builder: &mut ToolRegistryBuilder) -> Result<(), Registry
 }
 
 /// A tool that reads where its `target` selects.
-fn reads<A>() -> ToolOptions<A> {
+fn reads() -> ToolOptions {
     ToolOptions::new(vec![Capability::Read]).placement(ToolPlacement::TargetedWorkspace)
 }
 
 /// A tool that writes where its caller works.
-fn writes<A>() -> ToolOptions<A> {
+fn writes() -> ToolOptions {
     ToolOptions::new(vec![Capability::Write]).placement(ToolPlacement::InheritWorkspace)
 }
 
 pub(crate) fn filesystem(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryError> {
-    register_target::<Read>(builder, reads())?;
-    let source = <<WriteFile as TargetTool>::Admitted>::source;
-    register_target::<WriteFile>(builder, writes().argument_source(source))?;
-    register_target::<ReplaceText>(builder, writes())?;
-    register_target::<RemoveEntry>(builder, writes())
+    register_target::<Read>(builder, reads(), None, None)?;
+    // The source's `target` follows the tool-level target rules.
+    let source = writes().conditional_nested_input(
+        TargetedPath::SCHEMA,
+        TARGET,
+        Capability::Targets,
+        TargetedPath::target_schema(&schemars::generate::Contract::Deserialize),
+    );
+    let named = <<WriteFile as TargetTool>::Admitted>::source;
+    register_target::<WriteFile>(builder, source, None, Some(named))?;
+    register_target::<ReplaceText>(builder, writes(), None, None)?;
+    register_target::<RemoveEntry>(builder, writes(), None, None)
 }
 
 pub(crate) fn search(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryError> {
-    register_target::<Search>(builder, reads())?;
-    register_target::<Glob>(builder, reads())
+    register_target::<Search>(builder, reads(), None, None)?;
+    register_target::<Glob>(builder, reads(), None, None)
 }
 
 pub(crate) fn exec(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryError> {
@@ -141,85 +154,127 @@ pub(crate) fn exec(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryErro
         .managed_agent()
         .named()
         .background();
-    register_target::<RunCommand>(builder, options)
+    register_target::<RunCommand>(builder, options, None, None)
 }
 
 pub(crate) fn fetch(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryError> {
     let options = ToolOptions::new(vec![Capability::Network])
-        .argument_permissions(
-            |location, plan: &<Fetch as skyhook_tools::spec::TargetTool>::Admitted| {
-                let origin = ResourceId::network(&location.target, &plan.url.origin());
-                Ok(vec![PermissionUse::new(Capability::Network, origin)])
-            },
-        )
         .conditional_input("save_to", Capability::Write, Fetch::save_to_schema())
         .placement(ToolPlacement::TargetedWorkspace)
         .background()
         .named();
-    register_target::<Fetch>(builder, options)
+    let origin = |location: &ExecutionLocation, plan: &<Fetch as TargetTool>::Admitted| {
+        let origin = ResourceId::network(&location.target, &plan.url.origin());
+        vec![PermissionUse::new(Capability::Network, origin)]
+    };
+    register_target::<Fetch>(builder, options, Some(origin), None)
 }
 
-/// Register target tool `S`, admitted under `options`, its remote calls starting
-/// their operation in the flight that resolves their paths. A tool without a result
-/// schema completes without a result.
-fn register_target<S: TargetTool>(
+type Derived<A> = fn(&ExecutionLocation, &A) -> Vec<PermissionUse>;
+type Named<A> = fn(&A) -> Option<&TargetedPath>;
+
+/// Register target tool `S` under `options`, each call's admitted input deriving its
+/// `permissions` where it runs and naming its `source`. A tool without a result schema
+/// completes without a result.
+pub(crate) fn register_target<S: TargetTool>(
     builder: &mut ToolRegistryBuilder,
-    options: ToolOptions<S::Admitted>,
+    options: ToolOptions,
+    permissions: Option<Derived<S::Admitted>>,
+    source: Option<Named<S::Admitted>>,
 ) -> Result<(), RegistryError> {
-    let options = options.argument_paths(S::paths);
     let (options, completes) = match S::result_schema() {
         Some(schema) => (options.output_schema(schema), true),
         None => (options, false),
     };
-    let fly = move |admitted: &mut _, paths, connection, site| {
-        fly::<S>(admitted, paths, connection, site, completes)
+    let schema = input_schema_for::<S::Input>();
+    let typed = schema.clone();
+    let admit = move |arguments: &Arguments, location: &ExecutionLocation| {
+        let admitted = S::admit(deserialize_arguments::<S::Input>(&typed, arguments)?)?;
+        Ok(Admitted {
+            permissions: permissions.map_or_else(Vec::new, |derive| derive(location, &admitted)),
+            source: source.and_then(|named| named(&admitted).cloned()),
+            job: None,
+            result_schema: None,
+            work: Work::Target(Box::new(Typed::<S> {
+                admitted,
+                flown: None,
+                completes,
+            })),
+        })
     };
-    let invoke = move |admitted| invocation::<S>(completes, Prepared::Admitted(admitted));
-    let options = options.flight(std::sync::Arc::new(fly));
-    builder.register_checked(S::NAME, S::DESCRIPTION, options, S::admit, invoke)?;
+    builder.register_schema(S::NAME, S::DESCRIPTION, schema, options, admit)?;
     Ok(())
 }
 
-/// What a call runs: its admitted input, or its operation, already in flight, with
-/// what rendering it keeps.
-enum Prepared<S: TargetTool> {
-    Admitted(S::Admitted),
-    Flown(S::Rendering, Flown<S::Op>),
+/// Where a flown call runs, what its process is given there beside the machine's own
+/// environment, and what its target keeps in files instead of sending back.
+pub(crate) type FlightSite = (
+    ExecutionLocation,
+    skyhook_worker::origin::ProcessEnvironment,
+    skyhook_tools::spec::Spills,
+);
+
+/// A target tool's admitted call, as the executor holds it whatever its tool.
+pub(crate) trait TargetCall: Send {
+    fn paths(&mut self) -> Vec<PathArgument<'_>>;
+    fn fly<'a>(
+        &'a mut self,
+        connection: &'a PreparedConnection,
+        site: FlightSite,
+    ) -> Option<BoxFuture<'a, Result<Landed, AdmissionError>>>;
+    fn flew(&self) -> bool;
+    fn invoke(self: Box<Self>) -> Invocation;
 }
 
-/// The call that runs `prepared`.
-fn invocation<S: TargetTool>(completes: bool, prepared: Prepared<S>) -> Invocation {
-    let run = move |context| run::<S>(context, prepared);
-    match completes {
-        true => Invocation::new(run),
-        false => Invocation::unit(async move |context| run(context).await.map(drop)),
-    }
-}
-
-/// Build `admitted`'s operation, once, and start it on `connection` in the flight
-/// that resolves its `paths` there; the call then renders from `admitted` as its
-/// paths resolved.
-fn fly<S: TargetTool>(
-    admitted: &mut S::Admitted,
-    paths: op::Resolve,
-    connection: PreparedConnection,
-    (location, spills): (ExecutionLocation, Spills),
+/// A call of `S`: its admitted input, with its operation once that is in flight.
+struct Typed<S: TargetTool> {
+    admitted: S::Admitted,
+    flown: Option<Flown<S::Op>>,
     completes: bool,
-) -> Flight<S::Admitted> {
-    // Off the session host a process runs in its target's own environment, and
-    // building the operation records nothing.
-    let output = OutputContext::new(std::sync::Arc::new(Unrecorded));
-    let (environment, cancellation) = Default::default();
-    let call = Call::new(location, environment, cancellation, output, spills);
-    let op = (S::op(admitted, &call))
-        .map_err(|error| AdmissionError::from_diagnostic(error.diagnostic(), None));
-    Box::pin(async move {
-        let (landed, flown) = connection.contain(paths, op?).await?;
-        let invoke = move |admitted| {
-            invocation::<S>(completes, Prepared::Flown(S::rendering(admitted), flown))
-        };
-        Ok((landed, Box::new(invoke) as _))
-    })
+}
+
+impl<S: TargetTool> TargetCall for Typed<S> {
+    fn paths(&mut self) -> Vec<PathArgument<'_>> {
+        S::paths(&mut self.admitted)
+    }
+
+    /// Build the operation, once, and start it on `connection` in the flight that
+    /// resolves its paths there; the call then renders from its input as its paths
+    /// resolved.
+    fn fly<'a>(
+        &'a mut self,
+        connection: &'a PreparedConnection,
+        (location, environment, spills): FlightSite,
+    ) -> Option<BoxFuture<'a, Result<Landed, AdmissionError>>> {
+        let paths = skyhook_tools::path::request(&S::paths(&mut self.admitted), &location)?;
+        Some(Box::pin(async move {
+            // Building the operation records nothing.
+            let output = OutputContext::new(std::sync::Arc::new(Unrecorded));
+            let call = Call::new(location, environment, Default::default(), output, spills);
+            let op = (S::op(&mut self.admitted, &call))
+                .map_err(|error| AdmissionError::from_diagnostic(error.diagnostic(), None))?;
+            let (landed, flown) = connection.contain(paths, op).await?;
+            self.flown = Some(flown);
+            Ok(landed)
+        }))
+    }
+
+    fn flew(&self) -> bool {
+        self.flown.is_some()
+    }
+
+    fn invoke(self: Box<Self>) -> Invocation {
+        let Self {
+            admitted,
+            flown,
+            completes,
+        } = *self;
+        let run = move |context| run::<S>(context, admitted, flown);
+        match completes {
+            true => Invocation::new(run),
+            false => Invocation::unit(async move |context| run(context).await.map(drop)),
+        }
+    }
 }
 
 /// Where building an operation would record output, which it never does.
@@ -233,7 +288,8 @@ impl OutputSink for Unrecorded {
 
 async fn run<S: TargetTool>(
     context: ToolContext,
-    prepared: Prepared<S>,
+    mut admitted: S::Admitted,
+    flown: Option<Flown<S::Op>>,
 ) -> Result<ToolOutput, ToolError> {
     let target = context.target()?.clone();
     let output = crate::job::output::HostOutput::new(context.jobs(), context.job()).await;
@@ -246,14 +302,11 @@ async fn run<S: TargetTool>(
     )
     .with_source(context.source().cloned());
     let result = async {
-        let (rendering, running) = match prepared {
-            Prepared::Admitted(mut admitted) => {
-                let op = S::op(&mut admitted, &call)?;
-                (S::rendering(admitted), target.run(op).await?)
-            }
-            Prepared::Flown(rendering, flown) => (rendering, flown.running()),
+        let running = match flown {
+            None => target.run(S::op(&mut admitted, &call)?).await?,
+            Some(flown) => flown.running(),
         };
-        S::render(rendering, running, &call).await
+        S::render(admitted, running, &call).await
     }
     .await;
     output.context().settle().await?;
@@ -327,7 +380,7 @@ mod tests {
     async fn file(
         runtime: &crate::tests::TestRuntime,
         job: skyhook_worker::job::JobId,
-    ) -> crate::job::FieldFile {
+    ) -> skyhook_display::job::FieldFile {
         let args = crate::job::output::OutputArgs::new(job);
         let (cancellation, capabilities) = Default::default();
         let inspected =
@@ -342,7 +395,7 @@ mod tests {
     /// What a model's `jobs` call with `arguments` shows: its preview, or its failure.
     async fn jobs(
         executor: &crate::tool::executor::ToolExecutor,
-        agent: &crate::identity::AgentId,
+        agent: &skyhook_display::identity::AgentId,
         arguments: Value,
     ) -> Result<Value, String> {
         let read = executor.run_model(agent, "jobs", arguments).await;
@@ -356,7 +409,7 @@ mod tests {
     /// One page of `field` of `job`, from line `start`, as a model's `jobs` call reads it.
     async fn page(
         executor: &crate::tool::executor::ToolExecutor,
-        agent: &crate::identity::AgentId,
+        agent: &skyhook_display::identity::AgentId,
         (job, field, start): (skyhook_worker::job::JobId, &str, usize),
     ) -> Result<Value, String> {
         let arguments = json!({"job": job, "field": field, "start": start, "limit": 2});
@@ -370,12 +423,12 @@ mod tests {
         job: skyhook_worker::job::JobId,
     ) -> Result<Value, String> {
         let agent = &runtime.agent;
-        let spec = crate::job::JobSpec {
+        let spec = skyhook_display::job::JobSpec {
             background: true,
-            role: crate::job::JobRole::Script,
-            ..crate::job::JobSpec::test(agent.clone(), "script")
+            role: skyhook_display::job::JobRole::Script,
+            ..crate::tests::job_spec("script")
         };
-        let script = runtime.jobs.create(spec).await.unwrap();
+        let script = runtime.jobs.create(agent, spec).await.unwrap();
         let kind = crate::tool::catalog::InvocationKind::Script;
         let arguments = json!({"job": job});
         let read = executor.execute_as(kind, agent.clone(), "jobs", arguments, Some(script.id()));
@@ -414,9 +467,12 @@ mod tests {
             (&json!("/result/stdout"), &json!(2000))
         );
         assert!(stdout.contains(&format!("lines {}–", cut["next_start"])));
-        // The session's user is told the file that holds the stream.
+        // The session's user is told the file that holds the stream, on the target
+        // that wrote it.
         let whole: String = (1..=2000).map(|line| format!("{line}\n")).collect();
         let kept = file(&runtime, ran.job).await;
+        let root = skyhook_config::target::TargetRef::Root;
+        assert_eq!(kept.place, skyhook_display::job::FilePlace::Target(root));
         let spills = runtime.root.path().join("spills");
         assert!(kept.path.as_str().starts_with(spills.to_str().unwrap()));
         assert_eq!(std::fs::read_to_string(kept.path.as_str()).unwrap(), whole);
@@ -589,7 +645,8 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
     #[tokio::test]
     async fn a_resumed_session_reads_its_saved_output_and_asks_for_a_referenced_file() {
         use crate::tests::RecordingPolicy;
-        use crate::tool::policy::{PermissionUse, PolicyDecision, ResourceId};
+        use crate::tool::policy::PolicyDecision;
+        use skyhook_display::tool::policy::PermissionUse;
         let runtime = crate::tests::TestRuntime::new().await.spilling_past(4096);
         let granting = || {
             RecordingPolicy::deciding(|request| PolicyDecision::Allow {
@@ -624,7 +681,7 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
             panic!("the page of the file asked once: {requests:?}")
         };
         assert_eq!(request.tool, "jobs");
-        let file = ResourceId::path(&"root".parse().unwrap(), &path);
+        let file = crate::tests::path_resource(&"root".parse().unwrap(), &path);
         assert!(
             request
                 .permissions
@@ -634,12 +691,12 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         let whole = held(&runtime, &resumed, read.job).await.unwrap();
         assert_eq!(whole["result"]["content"], text);
 
-        let spec = crate::job::JobSpec {
+        let spec = skyhook_display::job::JobSpec {
             background: true,
-            role: crate::job::JobRole::Script,
-            ..crate::job::JobSpec::test(agent.clone(), "script")
+            role: skyhook_display::job::JobRole::Script,
+            ..crate::tests::job_spec("script")
         };
-        let script = runtime.jobs.create(spec).await.unwrap();
+        let script = runtime.jobs.create(agent, spec).await.unwrap();
         let kind = crate::tool::catalog::InvocationKind::Script;
         let scripted =
             resumed.execute_as(kind, agent.clone(), "read", arguments, Some(script.id()));
@@ -714,8 +771,8 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
     /// caller may write.
     #[test]
     fn fetch_saves_to_a_file_only_where_the_caller_may_write() {
-        use crate::identity::{AgentId, SessionId};
-        use crate::tool::policy::{Capability, CapabilitySet};
+        use skyhook_display::identity::{AgentId, SessionId};
+        use skyhook_display::tool::policy::{Capability, CapabilitySet};
         let mut builder = crate::tool::ToolRegistryBuilder::default();
         super::fetch(&mut builder).unwrap();
         let registry = builder.build();

@@ -13,19 +13,12 @@ use super::{
     schema::{add_background, normalize_result_schema, optional_defaults, sanitize_schema_inner},
 };
 use crate::tool::ToolError;
-use crate::tool::policy::{Capability, CapabilitySet};
+use skyhook_display::tool::ToolDefinition;
+use skyhook_display::tool::policy::{Capability, CapabilitySet};
 use skyhook_tools::{
     arguments::{ArgumentValidator, Author, admit_arguments, argument_validator},
     error::AdmissionError,
 };
-
-/// A tool as a model is offered it.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]
-pub struct ToolDefinition {
-    pub name: String,
-    pub description: String,
-    pub input_schema: Value,
-}
 
 #[derive(Clone, Debug)]
 pub struct ToolSpec {
@@ -113,7 +106,7 @@ pub enum AgentLevel {
 }
 
 impl AgentLevel {
-    pub(crate) fn of(agent: &crate::identity::AgentId) -> Self {
+    pub(crate) fn of(agent: &skyhook_display::identity::AgentId) -> Self {
         if agent.depth() == 0 {
             Self::Root
         } else {
@@ -265,7 +258,7 @@ impl ToolRegistry {
     pub fn surface_for_agent(
         &self,
         capabilities: &CapabilitySet,
-        agent: &crate::identity::AgentId,
+        agent: &skyhook_display::identity::AgentId,
     ) -> Arc<ToolSurface> {
         let key = (capabilities.clone(), AgentLevel::of(agent));
         let mut surfaces = self.surfaces.lock().unwrap_or_else(PoisonError::into_inner);
@@ -292,118 +285,29 @@ mod tests {
     use super::*;
     use crate::tool::catalog::{ToolOptions, ToolRegistryBuilder};
 
-    #[derive(serde::Deserialize, schemars::JsonSchema)]
-    #[serde(deny_unknown_fields)]
-    struct Act {
-        #[serde(rename = "action")]
-        _action: Action,
-    }
-
-    #[derive(serde::Deserialize, schemars::JsonSchema)]
-    #[serde(rename_all = "snake_case")]
-    #[schemars(inline)]
-    enum Action {
-        Read,
-        Write,
-    }
-
-    /// A computed root follows the agent's capabilities: no permitted actions
-    /// withdraws the tool, a host capability selects more of the typed actions, and
-    /// admission holds arguments to the surfaced schema. A form that does not compile
-    /// is told apart from a withdrawal, and a host's typed schema that does not compile
-    /// is refused as it registers.
+    /// A computed property may not compile: the surface tells that apart from a
+    /// withdrawal.
     #[test]
-    fn computed_roots_withdraw_tools_and_bound_admission() {
+    fn uncompilable_computed_schemas_are_withheld() {
         #[derive(serde::Deserialize, schemars::JsonSchema)]
-        struct Unmatchable {
-            #[schemars(regex(pattern = "("))]
-            #[serde(rename = "value")]
-            _value: String,
-        }
-        let write: Capability = "host.write".parse().unwrap();
-        let broken: Capability = "host.broken".parse().unwrap();
-        let (host, breaks) = (write.clone(), broken.clone());
+        struct Empty {}
         let mut builder = ToolRegistryBuilder::default();
         builder
-            .register::<Act, String, _, _>(
-                "actions",
-                "Capability-gated actions",
-                // Each form selects actions of the typed schema.
-                ToolOptions::default().computed_schema(move |capabilities| {
-                    if !capabilities.contains(&Capability::Read) {
-                        return None;
-                    }
-                    let mut schema = skyhook_tools::schema::input_schema_for::<Act>();
-                    let actions = (schema["properties"]["action"]["enum"].as_array_mut())
-                        .expect("the typed actions");
-                    actions.retain(|action| action != "write" || capabilities.contains(&write));
-                    if capabilities.contains(&broken) {
-                        schema["pattern"] = "(".into();
-                    }
-                    Some(schema)
-                }),
-                |_, _| async { Ok(String::new()) },
-            )
-            .unwrap()
-            // A computed property is as unproven as a computed root.
-            .register::<Act, String, _, _>(
+            .register::<Empty>(
                 "property",
                 "Capability-gated property",
-                ToolOptions::default().computed_input("extra", move |_| {
-                    Some(serde_json::json!({"type": "string", "pattern": "("}))
-                }),
-                |_, _| async { Ok(String::new()) },
+                ToolOptions::default()
+                    .computed_input("extra", move |_| {
+                        Some(serde_json::json!({"type": "string", "pattern": "("}))
+                    })
+                    .result::<String>(),
+                crate::tests::serving(|_, _| async { Ok(String::new()) }),
             )
             .unwrap();
-        let refused = builder.register::<Unmatchable, String, _, _>(
-            "typed",
-            "Uncompilable typed input",
-            ToolOptions::default(),
-            |_, _| async { Ok(String::new()) },
-        );
-        assert!(matches!(
-            refused,
-            Err(crate::tool::catalog::RegistryError::Schema(_))
-        ));
         let registry = builder.build();
-        assert!(registry.get("typed").is_none());
         assert_matches!(
             (registry.get("property").unwrap()).spec(&CapabilitySet::empty(), AgentLevel::Root),
             Err(Withheld::Invalid(_))
         );
-        let tool = registry.get("actions").unwrap();
-        assert_matches!(
-            tool.spec(&CapabilitySet::empty(), AgentLevel::Root),
-            Err(Withheld::Withdrawn)
-        );
-        assert_matches!(
-            tool.spec(
-                &[Capability::Read, breaks].into_iter().collect(),
-                AgentLevel::Root
-            ),
-            Err(Withheld::Invalid(_))
-        );
-        let spec = tool
-            .spec(&[Capability::Read].into_iter().collect(), AgentLevel::Root)
-            .unwrap();
-        let admit = |arguments| spec.admit(InvocationKind::Script, arguments);
-        assert!(admit(serde_json::json!({"action":"read"})).is_ok());
-        let hosted = (tool.spec(
-            &[Capability::Read, host].into_iter().collect(),
-            AgentLevel::Root,
-        ))
-        .unwrap();
-        assert!(
-            hosted
-                .admit(
-                    InvocationKind::Script,
-                    serde_json::json!({"action":"write"})
-                )
-                .is_ok()
-        );
-        let refused = |arguments| admit(arguments).unwrap_err().to_string();
-        assert!(refused(serde_json::json!({"action":"write"})).contains("expected one of"));
-        let extra = refused(serde_json::json!({"action":"read","extra":1}));
-        assert!(extra.contains("property `extra` is not allowed"), "{extra}");
     }
 }

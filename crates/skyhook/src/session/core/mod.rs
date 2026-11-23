@@ -7,29 +7,33 @@
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use chrono::Utc;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 
-use super::{
-    EventRecord, JournalFailure, RecordSeq, SessionError, SessionEvent, db, store::SessionLock,
-};
-use crate::identity::{AgentId, SessionId};
-use crate::session::{ObservedEvent, RuntimeEvent};
+use super::{SessionError, db, store::SessionLock};
+use crate::target::TargetDefinition;
+use skyhook_display::identity::{AgentId, SessionId};
+use skyhook_display::session::{EventRecord, RecordSeq, SessionEvent, SessionPhase};
+use skyhook_display::session::{ObservedEvent, RuntimeEvent};
 use skyhook_worker::job::JobId;
 
 mod phase;
-pub(crate) use phase::Command;
 use phase::Dated;
-pub use phase::SessionPhase;
+pub(crate) use phase::{Command, refusal};
+mod listed;
+use listed::Listed;
 mod state;
 pub(crate) use state::CoreState;
 pub(super) use state::{Counters, Observed};
 mod waits;
 pub(crate) use waits::{Dirty, Key, Wait};
 
-/// What a command journals in one transaction, the output it saves in that
-/// transaction, and what it changes live in the critical section that applies it.
+/// What a command journals in one transaction, the target definitions and the output
+/// it saves in that transaction, and what it changes live in the critical section that
+/// applies it.
 pub(crate) struct Plan<T> {
     entries: Vec<(AgentId, SessionEvent)>,
+    /// The definitions the entries pin, which the journal keeps beside them.
+    targets: Vec<TargetDefinition>,
     outputs: Vec<Prepared>,
     live: Live<T>,
 }
@@ -51,6 +55,7 @@ impl<T> Plan<T> {
         let live = Box::new(live);
         Self {
             entries,
+            targets: Vec::new(),
             outputs: Vec::new(),
             live,
         }
@@ -73,7 +78,12 @@ impl<T> Plan<T> {
             map(live(state, records))
         };
         entries.extend(self.entries);
-        Plan::new(entries, live).saving(self.outputs)
+        (Plan::new(entries, live).defining(self.targets)).saving(self.outputs)
+    }
+
+    pub(crate) fn defining(mut self, targets: impl IntoIterator<Item = TargetDefinition>) -> Self {
+        self.targets.extend(targets);
+        self
     }
 
     /// Also save `outputs`, the products of the finishes the plan journals.
@@ -96,9 +106,14 @@ pub(super) struct Shared {
     state: RwLock<CoreState>,
     observed: Mutex<Observed>,
     pub(super) events: broadcast::Sender<ObservedEvent>,
+    /// How many times what the list row of the session shows beside its counters changed
+    /// since it opened.
+    pub(super) listed: watch::Sender<u64>,
     /// Every task the session runs stops once this is cancelled, as when its
     /// journal fails.
     pub(super) root: crate::job::CancellationToken,
+    /// The core's queue, held weakly, as its thread holds this.
+    commands: tokio::sync::mpsc::WeakUnboundedSender<Work>,
 }
 
 /// The locks taken after the writer's connection, in this order. A commit holds the
@@ -212,36 +227,56 @@ impl Shared {
         })
     }
 
-    /// Fold and publish an update the journal does not carry.
-    pub(super) fn post(&self, event: RuntimeEvent) {
+    /// Fold and publish an update the journal does not carry, at the revision
+    /// returned.
+    pub(super) fn post(&self, event: RuntimeEvent) -> u64 {
         let mut observed = self.observed();
-        observed.post(event.clone());
-        let _ = self.events.send(observed.publish(event));
+        // Only the core writes its state, so a change of whether a prompt stands, which
+        // its list row shows, is the core's to read.
+        if observed.post(event.clone())
+            && let Some(commands) = self.commands.upgrade()
+        {
+            queue(&commands, Writer::asked);
+        }
+        let published = observed.publish(event);
+        let revision = published.revision;
+        let _ = self.events.send(published);
+        revision
     }
 
     /// Fold `event`, streamed for `request`, publishing `Observed::stream`'s notice,
     /// if any.
     pub(super) fn stream(
         &self,
-        request: (AgentId, crate::session::RequestSeq),
-        event: crate::provider::protocol::ResponseEvent,
+        request: (AgentId, skyhook_display::session::RequestSeq),
+        event: skyhook_display::provider::protocol::ResponseEvent,
     ) {
         let mut observed = self.observed();
-        if let Some(event) = observed.stream(request, event) {
-            let _ = self.events.send(observed.publish(event));
+        if let Some(notice) = observed.stream(request, event) {
+            let _ = self.events.send(notice);
         }
     }
 
     /// Publish `Observed::output_changed`'s notice, if any.
     pub(super) fn output_changed(&self, run: crate::job::Run) {
         let mut observed = self.observed();
-        if let Some(event) = observed.output_changed(run) {
-            let _ = self.events.send(observed.publish(event));
+        if let Some(notice) = observed.output_changed(run) {
+            let _ = self.events.send(notice);
         }
     }
 }
 
 type Work = Box<dyn FnOnce(&mut Writer) + Send>;
+
+/// Send `work` to the core thread, which runs it once what was sent before it has run; a
+/// panic in it stops the session.
+fn queue(
+    commands: &tokio::sync::mpsc::UnboundedSender<Work>,
+    work: impl FnOnce(&mut Writer) + Send + 'static,
+) {
+    // The thread outlives every sender, so the queue is open.
+    let _ = commands.send(Box::new(move |writer| drop(guarded(writer, work))));
+}
 
 /// What a group of commands leaves until its sync, in the order they left it.
 enum Outgoing {
@@ -250,7 +285,7 @@ enum Outgoing {
     /// fails, a command that committed reports that failure instead.
     Reply {
         committed: bool,
-        send: Box<dyn FnOnce(Option<JournalFailure>) + Send>,
+        send: Box<dyn FnOnce(Option<Arc<SessionError>>) + Send>,
     },
 }
 
@@ -259,23 +294,6 @@ enum Outgoing {
 pub(super) struct Core {
     commands: Option<tokio::sync::mpsc::UnboundedSender<Work>>,
     thread: Option<std::thread::JoinHandle<()>>,
-}
-
-/// Queues work on a core it neither keeps running nor ever ends: once the
-/// session's handles are gone, what it posts is dropped.
-#[derive(Clone)]
-pub(crate) struct WeakCore(tokio::sync::mpsc::WeakUnboundedSender<Work>);
-
-impl WeakCore {
-    /// Change facts the journal does not record, behind every command queued
-    /// before it, if the session is still open.
-    pub(crate) fn enqueue(&self, change: impl FnOnce(&mut CoreState) + Send + 'static) {
-        if let Some(commands) = self.0.upgrade() {
-            let work =
-                move |writer: &mut Writer| drop(guarded(writer, |writer| writer.change(change)));
-            let _ = commands.send(Box::new(work));
-        }
-    }
 }
 
 /// Updates an observer may fall behind by before it lags.
@@ -292,13 +310,17 @@ impl Core {
         owner: Option<SessionLock>,
     ) -> Result<(Arc<Shared>, Self), SessionError> {
         state.seed_activity();
+        let told = state.listed.clone();
+        let (commands, mut queue) = tokio::sync::mpsc::unbounded_channel::<Work>();
         let shared = Arc::new(Shared {
             id,
             directory,
             state: RwLock::new(state),
             observed: Mutex::new(observed),
             events: broadcast::channel(PUBLICATION_CAPACITY).0,
+            listed: watch::Sender::new(0),
             root: crate::job::CancellationToken::new(),
+            commands: commands.downgrade(),
         });
         let mut writer = Writer {
             db,
@@ -310,6 +332,7 @@ impl Core {
             commits: 0,
             synced: 0,
             outbox: Vec::new(),
+            told,
             #[cfg(test)]
             fail_committed: false,
         };
@@ -320,7 +343,6 @@ impl Core {
         }
         // What a command drops, as an abandoned job lease, may spawn its cleanup.
         let runtime = tokio::runtime::Handle::current();
-        let (commands, mut queue) = tokio::sync::mpsc::unbounded_channel::<Work>();
         let thread = std::thread::Builder::new()
             .name(format!("session-{id}"))
             .spawn(move || {
@@ -368,7 +390,7 @@ impl Core {
             let commits = writer.commits;
             let value = guarded(writer, work);
             let committed = writer.commits != commits;
-            let send = move |failure: Option<JournalFailure>| {
+            let send = move |failure: Option<Arc<SessionError>>| {
                 let value =
                     failure.map_or(value, |failure| Err(SessionError::JournalFailed(failure)));
                 drop(reply.send(value));
@@ -379,15 +401,9 @@ impl Core {
         result.await.unwrap_or(Err(SessionError::WriterLost))
     }
 
-    pub(super) fn downgrade(&self) -> WeakCore {
-        let commands = self.commands.as_ref().expect("open until dropped");
-        WeakCore(commands.downgrade())
-    }
-
     /// Queue `work` behind every command queued before it, without waiting for it.
     pub(super) fn post(&self, work: impl FnOnce(&mut Writer) + Send + 'static) {
-        let commands = self.commands.as_ref().expect("open until dropped");
-        let _ = commands.send(Box::new(move |writer| drop(guarded(writer, work))));
+        queue(self.commands.as_ref().expect("open until dropped"), work);
     }
 }
 
@@ -431,6 +447,8 @@ pub(super) struct Writer {
     synced: u64,
     /// What the commands run since the last sync left for after it.
     outbox: Vec<Outgoing>,
+    /// What a list row of the session showed as its host was last told it changed.
+    told: Listed,
     /// Test fault: the next commit fails once it committed.
     #[cfg(test)]
     pub(super) fail_committed: bool,
@@ -446,9 +464,10 @@ impl Writer {
         plan: impl FnOnce(&CoreState) -> Result<Plan<T>, E>,
     ) -> Result<T, E> {
         let state = self.shared.read();
-        let (phase, dated) = state.phase().admits(command)?;
+        let (phase, dated) = state.admits(command)?;
         let Plan {
             entries,
+            targets,
             outputs,
             live,
         } = plan(&state)?;
@@ -461,22 +480,24 @@ impl Writer {
             }
             live(state, records)
         };
-        let value = self.commit(entries, outputs, dated, live)?;
+        let value = self.commit(entries, &targets, outputs, dated, live)?;
         if closes {
             self.release()?;
         }
         Ok(value)
     }
 
-    /// Journal `entries` with `outputs` in one transaction, folding each record into
-    /// the state, whose changed job, request and agent rows it writes, before COMMIT;
-    /// then fold them into what observers see, publish them and apply `live` in the
-    /// critical section the fold began. What observers see is taken only after COMMIT,
-    /// so posts never wait for the database. A transaction the journal cannot take
-    /// stops the session.
+    /// Journal `entries` with the `targets` they pin and `outputs` in one transaction,
+    /// folding each record into the state, whose changed job, request and agent rows it
+    /// writes, before COMMIT; then fold them into what observers see, publish them and
+    /// apply `live` in the critical section the fold began. What observers see is taken
+    /// only after COMMIT, so posts never wait for the database. Entries that name
+    /// what the session does not have are refused, and nothing is journaled; a
+    /// transaction the journal cannot take stops the session.
     fn commit<T>(
         &mut self,
         entries: Vec<(AgentId, SessionEvent)>,
+        targets: &[TargetDefinition],
         outputs: Vec<Prepared>,
         dated: Dated,
         live: impl FnOnce(&mut CoreState, &[Arc<EventRecord>]) -> T,
@@ -485,11 +506,12 @@ impl Writer {
             return Ok(self.change(|state| live(state, &[])));
         }
         let addressed: Vec<_> = self.shared.read().jobs.addressed(&entries).collect();
+        let records = self.accept(entries, dated)?;
         if let Err(cause) = self.hold(addressed) {
             return Err(self.fail(cause));
         }
-        let (records, outputs) = match self.accept(entries, outputs, dated) {
-            Ok(accepted) => accepted,
+        let outputs = match outputs.into_iter().collect::<Result<Vec<_>, _>>() {
+            Ok(outputs) => outputs,
             Err(cause) => return Err(self.fail(cause)),
         };
         let shared = Arc::clone(&self.shared);
@@ -498,7 +520,7 @@ impl Writer {
             (outputs.into_iter()).try_for_each(|output| output.insert(db))?;
             encoder.start(db, &records)?;
             for record in &records {
-                encoder.record(db, record)?;
+                encoder.record(db, record, targets)?;
             }
             // Held through COMMIT, or through the rollback and what its rows reopen to,
             // so no reader sees the state ahead of the journal.
@@ -507,8 +529,15 @@ impl Writer {
                 let mut views = Vec::with_capacity(records.len());
                 for record in &records {
                     // A record arrives with the job it moved already as it leaves it.
-                    let (job, read) = state.apply(record)?;
+                    let (job, read) = state.apply(record, targets)?;
                     views.push((job.and_then(|job| state.jobs.view(job)), read));
+                }
+                // The title as the journal chooses it, read only where it may move.
+                if records
+                    .iter()
+                    .any(|record| state.listed.retitled_by(record))
+                {
+                    state.listed.title = db::title(db)?;
                 }
                 db::write_status(db, &state.jobs.take_changed())?;
                 let folded = &mut *state;
@@ -551,6 +580,7 @@ impl Writer {
                     let _ = shared.events.send(observed.publish(event));
                 }
             }
+            state.published = observed.revision();
             drop(observed);
             live(state, &records)
         });
@@ -602,17 +632,40 @@ impl Writer {
             "a job's, request's or agent's state changed outside the fold of its records"
         );
         let moved = (state.phase() != &phase).then(|| RuntimeEvent::Phase(state.phase().clone()));
-        let activity = (activity.into_iter())
-            .map(|(agent, activity)| RuntimeEvent::Activity { agent, activity });
+        for (agent, activity) in activity {
+            let held = activity.as_ref().is_some_and(|activity| activity.held);
+            let event = RuntimeEvent::Activity {
+                agent: agent.clone(),
+                activity,
+            };
+            let revision = self.shared.post(event);
+            state.agents.published(&agent, revision, held);
+        }
         // Observers let go of the jobs the sweep evicted, whose rows are final.
         let unheld = Some(state.jobs.take_evicted()).filter(|jobs| !jobs.is_empty());
-        (activity.chain(moved))
+        for event in moved
+            .into_iter()
             .chain(unheld.map(RuntimeEvent::JobsUnheld))
-            .for_each(|event| self.shared.post(event));
+        {
+            self.shared.post(event);
+        }
+        if state.listed != self.told {
+            self.told.clone_from(&state.listed);
+            self.shared.listed.send_modify(|told| *told += 1);
+        }
         drop(state);
         self.outbox
             .extend(effects.into_iter().map(Outgoing::Effect));
         value
+    }
+
+    /// Show the session asking in its list row while a prompt the observation holds
+    /// stands, as a post that changed whether one does asks. Prompts are posted outside
+    /// the core, so this reads them as they then are: one asked and answered before it
+    /// runs tells nothing.
+    fn asked(&mut self) {
+        let shared = Arc::clone(&self.shared);
+        self.change(|state| state.listed.asking = shared.observed().asking());
     }
 
     /// Commit `work` in a transaction of its own, which the group's sync makes
@@ -693,7 +746,7 @@ impl Writer {
     }
 
     /// Stop the session for `cause`, unless an earlier failure already did.
-    fn stop(&mut self, cause: SessionError, held: Option<Held<'_>>) -> JournalFailure {
+    fn stop(&mut self, cause: SessionError, held: Option<Held<'_>>) -> Arc<SessionError> {
         self.encoder.reset();
         let shared = Arc::clone(&self.shared);
         let (state, opened) = match held {
@@ -701,7 +754,7 @@ impl Writer {
             None => {
                 let db = self.db.lock();
                 let _ = super::db::close_writes(&db);
-                if let Some(failure) = shared.read().phase().failure().cloned() {
+                if let Some(failure) = shared.read().failure().cloned() {
                     return failure;
                 }
                 let opened = super::store::open_state(&db, shared.id);
@@ -710,10 +763,10 @@ impl Writer {
             }
         };
         let (failure, replaced) = self.changed(state, |state| {
-            if let Some(failure) = state.phase().failure() {
+            if let Some(failure) = state.failure() {
                 return (failure.clone(), None);
             }
-            let failure = JournalFailure(Arc::new(cause));
+            let failure = Arc::new(cause);
             let replaced = state.fail(&mut shared.observed(), failure.clone(), opened);
             shared.root.cancel();
             (failure, Some(replaced))
@@ -722,15 +775,27 @@ impl Writer {
         failure
     }
 
-    /// Date `entries`, with the output they save; any error is a definite rejection.
+    /// Admit `entries` against the state and date them. Each must name an agent the
+    /// session started, or one they start: any other the session does not have, and
+    /// is refused to the caller without failing the journal.
     fn accept(
         &self,
         entries: Vec<(AgentId, SessionEvent)>,
-        outputs: Vec<Prepared>,
         dated: Dated,
-    ) -> Result<(Vec<Arc<EventRecord>>, Vec<db::OutputRows>), SessionError> {
-        let outputs = outputs.into_iter().collect::<Result<Vec<_>, _>>()?;
+    ) -> Result<Vec<Arc<EventRecord>>, SessionError> {
         let state = self.shared.read();
+        let starts = |agent: &AgentId| {
+            (entries.iter()).any(|(started, event)| {
+                started == agent && matches!(event, SessionEvent::AgentStarted { .. })
+            })
+        };
+        let unknown = (entries.iter()).find(|(agent, _)| {
+            agent.session() != self.shared.id
+                || (state.agent_states.get(agent).is_none() && !starts(agent))
+        });
+        if let Some((agent, _)) = unknown {
+            return Err(SessionError::NoAgent(agent.clone()));
+        }
         let first = state.next_sequence();
         let now = || Utc::now().timestamp_millis();
         let timestamp_millis = match dated {
@@ -742,9 +807,6 @@ impl Writer {
         // Appends are serialized here, so agents applying one at once record it once.
         let mut editions = std::collections::HashMap::new();
         for (offset, (agent, mut event)) in entries.into_iter().enumerate() {
-            if agent.session() != self.shared.id {
-                return Err(SessionError::WrongSession);
-            }
             if let SessionEvent::AgentStarted {
                 mode: Some(mode), ..
             }
@@ -766,7 +828,7 @@ impl Writer {
                 event,
             }));
         }
-        Ok((records, outputs))
+        Ok(records)
     }
 
     /// Stop admission and release the session for another open; closing a
@@ -798,6 +860,188 @@ impl Writer {
             let _ = std::fs::remove_dir_all(&self.shared.directory);
         }
         frozen.map_err(|cause| self.fail(cause.into()))?;
-        self.shared.read().phase().failed()
+        self.shared.read().failed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::agent::tests::{Script, Step, enqueue_prompts, models, response, tool_call};
+    use crate::agent::tests::{answer, ephemeral_session, mode, mode_name};
+    use crate::agent::{Harness, HarnessConfig, Modes, QueuedPrompt, Root, SessionHandle};
+    use crate::session::CoreState;
+    use crate::tests::bounded;
+    use skyhook_display::interaction::{Asked, PromptId};
+    use skyhook_display::session::TurnFailure;
+    use skyhook_display::session::{AgentActivity, RootTurn, RuntimeEvent, TitleSource};
+    use skyhook_display::tool::policy::Capability;
+    use std::sync::Arc;
+
+    /// Until the root's activity, as observers are told it, is `done`.
+    async fn root_until(session: &SessionHandle, done: impl Fn(&AgentActivity) -> bool) {
+        let root = session.root_agent().clone();
+        let mut observed = session.store().observe();
+        let activity = |observed: &crate::session::Observation| {
+            let activity = observed.snapshot.activity.get(&root);
+            activity.is_some_and(|activity| done(&activity.state))
+        };
+        while !activity(&observed) {
+            let update = bounded(observed.updates.recv()).await.unwrap();
+            drop(observed.snapshot.apply(update));
+        }
+    }
+
+    /// How many changes of a session's row its host was told, and the row: its title,
+    /// its mode, where its root's turn stands, and whether it asks anything.
+    type Row = (
+        u64,
+        Option<(String, TitleSource)>,
+        Option<String>,
+        &'static str,
+        bool,
+    );
+
+    fn row(session: &SessionHandle, told: &tokio::sync::watch::Receiver<u64>) -> Row {
+        let summary = session.store().read(CoreState::summary);
+        let turn = match summary.turn {
+            RootTurn::Idle => "idle",
+            RootTurn::Working => "working",
+            RootTurn::Stopped(TurnFailure::Interrupted) => "interrupted",
+            RootTurn::Stopped(TurnFailure::Cancelled) => "cancelled",
+            RootTurn::Stopped(TurnFailure::Failed(_)) => "failed",
+        };
+        let title = summary.title.map(|title| (title.text, title.source));
+        let mode = summary.mode.map(|mode| mode.to_string());
+        (*told.borrow(), title, mode, turn, summary.asking)
+    }
+
+    /// A session's host is told each change of what its list row shows beside its
+    /// counters, once, as the row reads it: its root starting work and finishing it,
+    /// however many requests and queued inputs its turn takes; a batch the root refuses,
+    /// which fails the turn it starts, and that batch taken back; its first prompt's
+    /// title and a rename; a mode taken mid-turn; an interrupt; the first of the prompts
+    /// it asks, and the last of them answered; a prompt standing as its journal fails.
+    #[tokio::test]
+    async fn a_host_is_told_each_change_of_a_row_as_it_reads() {
+        let todo = serde_json::json!({"items": []});
+        let script = Script::new(
+            [
+                Step::new(response(vec![tool_call(0, "todo", "todo", todo)])).gated(),
+                Step::new(answer("interrupted")).gated(),
+                Step::new(answer("done")),
+            ],
+            &Default::default(),
+        );
+        let root = tempfile::tempdir().unwrap();
+        let profile = crate::tests::profile("root", true);
+        let models = models("test", script.clone(), [("root", profile)]);
+        let modes = [
+            (mode_name("work"), mode(&[Capability::Read], None)),
+            (mode_name("look"), mode(&[Capability::Read], None)),
+        ];
+        let workspace = Root::Local(root.path().into());
+        let (sessions, host) = (root.path().join("sessions"), "test".parse().unwrap());
+        let model = "test/root".parse().unwrap();
+        let mut config = HarnessConfig::new(workspace, sessions, host, models, model);
+        config.modes = Modes::of(modes.into(), mode_name("work"));
+        let harness = Harness::new(config);
+        let session = ephemeral_session(&harness.await.unwrap()).await;
+        let told = session.store().listed();
+        // The root's start gave the row its mode, as the session was made.
+        let work = || Some("work".to_owned());
+        assert_eq!(row(&session, &told), (1, None, work(), "idle", false));
+
+        let image = skyhook_media::Attachment::Image {
+            file: None,
+            image: crate::tests::png(b"").await,
+        };
+        let many = QueuedPrompt {
+            text: "many".into(),
+            attachments: vec![image; crate::agent::ImageBudget::MAX_IMAGES + 1],
+            options: session.selection(None, None).unwrap(),
+        };
+        let rows = bounded(enqueue_prompts(&session, vec![many]))
+            .await
+            .unwrap();
+        let failed =
+            |root: &AgentActivity| matches!(root, AgentActivity::Stopped(TurnFailure::Failed(_)));
+        root_until(&session, failed).await;
+        assert_eq!(row(&session, &told), (3, None, work(), "failed", false));
+        assert!(bounded(session.withdraw(rows[0])).await.is_some());
+        root_until(&session, |root| matches!(root, AgentActivity::Idle)).await;
+        assert_eq!(row(&session, &told), (4, None, work(), "idle", false));
+
+        let prompted = {
+            let session = session.clone();
+            tokio::spawn(async move { session.prompt("go").await })
+        };
+        script.request(0).await;
+        let go = || Some(("go".to_owned(), TitleSource::Prompt));
+        assert_eq!(row(&session, &told), (6, go(), work(), "working", false));
+        let look = QueuedPrompt {
+            text: "look".into(),
+            attachments: Vec::new(),
+            options: session.selection(None, Some(&mode_name("look"))).unwrap(),
+        };
+        bounded(enqueue_prompts(&session, vec![look]))
+            .await
+            .unwrap();
+        script.release(0);
+        script.request(1).await;
+        let look = || Some("look".to_owned());
+        assert_eq!(row(&session, &told), (7, go(), look(), "working", false));
+        bounded(session.interrupt()).await;
+        drop(bounded(prompted).await.unwrap());
+        root_until(&session, |root| !root.is_busy()).await;
+        assert_eq!(
+            row(&session, &told),
+            (8, go(), look(), "interrupted", false)
+        );
+
+        bounded(session.rename(Some("named".to_owned())))
+            .await
+            .unwrap();
+        let named = || Some(("named".to_owned(), TitleSource::User));
+        assert_eq!(
+            row(&session, &told),
+            (9, named(), look(), "interrupted", false)
+        );
+
+        assert_eq!(bounded(session.prompt("again")).await.unwrap(), "done");
+        root_until(&session, |root| matches!(root, AgentActivity::Idle)).await;
+        assert_eq!(row(&session, &told), (11, named(), look(), "idle", false));
+
+        let asked = |prompt| RuntimeEvent::Asked {
+            prompt: PromptId(prompt),
+            asked: Arc::new(Asked::Questions {
+                questions: Vec::new(),
+                agent: session.root_agent().clone(),
+                background: false,
+            }),
+        };
+        let unasked = |prompt| RuntimeEvent::Unasked(PromptId(prompt));
+        let prompts = [
+            (asked(0), 12, true),
+            (asked(1), 12, true),
+            (unasked(0), 12, true),
+            (unasked(1), 13, false),
+        ];
+        let store = session.store();
+        for (event, changes, asking) in prompts {
+            store.post(event);
+            // Behind what the post queued on the core.
+            bounded(store.live(|_| ())).await;
+            let shown = (changes, named(), look(), "idle", asking);
+            assert_eq!(row(&session, &told), shown);
+        }
+
+        // A journal that fails as it commits the title's removal reopens without it, and
+        // leaves the prompt standing, which the row still shows.
+        store.post(asked(2));
+        bounded(store.fail_committed()).await;
+        assert!(bounded(session.rename(None)).await.is_err());
+        assert!(store.read(|state| state.failure().is_some()));
+        assert_eq!(row(&session, &told), (15, go(), look(), "idle", true));
+        let _ = bounded(session.shutdown()).await;
     }
 }

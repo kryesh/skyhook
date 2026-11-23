@@ -9,7 +9,9 @@ pub mod executor;
 pub mod builtins;
 pub(crate) mod javascript;
 pub mod policy;
+mod root;
 pub(crate) mod target_tools;
 
 pub use catalog::{RegisteredTool, ToolRegistry, ToolRegistryBuilder};
-pub use context::{DenialCode, ToolContext, ToolError, ToolOutput};
+pub use context::{ToolContext, ToolError, ToolOutput};
+pub use root::{RootFiles, Sought};

@@ -69,7 +69,7 @@ pub enum JobError {
     #[error("child agent does not belong to job {0}")]
     ChildOwnerMismatch(JobId),
     #[error("duplicate question header `{0}`")]
-    DuplicateQuestion(crate::agent::QuestionHeader),
+    DuplicateQuestion(skyhook_display::agent::QuestionHeader),
     #[error("child question has no owning agent job")]
     UnownedQuestion,
     #[error("answers to multiple questions must be keyed by question header")]
@@ -85,7 +85,7 @@ pub enum JobError {
         }
     )]
     MalformedAnswer {
-        header: crate::agent::QuestionHeader,
+        header: skyhook_display::agent::QuestionHeader,
         multiple: bool,
     },
     /// A notification presented a delivery that is no longer pending as it read it.

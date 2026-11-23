@@ -10,49 +10,94 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
+use skyhook_root::{EventFrame, Outcome};
+
+use skyhook_worker::job::JobId;
+
 use crate::{
     job::CancellationToken,
-    remote::error::{RemoteError, RemoteFault},
+    remote::error::{Carrier, RemoteError, RemoteFault, Unnamed},
 };
 use skyhook_tools::diagnostic::{FailureSite, PartialContext, RequestEffects};
 use skyhook_tools::target::ExecutionLocation;
 use skyhook_worker::diagnostic::{Operation, Subject};
 use skyhook_worker::target::Facts;
 use skyhook_worker::{
-    op::{
-        CHUNK_BYTES, Input, Open, Resolve, Resolved, Running, StreamOutput, TargetPath, Workspace,
-    },
-    origin::{
-        Leg,
-        transport::{ReportingReader, Transport},
-    },
+    op::{CHUNK_BYTES, Input, Open, Resolve, Resolved, Running, TargetPath, Workspace},
+    origin::{Leg, transport::Transport},
     protocol::{
-        CallId, CallIds, ClientFrame, EventFrame, FrameReader, Outbox, Outcome, Violation, Wire,
-        WorkerFrame,
+        CallId, CallIds, Calls, Carried, FrameReader, Outbox, PREAMBLE, Violation, Wire,
         flow::{Credits, QUEUE},
-        write_frame,
     },
 };
 
 mod routing;
 use routing::route_responses;
 
-/// The in-process pipe between a relayed stream's caller and its relay.
-const PIPE_BYTES: usize = 64 * 1024;
+/// The operations a connection's frames can name. Every connection speaks the
+/// root's frames: the root's set holds the worker's operations under the worker's own
+/// names, so what a shim is sent and answers, which is only ever those, is the same
+/// bytes in either.
+type Carries = skyhook_root::Operations;
+type ClientFrame = skyhook_worker::protocol::ClientFrame<Carries>;
+type WorkerFrame = skyhook_worker::protocol::WorkerFrame<Carries>;
+
+impl Carrier {
+    /// The version of the wire its worker serves: a root's, which a machine's worker
+    /// serves too, or a shim's.
+    const fn version(&self) -> u32 {
+        match self {
+            Self::Connector(_) => skyhook_root::VERSION,
+            Self::Transport(_) => skyhook_worker::protocol::VERSION,
+        }
+    }
+}
 
 pub(crate) struct PooledConnection {
     /// What the worker reported about its machine as the connection opened.
     facts: Facts,
     /// The revision of each target on the route this connection was admitted at.
-    admitted: crate::target::Revisions,
+    admitted: skyhook_config::target::Revisions,
     /// Where the worker runs, at its root, which an origin's failures name.
     location: ExecutionLocation,
     /// What carries the connection, which a refused workspace names.
-    kind: crate::target::ConnectionKind,
+    carrier: Carrier,
     outbox: Outbox<ClientFrame>,
     ids: CallIds,
     state: Arc<Mutex<ConnectionState>>,
     shutdown: CancellationToken,
+    taken: Taken,
+}
+
+/// Whether the host of the stream a connection runs on, its own or its origin's, has
+/// taken it back, and what carries that stream, which the refusal names.
+#[derive(Clone)]
+pub(in crate::remote) struct Taken {
+    told: tokio::sync::watch::Receiver<Option<super::Closing>>,
+    carrier: Carrier,
+}
+
+impl Taken {
+    pub(in crate::remote) fn new(
+        told: tokio::sync::watch::Receiver<Option<super::Closing>>,
+        carrier: Carrier,
+    ) -> Self {
+        Self { told, carrier }
+    }
+
+    fn refusal(&self) -> Option<RemoteError> {
+        Some(match self.told.borrow().clone()? {
+            super::Closing::Refused(error) | super::Closing::Barred(error) => {
+                let carrier = self.carrier.clone();
+                RemoteError::from(RemoteFault::Connector { carrier, error })
+            }
+            super::Closing::Lost => transport_error(
+                self.carrier.target(),
+                Violation::ClosedBeforeReply,
+                Operation::Receive,
+            ),
+        })
+    }
 }
 
 /// A call awaiting its events and end.
@@ -63,6 +108,7 @@ struct CallSlot {
     input: Option<Credits>,
     /// Where a contained call's paths resolved, once they have.
     landing: Option<oneshot::Sender<Landed>>,
+    job: Option<JobId>,
 }
 
 /// How a contained call's paths resolved where it runs: all inside the
@@ -70,6 +116,14 @@ struct CallSlot {
 pub(crate) enum Landed {
     Performing(Vec<Resolved>),
     Held(Vec<Resolved>),
+}
+
+impl Landed {
+    const fn resolved(&self) -> &Vec<Resolved> {
+        match self {
+            Self::Performing(resolved) | Self::Held(resolved) => resolved,
+        }
+    }
 }
 
 /// A contained call's operation: performing, or held where it runs until resumed.
@@ -105,12 +159,36 @@ impl<O: Wire> Flown<O> {
 #[derive(Default)]
 struct ConnectionState {
     calls: HashMap<CallId, CallSlot>,
+    /// The job of each hold on the connection: a call waiting with nothing on the wire,
+    /// for a person's approval among others, uses it.
+    held: Vec<JobId>,
     failure: Option<RemoteError>,
     /// How much longer than the end grace the worker may take to acknowledge the
     /// connection's end, given the legs it has relayed.
     ending: std::time::Duration,
     /// Each workspace a call named, as the worker resolved it.
     workspaces: HashMap<Vec<TargetPath>, TargetPath>,
+}
+
+/// A job's use of a connection, counted in its state for as long as this lives.
+pub(in crate::remote) struct Hold {
+    state: Arc<Mutex<ConnectionState>>,
+    job: JobId,
+}
+
+impl Hold {
+    pub(in crate::remote) const fn job(&self) -> JobId {
+        self.job
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let held = &mut lock(&self.state).held;
+        if let Some(index) = held.iter().position(|job| *job == self.job) {
+            held.swap_remove(index);
+        }
+    }
 }
 
 fn lock(state: &Mutex<ConnectionState>) -> MutexGuard<'_, ConnectionState> {
@@ -122,12 +200,31 @@ impl PooledConnection {
         &self.facts
     }
 
-    pub(crate) fn admitted(&self) -> &crate::target::Revisions {
+    pub(crate) fn admitted(&self) -> &skyhook_config::target::Revisions {
         &self.admitted
     }
 
+    /// Whether nothing more starts on it: it failed, or its host took it back.
     pub(in crate::remote) fn is_failed(&self) -> bool {
-        lock(&self.state).failure.is_some()
+        lock(&self.state).failure.is_some() || self.taken.told.borrow().is_some()
+    }
+
+    pub(in crate::remote) fn taken(&self) -> &Taken {
+        &self.taken
+    }
+
+    /// The jobs using it: those with a call on the wire, and those holding it.
+    pub(in crate::remote) fn jobs(&self) -> Vec<JobId> {
+        let state = lock(&self.state);
+        let calls = state.calls.values().filter_map(|call| call.job);
+        calls.chain(state.held.iter().copied()).collect()
+    }
+
+    /// Count `job` among those using it until the hold is dropped.
+    pub(in crate::remote) fn hold(&self, job: JobId) -> Hold {
+        lock(&self.state).held.push(job);
+        let state = self.state.clone();
+        Hold { state, job }
     }
 
     /// The workspace `segments` name on the worker's machine, resolved there once for
@@ -143,10 +240,14 @@ impl PooledConnection {
         let named = Workspace {
             segments: segments.clone(),
         };
-        let workspace = (self.run(named, || {})?).end().await?.map_err(|error| {
-            let transport = self.kind;
-            RemoteError::from(RemoteFault::Refused { transport, error }).not_started()
-        })?;
+        let workspace = (self.run(named, None, || {})?)
+            .end()
+            .await?
+            .map_err(|error| {
+                let carrier = self.carrier.clone();
+                let error = Box::new(error);
+                RemoteError::from(RemoteFault::Refused { carrier, error }).not_started()
+            })?;
         lock(&self.state)
             .workspaces
             .insert(segments, workspace.clone());
@@ -166,9 +267,11 @@ impl PooledConnection {
         register: impl FnOnce(CallId, &mut ConnectionState) -> ClientFrame,
     ) -> Result<CancelOnDrop, RemoteError> {
         let mut state = lock(&self.state);
-        if let Some(failure) = &state.failure {
+        // Read under the lock calls register under, so none registers once the host
+        // has said it takes the stream back.
+        if let Some(failure) = state.failure.clone().or_else(|| self.taken.refusal()) {
             // This attempt never registered, even if earlier calls may have executed.
-            return Err(failure.clone().not_started());
+            return Err(failure.not_started());
         }
         let id = self.ids.next();
         self.outbox.send(register(id, &mut state));
@@ -178,67 +281,99 @@ impl PooledConnection {
         })
     }
 
-    /// Open a protocol session over `transport`, which `kind` carries: the shim runs at
-    /// `target`, reached along a route `admitted` at those target revisions.
+    /// Open a protocol session over `transport`, which `carrier` carries: the worker runs
+    /// at the target it names, reached along a route `admitted` at those target
+    /// revisions, over a stream its host takes back as `taken` says. Every failure of
+    /// the transport, as it opens and once it runs, names that target.
     pub(in crate::remote) async fn from_transport(
         transport: Transport,
-        kind: crate::target::ConnectionKind,
-        target: skyhook_tools::target::TargetName,
-        admitted: crate::target::Revisions,
+        carrier: Carrier,
+        admitted: skyhook_config::target::Revisions,
         tasks: &tokio_util::task::TaskTracker,
         shutdown: CancellationToken,
+        taken: Taken,
     ) -> Result<Self, RemoteError> {
         let Transport {
             mut input,
-            output,
+            mut output,
             owner,
         } = transport;
-        let mut output = FrameReader::new(output);
-        write_frame(&mut input, &ClientFrame::Hello)
-            .await
-            .map_err(|error| transport_error(error, Operation::Send).not_started())?;
+        let target = carrier.target().clone();
+        let own = carrier.version();
+        let peer = (worker_version(&mut output).await)
+            .map_err(|error| transport_error(&target, error, Operation::Receive).not_started())?;
+        // A worker of another version is told this one's, and nothing more.
+        let told = async {
+            input.write_u32(own).await?;
+            input.flush().await
+        };
+        (told.await)
+            .map_err(|error| transport_error(&target, error, Operation::Send).not_started())?;
+        if peer != own {
+            let other = transport_error(
+                &target,
+                Violation::Version { peer, own },
+                Operation::Receive,
+            );
+            return Err(other.not_started());
+        }
+        let ids = CallIds::default();
+        let mut output = FrameReader::new(output, Calls::Own(ids.clone()));
         let answer = (output.next::<WorkerFrame>().await)
-            .map_err(|error| transport_error(error, Operation::Receive).not_started())?;
+            .map_err(|error| transport_error(&target, error, Operation::Receive).not_started())?;
         let facts = match answer {
             Some(WorkerFrame::Ready(facts)) => facts,
             Some(WorkerFrame::Refused(error)) => {
-                let transport = kind;
-                let refused = RemoteFault::Refused { transport, error };
+                let error = Box::new(error);
+                let refused = RemoteFault::Refused { carrier, error };
                 return Err(RemoteError::from(refused).not_started());
             }
             _ => {
-                let invalid = transport_error(Violation::InvalidHandshake, Operation::Receive);
+                let invalid =
+                    transport_error(&target, Violation::InvalidHandshake, Operation::Receive);
                 return Err(invalid.not_started());
             }
         };
-        let location = ExecutionLocation::named(target, facts.authorization_root.clone());
+        let location = ExecutionLocation {
+            target,
+            workspace: facts.authorization_root.clone(),
+        };
         let state = Arc::new(Mutex::new(ConnectionState::default()));
         let (outbox, writer) = Outbox::new();
-        let routing = (state.clone(), outbox.clone(), shutdown.clone());
+        let routing = (
+            state.clone(),
+            outbox.clone(),
+            shutdown.clone(),
+            carrier.clone(),
+        );
         tasks.spawn(async move {
-            let (state, outbox, shutdown) = routing;
-            route_responses(output, writer.spawn(input), outbox, &state, shutdown, owner).await;
+            let (state, outbox, shutdown, carrier) = routing;
+            let writing = writer.spawn(input);
+            route_responses(output, writing, outbox, &state, shutdown, carrier, owner).await;
         });
         Ok(PooledConnection {
             facts,
             admitted,
             location,
-            kind,
+            carrier,
             outbox,
-            ids: CallIds::default(),
+            ids,
             state,
             shutdown,
+            taken,
         })
     }
 
-    /// Start `operation` on this connection's machine. Dropping what it returns
-    /// cancels the call there.
-    pub(crate) fn run<O: Wire>(
+    /// Start `operation` on this connection's machine, which must serve it: any
+    /// machine serves the worker's operations, and only a root its own. Dropping
+    /// what it returns cancels the call there.
+    pub(in crate::remote) fn run<O: Carried<Carries>>(
         self: &Arc<Self>,
         operation: O,
+        job: Option<JobId>,
         unreachable: impl FnOnce() + Send + 'static,
     ) -> Result<Running<O, RemoteError>, RemoteError> {
-        Ok(self.start(operation, None, unreachable)?.1)
+        Ok(self.start(operation, None, job, unreachable)?.1)
     }
 
     /// Start `operation` on this connection's machine in the call that resolves
@@ -249,11 +384,20 @@ impl PooledConnection {
         self: &Arc<Self>,
         paths: Resolve,
         operation: O,
+        job: Option<JobId>,
         unreachable: impl FnOnce() + Send + 'static,
     ) -> Result<(Landed, Flown<O>), RemoteError> {
         let (landing, landed) = oneshot::channel();
-        let (id, running) = self.start(operation, Some((paths, landing)), unreachable)?;
+        let answers = skyhook_worker::op::Operation::answers(&paths);
+        let contained = Some((paths, landing));
+        let (id, running) = self.start(operation, contained, job, unreachable)?;
         match landed.await {
+            Ok(landed) if !answers(landed.resolved()) => {
+                let target = self.carrier.target();
+                let unfit = transport_error(target, Violation::UnfitAnswer, Operation::Receive);
+                fail_connection(&self.state, unfit.clone());
+                Err(unfit)
+            }
             Ok(landed @ Landed::Performing(_)) => Ok((landed, Flown::Performing(running))),
             Ok(landed @ Landed::Held(_)) => {
                 let connection = self.clone();
@@ -264,30 +408,38 @@ impl PooledConnection {
                 };
                 Ok((landed, held))
             }
-            Err(_) => Err((running.end().await.err())
-                .unwrap_or_else(|| transport_error(Violation::ForeignAnswer, Operation::Receive))),
+            Err(_) => Err((running.end().await.err()).unwrap_or_else(|| {
+                transport_error(
+                    self.carrier.target(),
+                    Violation::ForeignAnswer,
+                    Operation::Receive,
+                )
+            })),
         }
     }
 
-    fn start<O: Wire>(
+    fn start<O: Carried<Carries>>(
         self: &Arc<Self>,
         mut operation: O,
         contained: Option<(Resolve, oneshot::Sender<Landed>)>,
+        job: Option<JobId>,
         unreachable: impl FnOnce() + Send + 'static,
     ) -> Result<(CallId, Running<O, RemoteError>), RemoteError> {
         let input = operation.input().map(std::mem::take);
+        let answers = operation.answers();
         let credits = input.as_ref().map(|_| Credits::default());
         let (events, mut frames) = mpsc::channel(QUEUE);
         let (done, ended) = oneshot::channel();
         let slot_credits = credits.clone();
         let cancel = self.submit(move |id, state| {
-            let op = Box::new(operation.into_op());
+            let op = Box::new(operation.into_request());
             let (contained, landing) = contained.unzip();
             let slot = CallSlot {
                 events,
                 done,
                 input: slot_credits,
                 landing,
+                job,
             };
             state.calls.insert(id, slot);
             ClientFrame::Call { id, op, contained }
@@ -304,8 +456,12 @@ impl PooledConnection {
         let connection = self.clone();
         let forward = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             while let Some(frame) = frames.recv().await {
-                let Some(events) = O::events(frame) else {
-                    let foreign = transport_error(Violation::ForeignEvent, Operation::Receive);
+                let Some(events) = O::from_events(frame) else {
+                    let foreign = transport_error(
+                        connection.carrier.target(),
+                        Violation::ForeignEvent,
+                        Operation::Receive,
+                    );
                     return fail_connection(&connection.state, foreign);
                 };
                 for event in events {
@@ -318,13 +474,19 @@ impl PooledConnection {
                 });
             }
         }));
+        let connection = self.clone();
         let end = async move {
+            let target = connection.carrier.target();
             let outcome = ended.await.map_err(|_| {
-                transport_error(Violation::DispatcherStopped, Operation::Receive)
+                transport_error(target, Violation::DispatcherStopped, Operation::Receive)
                     .or(PartialContext::default().request(RequestEffects::MayHaveExecuted))
             })??;
-            O::answer(outcome)
-                .ok_or_else(|| transport_error(Violation::ForeignAnswer, Operation::Receive))
+            let violation = match O::from_outcome(outcome) {
+                Some(Ok(end)) if !answers(&end) => Violation::UnfitAnswer,
+                Some(answer) => return Ok(answer),
+                None => Violation::ForeignAnswer,
+            };
+            Err(transport_error(target, violation, Operation::Receive))
         };
         let end = async move {
             let answer = end.await;
@@ -354,7 +516,7 @@ impl PooledConnection {
                     data: buffer[..read].to_vec(),
                 },
                 Err(error) => {
-                    let failure = RemoteError::from(error)
+                    let failure = (Unnamed::from(error).reaching(self.carrier.target()))
                         .or(PartialContext::default().request(RequestEffects::MayHaveExecuted));
                     return self.stop(id, Some(failure));
                 }
@@ -390,59 +552,62 @@ impl PooledConnection {
     }
 
     /// Open `leg` from this connection's machine, running `command` at its
-    /// destination, and relay its byte stream.
+    /// destination, `target`, and relay its byte stream.
     pub(in crate::remote) async fn open(
         self: &Arc<Self>,
         leg: Leg,
         command: String,
+        target: skyhook_config::target::TargetRef,
     ) -> Result<Transport, RemoteError> {
         {
             let mut state = lock(&self.state);
             state.ending = state.ending.max(leg.ending());
         }
-        let (client, peer) = tokio::io::duplex(PIPE_BYTES);
-        let (input, mut output) = tokio::io::split(peer);
-        let input = Input::new(input);
+        let (relay, input) = super::stream::pipe();
         let open = Open {
             leg,
             command,
             input,
         };
-        let mut running = self.run(open, || {})?;
-        let (sender, result) = oneshot::channel();
+        let running = self.run(open, None, || {})?;
         let location = self.location.clone();
-        let relay = tokio::spawn(async move {
-            while let Some(StreamOutput(data)) = running.event().await {
-                if output.write_all(&data).await.is_err() {
-                    return;
-                }
+        Ok(relay.stream(running, move |ended| match ended {
+            Ok(Ok(())) => Ok(()),
+            // An origin's failure names the machine it happened on.
+            Ok(Err(failure)) => {
+                let site = PartialContext::default().at(FailureSite::Execution(location));
+                Err(Unnamed::from(failure).reaching(&target).or(site))
             }
-            let _ = output.shutdown().await;
-            let ended = match running.end().await {
-                Ok(Ok(())) => Ok(()),
-                // An origin's failure names the machine it happened on.
-                Ok(Err(failure)) => {
-                    let site = PartialContext::default().at(FailureSite::Execution(location));
-                    Err(RemoteError::from(failure).or(site))
-                }
-                Err(error) => Err(error),
-            };
-            let _ = sender.send(ended);
-        });
-        let (output, input) = tokio::io::split(client);
-        Ok(Transport {
-            input: Box::new(input),
-            output: Box::new(ReportingReader::new(output, result)),
-            owner: Box::new(tokio_util::task::AbortOnDropHandle::new(relay)),
-        })
+            Err(error) => Err(error),
+        }))
     }
 }
 
-fn transport_error(error: impl Into<RemoteError>, operation: Operation) -> RemoteError {
-    error.into().or(
-        PartialContext::new(operation, Subject::Label("remote transport".into()))
-            .at(FailureSite::Host),
+/// The version a worker states as `output` opens: its preamble, then the version. A
+/// stream that opens with anything else, or ends first, is no worker's.
+async fn worker_version(output: &mut (impl AsyncRead + Unpin)) -> Result<u32, Unnamed> {
+    let mut preamble = [0; PREAMBLE.len()];
+    let opening = async {
+        output.read_exact(&mut preamble).await?;
+        output.read_u32().await
+    };
+    match opening.await {
+        Ok(version) if preamble == PREAMBLE => Ok(version),
+        Err(error) if error.kind() != std::io::ErrorKind::UnexpectedEof => Err(error.into()),
+        _ => Err(Violation::InvalidHandshake.into()),
+    }
+}
+
+fn transport_error(
+    target: &skyhook_config::target::TargetRef,
+    error: impl Into<Unnamed>,
+    operation: Operation,
+) -> RemoteError {
+    error.into().reaching(target).or(PartialContext::new(
+        operation,
+        Subject::Label("remote transport".into()),
     )
+    .at(FailureSite::Host))
 }
 
 /// Cancels a call dropped before its end, so the worker stops it, whether or not a
@@ -483,19 +648,26 @@ impl Drop for PooledConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::manager::tests::{exchange_versions, facts, transport_failure};
     use crate::tests::bounded;
+    use serde_json::json;
     use skyhook_tools::diagnostic::Cause;
     use skyhook_worker::diagnostic::Effects;
     use skyhook_worker::{
         op::{Content, Read, ReadEnd, ReadEvent, ReadMode, Resolve, TargetPath, Write, Written},
         origin::error::{TransportError, WinrmStreamError},
-        protocol::flow::WINDOW,
-        secret::ResolveError,
+        protocol::{VERSION, flow::WINDOW, write_frame},
+        secret::{ResolveError, SourceProblem},
     };
     use std::assert_matches;
 
     fn location() -> ExecutionLocation {
         ExecutionLocation::named("build".parse().unwrap(), "/build".into())
+    }
+
+    /// The transport the session started to `build`.
+    fn carrier() -> Carrier {
+        Carrier::Transport(location().target.into())
     }
 
     /// A worker's end of a connection no worker answers: the frames it receives, and
@@ -507,7 +679,8 @@ mod tests {
 
     /// A connection to a peer, whose frames reach it through a pipe of `buffer` bytes.
     async fn wired(buffer: usize) -> (Arc<PooledConnection>, Peer) {
-        wired_owning(buffer, Box::new(()), &tokio_util::task::TaskTracker::new()).await
+        let tasks = tokio_util::task::TaskTracker::new();
+        wired_owning(buffer, Box::new(()), &tasks, carrier()).await
     }
 
     /// [`wired`], its transport owned by `owner` and its frames routed on a task
@@ -516,11 +689,10 @@ mod tests {
         buffer: usize,
         owner: Box<dyn Send>,
         tasks: &tokio_util::task::TaskTracker,
+        carrier: Carrier,
     ) -> (Arc<PooledConnection>, Peer) {
-        let (input, frames) = tokio::io::duplex(buffer);
+        let (input, mut frames) = tokio::io::duplex(buffer);
         let (mut sent, output) = tokio::io::duplex(64 * 1024);
-        let ready = WorkerFrame::Ready(crate::remote::manager::tests::facts());
-        write_frame(&mut sent, &ready).await.unwrap();
         let transport = Transport {
             input: Box::new(input),
             output: Box::new(output),
@@ -528,19 +700,26 @@ mod tests {
         };
         let connecting = PooledConnection::from_transport(
             transport,
-            crate::target::ConnectionKind::Ssh,
-            "build".parse().unwrap(),
+            carrier,
             Default::default(),
             tasks,
             CancellationToken::new(),
+            Taken::new(
+                tokio::sync::watch::channel(None).1,
+                Carrier::Connector(skyhook_config::target::TargetRef::Root.into()),
+            ),
         );
-        let mut peer = Peer {
-            frames: FrameReader::new(frames),
-            sent,
+        let handshake = async {
+            let answered = exchange_versions(&mut frames, &mut sent, VERSION);
+            let answered = answered.await.unwrap();
+            let ready = WorkerFrame::Ready(facts());
+            write_frame(&mut sent, &ready).await.unwrap();
+            answered
         };
-        let (connection, hello) = tokio::join!(connecting, next(&mut peer));
-        assert_matches!(hello, ClientFrame::Hello);
-        (Arc::new(connection.unwrap()), peer)
+        let (connection, answered) = tokio::join!(connecting, bounded(handshake));
+        assert_eq!(answered, VERSION);
+        let frames = FrameReader::new(frames, Calls::Peer);
+        (Arc::new(connection.unwrap()), Peer { frames, sent })
     }
 
     fn route() -> skyhook_worker::origin::ssh::SshRoute {
@@ -573,8 +752,8 @@ mod tests {
     #[tokio::test]
     async fn dropped_calls_are_taken_back_or_cancelled() {
         let (connection, mut peer) = wired(1).await;
-        let running = connection.run(resolve(), || {}).unwrap();
-        drop(connection.run(resolve(), || {}).unwrap());
+        let running = connection.run(resolve(), None, || {}).unwrap();
+        drop(connection.run(resolve(), None, || {}).unwrap());
         let ClientFrame::Call { id, .. } = next(&mut peer).await else {
             panic!("expected the call");
         };
@@ -589,82 +768,165 @@ mod tests {
     #[tokio::test]
     async fn invalid_frames_fail_the_calls_on_their_connection() {
         let (connection, mut peer) = wired(4096).await;
-        let running = connection.run(resolve(), || {}).unwrap();
+        let running = connection.run(resolve(), None, || {}).unwrap();
         let ClientFrame::Call { id, .. } = next(&mut peer).await else {
             panic!("expected the call");
         };
-        let outcome = <Write as Wire>::outcome(Ok(Written { bytes: 0 }));
+        let outcome = <Write as Wire>::outcome(Ok(Written { bytes: 0 })).into();
         let foreign = WorkerFrame::Done { id, outcome };
         write_frame(&mut peer.sent, &foreign).await.unwrap();
         let foreign = bounded(running.end()).await.unwrap_err();
         assert_matches!(
-            foreign.fault,
-            RemoteFault::Transport(TransportError::Protocol(Violation::ForeignAnswer))
+            transport_failure(&foreign),
+            Some(TransportError::Protocol(Violation::ForeignAnswer))
         );
         let foreign = crate::tool::ToolError::from(foreign).diagnostic();
         assert_eq!(foreign.context.operation, Operation::Receive);
         let protocol = skyhook_tools::diagnostic::ConnectionFault::Protocol;
         assert_matches!(foreign.cause, Cause::Connection { fault, .. } if fault == protocol);
-        let running = connection.run(resolve(), || {}).unwrap();
+        let running = connection.run(resolve(), None, || {}).unwrap();
         let ready = WorkerFrame::Ready(connection.facts().clone());
         write_frame(&mut peer.sent, &ready).await.unwrap();
         let ended = bounded(running.end()).await.unwrap_err();
         assert_matches!(
-            ended.fault,
-            RemoteFault::Transport(TransportError::Protocol(Violation::SecondHandshake))
+            transport_failure(&ended),
+            Some(TransportError::Protocol(Violation::SecondHandshake))
         );
         assert!(connection.is_failed());
     }
 
-    /// A shim of another build answers the hello with what this build cannot decode:
-    /// the connection fails as it opens, nothing started.
+    /// A reply of the operation that does not answer its request, as a batch's of another
+    /// count, is a protocol failure, not an answer: a call's end, and the resolutions a
+    /// contained call lands on, which fail its connection.
     #[tokio::test]
-    async fn a_handshake_this_build_cannot_decode_fails_the_connection() {
+    async fn a_reply_that_does_not_fit_its_request_is_a_protocol_failure() {
+        let (connection, mut peer) = wired(4096).await;
+        let one = || Resolve {
+            paths: vec![(TargetPath::new("."), skyhook_worker::op::PathKind::Existing)],
+            ..resolve()
+        };
+        let unfit = |failed: &RemoteError| {
+            let failure = transport_failure(failed);
+            matches!(
+                failure,
+                Some(TransportError::Protocol(Violation::UnfitAnswer))
+            )
+        };
+        let running = connection.run(one(), None, || {}).unwrap();
+        let ClientFrame::Call { id, .. } = next(&mut peer).await else {
+            panic!("expected the call");
+        };
+        let outcome = <Resolve as Wire>::outcome(Ok(Vec::new())).into();
+        write_frame(&mut peer.sent, &WorkerFrame::Done { id, outcome })
+            .await
+            .unwrap();
+        assert!(unfit(&bounded(running.end()).await.unwrap_err()));
+        let contained = connection.contain(one(), resolve(), None, || {});
+        let land = async {
+            let ClientFrame::Call { id, .. } = next(&mut peer).await else {
+                panic!("expected the call");
+            };
+            let performing = WorkerFrame::Performing {
+                id,
+                resolved: Vec::new(),
+            };
+            write_frame(&mut peer.sent, &performing).await.unwrap();
+        };
+        let (landed, ()) = bounded(async { tokio::join!(contained, land) }).await;
+        assert!(landed.err().is_some_and(|failed| unfit(&failed)));
+        assert!(connection.is_failed());
+    }
+
+    /// A worker of another version fails the connection as it opens, nothing started:
+    /// a protocol fault naming the worker's version. The worker is sent this version,
+    /// and nothing after it.
+    #[tokio::test]
+    async fn a_worker_of_another_version_fails_the_connection() {
+        let (input, mut received) = tokio::io::duplex(4096);
         let (mut sent, output) = tokio::io::duplex(4096);
-        let ready = std::collections::BTreeMap::from([("Ready", (5, "facts"))]);
-        write_frame(&mut sent, &ready).await.unwrap();
+        let other = VERSION + 1;
+        sent.write_all(PREAMBLE).await.unwrap();
+        sent.write_u32(other).await.unwrap();
         let transport = Transport {
-            input: Box::new(tokio::io::sink()),
+            input: Box::new(input),
             output: Box::new(output),
             owner: Box::new(()),
         };
         let tasks = tokio_util::task::TaskTracker::new();
         let opening = PooledConnection::from_transport(
             transport,
-            crate::target::ConnectionKind::Ssh,
-            "build".parse().unwrap(),
+            carrier(),
             Default::default(),
             &tasks,
             CancellationToken::new(),
+            Taken::new(
+                tokio::sync::watch::channel(None).1,
+                Carrier::Connector(skyhook_config::target::TargetRef::Root.into()),
+            ),
         );
         let failed = bounded(opening).await.err().unwrap();
+        assert_matches!(
+            transport_failure(&failed),
+            Some(TransportError::Protocol(Violation::Version { peer, own }))
+                if (*peer, *own) == (other, VERSION)
+        );
         let failed = crate::tool::ToolError::from(failed).diagnostic();
-        assert_eq!(failed.context.operation, Operation::Receive);
         assert_eq!(failed.context.effects, Effects::NotStarted);
-        assert_matches!(failed.cause, Cause::Io(_));
+        let protocol = skyhook_tools::diagnostic::ConnectionFault::Protocol;
+        assert_matches!(failed.cause, Cause::Connection { fault, .. } if fault == protocol);
+        let mut told = Vec::new();
+        bounded(received.read_to_end(&mut told)).await.unwrap();
+        assert_eq!(told, VERSION.to_be_bytes());
     }
 
-    /// Ending a connection whose frames the transport never takes still ends: the
-    /// transport is released and the connection fails.
+    /// Ending a target's connection whose worker never acknowledges the end, its frames
+    /// never taken or taken and left unanswered, still ends once the grace is over: the
+    /// transport is released and the connection fails. A stream a root or a machine lent
+    /// is held however long its worker takes, and released once its transport is lost.
     #[tokio::test(start_paused = true)]
-    async fn an_end_stalled_behind_a_write_still_releases_the_transport() {
+    async fn an_end_never_acknowledged_releases_a_targets_transport_and_holds_a_lent_one() {
         struct Released(Arc<std::sync::atomic::AtomicBool>);
         impl Drop for Released {
             fn drop(&mut self) {
                 self.0.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let tasks = tokio_util::task::TaskTracker::new();
-        let owner = Box::new(Released(released.clone()));
-        let (connection, _peer) = wired_owning(1, owner, &tasks).await;
-        let stalled = connection.run(resolve(), || {}).unwrap();
-        connection.shutdown.cancel();
-        tasks.close();
-        bounded(tasks.wait()).await;
-        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(connection.is_failed());
-        drop(stalled);
+        let target = carrier();
+        let ends = [
+            (target.clone(), false),
+            (target, true),
+            (
+                Carrier::Connector(skyhook_config::target::TargetRef::Root.into()),
+                true,
+            ),
+        ];
+        for (carrier, taken) in ends {
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let is_released = || released.load(std::sync::atomic::Ordering::SeqCst);
+            let tasks = tokio_util::task::TaskTracker::new();
+            let owner = Box::new(Released(released.clone()));
+            let buffer = if taken { 64 * 1024 } else { 1 };
+            let (connection, peer) = wired_owning(buffer, owner, &tasks, carrier.clone()).await;
+            let stalled = connection.run(resolve(), None, || {}).unwrap();
+            // The whole peer is the task's, so that ending it loses the transport.
+            let reading = tokio::spawn(async move {
+                let mut peer = peer;
+                while taken && let Ok(Some(_)) = peer.frames.next::<ClientFrame>().await {}
+                std::future::pending::<()>().await;
+            });
+            connection.shutdown.cancel();
+            tasks.close();
+            if let Carrier::Connector(_) = carrier {
+                let long = std::time::Duration::from_secs(3600);
+                let held = tokio::time::timeout(long, tasks.wait()).await;
+                assert!(held.is_err() && !is_released(), "{carrier:?}");
+                reading.abort();
+            }
+            bounded(tasks.wait()).await;
+            assert!(is_released(), "{carrier:?} {taken}");
+            assert!(connection.is_failed());
+            drop((stalled, reading));
+        }
     }
 
     /// Input runs one credit window ahead of the worker's acknowledgements, and
@@ -676,8 +938,9 @@ mod tests {
         let write = Write {
             path: TargetPath::new("/build/file"),
             content: Content::Streamed(Input::new(std::io::Cursor::new(bytes))),
+            mode: None,
         };
-        let running = connection.run(write, || {}).unwrap();
+        let running = connection.run(write, None, || {}).unwrap();
         let ClientFrame::Call { id, .. } = next(&mut peer).await else {
             panic!("expected the call");
         };
@@ -694,7 +957,7 @@ mod tests {
         assert_matches!(next(&mut peer).await, ClientFrame::Input { .. });
         let CallSlot { done, .. } = lock(&connection.state).calls.remove(&id).unwrap();
         let ended = <Write as Wire>::outcome(Ok(Written { bytes: 0 }));
-        done.send(Ok(ended)).unwrap();
+        done.send(Ok(ended.into())).unwrap();
         assert_matches!(bounded(running.end()).await, Ok(Ok(Written { bytes: 0 })));
         // The input sent nothing more, not even its end.
         drop(connection);
@@ -714,15 +977,16 @@ mod tests {
         let write = Write {
             path: TargetPath::new("/build/file"),
             content: Content::Streamed(Input::new(tokio_util::io::StreamReader::new(chunks))),
+            mode: None,
         };
-        let running = connection.run(write, || {}).unwrap();
+        let running = connection.run(write, None, || {}).unwrap();
         let ClientFrame::Call { id, .. } = next(&mut peer).await else {
             panic!("expected the call");
         };
         assert_matches!(next(&mut peer).await, ClientFrame::Input { .. });
         assert_matches!(next(&mut peer).await, ClientFrame::Cancel { id: cancelled } if cancelled == id);
         let ended = bounded(running.end()).await.unwrap_err();
-        assert_matches!(&ended.fault, RemoteFault::Transport(TransportError::Io(failed))
+        assert_matches!(transport_failure(&ended), Some(TransportError::Io(failed))
             if failed.detail.as_deref() == Some("the source failed"));
         assert!(lock(&connection.state).calls.is_empty());
     }
@@ -735,7 +999,7 @@ mod tests {
         use tokio::io::AsyncReadExt as _;
         let (connection, mut peer) = wired(4096).await;
         let mut stream = connection
-            .open(Leg::Ssh(route()), "true".into())
+            .open(Leg::Ssh(route()), "true".into(), location().target)
             .await
             .unwrap();
         assert_matches!(next(&mut peer).await, ClientFrame::Call { .. });
@@ -744,18 +1008,20 @@ mod tests {
             sent: _sent,
         } = peer;
         drop(frames);
-        let running = connection.run(resolve(), || {}).unwrap();
+        let running = connection.run(resolve(), None, || {}).unwrap();
         let error = bounded(running.end()).await.unwrap_err();
         let error = crate::tool::ToolError::from(error).diagnostic();
         assert_eq!(error.context.operation, Operation::Send);
         assert_eq!(error.context.site, FailureSite::Host);
         assert_eq!(error.context.request, RequestEffects::MayHaveExecuted);
         assert_matches!(error.cause, Cause::Io(_));
-        let retry = connection.run(resolve(), || {}).err().unwrap();
+        let retry = connection.run(resolve(), None, || {}).err().unwrap();
         let retry = crate::tool::ToolError::from(retry).diagnostic();
         assert_eq!(retry.context.effects, Effects::NotStarted);
         let ended = bounded(stream.output.read_to_end(&mut Vec::new())).await;
-        let ended = RemoteError::from(ended.unwrap_err());
+        let Unnamed::Told(ended) = Unnamed::from(ended.unwrap_err()) else {
+            panic!("a relayed stream ends as its origin's connection failed");
+        };
         let ended = crate::tool::ToolError::from(ended).diagnostic();
         assert_eq!(ended.context.operation, Operation::Send);
         assert!(lock(&connection.state).calls.is_empty());
@@ -773,14 +1039,14 @@ mod tests {
         };
         let (client, shim) = tokio::io::duplex(64 * 1024);
         let (shim_input, shim_output) = tokio::io::split(shim);
-        let worker = tokio::spawn(skyhook_worker::protocol::serve::serve(
+        let serve = skyhook_worker::protocol::serve::serve::<skyhook_worker::protocol::Operations>;
+        let worker = tokio::spawn(serve(
             shim_input,
             shim_output,
             settings,
+            std::convert::identity,
         ));
-        let (mut output, input) = tokio::io::split(client);
-        let preamble = &mut [0; skyhook_worker::protocol::PREAMBLE.len()];
-        bounded(output.read_exact(preamble)).await.unwrap();
+        let (output, input) = tokio::io::split(client);
         let transport = Transport {
             input: Box::new(input),
             output: Box::new(output),
@@ -789,43 +1055,63 @@ mod tests {
         let tasks = tokio_util::task::TaskTracker::new();
         let connection = PooledConnection::from_transport(
             transport,
-            crate::target::ConnectionKind::Ssh,
-            "build".parse().unwrap(),
+            carrier(),
             Default::default(),
             &tasks,
             CancellationToken::new(),
+            Taken::new(
+                tokio::sync::watch::channel(None).1,
+                Carrier::Connector(skyhook_config::target::TargetRef::Root.into()),
+            ),
         );
         let connection = Arc::new(bounded(connection).await.unwrap());
         (connection, worker, tasks)
     }
 
-    /// A WinRM stream an origin opens reads its password there, and the origin's
-    /// failure comes back as the stream's, naming the machine it happened on.
+    /// A WinRM stream an origin opens reads its password there, admitted by the origin's
+    /// own rules before anything is read, and the origin's failure comes back as the
+    /// stream's, naming the target it could not reach and the machine it happened on.
     #[tokio::test]
     async fn winrm_streams_read_their_password_on_the_origin() {
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
         let (connection, _worker, _tasks) = served(root.to_str().unwrap()).await;
         let unset = "SKYHOOK_TEST_WINRM_PASSWORD_NEVER_SET";
-        let route = serde_json::json!({"name": "win", "endpoint": {"host": "127.0.0.1", "port": 9},
-            "auth": {"Negotiate": {"user": "u", "password": {"env": unset}}}, "tls": "off"});
-        let route = serde_json::from_value(route).unwrap();
-        let mut stream = connection
-            .open(Leg::Winrm(route), "ignored".into())
-            .await
-            .unwrap();
-        let read = bounded(stream.output.read_to_end(&mut Vec::new())).await;
-        let error = RemoteError::from(read.unwrap_err());
-        assert_matches!(
-            &error.fault,
-            RemoteFault::Transport(TransportError::Winrm(WinrmStreamError::Password {
-                target,
-                error: ResolveError::NotSet(variable),
-            })) if target == "win" && variable == unset
+        let win = skyhook_config::target::TargetRef::Named("win".parse().unwrap());
+        let viewer = ExecutionLocation::root("/".into());
+        let viewer = skyhook_tools::diagnostic::DiagnosticViewer::new(
+            skyhook_tools::diagnostic::TargetView::Named,
+            &viewer,
         );
-        let diagnostic = crate::tool::ToolError::from(error).diagnostic();
-        assert_matches!(&diagnostic.context.site, FailureSite::Execution(origin)
-            if origin.target == location().target);
+        for (password, expected) in [
+            (json!({"env": unset}), ResolveError::NotSet),
+            (json!({"file": "pw"}), SourceProblem::RelativeFile.into()),
+        ] {
+            let route = json!({"name": "win", "endpoint": {"host": "127.0.0.1", "port": 9},
+                "auth": {"Negotiate": {"user": "u", "password": password}}, "tls": "off"});
+            let route = serde_json::from_value(route).unwrap();
+            let mut stream = connection
+                .open(Leg::Winrm(route), "ignored".into(), win.clone())
+                .await
+                .unwrap();
+            let read = bounded(stream.output.read_to_end(&mut Vec::new())).await;
+            let Unnamed::Told(error) = Unnamed::from(read.unwrap_err()) else {
+                panic!("a relayed failure is told as the relay names it");
+            };
+            assert_matches!(&error.fault, RemoteFault::Unreached { target, .. } if **target == win);
+            assert_matches!(
+                transport_failure(&error),
+                Some(TransportError::Winrm(WinrmStreamError::Password { target, error }))
+                    if target == "win" && *error == expected
+            );
+            let diagnostic = crate::tool::ToolError::from(error).diagnostic();
+            assert_matches!(&diagnostic.context.site, FailureSite::Execution(origin)
+                if origin.target == location().target);
+            assert_eq!(
+                diagnostic.render_for(viewer),
+                "connect win failed on target `build`: target `win`: its credential could not be read"
+            );
+        }
     }
 
     /// A request and an end too large for one frame cross whole, and a call whose
@@ -845,7 +1131,7 @@ mod tests {
             mode: ReadMode::File,
             from: Default::default(),
         };
-        let _stalled = connection.run(read("large"), || {}).unwrap();
+        let _stalled = connection.run(read("large"), None, || {}).unwrap();
         let paths = (0..5000).map(|index| {
             let path = format!("missing/{index:0>32}");
             (
@@ -857,10 +1143,10 @@ mod tests {
             workspace: TargetPath::new(&text),
             paths: paths.collect(),
         };
-        let resolved = connection.run(resolve, || {}).unwrap();
+        let resolved = connection.run(resolve, None, || {}).unwrap();
         let resolved = bounded(resolved.end()).await.unwrap().unwrap();
         assert_eq!(resolved.len(), 5000);
-        let mut small = connection.run(read("small"), || {}).unwrap();
+        let mut small = connection.run(read("small"), None, || {}).unwrap();
         let mut received = Vec::new();
         while let Some(event) = bounded(small.event()).await {
             if let ReadEvent::Bytes(chunk) = event {
@@ -894,7 +1180,7 @@ mod tests {
             mode: ReadMode::File,
             from: Default::default(),
         };
-        let mut running = connection.run(read, || {}).unwrap();
+        let mut running = connection.run(read, None, || {}).unwrap();
         let mut received = Vec::new();
         while let Some(event) = bounded(running.event()).await {
             if let ReadEvent::Bytes(chunk) = event {

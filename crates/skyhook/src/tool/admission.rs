@@ -1,8 +1,8 @@
 //! Admission: the permissions a call needs, its paths resolved on the target it
 //! runs on.
-use crate::tool::policy::{Capability, CapabilitySet, PermissionUse, ResourceId};
+use skyhook_config::target::TargetRef;
+use skyhook_display::tool::policy::{Capability, CapabilitySet, PermissionUse, ResourceId};
 use skyhook_tools::target::ExecutionLocation;
-use skyhook_tools::target::TargetRef;
 use skyhook_tools::{
     error::AdmissionError,
     path::{JobWorkspace, PathAccess, PathArgument, PathNeed, PathScope},

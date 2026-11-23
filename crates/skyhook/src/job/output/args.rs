@@ -34,53 +34,24 @@ pub(crate) struct Selectors {
 
 impl Selectors {
     pub(crate) fn is_set(self) -> bool {
-        let Paging {
+        let Self {
             start,
             offset,
             context,
-        } = self.into();
+        } = self.chosen();
         start.or(offset).or(context).is_some()
     }
-}
 
-/// The selectors that differ from their defaults. One restating its default
-/// selects nothing, so a model that fills in schema defaults can query JSON, or
-/// list jobs.
-struct Paging {
-    start: Option<usize>,
-    offset: Option<usize>,
-    context: Option<usize>,
-}
-
-impl From<Selectors> for Paging {
-    fn from(selectors: Selectors) -> Self {
+    /// The selectors that differ from their defaults. One restating its default
+    /// selects nothing, so a model that fills in schema defaults can query JSON, or
+    /// list jobs.
+    fn chosen(self) -> Self {
         let chosen = |value: Option<usize>, default| value.filter(|&value| value != default);
         Self {
-            start: chosen(selectors.start, 1),
-            offset: chosen(selectors.offset, 0),
-            context: chosen(selectors.context, 0),
+            start: chosen(self.start, 1),
+            offset: chosen(self.offset, 0),
+            context: chosen(self.context, 0),
         }
-    }
-}
-
-/// What `start` counts; copy it from the page that returned next_start
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum PageUnit {
-    Lines,
-    Elements,
-    Members,
-    Matches,
-}
-
-impl std::fmt::Display for PageUnit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Lines => "lines",
-            Self::Elements => "elements",
-            Self::Members => "members",
-            Self::Matches => "matches",
-        })
     }
 }
 
@@ -136,11 +107,12 @@ impl OutputArgs {
 
     /// The page this query selects, validated even when no output exists yet.
     pub(super) fn admit(&self) -> Result<Query, ToolError> {
-        let paging = Paging::from(Selectors {
+        let paging = Selectors {
             start: self.start,
             offset: self.offset,
             context: self.context,
-        });
+        }
+        .chosen();
         if paging.start == Some(0) || paging.context.is_some_and(|context| context > MAX_CONTEXT) {
             return Err(ToolError::invalid_arguments(format!(
                 "start must be positive and context 0-{MAX_CONTEXT}"
@@ -192,7 +164,7 @@ pub(super) struct Query {
     pub(super) field: FieldPointer,
     pub(super) limit: usize,
     pub(super) position: Position,
-    unit: Option<PageUnit>,
+    pub(super) unit: Option<PageUnit>,
 }
 
 #[derive(Clone)]
@@ -213,17 +185,6 @@ pub(super) struct Page {
     pub(super) context: usize,
     pub(super) start: usize,
     pub(super) offset: usize,
-}
-
-impl Default for Page {
-    fn default() -> Self {
-        Self {
-            matcher: None,
-            context: 0,
-            start: 1,
-            offset: 0,
-        }
-    }
 }
 
 impl Query {
@@ -252,32 +213,18 @@ impl Query {
     }
 
     /// The text page selected: a JSONPath query's reads text from its first line.
-    pub(super) fn text(&self) -> Selection {
-        let first = Page::default();
-        let page = match &self.position {
-            Position::Page(page) => page,
-            Position::Query { .. } => &first,
+    pub(super) fn page(&self) -> &Page {
+        static FIRST: Page = Page {
+            matcher: None,
+            context: 0,
+            start: 1,
+            offset: 0,
         };
-        Selection {
-            field: self.field.clone(),
-            matcher: page.matcher.clone(),
-            context: page.context,
-            start: page.start,
-            offset: page.offset,
-            limit: self.limit,
+        match &self.position {
+            Position::Page(page) => page,
+            Position::Query { .. } => &FIRST,
         }
     }
-}
-
-/// A text page: `field` and `limit` repeat the query's.
-#[derive(Clone)]
-pub(super) struct Selection {
-    pub(super) field: FieldPointer,
-    pub(super) matcher: Option<Arc<RegexMatcher>>,
-    pub(super) context: usize,
-    pub(super) start: usize,
-    pub(super) offset: usize,
-    pub(super) limit: usize,
 }
 
 pub(super) fn pattern_matcher(pattern: &str) -> Result<Arc<RegexMatcher>, ToolError> {

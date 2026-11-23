@@ -1,0 +1,205 @@
+//! Per-agent and per-model accounting over a session journal: where tokens went,
+//! how model requests ended, what was delegated, and which tools were called. Each
+//! is an aggregate the journal's indexes read, bounded in memory however long it is.
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::{RequestPhase, RequestRecord, agent_state::Outcome};
+use crate::identity::SessionId;
+use crate::{
+    provider::{model::ModelRef, protocol::UsageTotals},
+    session::FailureReport,
+};
+use skyhook_worker::job::JobId;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SessionStats {
+    pub session: SessionId,
+    pub host: crate::identity::HostName,
+    /// The first text the user sent the root agent.
+    pub initial_prompt: Option<String>,
+    pub started: DateTime<Utc>,
+    /// The latest journal entry.
+    pub finished: DateTime<Utc>,
+    /// Sorted by path, root first.
+    pub agents: Vec<AgentStats>,
+    pub models: BTreeMap<ModelRef, ModelStats>,
+    /// Keyed by tool name, summed over every agent.
+    pub tools: BTreeMap<String, ToolStats>,
+    pub totals: Totals,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AgentStats {
+    /// Unix-like, from agent names: `/` for the root, then `/foo`, `/foo/bar`. A
+    /// later sibling with the same name is suffixed with its index: `/foo#2`.
+    pub path: String,
+    pub name: String,
+    pub depth: usize,
+    /// The last applied model.
+    pub model: Option<ModelRef>,
+    pub parent: Option<String>,
+    pub owner_job: Option<JobId>,
+    /// The agent's final completion, interruption, or failure, with its time. A later
+    /// model request makes the agent running again, so a resumed child reports only
+    /// its last one.
+    pub outcome: AgentOutcome,
+    pub started: DateTime<Utc>,
+    /// Every usage report of the agent, including compaction requests.
+    pub usage: UsageTotals,
+    pub requests: RequestStats,
+    pub compactions: CompactionStats,
+    pub tools: BTreeMap<String, ToolStats>,
+    /// Jobs this agent created, by role.
+    pub jobs: JobCounts,
+    pub children: u64,
+}
+
+/// Shutdown interrupts every agent, so an interruption counts only for an agent in
+/// the middle of a turn; an idle root's shutdown completes it instead.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AgentOutcome {
+    #[default]
+    Running,
+    Completed {
+        at: DateTime<Utc>,
+    },
+    Interrupted {
+        at: DateTime<Utc>,
+    },
+    Failed {
+        at: DateTime<Utc>,
+        failure: FailureReport,
+    },
+}
+
+impl AgentOutcome {
+    /// How an agent's work last `ended`, journaled at `millis`.
+    pub fn of(ended: Outcome, millis: i64) -> Self {
+        let at = time(millis);
+        match ended {
+            Outcome::Completed => Self::Completed { at },
+            Outcome::Interrupted => Self::Interrupted { at },
+            Outcome::Failed(failure) => Self::Failed {
+                at,
+                failure: failure.into(),
+            },
+        }
+    }
+
+    pub fn finished_at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Running => None,
+            Self::Completed { at } | Self::Interrupted { at } | Self::Failed { at, .. } => {
+                Some(*at)
+            }
+        }
+    }
+}
+
+/// Agent-purpose model requests. A request counts once, by its last outcome; one
+/// still open at the end of the journal counts under none of the outcomes, and one
+/// whose agent was interrupted while it was pending counts as interrupted.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestStats {
+    pub requested: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub interrupted: u64,
+    /// Every attempt, so `attempts - requested` is the number of retries.
+    pub attempts: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompactionStats {
+    pub requested: u64,
+    pub completed: u64,
+    pub failed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolStats {
+    pub calls: u64,
+    pub errors: u64,
+    /// Calls the journal holds no result for.
+    pub unanswered: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobCounts {
+    pub tools: u64,
+    pub agents: u64,
+    pub scripts: u64,
+    pub questions: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelStats {
+    pub usage: UsageTotals,
+    pub requests: RequestStats,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Totals {
+    pub agents: u64,
+    pub usage: UsageTotals,
+    pub requests: RequestStats,
+    pub compactions: CompactionStats,
+    pub tool_calls: ToolStats,
+    pub jobs: JobCounts,
+}
+
+impl RequestStats {
+    /// Count `request` by its last outcome.
+    pub fn count(&mut self, request: &RequestRecord) {
+        self.requested += 1;
+        self.attempts += request.attempts;
+        match request.phase {
+            RequestPhase::Requested | RequestPhase::Open { .. } | RequestPhase::Retrying { .. } => {
+            }
+            RequestPhase::Completed { .. } => self.completed += 1,
+            RequestPhase::Failed { .. } => self.failed += 1,
+            RequestPhase::Interrupted { .. } => self.interrupted += 1,
+        }
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.requested += other.requested;
+        self.completed += other.completed;
+        self.failed += other.failed;
+        self.interrupted += other.interrupted;
+        self.attempts += other.attempts;
+    }
+}
+
+impl CompactionStats {
+    pub fn add(&mut self, other: Self) {
+        self.requested += other.requested;
+        self.completed += other.completed;
+        self.failed += other.failed;
+    }
+}
+
+impl ToolStats {
+    pub fn add(&mut self, other: Self) {
+        self.calls += other.calls;
+        self.errors += other.errors;
+        self.unanswered += other.unanswered;
+    }
+}
+
+impl JobCounts {
+    pub fn add(&mut self, other: Self) {
+        self.tools += other.tools;
+        self.agents += other.agents;
+        self.scripts += other.scripts;
+        self.questions += other.questions;
+    }
+}
+
+pub fn time(millis: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(millis).unwrap_or_default()
+}

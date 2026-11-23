@@ -1,54 +1,52 @@
 //! Opening a product's sessions for a front end, attended or not: the configuration it
-//! hands in with the product's edit, the root's model and mode, the approval policy, and
-//! the session.
-pub mod config;
+//! hands in with the product's edit, the root's model and mode, what it supplies each
+//! session, the approval policy, and the session.
 pub mod request;
 pub mod startup;
 
-use crate::product::{
-    Attendance, Error, Identity, Opening, PreparedSession, Product, SessionContext,
-    SessionExtension, SessionFactory,
-};
-use crate::provider::model::ModelRef;
-use crate::tool::policy::{Capability, CapabilitySet};
+use crate::config::mode::Instructions;
+use crate::product::{Error, Opening, Product, SessionContext, SessionExtension, SessionFactory};
 use crate::{
-    agent::{HarnessError, SessionHandle},
-    config::{Config, ConfigError, ConfiguredModel, mode::ModeName},
-    interaction::{UiInteraction, policy::HostApprovalPolicy},
+    agent::{Harness, HarnessConfig, HarnessError, HostInstructions, Root, SessionHandle},
+    config::{Config, ConfigError, ConfiguredModel},
+    interaction::{Prompt, UiInteraction, policy::HostApprovalPolicy},
     remote::EmbeddedShimCatalog,
-    session::{SessionError, SessionStore},
+    session::{Schema, SessionError},
     tool::{
         builtins::HostSkills,
         policy::{AllowAll, Policy},
     },
 };
-use config::HostConfig;
 use request::ExecutionRequest;
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use skyhook_base::decode::Expected;
+use skyhook_display::Attendance;
+use skyhook_display::config::mode::{Mode, ModeName};
+use skyhook_display::identity::SessionId;
+use skyhook_display::interaction::ApprovalMode;
+use skyhook_display::product::Profile;
+use skyhook_display::product::RootMode;
+use skyhook_display::product::form::Mismatch;
+use skyhook_display::product::form::ScopeReply;
+use skyhook_display::provider::model::{ModelRef, ProviderName};
+use skyhook_display::tool::policy::{CapabilitySet, ModeCapabilities};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use tokio::sync::{mpsc, watch};
 
-/// A configured mode, or the exact capabilities of a batch job that named none.
-#[derive(Clone)]
-enum Permissions {
-    Mode(ModeName),
-    Exact(CapabilitySet),
+/// Which providers' backends, the API root and codec their models are served at, the
+/// catalogs of a launch disclose to its front ends.
+#[derive(Clone, Debug, Default)]
+pub enum Backends {
+    /// Every provider's: the front end is the host's own.
+    #[default]
+    All,
+    Of(Vec<ProviderName>),
 }
 
-/// Who answers a session's approvals and questions: nobody in a batch job, or whoever
-/// attends it, through a prompt channel of the session's own.
-#[derive(Clone)]
-pub enum Interface {
-    Batch,
-    Attended(Arc<UiInteraction>),
-}
-
-impl Interface {
-    pub fn attendance(&self) -> Attendance {
+impl Backends {
+    pub(crate) fn disclose(&self, provider: &ProviderName) -> bool {
         match self {
-            Self::Batch => Attendance::Batch,
-            Self::Attended(_) => Attendance::Attended,
+            Self::All => true,
+            Self::Of(disclosed) => disclosed.contains(provider),
         }
     }
 }
@@ -58,264 +56,338 @@ impl Interface {
 pub enum LaunchError {
     #[error(transparent)]
     Product(#[from] Error),
-    #[error("workspace: {0}")]
-    Workspace(#[source] std::io::Error),
     #[error(transparent)]
     Session(#[from] SessionError),
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(transparent)]
     Harness(#[from] HarnessError),
-}
-impl LaunchError {
-    /// Another handle, in this process or another, holds the session's lock.
-    pub fn already_open(&self) -> bool {
-        matches!(
-            self,
-            Self::Session(SessionError::AlreadyOpen(_))
-                | Self::Harness(HarnessError::Session(SessionError::AlreadyOpen(_)))
-        )
-    }
+    #[error(transparent)]
+    Scope(#[from] Mismatch),
+    /// An opening blocked a capability its product does not declare.
+    #[error(transparent)]
+    Capability(#[from] skyhook_display::tool::policy::UnknownCapability),
+    /// An opening blocked what its product's root cannot run without.
+    #[error(transparent)]
+    Required(#[from] skyhook_display::product::Required),
+    /// An opening named an approval mode where a new session has no choice of one.
+    #[error("{}", skyhook_display::Refusal::Unswitched)]
+    Unswitched,
+    /// An opening named a model its launch's configuration does not have.
+    #[error("{}", skyhook_display::Refusal::UnknownModel(.0.clone()))]
+    UnknownModel(ModelRef),
 }
 
+/// What a host supplies the sessions a launch opens, beside the directory it keeps them
+/// in. The library finds none of it itself.
+#[derive(Clone)]
+pub struct Hosting {
+    pub root: Root,
+    /// The host's own skills, which the `skill` tool offers under the workspace's.
+    pub skills: HostSkills,
+    /// The host's instructions, the system's and the user's, which every agent is given
+    /// before the workspace's.
+    pub instructions: HostInstructions,
+    /// The shims remote targets are bootstrapped with.
+    pub catalog: EmbeddedShimCatalog,
+    /// Where job output too large for a journal is kept, if anywhere.
+    pub spill: Option<PathBuf>,
+    /// What the host says of the machines it links, if it links any.
+    pub machines: Option<Arc<dyn crate::remote::MachineHost>>,
+}
+
+/// How the sessions of a launch are approved, which its host says as it prepares the
+/// launch.
+#[derive(Clone)]
+pub enum Approvals {
+    /// As each session's approval mode says: it starts in the configuration's
+    /// `default_approvals`, or the one its opening names, and any of its viewers
+    /// switches it. A batch job, which nobody attends, allows every call.
+    Mode,
+    /// By this policy of the host's alone, which no viewer switches: what it allows
+    /// runs unasked.
+    Policy(Arc<dyn Policy>),
+}
+
+/// A product configured for one launch, its configuration admitted for one opening of a
+/// session, without what that session blocks, and its root's model and mode selected:
+/// what a front end is told of the launch and reads its saved sessions with, and opens
+/// its sessions from, on what a [`Hosting`] supplies, through
+/// [`display::Sessions`](crate::display::Sessions).
 #[derive(Clone)]
 pub struct Launch {
-    identity: Identity,
-    factory: Arc<dyn SessionFactory>,
-    /// Approve every tool call without consulting the interactive policy.
-    approve_all: bool,
-    model: ConfiguredModel,
-    permissions: Permissions,
-    workspace: PathBuf,
-    sessions: PathBuf,
-    /// The shims remote targets are bootstrapped with.
-    catalog: EmbeddedShimCatalog,
+    pub(crate) product: ConfiguredProduct,
+    pub(crate) model: ConfiguredModel,
+    /// The mode a new session's root starts in. A front end names one of the launch's
+    /// modes and never capabilities.
+    pub(crate) mode: ModeName,
+    pub(crate) approvals: Approvals,
+    /// The approval mode a new session starts in where its approvals are a choice.
+    starts: ApprovalMode,
+    mcp: BTreeSet<String>,
+    /// Whether anyone attends the session it opens.
+    pub(crate) attendance: Attendance,
+    /// What no agent of the session is granted: its configuration was admitted without
+    /// it.
+    pub(crate) blocked: ModeCapabilities,
+    /// Whether it opens a kept session again, rather than creating one.
+    resumes: bool,
 }
 impl Launch {
-    pub fn identity(&self) -> &Identity {
-        &self.identity
-    }
-
-    pub fn factory(&self) -> &dyn SessionFactory {
-        &*self.factory
-    }
-
-    pub fn model(&self) -> &ConfiguredModel {
-        &self.model
-    }
-
-    /// The root's mode, unless it runs a batch job's exact capabilities.
-    pub fn mode(&self) -> Option<&ModeName> {
-        match &self.permissions {
-            Permissions::Mode(mode) => Some(mode),
-            Permissions::Exact(_) => None,
+    /// This launch running `model` of its own configuration, its root in `mode` of that
+    /// configuration where one is named, and otherwise as the launch was prepared, its
+    /// sessions starting in `approvals` where one is named and getting the servers of
+    /// that configuration `mcp` names. A named approval mode is refused where whoever
+    /// attends a new session has no choice of one.
+    pub(crate) fn selecting(
+        &self,
+        model: &ModelRef,
+        mode: Option<&ModeName>,
+        approvals: Option<ApprovalMode>,
+        mcp: &BTreeSet<String>,
+    ) -> Result<Self, LaunchError> {
+        let config = self.model.config();
+        let root = self.product.profile.root_mode;
+        let mode = match mode {
+            Some(mode) => config.select_mode(mode, root)?.clone(),
+            None => self.mode.clone(),
+        };
+        let starts = match (approvals, self.new_approvals()) {
+            (Some(_), None) => return Err(LaunchError::Unswitched),
+            (named, _) => named.unwrap_or(self.starts),
+        };
+        let configured = &config.config().mcp;
+        if let Some(name) = mcp.iter().find(|name| !configured.contains_key(*name)) {
+            let configured = Expected(configured.keys().cloned().collect());
+            let name = name.clone();
+            return Err(ConfigError::Mcp { name, configured }.into());
         }
-    }
-
-    pub fn workspace(&self) -> &Path {
-        &self.workspace
-    }
-
-    /// The workspace's session history.
-    pub fn sessions(&self) -> &Path {
-        &self.sessions
-    }
-
-    /// This launch running `model` of its own configuration, its root in `mode`.
-    pub fn selecting(&self, model: &ModelRef, mode: ModeName) -> Result<Self, ConfigError> {
         Ok(Self {
-            model: self.model.config().select_model(model)?,
-            permissions: Permissions::Mode(mode),
+            model: (config.select_model(model))
+                .map_err(|_| LaunchError::UnknownModel(model.clone()))?,
+            mode,
+            starts,
+            mcp: mcp.clone(),
             ..self.clone()
         })
     }
 
-    pub async fn create(
+    /// Create the session `id` in a directory of its own under the launch's sessions, with
+    /// the scope answers `scope` gives, or resume it where the launch was prepared to,
+    /// with the product's factory, running on what `hosting` supplies. A new session's
+    /// scope answers are refused unless its factory's form offers them.
+    pub(crate) async fn create(
         &self,
-        opening: Opening<'_>,
-        interface: &Interface,
+        hosting: &Hosting,
+        id: SessionId,
+        scope: Option<&ScopeReply>,
     ) -> Result<OpenedSession, LaunchError> {
-        let resume = match opening {
-            Opening::New(_) => None,
-            Opening::Resume(id) => Some(id),
-        };
-        let attendance = interface.attendance();
-        let capabilities = self.ceiling(resume.is_some(), attendance);
-        let builder = crate::agent::HarnessBuilder::configured(
-            &self.model,
-            &self.workspace,
-            self.identity.host.clone(),
-        )?
-        .host_capabilities(self.identity.capabilities.iter().cloned())
-        .session_schema(self.identity.schema)
-        .skills(HostSkills::discover(&self.workspace).await);
-        let builder = match &self.permissions {
-            // A resumed session continues in its own mode, which may not be configured.
-            Permissions::Mode(_) if resume.is_some() => builder,
-            Permissions::Mode(mode) => builder.mode(mode.clone()),
-            Permissions::Exact(_) => builder.modes(Default::default()),
-        };
-        let builder = builder
-            .shim_catalog(self.catalog.clone())
-            .capabilities(capabilities.clone());
-        let policy: Arc<dyn Policy> = match (interface, self.approve_all) {
-            (_, true) => Arc::new(AllowAll),
-            (Interface::Batch, false) => Arc::new(HostApprovalPolicy::Unattended),
-            (Interface::Attended(ui), false) => {
-                Arc::new(HostApprovalPolicy::Attended((**ui).clone()))
+        let opening = self.opening(id, scope);
+        let resume = self.resumes.then_some(id);
+        if let Some(reply) = scope.filter(|_| resume.is_none()) {
+            let form = self.product.factory.form(self.context(opening));
+            form.ok_or(Mismatch::Unasked)?.admit(reply)?;
+        }
+        let product = &self.product;
+        let (root, host) = (hosting.root.clone(), product.profile.host.clone());
+        let mut config = HarnessConfig::configured(&self.model, root, &product.sessions, host)?;
+        config.mcp.retain(|name, _| self.mcp.contains(name));
+        config.host_capabilities = product.profile.capabilities.clone();
+        config.schema = product.schema;
+        config.skills = hosting.skills.clone();
+        config.instructions = hosting.instructions.clone();
+        config.warnings = product.warnings.clone();
+        config.modes.root = self.root_mode();
+        // A resumed session continues in its own mode, which may not be configured.
+        if resume.is_none() {
+            config.modes.default = self.mode.clone();
+        }
+        config.shims = hosting.catalog.clone();
+        config.machines = hosting.machines.clone();
+        config.spill = hosting.spill.clone();
+        config.blocked = self.blocked.clone();
+        // Whoever attends a session is asked through a prompt channel of its own.
+        let attended = (self.attendance == Attendance::Attended).then(UiInteraction::new);
+        let (ui, asked) = attended.map(|(ui, asked)| (Arc::new(ui), asked)).unzip();
+        let mut approvals = None;
+        config.policy = match (&self.approvals, &ui) {
+            (Approvals::Policy(policy), _) => policy.clone(),
+            (Approvals::Mode, Some(ui)) => {
+                let mode = approvals.insert(watch::Sender::new(self.starts));
+                let (ui, mode) = ((**ui).clone(), mode.subscribe());
+                Arc::new(HostApprovalPolicy { ui, mode })
             }
+            // Nobody attends to answer: the guides state the risk.
+            (Approvals::Mode, None) => Arc::new(AllowAll),
         };
-        let builder = builder.policy(policy);
-        let builder = match interface {
-            Interface::Attended(ui) => builder.question_handler(ui.clone()),
-            Interface::Batch => builder,
-        };
-        // Another host's session opens view-only, without this product's resources; one
-        // of this product's own that it cannot open is refused before any are prepared.
-        let foreign = match resume {
-            Some(id) => {
-                let summary =
-                    SessionStore::summary(&self.sessions, id, Some(self.identity.owner()));
-                summary.await?.host != self.identity.host
-            }
-            None => false,
-        };
-        let prepared = if foreign {
-            PreparedSession {
-                builder,
-                extension: Arc::new(()),
-            }
-        } else {
-            self.factory
-                .prepare(builder, self.context(opening, attendance))
-                .await?
-        };
-        let harness = prepared.builder.build().await?;
+        config.questions = ui.map(|ui| ui as _);
+        let context = self.context(opening);
+        (product.factory).prepare(&mut config, context).await?;
+        let extension = config.extension.clone();
+        let harness = Harness::new(config).await?;
         let session = match resume {
             Some(id) => harness.resume_session(id).await?,
-            None => harness.new_session().await?,
+            None => harness.new_session(id).await?,
         };
         Ok(OpenedSession {
             session,
-            extension: prepared.extension,
+            extension,
+            approvals,
+            asked,
         })
     }
 }
 
-pub struct OpenedSession {
-    pub session: SessionHandle,
-    pub extension: Arc<dyn SessionExtension>,
+pub(crate) struct OpenedSession {
+    pub(crate) session: SessionHandle,
+    pub(crate) extension: Arc<dyn SessionExtension>,
+    /// The session's approval mode, where its viewers switch it.
+    pub(crate) approvals: Option<watch::Sender<ApprovalMode>>,
+    /// What the session asks whoever attends it: none where nobody does.
+    pub(crate) asked: Option<mpsc::UnboundedReceiver<Prompt>>,
 }
 
 impl Launch {
-    pub fn context<'a>(
-        &'a self,
-        opening: Opening<'a>,
-        attendance: Attendance,
-    ) -> SessionContext<'a> {
-        SessionContext {
-            workspace: &self.workspace,
-            opening,
-            attendance,
+    /// How the root of the session it opens takes its mode: a new batch job's runs in the
+    /// one its opening selected alone; any other as its product's rule says.
+    pub(crate) fn root_mode(&self) -> RootMode {
+        match (self.resumes, self.attendance) {
+            (false, Attendance::Batch) => RootMode::Fixed,
+            _ => self.product.profile.root_mode,
         }
     }
 
-    /// The most the session can hold: every mode's capabilities when attended, as the
-    /// terminal can switch between them, or resumed, as the session may run any (its
-    /// journal holds it to what it started with); a new batch job keeps its own.
-    /// Human interaction is a runtime fact, never configured.
-    pub fn ceiling(&self, resumed: bool, attendance: Attendance) -> CapabilitySet {
-        let config = self.model.config().config();
-        let attended = attendance == Attendance::Attended;
-        let mut capabilities = match &self.permissions {
-            Permissions::Mode(_) if resumed || attended => config.ceiling(),
-            Permissions::Mode(mode) => (config.modes.get(mode))
-                .map_or_else(CapabilitySet::empty, |mode| mode.capabilities.set().clone()),
-            Permissions::Exact(capabilities) => capabilities.clone(),
-        };
-        capabilities.remove(&Capability::Interactive);
-        if attended {
-            capabilities.insert(Capability::Interactive);
+    /// The modes the root of the session it opens runs in, in order.
+    pub(crate) fn root_modes(&self) -> impl Iterator<Item = (&ModeName, &Mode<Instructions>)> {
+        let modes = &self.model.config().config().modes;
+        self.root_mode().modes(&self.mode, modes)
+    }
+
+    /// What a new root of the session it opens holds in `mode`: all the mode grants, and
+    /// no `agents` where nothing may be delegated.
+    pub(crate) fn new_root(&self, mode: &Mode<Instructions>) -> CapabilitySet {
+        let asked = self.attendance == Attendance::Attended;
+        let depth = self.model.config().config().max_child_depth;
+        Mode::ceiling([mode], asked).for_agent(depth)
+    }
+
+    /// The modes a new session of it may be opened in, in order: those its product's rule
+    /// lets a root start in, whoever attends it.
+    pub(crate) fn start_modes(&self) -> impl Iterator<Item = (&ModeName, &Mode<Instructions>)> {
+        let runtime = self.model.config();
+        let root = self.product.profile.root_mode;
+        root.modes(runtime.default_mode(), &runtime.config().modes)
+    }
+
+    /// The approval mode a new session starts in, which its viewers switch: none where
+    /// the host's own policy decides its approvals, or nobody attends it.
+    pub(crate) fn new_approvals(&self) -> Option<ApprovalMode> {
+        match (&self.approvals, self.attendance) {
+            (Approvals::Mode, Attendance::Attended) => Some(self.starts),
+            (Approvals::Mode, Attendance::Batch) | (Approvals::Policy(_), _) => None,
         }
-        capabilities
+    }
+
+    pub(crate) fn context<'a>(&'a self, opening: Opening<'a>) -> SessionContext<'a> {
+        SessionContext {
+            sessions: &self.product.sessions,
+            opening,
+        }
+    }
+
+    /// What it opens as `id`, as its product is told: the kept session it was prepared
+    /// to open again, or a new one with `scope`'s answers.
+    pub(crate) fn opening<'a>(&self, id: SessionId, scope: Option<&'a ScopeReply>) -> Opening<'a> {
+        match self.resumes {
+            true => Opening::Resume(id),
+            false => Opening::New(scope),
+        }
     }
 }
 
 /// A product configured for one launch, attended or not, before its configuration is
 /// admitted and its root selected.
+#[derive(Clone)]
 pub struct ConfiguredHost {
-    config: Config,
-    approve_all: bool,
-    pub identity: Identity,
-    factory: Arc<dyn SessionFactory>,
-    /// What the product warned of its configuration, for the host to show.
+    /// The configuration as the product left it, which the host may narrow further
+    /// before the launch admits it.
+    pub config: Config,
+    pub product: ConfiguredProduct,
+}
+
+/// What configuring a product for one launch made beside its configuration, which the
+/// launch carries unchanged.
+#[derive(Clone)]
+pub struct ConfiguredProduct {
+    pub profile: Profile,
+    pub(crate) schema: Schema,
+    pub(crate) factory: Arc<dyn SessionFactory>,
+    /// What the product warned of its settings: shown with each session's own warnings,
+    /// unless the host takes them to show itself.
     pub warnings: Vec<String>,
-    /// The canonical workspace.
-    workspace: PathBuf,
-    attendance: Attendance,
+    /// Whose backends the launch's catalogs disclose: every provider's unless the host
+    /// says otherwise.
+    pub backends: Backends,
+    pub(crate) sessions: PathBuf,
 }
 
-impl ConfiguredHost {
-    /// The canonical workspace.
-    pub fn workspace(&self) -> &Path {
-        &self.workspace
-    }
-}
-
-/// Configure `product` over `config`, the configuration its host read or built, for the
-/// sessions `attendance` opens in `workspace` as `request` asks.
+/// Configure `product` over `config`, the configuration its host read or built, with the
+/// `settings` its host keeps for it and what this `launch` chose, for the sessions `request`
+/// asks for. Its host keeps them under `sessions`, each in a directory of its own, which is
+/// where the launch creates and resumes them.
 pub async fn configure<P: Product>(
     product: &P,
-    options: P::Options,
-    mut config: HostConfig,
-    workspace: &Path,
+    settings: P::Settings,
+    launch: P::Launch,
+    mut config: Config,
+    sessions: PathBuf,
     request: &ExecutionRequest,
-    attendance: Attendance,
 ) -> Result<ConfiguredHost, LaunchError> {
-    let workspace = tokio::fs::canonicalize(workspace)
-        .await
-        .map_err(LaunchError::Workspace)?;
     let context = SessionContext {
-        workspace: &workspace,
+        sessions: &sessions,
         opening: request.resume.map_or(Opening::New(None), Opening::Resume),
-        attendance,
     };
     let configured = product
-        .configure(&mut config.config, options, context)
+        .configure(&mut config, settings, launch, context)
         .await?;
-    Ok(ConfiguredHost {
-        config: config.config,
-        approve_all: config.approve_all,
-        identity: product.identity(),
+    let product = ConfiguredProduct {
+        profile: product.profile(),
+        schema: product.schema(),
         factory: configured.factory,
         warnings: configured.warnings,
-        workspace,
-        attendance,
-    })
+        backends: Backends::All,
+        sessions,
+    };
+    Ok(ConfiguredHost { config, product })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::RuntimeConfig;
-    use crate::product::{Configured, Skyhook};
-    use request::{ExecutionRequest, PermissionRequest};
+    use crate::product::{Configured, NoSettings, Skyhook};
+    use request::ExecutionRequest;
+    use skyhook_display::product::RootMode;
+    use skyhook_display::product::form::{Choice, Field, FieldKind, FieldValue, ScopeForm};
+    use std::assert_matches;
+    use std::path::Path;
 
     /// A product whose configuration edit selects a mode of its own, `inspect`, and reports
     /// a warning carrying a control sequence.
     pub(super) struct Configuring;
     impl Product for Configuring {
-        type Options = ();
-        fn identity(&self) -> Identity {
-            Skyhook.identity()
+        type Settings = NoSettings;
+        type Launch = ();
+        fn profile(&self) -> Profile {
+            Skyhook.profile()
         }
         async fn configure(
             &self,
             config: &mut Config,
+            _: NoSettings,
             (): (),
-            context: SessionContext<'_>,
+            _: SessionContext<'_>,
         ) -> Result<Configured, Error> {
-            assert!(context.workspace.is_absolute());
             config.default_mode = "inspect".parse().unwrap();
             config
                 .modes
@@ -327,108 +399,198 @@ mod tests {
         }
     }
 
+    /// The plain product, as a host holds it.
+    pub(crate) fn skyhook() -> Arc<dyn crate::product::Hosted> {
+        Arc::new(Skyhook)
+    }
+
     /// A configuration with one model, `test/first`, on an unreachable server. Its models
     /// come last, so a test can list more after them.
-    pub(super) const CONFIG: &str = "providers:\n  test:\n    dialect: compatible\n    codec: chat_completions\n    base_url: http://127.0.0.1:1\n    models:\n      first:\n        model: fixture\n        max_context: 128000\n        max_output: 4096\n";
+    pub(crate) const CONFIG: &str = "providers:\n  test:\n    dialect: compatible\n    codec: chat_completions\n    base_url: http://127.0.0.1:1\n    models:\n      first:\n        model: fixture\n        max_context: 128000\n        max_output: 4096\n";
 
     /// [`CONFIG`], parsed.
-    pub(super) fn test_config() -> Config {
+    pub(crate) fn test_config() -> Config {
         Config::from_yaml(CONFIG).unwrap()
     }
 
     /// A new session's request for the configured default model.
-    const NEW: ExecutionRequest = ExecutionRequest {
-        resume: None,
-        model: None,
-    };
+    const NEW: ExecutionRequest = ExecutionRequest { resume: None };
 
-    /// Launch an interactive invocation for `workspace` with `config`'s first model.
-    async fn launch(workspace: &Path, config: &RuntimeConfig) -> Launch {
-        let host = ConfiguredHost {
-            config: config.config().clone(),
-            approve_all: false,
-            identity: Skyhook.identity(),
-            factory: Arc::new(()),
-            warnings: Vec::new(),
-            workspace: tokio::fs::canonicalize(workspace).await.unwrap(),
-            attendance: Attendance::Attended,
-        };
-        let mode = PermissionRequest::Mode(None);
-        startup::prepare(host, &NEW, &mode, (None, None), Default::default()).unwrap()
+    /// What a host with no skills, instructions or shims supplies sessions working in
+    /// `root`.
+    pub(crate) fn hosting(root: &Path) -> Hosting {
+        Hosting {
+            root: Root::Local(root.to_owned()),
+            skills: HostSkills::default(),
+            instructions: HostInstructions::default(),
+            catalog: EmbeddedShimCatalog::default(),
+            spill: None,
+            machines: None,
+        }
     }
 
-    /// Sessions live under the selected workspace.
-    #[tokio::test]
-    async fn sessions_live_under_the_selected_workspace() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("project/nested");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let parent = std::fs::canonicalize(workspace.parent().unwrap()).unwrap();
-        let configured = test_config().into_runtime().unwrap();
-        let launch = launch(&workspace.join(".."), &configured).await;
-        // This is the same root passed to the TUI history loader.
-        assert_eq!(launch.sessions, parent.join(".skyhook/sessions"));
-        let session = launch
-            .create(Opening::New(None), &Interface::Batch)
-            .await
+    /// Skyhook configured by `config` for an interactive invocation, its sessions kept in
+    /// `root`'s `kept`.
+    fn host(root: &Path, config: Config) -> ConfiguredHost {
+        let product = ConfiguredProduct {
+            profile: Skyhook.profile(),
+            schema: Schema::JOURNAL,
+            factory: Arc::new(()),
+            warnings: Vec::new(),
+            backends: Backends::All,
+            sessions: root.join("kept"),
+        };
+        ConfiguredHost { config, product }
+    }
+
+    /// An interactive invocation for `root` with `config`'s first model, its sessions
+    /// kept in `root`'s `kept`.
+    pub(crate) fn startup(root: &Path, config: &RuntimeConfig) -> startup::Startup {
+        startup::Startup {
+            host: host(root, config.config().clone()),
+            remembered: (None, None),
+            approvals: Approvals::Mode,
+        }
+    }
+
+    /// The [`startup`]'s launch of an attended opening.
+    pub(crate) fn launch(root: &Path, config: &RuntimeConfig) -> Launch {
+        startup(root, config)
+            .new_session(Attendance::Attended, &ModeCapabilities::empty())
             .unwrap()
-            .session;
-        let id = session.id();
-        assert!(
-            launch
-                .sessions
-                .join(id.to_string())
-                .join("session.db")
-                .is_file()
-        );
+    }
+
+    /// A [`startup`] of [`test_config`] with a second mode, `other`, defined as the
+    /// default is, its product's root taking its mode as `root_mode` says.
+    pub(crate) fn moded(root: &Path, root_mode: RootMode) -> (startup::Startup, ModeName) {
+        let mut config = test_config();
+        let other: ModeName = "other".parse().unwrap();
+        let general = config.modes["general"].clone();
+        config.modes.insert(other.clone(), general);
+        let mut startup = startup(root, &config.into_runtime().unwrap());
+        startup.host.product.profile.root_mode = root_mode;
+        (startup, other)
+    }
+
+    /// `startup`, its sessions prepared by `factory`.
+    pub(crate) fn producing(
+        mut startup: startup::Startup,
+        factory: Arc<dyn SessionFactory>,
+    ) -> startup::Startup {
+        startup.host.product.factory = factory;
+        startup
+    }
+
+    /// A launch keeps each session in a directory of its own where its host says.
+    #[tokio::test]
+    async fn sessions_are_kept_where_the_host_says() {
+        let root = tempfile::tempdir().unwrap();
+        let configured = test_config().into_runtime().unwrap();
+        let launch = launch(root.path(), &configured);
+        let id = SessionId::generate().unwrap();
+        let hosting = hosting(root.path());
+        let session = launch.create(&hosting, id, None);
+        let session = session.await.unwrap().session;
+        let kept = root.path().join("kept").join(id.to_string());
+        assert!(kept.join("session.db").is_file());
         session.shutdown().await.unwrap();
     }
 
+    /// A new session gets the MCP servers its opening names, of those configured, alone.
     #[tokio::test]
-    async fn ceiling_follows_the_host_and_the_permissions() {
+    async fn a_new_session_gets_the_mcp_servers_its_opening_names() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        let server = "transport: stdio\n    start_command: [absent]";
+        let servers = format!("mcp:\n  first:\n    {server}\n  second:\n    {server}\n");
+        config.mcp = Config::from_yaml(&servers).unwrap().mcp;
+        let configured = config.into_runtime().unwrap();
+        let named = BTreeSet::from(["second".to_owned()]);
+        let model = "test/first".parse().unwrap();
+        let launch = launch(root.path(), &configured).selecting(&model, None, None, &named);
+        let (launch, hosting) = (launch.unwrap(), hosting(root.path()));
+        let id = SessionId::generate().unwrap();
+        let session = launch.create(&hosting, id, None).await.unwrap().session;
+        let mcp = session.store().observe().snapshot.mcp;
+        assert_eq!(Vec::from_iter(mcp.keys()), ["second"]);
+        session.shutdown().await.unwrap();
+    }
+
+    /// A session holds at most what the modes its root runs in grant: every mode for a
+    /// root that switches, the one a new batch job starts in, and interaction only where
+    /// someone attends.
+    #[tokio::test]
+    async fn the_ceiling_follows_the_modes_the_root_runs_in() {
+        use skyhook_display::tool::policy::Capability::{Exec, Interactive, Read};
         let root = tempfile::tempdir().unwrap();
         let mut config = test_config();
         config.modes = crate::config::Config::from_yaml("modes:\n  wide:\n    capabilities: [read, exec]\n  narrow:\n    capabilities: [read]\n  none:\n    capabilities: []").unwrap().modes;
         config.modes.shift_remove("general");
         config.default_mode = "wide".parse().unwrap();
         let config = config.into_runtime().unwrap();
-        let mut launch = launch(root.path(), &config).await;
-        assert!(matches!(&launch.permissions, Permissions::Mode(mode) if mode.as_str() == "wide"));
-        for (permissions, attendance, expected) in [
-            // The terminal can switch modes, so its ceiling is their union.
+        let mut launch = launch(root.path(), &config);
+        let hosting = hosting(root.path());
+        let wide: ModeName = "wide".parse().unwrap();
+        let mut last = None;
+        for (mode, attendance, resumes, expected) in [
             (
-                Permissions::Mode("none".parse().unwrap()),
+                "none",
                 Attendance::Attended,
-                &[Capability::Read, Capability::Exec, Capability::Interactive][..],
+                false,
+                &[Read, Exec, Interactive][..],
             ),
-            (
-                Permissions::Mode("narrow".parse().unwrap()),
-                Attendance::Batch,
-                &[Capability::Read],
-            ),
-            (
-                Permissions::Mode("none".parse().unwrap()),
-                Attendance::Batch,
-                &[],
-            ),
-            (
-                Permissions::Exact(
-                    [Capability::Targets, Capability::Interactive]
-                        .into_iter()
-                        .collect(),
-                ),
-                Attendance::Batch,
-                &[Capability::Targets],
-            ),
+            ("narrow", Attendance::Batch, false, &[Read]),
+            ("none", Attendance::Batch, false, &[]),
+            // The batch job before, resumed, may be sent into any mode.
+            ("none", Attendance::Batch, true, &[Read, Exec]),
         ] {
-            launch.permissions = permissions;
-            let ceiling = launch.ceiling(false, attendance);
-            assert!(ceiling.iter().eq(expected.iter()), "{ceiling:?}");
+            launch.mode = mode.parse().unwrap();
+            (launch.attendance, launch.resumes) = (attendance, resumes);
+            let id = match resumes {
+                true => last.unwrap(),
+                false => SessionId::generate().unwrap(),
+            };
+            last = Some(id);
+            let session = launch.create(&hosting, id, None).await.unwrap().session;
+            let held = session.root_grants(&wide).unwrap();
+            assert!(held.iter().eq(expected), "{mode} {attendance:?}: {held:?}");
+            session.shutdown().await.unwrap();
         }
-        // A resumed batch session may be in any mode; its journaled ceiling narrows this.
-        launch.permissions = Permissions::Mode("none".parse().unwrap());
-        let resumed = launch.ceiling(true, Attendance::Batch);
-        assert!(resumed.iter().eq(&[Capability::Read, Capability::Exec]));
+    }
+
+    /// A factory whose form asks how far to go: low or high.
+    struct Leveled;
+    impl SessionFactory for Leveled {
+        fn form(&self, _: SessionContext<'_>) -> Option<ScopeForm> {
+            let level = Choice::new(vec!["low".into(), "high".into()], 0)?;
+            Some(ScopeForm {
+                title: "Scope".into(),
+                fields: vec![Field {
+                    name: "level".into(),
+                    prompt: "How far".into(),
+                    kind: FieldKind::Choice(level),
+                }],
+                message: "Start.".into(),
+            })
+        }
+    }
+
+    /// A launch refuses scope answers its factory's form does not offer, whoever
+    /// sent them, and creates the session for answers it does.
+    #[tokio::test]
+    async fn a_launch_admits_only_the_scope_answers_its_form_offers() {
+        let root = tempfile::tempdir().unwrap();
+        let mut launch = launch(root.path(), &test_config().into_runtime().unwrap());
+        launch.product.factory = Arc::new(Leveled);
+        let create = async |answer| {
+            let reply = vec![FieldValue::Choice(answer)];
+            let id = SessionId::generate().unwrap();
+            launch.create(&hosting(root.path()), id, Some(&reply)).await
+        };
+        let refused = create(2).await.err();
+        assert_matches!(refused, Some(LaunchError::Scope(Mismatch::Field(field))) if field == "level");
+        let session = create(1).await.unwrap().session;
+        session.shutdown().await.unwrap();
     }
 
     /// A product edits the resolved configuration before it is admitted.
@@ -438,16 +600,17 @@ mod tests {
         let mut config = test_config();
         config.default_mode = "unknown".parse().unwrap();
         assert!(config.clone().into_runtime().is_err());
-        let config = HostConfig {
-            approve_all: false,
-            config,
-        };
-        let attendance = Attendance::Attended;
-        let host = configure(&Configuring, (), config, root.path(), &NEW, attendance);
+        let sessions = root.path().join("kept");
+        let (product, settings) = (Configuring, NoSettings {});
+        let host = configure(&product, settings, (), config, sessions, &NEW);
         let host = host.await.unwrap();
-        assert_eq!(host.warnings, ["fixture warning\u{1b}[31m"]);
-        let mode = PermissionRequest::Mode(None);
-        let launch = startup::prepare(host, &NEW, &mode, (None, None), Default::default());
-        assert_eq!(launch.unwrap().mode().unwrap().as_str(), "inspect");
+        assert_eq!(host.product.warnings, ["fixture warning\u{1b}[31m"]);
+        let startup = startup::Startup {
+            host,
+            remembered: (None, None),
+            approvals: Approvals::Mode,
+        };
+        let launch = startup.new_session(Attendance::Attended, &ModeCapabilities::empty());
+        assert_eq!(launch.unwrap().mode.as_str(), "inspect");
     }
 }

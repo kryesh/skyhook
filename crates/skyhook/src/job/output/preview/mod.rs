@@ -22,9 +22,8 @@ pub(super) use pool::pool;
 use present::Fit;
 pub(super) use text::trailing_lines;
 
-use super::{
-    CONTENT_BYTES, FieldPointer, OutputTruncation, ToolError, shape::Shape, stream::Clipped,
-};
+use super::{CONTENT_BYTES, FieldPointer, ToolError, shape::Shape, stream::Clipped};
+use skyhook_display::job::output::OutputTruncation;
 
 /// Budget for a preview's sampled content, its shape and its truncation records.
 const PREVIEW_BUDGET: usize = 16 * 1024;
@@ -48,7 +47,8 @@ const SAMPLES: usize = 10;
 /// Sample cuts listed individually before the rest are summarized.
 const LISTED_CUTS: usize = 32;
 
-pub(super) struct Preview {
+#[derive(Clone)]
+pub(crate) struct Preview {
     pub(super) value: Value,
     /// Present when any array or collection was cut.
     pub(super) shape: Option<Value>,

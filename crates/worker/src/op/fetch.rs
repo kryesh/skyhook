@@ -169,7 +169,6 @@ pub enum DownloadStep {
     Inspect,
     Stage,
     Receive,
-    Write,
     Sync,
 }
 

@@ -222,11 +222,9 @@ mod tests {
         kind: CaptureKind,
         bytes: &[u8],
     ) -> CompletedCapture {
-        let mut writer = crate::job::output::create_capture(output, &pointer(field), kind)
-            .unwrap()
-            .open();
-        writer.write_all(bytes).unwrap();
-        writer.finish().unwrap()
+        let mut capture = super::StoredCapture::reserve(output, &pointer(field), kind).unwrap();
+        capture.append(bytes).unwrap();
+        capture.finish().unwrap()
     }
 
     /// Complete `output`'s job with `result` and the receipts `captures`.

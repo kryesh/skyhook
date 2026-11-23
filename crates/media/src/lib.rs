@@ -104,17 +104,77 @@ pub enum Base64Error {
 }
 
 /// Content attached to a prompt before it is stored. `file` records where the
-/// content came from; pasted content has none.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// content came from; pasted content has none. Another process is sent the file's
+/// name as its text, which is all the session stores of it, and refuses an image that is
+/// not what it claims as that file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Sent")]
 pub enum Attachment {
+    Text {
+        #[serde(serialize_with = "named")]
+        file: Option<PathBuf>,
+        content: String,
+    },
+    Image {
+        #[serde(serialize_with = "named")]
+        file: Option<PathBuf>,
+        image: Image,
+    },
+}
+
+fn named<S: serde::Serializer>(file: &Option<PathBuf>, serializer: S) -> Result<S::Ok, S::Error> {
+    (file.as_deref().map(Path::to_string_lossy)).serialize(serializer)
+}
+
+/// An attachment as another process sent it, before its image is proved.
+#[derive(Deserialize)]
+enum Sent {
     Text {
         file: Option<PathBuf>,
         content: String,
     },
     Image {
         file: Option<PathBuf>,
-        image: Image,
+        image: images::Sent,
     },
+}
+
+impl TryFrom<Sent> for Attachment {
+    type Error = Refused;
+
+    fn try_from(sent: Sent) -> Result<Self, Refused> {
+        Ok(match sent {
+            Sent::Text { file, content } => Self::Text { file, content },
+            Sent::Image { file, image } => match Image::try_from(image) {
+                Ok(image) => Self::Image { file, image },
+                Err(error) => return Err(Refused { file, error }),
+            },
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Refused {
+    pub file: Option<PathBuf>,
+    pub error: DecodeError,
+}
+
+impl std::error::Error for Refused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.error, &self.file) {
+            (DecodeError::TooLarge, _) => {
+                formatter.write_str("File is too large to attach; ask the agent to read it instead")
+            }
+            (error, Some(file)) => write!(formatter, "{}: {error}", file.display()),
+            (error, None) => error.fmt(formatter),
+        }
+    }
 }
 
 impl Attachment {

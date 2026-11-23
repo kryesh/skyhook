@@ -1,4 +1,5 @@
 //! Stateless line reads over immutable or append-only saved fields.
+use super::args::{Page, Query};
 use super::*;
 use super::{json::saved_json, stream::TextField};
 use grep_matcher::Matcher as _;
@@ -49,12 +50,7 @@ pub(super) struct CaptureReader {
     /// What its target last told of the stream it is keeping, of which the capture
     /// holds the first bytes.
     latest: Option<crate::session::LiveTail>,
-    /// Where the snapshot this reads for learns that the capture's spill file failed.
-    lost: Option<Lost>,
 }
-
-/// Tells a snapshot of a capture whose spill file failed a reader, and why.
-pub(super) type Lost = std::sync::mpsc::Sender<(i64, saved::Unreadable)>;
 
 /// The bytes a reader holds, and the capture's extent its first fetch observed with
 /// them. It reads no further, so bytes appended later are left for the next reader
@@ -74,14 +70,7 @@ impl CaptureReader {
             window: None,
             file: None,
             latest: None,
-            lost: None,
         }
-    }
-
-    /// This reader, telling `lost` of a spill file that fails it.
-    pub(super) fn reporting(mut self, lost: Lost) -> Self {
-        self.lost = Some(lost);
-        self
     }
 
     /// This reader, of a capture whose target last told `latest` of its stream.
@@ -123,13 +112,8 @@ impl CaptureReader {
             // The file's failures are its spill's, never the session's: its job's
             // to fail with when it is read to be saved.
             crate::session::Stored::File(path) => {
-                let data = self.file_window(&path, found.bytes).map_err(|error| {
-                    if let Some(lost) = &self.lost {
-                        // A snapshot that is gone shows nothing of the capture.
-                        let _ = lost.send((self.capture, saved::Unreadable::read(&error)));
-                    }
-                    SpillError::At(error)
-                })?;
+                let data = self.file_window(&path, found.bytes);
+                let data = data.map_err(SpillError::At)?;
                 vec![(self.position, data)]
             }
         };
@@ -257,27 +241,20 @@ fn without_terminator(line: &str) -> &str {
         .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line))
 }
 
-pub(super) fn empty(selection: &Selection, total: Option<usize>, terminal: bool) -> LinePage {
-    response(
-        selection,
-        total,
-        PageLines::Text(Vec::new()),
-        if terminal {
-            None
-        } else {
-            Some((selection.start, selection.offset))
-        },
-    )
+pub(super) fn empty(query: &Query, total: Option<usize>, terminal: bool) -> LinePage {
+    let page = query.page();
+    let next = (!terminal).then_some((page.start, page.offset));
+    response(query, total, PageLines::Text(Vec::new()), next)
 }
 
 fn response(
-    selection: &Selection,
+    query: &Query,
     total: Option<usize>,
     lines: PageLines,
     next: Option<(usize, usize)>,
 ) -> LinePage {
     LinePage {
-        field: Some(selection.field.clone()),
+        field: Some(query.field.clone()),
         lines,
         total_lines: total,
         next_start: next.map(|(start, _)| start),
@@ -468,33 +445,28 @@ fn fit_line(
 
 pub(super) fn page(
     text: Option<TextField>,
-    selection: &Selection,
+    query: &Query,
     terminal: bool,
     cancellation: &super::super::CancellationToken,
 ) -> Result<LinePage, ToolError> {
     match text {
         None => Ok(empty(
-            selection,
+            query,
             if terminal { Some(0) } else { None },
             terminal,
         )),
         Some(TextField::Bytes(Source::Capture(capture))) => {
             let index = capture.index()?;
-            observed(capture, index, selection, terminal, cancellation)
+            observed(capture, index, query, terminal, cancellation)
         }
         // Finished text is read from its start, and counted by reading to its end.
         Some(TextField::Bytes(Source::Memory(text))) => {
-            read(Text::new(text, 1, None), selection, terminal, cancellation)
+            read(Text::new(text, 1, None), query, terminal, cancellation)
         }
         Some(TextField::Stored(mut json)) => {
             let string = json.reader.next_string_reader().map_err(saved_json)?;
             let reader = BufReader::with_capacity(IO_BUFFER_BYTES, string);
-            read(
-                Text::new(reader, 1, None),
-                selection,
-                terminal,
-                cancellation,
-            )
+            read(Text::new(reader, 1, None), query, terminal, cancellation)
         }
     }
 }
@@ -504,13 +476,13 @@ pub(super) fn page(
 pub(super) fn file_page(
     bytes: impl Read,
     lines: usize,
-    selection: &Selection,
+    query: &Query,
     terminal: bool,
     cancellation: &super::super::CancellationToken,
 ) -> Result<LinePage, ToolError> {
     let reader = BufReader::with_capacity(IO_BUFFER_BYTES, bytes);
-    let text = Text::new(reader, first_line(selection), Some(lines));
-    read(text, selection, terminal, cancellation)
+    let text = Text::new(reader, first_line(query.page()), Some(lines));
+    read(text, query, terminal, cancellation)
 }
 
 /// A page of saved bytes, read no further than the extent `index` observed as the
@@ -518,10 +490,11 @@ pub(super) fn file_page(
 fn observed(
     mut capture: CaptureReader,
     mut index: LineIndex,
-    selection: &Selection,
+    query: &Query,
     terminal: bool,
     cancellation: &super::super::CancellationToken,
 ) -> Result<LinePage, ToolError> {
+    let page = query.page();
     // Of a stream its target is keeping, the last whole lines are read from what the
     // target last told, and those before from the rows as far as they hold: what lies
     // between is on the target until the command ends.
@@ -530,49 +503,50 @@ fn observed(
         let whole = latest.extent.bytes == text.len() as u64;
         let (tail, lines) = preview::trailing_lines(text, whole, usize::MAX, usize::MAX, |_| 0);
         let first = index.total_lines.saturating_sub(lines) + 1;
-        if lines > 0 && first_line(selection) >= first {
+        if lines > 0 && first_line(page) >= first {
             let total = Some(index.total_lines);
             let text = Text::new(Cursor::new(tail.to_vec()), first, total);
-            return read(text, selection, terminal, cancellation);
+            return read(text, query, terminal, cancellation);
         }
         let held = capture.reads.capture_extent(capture.capture);
         index.bytes = held.map_err(std::io::Error::other)?.bytes;
     }
     // Checked against the observed extent before checkpointing: chunks a producer
     // appends later are chosen only for lines past that extent.
-    if selection.start > index.total_lines {
-        return beyond(selection, index.total_lines, terminal);
+    if page.start > index.total_lines {
+        return beyond(query, index.total_lines, terminal);
     }
-    let (offset, line) = capture.checkpoint(first_line(selection))?;
+    let (offset, line) = capture.checkpoint(first_line(page))?;
     let observed = index.bytes.saturating_sub(offset);
     let reader = BufReader::with_capacity(IO_BUFFER_BYTES, capture.take(observed));
     let input = Text::new(reader, line, Some(index.total_lines));
-    read(input, selection, terminal, cancellation)
+    read(input, query, terminal, cancellation)
 }
 
 fn read<R: BufRead>(
     mut input: Text<R>,
-    selection: &Selection,
+    query: &Query,
     terminal: bool,
     cancellation: &super::super::CancellationToken,
 ) -> Result<LinePage, ToolError> {
-    if selection.matcher.is_some() {
-        return search(input, selection, terminal, cancellation);
+    let page = query.page();
+    if page.matcher.is_some() {
+        return search(input, query, terminal, cancellation);
     }
-    input.skip_to(selection.start, cancellation)?;
-    if input.beyond(selection.start)? {
-        return beyond(selection, input.total(cancellation)?, terminal);
+    input.skip_to(page.start, cancellation)?;
+    if input.beyond(page.start)? {
+        return beyond(query, input.total(cancellation)?, terminal);
     }
-    input.seek_offset(selection.offset, cancellation)?;
-    let mut line = selection.start;
-    let mut offset = selection.offset;
+    input.seek_offset(page.offset, cancellation)?;
+    let mut line = page.start;
+    let mut offset = page.offset;
     let mut lines = Vec::new();
     let mut used = 0;
     let exhausted = loop {
         if input.at_end()? {
             break true;
         }
-        if lines.len() == selection.limit {
+        if lines.len() == query.limit {
             break false;
         }
         check_cancelled(cancellation)?;
@@ -617,7 +591,7 @@ fn read<R: BufRead>(
     };
     let total = input.total(cancellation)?;
     Ok(response(
-        selection,
+        query,
         Some(total),
         PageLines::Text(lines),
         if exhausted && terminal {
@@ -629,29 +603,30 @@ fn read<R: BufRead>(
 }
 
 /// The empty page of a starting line past the end, where only offset 0 is valid.
-fn beyond(selection: &Selection, total: usize, terminal: bool) -> Result<LinePage, ToolError> {
-    if selection.offset != 0 {
+fn beyond(query: &Query, total: usize, terminal: bool) -> Result<LinePage, ToolError> {
+    if query.page().offset != 0 {
         return Err(invalid_offset());
     }
-    Ok(empty(selection, Some(total), terminal))
+    Ok(empty(query, Some(total), terminal))
 }
 
 /// The first line a page reads: its start, or with a pattern, its leading context.
-pub(super) fn first_line(selection: &Selection) -> usize {
-    match selection.matcher {
-        Some(_) => selection.start.saturating_sub(selection.context).max(1),
-        None => selection.start,
+pub(super) fn first_line(page: &Page) -> usize {
+    match page.matcher {
+        Some(_) => page.start.saturating_sub(page.context).max(1),
+        None => page.start,
     }
 }
 
 fn search<R: BufRead>(
     mut input: Text<R>,
-    selection: &Selection,
+    query: &Query,
     terminal: bool,
     cancellation: &super::super::CancellationToken,
 ) -> Result<LinePage, ToolError> {
-    let matcher = selection.matcher.as_ref().expect("search matcher");
-    let mut line = first_line(selection);
+    let page = query.page();
+    let matcher = page.matcher.as_ref().expect("search matcher");
+    let mut line = first_line(page);
     input.skip_to(line, cancellation)?;
     // The starting line is validated when it is read, whether or not it matches.
     let mut reached = false;
@@ -659,30 +634,26 @@ fn search<R: BufRead>(
     let mut after = 0;
     let mut lines = Vec::new();
     let mut used = 0;
-    let mut offset = if line == selection.start {
-        selection.offset
-    } else {
-        0
-    };
+    let mut offset = if line == page.start { page.offset } else { 0 };
     let mut exhausted = false;
     loop {
         check_cancelled(cancellation)?;
-        if lines.len() >= selection.limit {
+        if lines.len() >= query.limit {
             break;
         }
-        while lookahead.len() <= selection.context {
-            let starting = line + lookahead.len() == selection.start;
-            if starting && input.beyond(selection.start)? {
-                return beyond(selection, input.total(cancellation)?, terminal);
+        while lookahead.len() <= page.context {
+            let starting = line + lookahead.len() == page.start;
+            if starting && input.beyond(page.start)? {
+                return beyond(query, input.total(cancellation)?, terminal);
             }
             let raw = input.read_piece(REGEX_LINE_BYTES + 1)?;
             if raw.len() > REGEX_LINE_BYTES {
                 // Leading context is only read for a starting line that exists; a
                 // stored string learns whether it does by reading on to it.
-                if line + lookahead.len() < selection.start {
-                    input.skip_to(selection.start, cancellation)?;
-                    if input.beyond(selection.start)? {
-                        return beyond(selection, input.total(cancellation)?, terminal);
+                if line + lookahead.len() < page.start {
+                    input.skip_to(page.start, cancellation)?;
+                    if input.beyond(page.start)? {
+                        return beyond(query, input.total(cancellation)?, terminal);
                     }
                 }
                 return Err(ToolError::failed(format!(
@@ -691,7 +662,7 @@ fn search<R: BufRead>(
                 )));
             }
             if starting {
-                check_offset(&raw, selection.offset)?;
+                check_offset(&raw, page.offset)?;
                 reached = true;
             }
             if raw.is_empty() || (!terminal && !raw.ends_with(b"\n")) {
@@ -708,17 +679,13 @@ fn search<R: BufRead>(
             exhausted = terminal;
             break;
         }
-        if !terminal && lookahead.len() <= selection.context {
+        if !terminal && lookahead.len() <= page.context {
             break;
         }
         let selected = after > 0 || lookahead.iter().any(|(_, matched)| *matched);
         let (text, matched) = lookahead.front().expect("lookahead");
-        offset = if line == selection.start {
-            selection.offset
-        } else {
-            0
-        };
-        if line >= selection.start && selected {
+        offset = if line == page.start { page.offset } else { 0 };
+        if line >= page.start && selected {
             let framing = serde_json::to_vec(&NumberedLine {
                 line,
                 text: String::new(),
@@ -736,32 +703,28 @@ fn search<R: BufRead>(
             }
         }
         after = if *matched {
-            selection.context
+            page.context
         } else {
             after.saturating_sub(1)
         };
         lookahead.pop_front();
         line += 1;
-        offset = if line == selection.start {
-            selection.offset
-        } else {
-            0
-        };
+        offset = if line == page.start { page.offset } else { 0 };
         if terminal && lookahead.is_empty() && input.at_end()? {
             exhausted = true;
             break;
         }
     }
     if !reached {
-        return beyond(selection, input.total(cancellation)?, terminal);
+        return beyond(query, input.total(cancellation)?, terminal);
     }
-    if line < selection.start {
-        line = selection.start;
-        offset = selection.offset;
+    if line < page.start {
+        line = page.start;
+        offset = page.offset;
     }
     let total = input.total(cancellation)?;
     Ok(response(
-        selection,
+        query,
         Some(total),
         PageLines::Numbered(lines),
         if exhausted {
@@ -776,15 +739,26 @@ fn search<R: BufRead>(
 mod tests {
     use super::*;
 
-    fn selection(start: usize, offset: usize) -> Selection {
-        Selection {
-            field: "/result/stdout".parse().unwrap(),
+    fn at(start: usize, offset: usize) -> Page {
+        Page {
             matcher: None,
             context: 0,
             start,
             offset,
-            limit: super::args::count(DEFAULT_LIMIT),
         }
+    }
+
+    fn query(page: Page) -> Query {
+        Query {
+            field: "/result/stdout".parse().unwrap(),
+            limit: super::args::count(DEFAULT_LIMIT),
+            position: super::args::Position::Page(page),
+            unit: None,
+        }
+    }
+
+    fn selection(start: usize, offset: usize) -> Query {
+        query(at(start, offset))
     }
 
     /// Encode an immutable fixture once, reopening independent raw or stored readers.
@@ -815,9 +789,8 @@ mod tests {
             escaped.repeat((IO_BUFFER_BYTES + CONTENT_BYTES).div_ceil(escaped.len()))
         );
         let source = saved(&text);
-        let read = |query: &Selection, stored| {
-            page(source(stored), query, true, &Default::default()).unwrap()
-        };
+        let read =
+            |query: &Query, stored| page(source(stored), query, true, &Default::default()).unwrap();
         let mut query = selection(1, 0);
         let mut reconstructed = String::new();
         let mut previous = 1;
@@ -831,7 +804,7 @@ mod tests {
             assert!(serde_json::to_vec(&view).unwrap().len() <= PAGE_BYTES);
             assert_eq!(view, read(&query, true));
             for (index, row) in view.lines().into_iter().enumerate() {
-                let number = (query.start + index) as u64;
+                let number = (query.page().start + index) as u64;
                 if number != previous {
                     reconstructed.push('\n');
                 }
@@ -841,7 +814,7 @@ mod tests {
             let Some(start) = view.next_start else {
                 break;
             };
-            continuations += usize::from(start == query.start);
+            continuations += usize::from(start == query.page().start);
             query = selection(start, view.next_offset.unwrap_or(0));
         }
         assert!(continuations > 1);
@@ -850,12 +823,16 @@ mod tests {
 
     #[test]
     fn live_search_defers_unfinished_context_and_resumes_without_duplicates() {
-        let mut query = selection(1, 0);
-        query.matcher = Some(super::super::args::pattern_matcher("ERROR").unwrap());
-        query.context = 1;
+        let searching = |start, offset| {
+            query(Page {
+                matcher: Some(super::super::args::pattern_matcher("ERROR").unwrap()),
+                context: 1,
+                ..at(start, offset)
+            })
+        };
         let live = "before\nERROR\npar";
         let source = saved(live);
-        let first = page(source(false), &query, false, &Default::default()).unwrap();
+        let first = page(source(false), &searching(1, 0), false, &Default::default()).unwrap();
         let numbered = |line, text: &str| NumberedLine {
             line,
             text: text.into(),
@@ -868,16 +845,13 @@ mod tests {
         // The producer appends before the next page is read.
         let text = format!("{live}tial\nlast\n");
         let source = saved(&text);
-        query.start = 2;
-        let rest = page(source(false), &query, true, &Default::default()).unwrap();
+        let rest = page(source(false), &searching(2, 0), true, &Default::default()).unwrap();
         assert_eq!(
             rest.lines,
             PageLines::Numbered(vec![numbered(2, "ERROR"), numbered(3, "partial")])
         );
         assert!(rest.next_start.is_none());
-        query.start = 3;
-        query.offset = 1;
-        let rest = page(source(false), &query, true, &Default::default()).unwrap();
+        let rest = page(source(false), &searching(3, 1), true, &Default::default()).unwrap();
         assert_eq!(rest.lines, PageLines::Numbered(vec![numbered(3, "artial")]));
     }
 
@@ -892,10 +866,10 @@ mod tests {
             .flat_map(|stored| [None, Some(matcher.clone())].map(|matcher| (stored, matcher)))
         {
             let read = |start, offset| {
-                let query = Selection {
+                let query = query(Page {
                     matcher: matcher.clone(),
-                    ..selection(start, offset)
-                };
+                    ..at(start, offset)
+                });
                 page(source(stored), &query, true, &Default::default())
             };
             for (start, offset) in [(1, 1), (1, 3), (2, 3), (3, 1)] {
@@ -918,10 +892,10 @@ mod tests {
         let source = saved(&line);
         let matcher = super::super::args::pattern_matcher("needle").unwrap();
         for stored in [false, true] {
-            let query = Selection {
+            let query = query(Page {
                 matcher: Some(matcher.clone()),
-                ..selection(1, 0)
-            };
+                ..at(1, 0)
+            });
             let found = page(source(stored), &query, true, &Default::default()).unwrap();
             assert_eq!(found.lines().len(), 1, "stored: {stored}");
         }
@@ -966,18 +940,17 @@ mod tests {
         output.spill.bytes = 400 * 1024;
         let field = FieldPointer::result().property("stdout");
         let create = |output: &super::super::Output, field: &FieldPointer| {
-            let capture = crate::job::output::create_capture(output, field, CaptureKind::Text);
-            capture.unwrap().open()
+            super::super::StoredCapture::reserve(output, field, CaptureKind::Text).unwrap()
         };
         let mut writer = create(&output, &field);
-        writer.write_text(&line.repeat(300)).unwrap();
+        writer.append(line.repeat(300).as_bytes()).unwrap();
         let capture = output.test_saved().captures[&field].id;
         let reader = || CaptureReader::new(output.reads.clone(), capture);
         let (paging, index) = (reader(), reader().index().unwrap());
         let mut reading = reader();
         reading.read_exact(&mut [0; 10]).unwrap();
 
-        writer.write_text(&line.repeat(200)).unwrap();
+        writer.append(line.repeat(200).as_bytes()).unwrap();
         let (extent, stored) = output.reads.capture_window(capture, 0, 1).unwrap();
         let crate::session::Stored::File(file) = stored else {
             panic!("the capture is a file")
@@ -1009,8 +982,8 @@ mod tests {
         output.spill.root = Some(file.clone());
         let kept = FieldPointer::result().property("stderr");
         let mut writer = create(&output, &kept);
-        writer.write_text(&line.repeat(300)).unwrap();
-        let failed = writer.write_text(&line.repeat(200)).unwrap_err();
+        writer.append(line.repeat(300).as_bytes()).unwrap();
+        let failed = writer.append(line.repeat(200).as_bytes()).unwrap_err();
         let failed = ToolError::io(failed).to_string();
         assert_eq!(failed, "execute failed: not a directory");
         let held = output.test_bytes("/result/stderr").unwrap();
@@ -1088,11 +1061,13 @@ mod tests {
         ] {
             let (_root, _manager, output, capture) = captured(chunks).await;
             let read = |start, context, limit, pattern: bool| {
-                let query = Selection {
-                    matcher: pattern.then(|| super::super::args::pattern_matcher(".").unwrap()),
-                    context,
+                let query = Query {
                     limit,
-                    ..selection(start, 0)
+                    ..query(Page {
+                        matcher: pattern.then(|| super::super::args::pattern_matcher(".").unwrap()),
+                        context,
+                        ..at(start, 0)
+                    })
                 };
                 let source = Source::Capture(CaptureReader::new(output.reads.clone(), capture));
                 page(

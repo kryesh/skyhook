@@ -9,7 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use skyhook::job::JobState;
+use skyhook_display::job::JobState;
 use unicode_width::UnicodeWidthStr;
 
 /// Visible agent hierarchy with shared statistics and navigation hit targets.
@@ -119,7 +119,7 @@ fn tree_header(
     let running = (agents.iter())
         .filter(|agent| app.agent_status(agent).running())
         .count();
-    let mut modes: Vec<(&skyhook::config::mode::ModeName, usize)> = Vec::new();
+    let mut modes: Vec<(&skyhook_display::config::mode::ModeName, usize)> = Vec::new();
     for mode in (agents.iter())
         .filter(|agent| !agent.terminal())
         .filter_map(|agent| agent.outline.mode.as_ref())
@@ -283,7 +283,7 @@ pub(super) fn agent_symbol(state: model::AgentDisplayState, tick: usize) -> &'st
     }
     match state {
         State::Job(state) => model::state_glyph(state),
-        State::Waiting(WaitReason::Permission) => model::state_glyph(JobState::AwaitingApproval),
+        State::Waiting(WaitReason::Permission) => model::state_glyph(JobState::Pending),
         State::Waiting(WaitReason::Input | WaitReason::ParentInput) => {
             model::state_glyph(JobState::WaitingInput)
         }

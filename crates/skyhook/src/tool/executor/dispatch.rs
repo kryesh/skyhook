@@ -3,8 +3,9 @@
 use super::resolution::{CallReach, PlannedConnection, Resolution, Targets, stopped};
 use super::*;
 use crate::job::output::TargetFiles;
-use crate::job::stage;
+use crate::job::{JobOutcome, stage};
 use crate::remote::PreparedConnection;
+use skyhook_display::job::JobEnd;
 
 impl ToolExecutor {
     pub(super) fn job_spec(&self, plan: &InvocationPlan) -> JobSpec {
@@ -12,29 +13,38 @@ impl ToolExecutor {
         JobSpec {
             role: call.tool.job_role(),
             origin: call.origin.clone(),
-            agent: call.agent.clone(),
             parent: call.parent,
             tool: call.tool.name().to_owned(),
             name: call.launch.name.clone(),
             arguments: Value::Object(call.authorization_arguments.tool.clone()),
-            output_schema: call.output_schema.clone(),
+            output_schema: call.output_schema.clone().map(Arc::new),
             accepts_input: call.tool.accepts_input(),
             background: call.launch.background,
             location: call.job_location.clone(),
         }
     }
 
-    /// Authorize, prepare and launch one owned invocation.
+    /// Authorize, prepare and launch one owned invocation. A failure is reported as
+    /// preparing the call, unless it says otherwise.
     pub(super) async fn start(
         &self,
         plan: InvocationPlan,
         lease: crate::job::JobLease,
     ) -> Result<StartedExecution, ToolError> {
-        if lease.cancellation_token().is_cancelled() {
-            return Err(self.cancelled(lease).await);
+        let fallback = prepare_fallback(&plan);
+        let started = match lease.cancellation_token().is_cancelled() {
+            true => Ok(self.cancelled(lease).await),
+            false => match lease.pending().await {
+                Ok(lease) => self.admit(plan, lease).await,
+                Err(error) => ended(error),
+            },
+        };
+        match started {
+            Ok(StartedExecution::Failed(job, error)) => {
+                Ok(StartedExecution::Failed(job, error.or(fallback)))
+            }
+            started => started.map_err(|error| error.or(fallback)),
         }
-        let lease = lease.await_approval().await.map_err(job_error)?;
-        self.admit(plan, lease).await
     }
 
     /// What restarts a call this executor made once an interruption ended it
@@ -67,18 +77,19 @@ impl ToolExecutor {
         })
     }
 
-    /// Approve, connect and launch `plan`, whose job awaits approval. A call
-    /// whose paths are all on the session host was resolved as it was planned
-    /// and is approved once. One that connects is approved for its routes alone
-    /// before anything connects, and runs from then on; once connected, its
-    /// targets resolve the paths it names, and the rest of its permissions are
-    /// approved together. A target the call names that is redefined before it
-    /// connects replans the whole call, so the policy decides on current
-    /// definitions.
+    /// Approve, connect and launch `plan`, whose job is pending. A call whose
+    /// paths are all in this process was resolved as it was planned and is
+    /// approved once. One that connects is approved for its routes alone before
+    /// anything connects, which a root its host connects has none of; once
+    /// connected, its targets resolve the paths it names, and the rest of its
+    /// permissions are approved together. Its job runs once its last approval
+    /// passes, or, approved in advance, before the flight that may perform it. A
+    /// target the call names that is redefined before it connects replans the
+    /// whole call, so the policy decides on current definitions.
     async fn admit(
         &self,
         mut plan: InvocationPlan,
-        mut lease: crate::job::JobLease<stage::Approving>,
+        lease: crate::job::JobLease<stage::Pending>,
     ) -> Result<StartedExecution, ToolError> {
         let subject = AuthorizationSubject {
             agent: plan.call.agent.clone(),
@@ -95,7 +106,7 @@ impl ToolExecutor {
             } = plan;
             let (connections, mut pending) = match admission {
                 Admission::Resolved(resolution) => {
-                    break (call, Lease::Approving(lease), Vec::new(), resolution);
+                    break (call, Lease::Pending(lease), Vec::new(), resolution);
                 }
                 Admission::Routed {
                     connections,
@@ -103,73 +114,69 @@ impl ToolExecutor {
                 } => (connections, pending),
             };
             let routes = (connections.iter())
-                .flat_map(|connection| connection.route.permissions())
+                .flat_map(|connection| connection.reach.permissions())
                 .collect();
-            // A redefinition before it connects hands back the approving lease.
             let arguments = (&*call.tool, &call.authorization_arguments);
-            let approving = match self
-                .approve(&subject, arguments, routes, Asking::Allowed, &[])
-                .await
-            {
-                Ok(()) => {
-                    let running = lease.run().await.map_err(job_error)?;
-                    match self.connect(&connections, &subject).await {
-                        Ok(connections) => {
-                            let targets = Targets {
-                                root: &self.shared.root,
-                                connections: &connections,
-                            };
-                            targets.place(&mut call, &mut pending);
-                            let preapproving =
-                                self.preapprove(&mut call, &pending, &targets, &subject);
-                            let preapproved = preapproving.await;
-                            // A target slow to resolve the paths holds up no cancellation.
-                            let resolving = self.resolve(&mut call, pending, targets, preapproved);
-                            match subject.cancellation.run_until_cancelled(resolving).await {
-                                Some(Ok(resolution)) => {
-                                    break (call, Lease::Running(running), connections, resolution);
-                                }
-                                Some(Err(error)) => {
-                                    return Err(self.fail_start(running, error).await);
-                                }
-                                None => {
-                                    let cancelled = ToolError::cancelled_before_start();
-                                    let cancelled = stopped(preapproved, cancelled);
-                                    return Err(self.fail_start(running, cancelled).await);
-                                }
-                            }
-                        }
-                        Err(RemoteError {
-                            fault: RemoteFault::Authorization(AuthorizationError::TargetRedefined),
-                            ..
-                        }) if !replanned => running.reapprove().await.map_err(job_error)?,
-                        Err(RemoteError {
-                            fault: RemoteFault::Cancelled,
-                            ..
-                        }) => return Err(self.cancelled(running).await),
-                        Err(error) => {
-                            let error = ToolError::from(error).or(PartialContext::new(
-                                Operation::Connect,
-                                Subject::Tool(call.tool.name().to_owned()),
-                            )
-                            .at(FailureSite::Host));
-                            return Err(self.fail_start(running, error).await);
-                        }
+            let approved = self.approve(&subject, arguments, routes, Asking::Allowed, &[]);
+            // None when a target is redefined before the call connects.
+            let connected = match approved.await {
+                Ok(()) => match self.connect(&connections, &subject).await {
+                    Ok(connections) => Some(connections),
+                    Err(RemoteError {
+                        fault: RemoteFault::Authorization(AuthorizationError::TargetRedefined),
+                        ..
+                    }) if !replanned => None,
+                    Err(RemoteError {
+                        fault: RemoteFault::Cancelled,
+                        ..
+                    }) => return Ok(self.cancelled(lease).await),
+                    Err(error) => {
+                        let error = ToolError::from(error).or(PartialContext::new(
+                            Operation::Connect,
+                            Subject::Tool(call.tool.name().to_owned()),
+                        )
+                        .at(FailureSite::Host));
+                        return Ok(self.fail_start(lease, error).await);
                     }
-                }
-                Err(AuthorizationError::TargetRedefined) if !replanned => lease,
+                },
+                Err(AuthorizationError::TargetRedefined) if !replanned => None,
                 Err(error) => {
-                    return Err(self
-                        .fail_start(lease, refusal(call.tool.name(), error))
-                        .await);
+                    let refused = refusal(call.tool.name(), error);
+                    return Ok(self.fail_start(lease, refused).await);
                 }
             };
-            replanned = true;
-            lease = approving;
-            plan = match self.replan(subject.job).await {
-                Ok(plan) => plan,
-                Err(error) => return Err(self.fail_start(lease, error).await),
+            let Some(connections) = connected else {
+                replanned = true;
+                plan = match self.replan(subject.job).await {
+                    Ok(plan) => plan,
+                    Err(error) => return Ok(self.fail_start(lease, error).await),
+                };
+                continue;
             };
+            let targets = Targets(&connections);
+            targets.place(&mut call, &mut pending);
+            let preapproved = self
+                .preapprove(&mut call, &pending, &targets, &subject)
+                .await;
+            // A call approved in advance may perform in the flight that resolves its paths.
+            let lease = match preapproved {
+                Some(_) => match lease.run().await {
+                    Ok(lease) => Lease::Running(lease),
+                    Err(error) => return ended(error),
+                },
+                None => Lease::Pending(lease),
+            };
+            // A target slow to resolve the paths holds up no cancellation.
+            let mut sent = None;
+            let resolving = self.resolve(&mut call, pending, targets, preapproved, &mut sent);
+            match subject.cancellation.run_until_cancelled(resolving).await {
+                Some(Ok(resolution)) => break (call, lease, connections, resolution),
+                Some(Err(error)) => return Ok(lease.fail(self, error).await),
+                None => {
+                    let cancelled = stopped(sent, ToolError::cancelled_before_start());
+                    return Ok(lease.fail(self, cancelled).await);
+                }
+            }
         };
         let Resolution {
             target,
@@ -180,34 +187,38 @@ impl ToolExecutor {
             unresolved,
             performing,
         } = resolution;
-        let admitted = Targets {
-            root: &self.shared.root,
-            connections: &connections,
-        }
-        .admitted();
+        let admitted = Targets(&connections).admitted();
         // A call performing as it flew was approved before it flew.
         if performing.is_none() {
             let asking = Asking::for_unresolved(&unresolved);
             let arguments = (&*call.tool, &call.authorization_arguments);
             let approved = self.approve(&subject, arguments, permissions, asking, &admitted);
             if let Err(error) = approved.await {
-                return Err(lease.fail(self, refusal(call.tool.name(), error)).await);
+                return Ok(lease.fail(self, refusal(call.tool.name(), error)).await);
             }
         }
         if let Some(unresolved) = unresolved {
-            return Err(lease.fail(self, unresolved).await);
+            return Ok(lease.fail(self, unresolved).await);
         }
-        let running = lease.running().await.map_err(job_error)?;
+        let running = match lease.running().await {
+            Ok(running) => running,
+            Err(error) => return ended(error),
+        };
         if running.cancellation_token().is_cancelled() {
             let cancelled = stopped(performing, ToolError::cancelled_before_start());
-            return Err(self.fail_start(running, cancelled).await);
+            return Ok(self.fail_start(running, cancelled).await);
         }
-        let invocation = call.admitted.invoke();
+        // A call that flew built its operation with what its process is given.
+        let agent = (self.agent(&call.tool, &call.execution_location))
+            .filter(|_| !call.work.flew())
+            .cloned();
+        let invocation = call.work.invoke();
         let result_policy = invocation.result_policy();
         let tool = call.tool;
         let (input, worker) = running.split();
         // What the call's own output keeps in files on its target, it reads there.
-        let produced = TargetFiles::new(target.clone(), call.execution_location.clone());
+        let produced = (target.clone())
+            .map(|target| TargetFiles::new(target, call.execution_location.clone()));
         let reach = CallReach {
             executor: self.clone(),
             tool: tool.clone(),
@@ -221,14 +232,11 @@ impl ToolExecutor {
             input,
             self.shared.jobs.clone(),
         )
-        .invoked((target, job.target), Arc::new(reach))
-        .with_job_location(job.runs_in, job.creates)
+        .invoked(target, Arc::new(reach), self.shared.router.root_files())
         .with_fit(call.fit);
-        // The managed agent replaces an inherited SSH_AUTH_SOCK only for target management.
-        let agent = (context.execution_location().is_root()
-            && tool.managed_agent()
-            && context.capabilities().contains(&Capability::Targets))
-        .then(|| self.shared.router.clone());
+        if let Some(job) = job {
+            context = context.placing(job.target, job.runs_in, job.creates);
+        }
         let job = context.job();
         // The handle shows the job as launched, before its worker can finish it.
         let started = if call.launch.background {
@@ -275,6 +283,20 @@ impl ToolExecutor {
         Ok(started)
     }
 
+    /// The root, for a call of `tool` at `location` whose process is given the SSH
+    /// agent the root offers: one on the root by a caller that manages targets, for
+    /// whom alone it replaces an agent the process would inherit.
+    pub(super) fn agent(
+        &self,
+        tool: &crate::tool::RegisteredTool,
+        location: &ExecutionLocation,
+    ) -> Option<&TargetRouter> {
+        let managed = location.is_root()
+            && tool.managed_agent()
+            && self.capabilities.contains(&Capability::Targets);
+        managed.then_some(&self.shared.router)
+    }
+
     /// Open the call's connections in order: a failed one stops before any later
     /// one opens.
     async fn connect(
@@ -283,19 +305,19 @@ impl ToolExecutor {
         subject: &AuthorizationSubject,
     ) -> Result<Vec<PreparedConnection>, RemoteError> {
         let mut prepared = Vec::with_capacity(connections.len());
-        for PlannedConnection { route, workspace } in connections {
+        for PlannedConnection { reach, workspace } in connections {
             let router = &self.shared.router;
             prepared.push(
                 router
-                    .prepare(route.clone(), workspace.clone(), subject)
+                    .prepare(reach.clone(), workspace.clone(), subject)
                     .await?,
             );
         }
         Ok(prepared)
     }
 
-    /// Authorize `permissions` of `tool`'s call, from connections `admitted` at those
-    /// target revisions.
+    /// Authorize `permissions` of `tool`'s call, from connections `admitted` along
+    /// those routes.
     pub(super) fn approve<'a>(
         &'a self,
         subject: &'a AuthorizationSubject,
@@ -305,7 +327,7 @@ impl ToolExecutor {
         ),
         permissions: Vec<PermissionUse>,
         asking: Asking,
-        admitted: &'a [(skyhook_tools::target::TargetName, u64)],
+        admitted: &'a [skyhook_config::target::Revisions],
     ) -> impl Future<Output = Result<(), AuthorizationError>> + Send + 'a {
         let (arguments, tool) = (arguments.document(), tool.name().to_owned());
         (self.shared.router.authorization()).authorize(
@@ -323,26 +345,33 @@ impl ToolExecutor {
     /// longer holds.
     async fn replan(&self, id: JobId) -> Result<InvocationPlan, ToolError> {
         let call = self.shared.jobs.snapshot(id).await.map_err(job_error)?;
-        let (agent, tool, parent) = (call.agent, call.tool, call.parent);
-        let arguments = std::sync::Arc::unwrap_or_clone(call.arguments);
-        let planned = self.plan_registered(InvocationKind::Host, agent, &tool, arguments, parent);
+        let spec = &call.spec;
+        let arguments = spec.arguments.clone();
+        let planned = self.plan_registered(
+            InvocationKind::Host,
+            call.agent,
+            &spec.tool,
+            arguments,
+            spec.parent,
+        );
         let mut plan = planned
             .await
             .map_err(|error| error.effects(Effects::NotStarted))?;
         // A script's call keeps its whole results when it is planned again.
-        if let Some(parent) = parent
+        if let Some(parent) = spec.parent
             && self
                 .shared
                 .jobs
                 .snapshot(parent)
                 .await
                 .map_err(job_error)?
+                .spec
                 .role
-                == crate::job::JobRole::Script
+                == skyhook_display::job::JobRole::Script
         {
             plan.call.fit = crate::job::output::Fit::Whole;
         }
-        if plan.call.job_location != call.location {
+        if plan.call.job_location != call.spec.location {
             return Err(refusal(
                 plan.call.tool.name(),
                 AuthorizationError::TargetRedefined,
@@ -351,36 +380,61 @@ impl ToolExecutor {
         Ok(plan)
     }
 
-    async fn cancelled<S>(&self, lease: crate::job::JobLease<S>) -> ToolError {
+    async fn cancelled<S>(&self, lease: crate::job::JobLease<S>) -> StartedExecution {
         (self.fail_start(lease, ToolError::cancelled_before_start())).await
     }
 
-    async fn fail_start<S>(&self, lease: crate::job::JobLease<S>, error: ToolError) -> ToolError {
-        lease
-            .fail(ToolError::from_facts(error.facts().clone(), None).into())
-            .await;
-        error
+    /// End a start with `error`, which its call reports as its job's end. One that
+    /// ends its job cancelled answers as every cancelled call does, with its job as
+    /// it ended.
+    async fn fail_start<S>(
+        &self,
+        lease: crate::job::JobLease<S>,
+        error: ToolError,
+    ) -> StartedExecution {
+        let outcome = JobOutcome::from(ToolError::from_facts(error.facts().clone(), None));
+        let cancelled = outcome.end() == JobEnd::Cancelled;
+        let job = lease.id();
+        lease.fail(outcome).await;
+        match cancelled {
+            true => answered(job),
+            false => StartedExecution::Failed(job, error),
+        }
     }
 }
 
-/// A job's lease up to its call's last approval: it runs once its first one
-/// passes, which for a call that connects is its routes'.
+/// What a start answers once its job has ended: the job as it ended.
+fn answered(job: JobId) -> StartedExecution {
+    StartedExecution::Foreground(job, ToolResultPolicy::Value, None)
+}
+
+/// A start whose job ended under it, as a cancellation's watchdog ends one its start
+/// is slow to stop, answers with the job as it ended.
+fn ended(error: crate::job::JobError) -> Result<StartedExecution, ToolError> {
+    match error {
+        crate::job::JobError::AlreadyTerminal(job) => Ok(answered(job)),
+        error => Err(job_error(error)),
+    }
+}
+
+/// A job's lease up to its call's last approval: it runs once that passes, or
+/// before the flight of a call approved in advance.
 enum Lease {
-    Approving(crate::job::JobLease<stage::Approving>),
+    Pending(crate::job::JobLease<stage::Pending>),
     Running(crate::job::JobLease<stage::Running>),
 }
 
 impl Lease {
     async fn running(self) -> Result<crate::job::JobLease<stage::Running>, crate::job::JobError> {
         match self {
-            Self::Approving(lease) => lease.run().await,
+            Self::Pending(lease) => lease.run().await,
             Self::Running(lease) => Ok(lease),
         }
     }
 
-    async fn fail(self, executor: &ToolExecutor, error: ToolError) -> ToolError {
+    async fn fail(self, executor: &ToolExecutor, error: ToolError) -> StartedExecution {
         match self {
-            Self::Approving(lease) => executor.fail_start(lease, error).await,
+            Self::Pending(lease) => executor.fail_start(lease, error).await,
             Self::Running(lease) => executor.fail_start(lease, error).await,
         }
     }
@@ -423,12 +477,41 @@ pub(crate) fn cancellation_result<T: Into<ToolOutput>>(
 mod tests {
     use super::super::planning::tests::build;
     use super::*;
-    use crate::tool::catalog::ToolOptions;
-    use crate::{
-        job::JobTransition, session::SessionEvent, tests::bounded, tool::ToolRegistryBuilder,
-    };
+    use crate::tool::catalog::{Admitted, ToolOptions};
+    use crate::{tests::bounded, tool::ToolRegistryBuilder};
+    use skyhook_display::{job::JobTransition, session::SessionEvent};
     use skyhook_tools::{arguments::Arguments, diagnostic::Cause};
     use skyhook_worker::diagnostic::Effects;
+
+    /// Poll `call` one commit of the session's at a time until one of its jobs is in
+    /// `state`: that job. The call is answered the commit that put it there, but not
+    /// polled past it.
+    async fn stepped_until<F: Future>(
+        runtime: &crate::tests::TestRuntime,
+        mut call: std::pin::Pin<&mut F>,
+        state: JobState,
+    ) -> JobId {
+        bounded(async {
+            loop {
+                // The writer held, a commit the call sends is answered only once it lets go.
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let held = move |core: &mut crate::session::CoreState| {
+                    core.defer(move || {
+                        let _ = released.recv();
+                    });
+                };
+                runtime.store.enqueue(held);
+                assert!(futures_util::poll!(call.as_mut()).is_pending());
+                drop(release);
+                runtime.store.live(|_| ()).await;
+                let jobs = runtime.jobs.list(&runtime.agent).await.unwrap();
+                if let Some(job) = jobs.iter().find(|job| job.state == state) {
+                    break job.id;
+                }
+            }
+        })
+        .await
+    }
 
     /// `tools`, reaching targets through `router`, for a caller holding the targets
     /// capability.
@@ -445,11 +528,15 @@ mod tests {
     fn remote_tool(capabilities: Vec<Capability>) -> ToolRegistryBuilder {
         let mut builder = ToolRegistryBuilder::default();
         builder
-            .register_product::<Arguments, serde_json::Value, _, _>(
+            .register::<Arguments>(
                 "custom_remote",
                 "test",
-                ToolOptions::new(capabilities).placement(ToolPlacement::TargetedWorkspace),
-                |_, _| async { panic!("remote job must not execute locally") },
+                ToolOptions::new(capabilities)
+                    .placement(ToolPlacement::TargetedWorkspace)
+                    .result::<serde_json::Value>(),
+                crate::tests::producing(|_, _| async {
+                    panic!("remote job must not execute locally")
+                }),
             )
             .unwrap();
         builder
@@ -489,7 +576,7 @@ mod tests {
         crate::tool::target_tools::register(&mut builder).unwrap();
         let workspace = crate::tests::text(workspace);
         let definition = crate::target::tests::definition("build", workspace, None);
-        let router = TargetRouter::test(&runtime.store, [definition], policy).await;
+        let router = TargetRouter::test(runtime, [definition], policy).await;
         let factory = Arc::new(crate::remote::ServingFactory::default());
         let router = router.with_connection_factory(factory.clone());
         (remote_executor(runtime, builder, &router), router, factory)
@@ -501,7 +588,6 @@ mod tests {
     /// and a source it holds streams to another machine.
     #[tokio::test]
     async fn remote_calls_resolve_on_their_target_between_two_approvals() {
-        use crate::tool::policy::ResourceId;
         use skyhook_worker::{op::CHUNK_BYTES, protocol::flow::WINDOW};
         let runtime = crate::tests::TestRuntime::new().await;
         let scratch = tempfile::tempdir().unwrap();
@@ -526,7 +612,7 @@ mod tests {
         let [route, inside, tool] = requests().try_into().unwrap();
         let is_route = |p: &PermissionUse| p.capability == Capability::Targets;
         assert!(route.permissions.iter().all(is_route));
-        let path = ResourceId::path(&"build".parse().unwrap(), &outside);
+        let path = crate::tests::path_resource(&"build".parse().unwrap(), &outside);
         assert!(!tool.permissions.iter().any(is_route));
         assert!(!inside.permissions.iter().any(|p| p.resource == path));
         assert!(tool.permissions.iter().any(|p| p.resource == path));
@@ -583,7 +669,7 @@ mod tests {
             crate::target::tests::definition("build", crate::tests::text(&workspace), None);
         let policy = Arc::new(crate::tool::policy::AllowAll);
         let defined = [definition.clone()];
-        let router = TargetRouter::test(&runtime.store, defined, policy.clone()).await;
+        let router = TargetRouter::test(&runtime, defined, policy.clone()).await;
         let factory = Arc::new(crate::remote::ServingFactory::default());
         let router = router.with_connection_factory(factory.clone());
         let executor = remote_executor(&runtime, tools(), &router);
@@ -601,10 +687,10 @@ mod tests {
         factory.hold_reads();
         let spec = JobSpec {
             background: true,
-            role: crate::job::JobRole::Script,
-            ..JobSpec::test(agent.clone(), "script")
+            role: skyhook_display::job::JobRole::Script,
+            ..crate::tests::job_spec("script")
         };
-        let script = runtime.jobs.create(spec).await.unwrap().id();
+        let script = runtime.jobs.create(agent, spec).await.unwrap().id();
         let whole = serde_json::json!({"job": read.job});
         let mut reading = script;
         for (kind, arguments, parent) in [
@@ -636,7 +722,7 @@ mod tests {
         let unrouted = remote_executor(
             &runtime,
             tools(),
-            &TargetRouter::over(&runtime.store, policy),
+            &TargetRouter::over(&runtime.jobs, runtime.root.path(), policy),
         );
         let unreachable = unrouted
             .run_model(agent, "jobs", page.clone())
@@ -665,7 +751,7 @@ mod tests {
         let policy = crate::tests::RecordingPolicy::allowing();
         let definition =
             crate::target::tests::definition("build", crate::tests::text(&workspace), None);
-        let router = TargetRouter::test(&runtime.store, [definition], policy.clone()).await;
+        let router = TargetRouter::test(&runtime, [definition], policy.clone()).await;
         let router =
             router.with_connection_factory(Arc::new(crate::remote::ServingFactory::default()));
         let mut builder = ToolRegistryBuilder::default();
@@ -676,17 +762,19 @@ mod tests {
                 .and_then(Value::as_str)
                 .map(Into::into),
         };
-        builder
-            .register_product::<Arguments, Value, _, _>(
-                "place",
-                "test",
-                ToolOptions::default().job_location(placed),
-                |context, _| async move {
-                    let runs_in = &context.job_location().workspace;
-                    Ok(ToolOutput::new(serde_json::json!(runs_in)))
-                },
-            )
-            .unwrap();
+        let place = crate::tests::producing(|context, _| async move {
+            let runs_in = &context.job_location().workspace;
+            Ok(ToolOutput::new(serde_json::json!(runs_in)))
+        });
+        let options = ToolOptions::default().result::<Value>();
+        let admit = move |arguments: Arguments| {
+            let job = Some(placed(&arguments));
+            Ok(Admitted {
+                job,
+                ..place(arguments)?
+            })
+        };
+        builder.register("place", "test", options, admit).unwrap();
         let executor = remote_executor(&runtime, builder, &router);
         let arguments = serde_json::json!({"workspace": "sub"});
         let refused = (executor.run_host(&runtime.agent, "place", arguments.clone())).await;
@@ -704,8 +792,8 @@ mod tests {
             placed.output.value,
             serde_json::json!(workspace.join("sub"))
         );
-        let journaled = runtime.jobs.snapshot(placed.job).await.unwrap().location;
-        assert_eq!(journaled.workspace, "sub".into());
+        let journaled = runtime.jobs.snapshot(placed.job).await.unwrap();
+        assert_eq!(journaled.spec.location.workspace, "sub".into());
         router.shutdown().await;
     }
 
@@ -714,7 +802,7 @@ mod tests {
     /// the target's definition spells it.
     #[tokio::test]
     async fn remote_output_is_live_and_cancellation_preserves_cut_streams() {
-        use crate::tool::policy::ResourceId;
+        use skyhook_display::tool::policy::ResourceId;
         let runtime = crate::tests::TestRuntime::new().await;
         let scratch = tempfile::tempdir().unwrap();
         let workspace = std::fs::canonicalize(scratch.path()).unwrap();
@@ -819,11 +907,11 @@ mod tests {
         let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
         let mut builder = ToolRegistryBuilder::default();
         builder
-            .register_unit::<Unit, _, _>(
+            .register::<Unit>(
                 "unit",
                 "gated",
                 ToolOptions::default(),
-                move |call, input| {
+                crate::tests::completing(move |call, input: Unit| {
                     let entered = entered.clone();
                     async move {
                         if input.fail {
@@ -834,15 +922,15 @@ mod tests {
                         call.cancellation_token().cancelled().await;
                         Ok(())
                     }
-                },
+                }),
             )
             .unwrap();
         builder
-            .register_unit::<Empty, _, _>(
+            .register::<Empty>(
                 "noop",
                 "Do nothing.",
                 ToolOptions::default(),
-                |_, _| async { Ok(()) },
+                crate::tests::completing(|_, _| async { Ok(()) }),
             )
             .unwrap();
         let executor = runtime.executor(builder);
@@ -880,6 +968,33 @@ mod tests {
         assert_eq!(response.output.value, serde_json::json!({}));
     }
 
+    /// A start whose job its cancellation's watchdog ended before the start reached
+    /// the job's next transition reads as every cancelled call does: its job as it ended.
+    #[tokio::test]
+    async fn a_start_whose_job_ended_under_it_reads_as_its_job() {
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct Empty {}
+        let runtime = crate::tests::TestRuntime::new().await;
+        let mut builder = ToolRegistryBuilder::default();
+        let noop = crate::tests::completing(|_, _: Empty| async { Ok(()) });
+        (builder.register::<Empty>("noop", "Do nothing.", ToolOptions::default(), noop)).unwrap();
+        let executor = runtime.executor(builder);
+        let (model, agent) = (InvocationKind::Model, runtime.agent.clone());
+        let noop = executor.execute_as(model, agent, "noop", serde_json::json!({}), None);
+        let mut call = std::pin::pin!(noop);
+        let job = stepped_until(&runtime, call.as_mut(), JobState::Pending).await;
+        runtime.jobs.cancel(job).await.unwrap();
+        // Held up by the unpolled start, the cancellation is settled by its watchdog.
+        crate::tests::elapse(crate::job::tests::CANCELLATION_GRACE).await;
+        bounded(runtime.jobs.wait_settled(job)).await.unwrap();
+        let read = match bounded(call).await {
+            Ok(result) => result.output.value,
+            Err(error) => failure_response(error, executor.diagnostic_viewer()).value,
+        };
+        assert_eq!(read["state"], "cancelled", "{read}");
+        assert_eq!(read["id"], job.get());
+    }
+
     /// A host call that places its job on a remote opens that route only once it is
     /// approved with the call: denied, the call fails before anything connects;
     /// approved, it runs with the facts the connection's handshake reported.
@@ -900,7 +1015,7 @@ mod tests {
                 }
             });
             let factory = ShimFactory::answering();
-            let router = TargetRouter::test(&runtime.store, build(), policy.clone()).await;
+            let router = TargetRouter::test(&runtime, build(), policy.clone()).await;
             let router = router.with_connection_factory(factory.clone());
             let mut builder = ToolRegistryBuilder::default();
             let placed = |arguments: &Arguments| JobLocation {
@@ -909,17 +1024,19 @@ mod tests {
                     .and_then(|t| t.as_str()?.parse().ok()),
                 workspace: None,
             };
-            builder
-                .register_product::<Arguments, serde_json::Value, _, _>(
-                    "place",
-                    "test",
-                    ToolOptions::default().job_location(placed),
-                    |context, _| async move {
-                        let zone = context.job_target()?.facts().zone.name;
-                        Ok(ToolOutput::new(serde_json::json!(zone)))
-                    },
-                )
-                .unwrap();
+            let place = crate::tests::producing(|context, _| async move {
+                let zone = context.job_target()?.facts().zone.name;
+                Ok(ToolOutput::new(serde_json::json!(zone)))
+            });
+            let options = ToolOptions::default().result::<serde_json::Value>();
+            let admit = move |arguments: Arguments| {
+                let job = Some(placed(&arguments));
+                Ok(Admitted {
+                    job,
+                    ..place(arguments)?
+                })
+            };
+            builder.register("place", "test", options, admit).unwrap();
             let executor = remote_executor(&runtime, builder, &router);
             let arguments = serde_json::json!({"target": "build"});
             let placed = executor.run_host(&runtime.agent, "place", arguments).await;
@@ -941,37 +1058,40 @@ mod tests {
         }
     }
 
+    /// Routed calls approved for their routes stay pending while their shared
+    /// connection starts up; cancelled then, none of them started.
     #[tokio::test]
-    async fn approved_remote_jobs_are_running_during_shared_connection_startup() {
+    async fn approved_remote_jobs_are_pending_until_their_shared_connection_starts() {
         use crate::remote::ShimFactory;
         use std::sync::atomic::Ordering;
 
         let runtime = crate::tests::TestRuntime::new().await;
         let factory = ShimFactory::new();
         let policy = Arc::new(crate::tool::policy::AllowAll);
-        let router = TargetRouter::test(&runtime.store, build(), policy).await;
+        let router = TargetRouter::test(&runtime, build(), policy).await;
         let router = router.with_connection_factory(factory.clone());
         let executor = remote_executor(&runtime, remote_tool(vec![Capability::Exec]), &router);
         let mut updates = runtime.store.observe().updates;
         let tasks: Vec<_> = (0..5)
             .map(|_| spawn_remote(&executor, &runtime.agent))
             .collect();
-        // The factory never completes a handshake, so every job journaled as
-        // running got there during the shared connection's startup.
-        let mut running = std::collections::HashSet::new();
-        while running.len() < 5 {
+        // The factory never completes a handshake, so every job is still connecting.
+        let mut pending = std::collections::HashSet::new();
+        while pending.len() < 5 {
             let update = bounded(updates.recv()).await.unwrap();
-            if let crate::session::RuntimeEvent::Record(record) = update.event
+            if let skyhook_display::session::RuntimeEvent::Record(record) = update.event
                 && let SessionEvent::JobStateChanged {
                     job,
-                    state: JobTransition::Running,
+                    state: JobTransition::Pending,
                 } = record.event
             {
-                running.insert(job);
+                pending.insert(job);
             }
         }
-        factory.wait_for_hello().await;
+        factory.wait_for_handshake().await;
         assert_eq!(factory.starts.load(Ordering::SeqCst), 1);
+        let jobs = runtime.jobs.list(&runtime.agent).await.unwrap();
+        assert!(jobs.iter().all(|job| job.state == JobState::Pending));
         assert_eq!(
             runtime
                 .jobs
@@ -979,7 +1099,6 @@ mod tests {
                 .await,
             5
         );
-        // Cancelled while connecting, none of them started.
         for task in tasks {
             let diagnostic = task.await.unwrap().unwrap_err().diagnostic();
             assert_eq!(diagnostic.cause, Cause::Cancelled);
@@ -989,8 +1108,9 @@ mod tests {
     }
 
     /// A call cancelled while its target resolves its paths, in the flight that would
-    /// start its operation with them, ends at once, cancelled, however long the target
-    /// takes to answer: one that may only read changed nothing, any other may have acted.
+    /// start its operation with them and that it sends running, ends at once, cancelled,
+    /// however long the target takes to answer: one that may only read changed nothing,
+    /// any other may have acted.
     #[tokio::test]
     async fn a_call_cancelled_while_its_target_resolves_ends_at_once() {
         use crate::remote::ShimFactory;
@@ -999,7 +1119,7 @@ mod tests {
         let runtime = crate::tests::TestRuntime::new().await;
         let factory = ShimFactory::answering();
         let policy = Arc::new(crate::tool::policy::AllowAll);
-        let router = TargetRouter::test(&runtime.store, build(), policy).await;
+        let router = TargetRouter::test(&runtime, build(), policy).await;
         let router = router.with_connection_factory(factory.clone());
         let mut builder = ToolRegistryBuilder::default();
         crate::tool::target_tools::register(&mut builder).unwrap();
@@ -1016,14 +1136,63 @@ mod tests {
             // The shim answers no call, so the flight never lands.
             factory.wait_for_call().await;
             let jobs = runtime.jobs.list(&runtime.agent).await.unwrap();
-            let job = jobs.iter().find(|job| !job.state.is_terminal()).unwrap().id;
-            runtime.jobs.cancel(job).await.unwrap();
+            let job = jobs.iter().find(|job| !job.state.is_terminal()).unwrap();
+            // The flight that may perform its operation is sent once its job runs.
+            assert_eq!(job.state, JobState::Running, "{tool}");
+            runtime.jobs.cancel(job.id).await.unwrap();
             let diagnostic = bounded(call).await.unwrap().unwrap_err().diagnostic();
             assert_eq!(diagnostic.cause, Cause::Cancelled, "{tool}");
             assert_eq!(diagnostic.context.effects, effects, "{tool}");
             let acted = diagnostic.context.request == RequestEffects::MayHaveExecuted;
             assert_eq!(acted, tool == "write", "{tool}");
         }
+        // One cancelled once its job runs, before its flight is sent, did not start.
+        let write = serde_json::json!({"path": "file", "content": "written"});
+        let mut call = std::pin::pin!(executor.run_host(&runtime.agent, "write", write));
+        let job = stepped_until(&runtime, call.as_mut(), JobState::Running).await;
+        runtime.jobs.cancel(job).await.unwrap();
+        let diagnostic = bounded(call).await.unwrap_err().diagnostic();
+        assert_eq!(diagnostic.cause, Cause::Cancelled);
+        assert_eq!(diagnostic.context.effects, Effects::NotStarted);
+        router.shutdown().await;
+    }
+
+    /// A model's call cancelled while its root connects reads as every cancelled call
+    /// does: its job's view, cancelled and not started, which its result claims.
+    #[tokio::test]
+    async fn a_call_cancelled_while_it_connects_reads_as_its_cancelled_job() {
+        let runtime = crate::tests::TestRuntime::new().await;
+        let root = crate::remote::ShimFactory::new();
+        let policy = Arc::new(crate::tool::policy::AllowAll);
+        let router = TargetRouter::connected(&runtime.jobs, root.clone(), policy);
+        let mut builder = ToolRegistryBuilder::default();
+        crate::tool::target_tools::exec(&mut builder).unwrap();
+        let facts = skyhook_worker::local::Local::new(std::env::temp_dir()).facts();
+        let (registry, jobs) = (builder.build(), runtime.jobs.clone());
+        let executor = ToolExecutor::new(registry, jobs, router.clone(), facts);
+        let (calling, agent) = (executor.clone(), runtime.agent.clone());
+        let command = serde_json::json!({"command": "true"});
+        let call = tokio::spawn(async move {
+            let model = InvocationKind::Model;
+            calling
+                .execute_as(model, agent, "exec", command, None)
+                .await
+        });
+        root.wait_for_handshake().await;
+        let job = runtime.jobs.list(&runtime.agent).await.unwrap()[0].id;
+        runtime.jobs.cancel(job).await.unwrap();
+        // What the model reads, as its turn renders the call's outcome.
+        let read = match bounded(call).await.unwrap() {
+            Ok(result) => result.output.value,
+            Err(error) => failure_response(error, executor.diagnostic_viewer()).value,
+        };
+        assert_eq!(read["state"], "cancelled", "{read}");
+        assert_eq!(read["id"], job.get());
+        let ended = runtime.jobs.snapshot(job).await.unwrap().diagnostic;
+        assert_eq!(ended.unwrap().context.effects, Effects::NotStarted);
+        let claimed = SessionEvent::JobClaimed { job };
+        let records = runtime.store.records();
+        assert!(records.iter().any(|record| record.event == claimed));
         router.shutdown().await;
     }
 
@@ -1034,7 +1203,7 @@ mod tests {
     /// would ask resolves first.
     #[tokio::test]
     async fn remote_calls_inside_their_workspace_run_in_one_flight() {
-        use crate::tool::policy::ResourceId;
+        use skyhook_display::tool::policy::ResourceId;
         let runtime = crate::tests::TestRuntime::new().await;
         let scratch = tempfile::tempdir().unwrap();
         let scratch = std::fs::canonicalize(scratch.path()).unwrap();
@@ -1087,27 +1256,28 @@ mod tests {
     /// runs in the flight that resolves its path.
     #[tokio::test]
     async fn a_write_inside_an_approved_remote_workspace_flies_unasked() {
-        use crate::interaction::{
-            ApprovalReply, PromptKind, UiInteraction, policy::HostApprovalPolicy,
-        };
+        use crate::interaction::{UiInteraction, policy::HostApprovalPolicy};
+        use skyhook_display::interaction::{ApprovalMode, ApprovalReply, Asked, PromptAnswer};
         let runtime = crate::tests::TestRuntime::new().await;
         let scratch = tempfile::tempdir().unwrap();
         let workspace = std::fs::canonicalize(scratch.path()).unwrap();
         let (ui, mut prompts) = UiInteraction::new();
-        let policy = Arc::new(HostApprovalPolicy::Attended(ui));
+        let mode = tokio::sync::watch::channel(ApprovalMode::Ask).1;
+        let policy = Arc::new(HostApprovalPolicy { ui, mode });
         let (executor, router, factory) = serving(&runtime, &workspace, policy).await;
         let on_build =
             ExecutionLocation::named("build".parse().unwrap(), crate::tests::text(&workspace));
         let (calling, agent) = (executor.with_location(on_build), runtime.agent.clone());
         let write = serde_json::json!({"path": "written.txt", "content": "written"});
         let mut call = tokio::spawn(async move { calling.run_host(&agent, "write", write).await });
-        let PromptKind::Approval { request, reply } = bounded(prompts.recv()).await.unwrap().kind
-        else {
+        let prompt = bounded(prompts.recv()).await.unwrap();
+        let Asked::Approval(request) = &*prompt.asked else {
             panic!("expected the route's approval");
         };
         let route = |p: &PermissionUse| p.capability == Capability::Targets;
         assert!(request.permissions.iter().all(route));
-        reply.send(Ok(ApprovalReply::Allow)).unwrap();
+        let allow = PromptAnswer::Approval(ApprovalReply::Allow);
+        prompt.answer(allow).unwrap();
         let written = bounded(async {
             tokio::select! {
                 written = &mut call => written.unwrap(),
@@ -1126,7 +1296,7 @@ mod tests {
     /// source there needs no permission of its own.
     #[tokio::test]
     async fn a_workspace_spelled_through_a_link_holds_its_paths() {
-        use crate::tool::policy::ResourceId;
+        use skyhook_display::tool::policy::ResourceId;
         let runtime = crate::tests::TestRuntime::new().await;
         let scratch = tempfile::tempdir().unwrap();
         let scratch = std::fs::canonicalize(scratch.path()).unwrap();
@@ -1160,17 +1330,20 @@ mod tests {
         let runtime = crate::tests::TestRuntime::new().await;
         let factory = ShimFactory::new();
         let policy = Arc::new(crate::tool::policy::AllowAll);
-        let router = TargetRouter::test(&runtime.store, build(), policy).await;
+        let router = TargetRouter::test(&runtime, build(), policy).await;
         let router = router.with_connection_factory(factory.clone());
         let mut builder = ToolRegistryBuilder::default();
         builder
-            .register_product::<Arguments, serde_json::Value, _, _>(
+            .register::<Arguments>(
                 "custom_remote",
                 "test",
                 ToolOptions::new(vec![Capability::Exec])
                     .placement(ToolPlacement::TargetedWorkspace)
-                    .background(),
-                |_, _| async { panic!("remote job must not execute locally") },
+                    .background()
+                    .result::<serde_json::Value>(),
+                crate::tests::producing(|_, _| async {
+                    panic!("remote job must not execute locally")
+                }),
             )
             .unwrap();
         let executor = remote_executor(&runtime, builder, &router);
@@ -1183,17 +1356,17 @@ mod tests {
                 .await
         });
         // The factory never completes a handshake, so the call is still connecting.
-        factory.wait_for_hello().await;
+        factory.wait_for_handshake().await;
         let job = runtime.jobs.list(&runtime.agent).await.unwrap()[0].id;
         runtime
             .jobs
-            .move_calls(vec![job], crate::job::MoveTrigger::Event)
+            .move_calls(vec![job], skyhook_display::job::MoveTrigger::Event)
             .await
             .unwrap();
         let moved = bounded(call).await.unwrap().unwrap();
         let view = moved.output.value;
-        assert_eq!(view["state"], "running");
-        let notice = crate::job::Notice::MovedOnEvent.to_string();
+        assert_eq!(view["state"], "queued");
+        let notice = skyhook_display::job::Notice::MovedOnEvent.to_string();
         assert_eq!(view["presentation"]["notice"], notice.as_str());
         runtime.jobs.cancel(job).await.unwrap();
         bounded(runtime.jobs.wait_settled(job)).await.unwrap();
@@ -1203,11 +1376,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_approval_uses_the_job_subject_while_job_awaits_approval() {
+    async fn route_approval_uses_the_job_subject_while_its_job_is_pending() {
         let runtime = crate::tests::TestRuntime::new().await;
         let (prompts, mut asked) = tokio::sync::mpsc::unbounded_channel();
         let policy = Arc::new(crate::tests::PromptingPolicy(prompts));
-        let router = TargetRouter::test(&runtime.store, build(), policy.clone()).await;
+        let router = TargetRouter::test(&runtime, build(), policy.clone()).await;
         let executor = remote_executor(&runtime, remote_tool(Vec::new()), &router);
         let running = spawn_remote(&executor, &runtime.agent);
         let (tool_request, _reply) = bounded(asked.recv()).await.unwrap();
@@ -1226,12 +1399,62 @@ mod tests {
                 "route": [{"name": "build", "host": "build.example.com"}]})
         );
         let state = runtime.jobs.snapshot(tool_request.job).await.unwrap().state;
-        assert_eq!(state, JobState::AwaitingApproval);
+        assert_eq!(state, JobState::Pending);
         runtime.jobs.cancel(tool_request.job).await.unwrap();
         let failed = bounded(running).await.unwrap().unwrap_err();
         assert_eq!(failed.diagnostic().cause, Cause::Cancelled);
         let state = runtime.jobs.snapshot(tool_request.job).await.unwrap().state;
         assert_eq!(state, JobState::Cancelled);
+    }
+
+    /// A routed call is pending through its route's approval, its connection, its
+    /// paths' resolution and their approval, and runs once that last one passes:
+    /// denied there, it fails without ever having run.
+    #[tokio::test]
+    async fn a_routed_call_runs_once_its_last_approval_passes() {
+        for allowed in [true, false] {
+            let runtime = crate::tests::TestRuntime::new().await;
+            let scratch = tempfile::tempdir().unwrap();
+            let workspace = std::fs::canonicalize(scratch.path()).unwrap();
+            std::fs::write(workspace.join("file.txt"), "text").unwrap();
+            let (prompts, mut asked) = tokio::sync::mpsc::unbounded_channel();
+            let policy = Arc::new(crate::tests::PromptingPolicy(prompts));
+            let (executor, router) = served(&runtime, &workspace, policy).await;
+            let (calling, agent) = (executor.clone(), runtime.agent.clone());
+            let read = serde_json::json!({"path": "file.txt", "target": "build"});
+            let call = tokio::spawn(async move { calling.run_host(&agent, "read", read).await });
+            let mut job = None;
+            for last in [false, true] {
+                let (request, reply) = bounded(asked.recv()).await.unwrap();
+                let state = runtime.jobs.snapshot(request.job).await.unwrap().state;
+                assert_eq!(state, JobState::Pending);
+                job = Some(request.job);
+                if allowed || !last {
+                    reply.send(()).unwrap();
+                }
+            }
+            let called = bounded(call).await.unwrap();
+            assert_eq!(called.is_ok(), allowed);
+            let job = job.unwrap();
+            let states =
+                runtime
+                    .store
+                    .records()
+                    .into_iter()
+                    .filter_map(|record| match record.event {
+                        SessionEvent::JobStateChanged {
+                            job: changed,
+                            state,
+                        } if changed == job => Some(state),
+                        _ => None,
+                    });
+            let states = Vec::from_iter(states);
+            match allowed {
+                true => assert_eq!(states, [JobTransition::Pending, JobTransition::Running]),
+                false => assert_eq!(states, [JobTransition::Pending]),
+            }
+            router.shutdown().await;
+        }
     }
 
     /// A redefinition of the target a call would connect to plans the call again:
@@ -1258,19 +1481,20 @@ mod tests {
             let (prompts, mut asked) = tokio::sync::mpsc::unbounded_channel();
             let policy = Arc::new(crate::tests::PromptingPolicy(prompts));
             let factory = crate::remote::ShimFactory::new();
-            let router = TargetRouter::test(&runtime.store, build(), policy)
+            let router = TargetRouter::test(&runtime, build(), policy)
                 .await
                 .with_connection_factory(factory.clone());
             let executor = remote_executor(&runtime, remote_tool(Vec::new()), &router);
             let running = spawn_remote(&executor, &runtime.agent);
             let (stale, reply) = bounded(asked.recv()).await.unwrap();
-            let host = |asked: &crate::tool::policy::AuthorizationRequest| {
+            let host = |asked: &skyhook_display::tool::policy::AuthorizationRequest| {
                 asked.arguments["route"]["route"][0]["host"].clone()
             };
             assert_eq!(host(&stale), "build.example.com");
             let workspace = if moved { "/moved" } else { "/build" };
             let mut replacement = crate::target::tests::definition("build", workspace, None);
-            replacement.host = "replacement.example.test".into();
+            crate::target::tests::remote_mut(&mut replacement).host =
+                "replacement.example.test".into();
             let subject = runtime.subject(stale.job, crate::job::CancellationToken::new());
             match redefined {
                 Redefined::Asking => {
@@ -1280,19 +1504,13 @@ mod tests {
                 }
                 Redefined::Answering => {
                     let targets = router.targets(|targets| targets.upsert(replacement));
-                    let upserted = SessionEvent::TargetsUpserted {
-                        targets: vec![targets.unwrap()],
-                    };
-                    runtime
-                        .store
-                        .append(runtime.agent.clone(), upserted)
-                        .await
-                        .unwrap();
+                    let (store, agent) = (&runtime.store, runtime.agent.clone());
+                    crate::session::tests::define(store, agent, vec![targets.unwrap()]).await;
                     reply.send(()).unwrap();
                 }
                 Redefined::Connecting => {
                     reply.send(()).unwrap();
-                    factory.wait_for_hello().await;
+                    factory.wait_for_handshake().await;
                     router.add(replacement, &subject).await.unwrap();
                 }
             }
@@ -1309,18 +1527,21 @@ mod tests {
             assert_eq!((current.job, &current.tool), (stale.job, &stale.tool));
             assert_eq!(host(&current), "replacement.example.test");
             assert_ne!(current.permissions, stale.permissions, "a new revision");
-            // It asks again awaiting approval, having run only if it was admitted
-            // to connect.
+            // It asks again pending, never having run.
             let state = runtime.jobs.snapshot(current.job).await.unwrap().state;
-            assert_eq!(state, JobState::AwaitingApproval);
-            let ran = runtime.store.records().into_iter().filter(|record| {
-                let running = crate::job::JobTransition::Running;
-                matches!(record.event, SessionEvent::JobStateChanged { state, .. } if state == running)
-            });
-            let connecting = matches!(redefined, Redefined::Connecting);
-            assert_eq!(ran.count(), usize::from(connecting));
+            assert_eq!(state, JobState::Pending);
+            let states =
+                runtime
+                    .store
+                    .records()
+                    .into_iter()
+                    .filter_map(|record| match record.event {
+                        SessionEvent::JobStateChanged { state, .. } => Some(state),
+                        _ => None,
+                    });
+            assert_eq!(Vec::from_iter(states), [JobTransition::Pending]);
             reply.send(()).unwrap();
-            factory.wait_for_hello().await;
+            factory.wait_for_handshake().await;
             runtime.jobs.cancel(current.job).await.unwrap();
             assert!(bounded(running).await.unwrap().is_err());
             router.shutdown().await;
@@ -1332,7 +1553,7 @@ mod tests {
     async fn exec_without_targets_keeps_the_inherited_agent() {
         let runtime = crate::tests::TestRuntime::new().await;
         let policy = Arc::new(crate::tool::policy::AllowAll);
-        let router = TargetRouter::test(&runtime.store, [], policy).await;
+        let router = TargetRouter::test(&runtime, [], policy).await;
         let mut builder = ToolRegistryBuilder::default();
         crate::tool::target_tools::exec(&mut builder).unwrap();
         let executor = runtime.routed_executor(builder, router.clone());
@@ -1347,6 +1568,120 @@ mod tests {
             .unwrap();
         let stdout = output.output.value["stdout"].as_str().unwrap_or_default();
         assert_eq!(stdout, std::env::var("SSH_AUTH_SOCK").unwrap_or_default());
+        router.shutdown().await;
+    }
+
+    /// A command a caller managing targets runs on a root its host connects is given
+    /// the SSH agent that root offers, which the root itself is asked for.
+    #[tokio::test]
+    async fn exec_on_a_connected_root_is_given_the_agent_its_root_offers() {
+        let runtime = crate::tests::TestRuntime::new().await;
+        let root = crate::remote::ShimFactory::answering();
+        let policy = Arc::new(crate::tool::policy::AllowAll);
+        let router = TargetRouter::connected(&runtime.jobs, root.clone(), policy);
+        let facts = bounded(router.root().facts(&Default::default())).await;
+        let mut builder = ToolRegistryBuilder::default();
+        crate::tool::target_tools::exec(&mut builder).unwrap();
+        let (registry, jobs) = (builder.build(), runtime.jobs.clone());
+        let mut managing = CapabilitySet::default();
+        managing.insert(Capability::Targets);
+        let executor = ToolExecutor::new(registry, jobs, router.clone(), facts.unwrap())
+            .with_capabilities(managing);
+        let agent = runtime.agent.clone();
+        let command = serde_json::json!({"command": "ssh-add"});
+        let call = tokio::spawn(async move { executor.run_host(&agent, "exec", command).await });
+        // The root answers no command, so the one it was sent holds all it was given.
+        let skyhook_root::Op::Exec(sent) = root.wait_for_call().await else {
+            panic!("expected the command");
+        };
+        let offered = [(
+            "SSH_AUTH_SOCK".into(),
+            crate::remote::ShimFactory::AGENT.into(),
+        )];
+        assert_eq!(sent.env, offered.into());
+        let job = runtime.jobs.list(&runtime.agent).await.unwrap()[0].id;
+        runtime.jobs.cancel(job).await.unwrap();
+        assert!(bounded(call).await.unwrap().is_err());
+        router.shutdown().await;
+    }
+
+    /// The builtins on a root `connector` reaches, which reported `root` of itself,
+    /// approving with `policy`.
+    fn connected(
+        runtime: &crate::tests::TestRuntime,
+        connector: Arc<crate::remote::ServingConnector>,
+        root: skyhook_worker::target::Facts,
+        policy: Arc<dyn crate::tool::policy::Policy>,
+    ) -> (ToolExecutor, TargetRouter) {
+        let mut builder = ToolRegistryBuilder::default();
+        crate::tool::target_tools::register(&mut builder).unwrap();
+        let router = TargetRouter::connected(&runtime.jobs, connector, policy);
+        let (registry, jobs) = (builder.build(), runtime.jobs.clone());
+        (
+            ToolExecutor::new(registry, jobs, router.clone(), root),
+            router,
+        )
+    }
+
+    /// A directory another machine might serve as a session's root, holding
+    /// `inside.txt`, and what its worker reports of it.
+    fn served_root() -> (tempfile::TempDir, skyhook_worker::target::Facts) {
+        let directory = tempfile::tempdir().unwrap();
+        let served = std::fs::canonicalize(directory.path()).unwrap();
+        std::fs::write(served.join("inside.txt"), "served").unwrap();
+        let root = skyhook_worker::local::Local::new(served).facts();
+        (directory, root)
+    }
+
+    /// A call on a root its host connects runs over the session's connection to it,
+    /// with no route to approve: a read in its workspace is one call there, which
+    /// resolves its path and reads it.
+    #[tokio::test]
+    async fn a_workspace_read_on_a_connected_root_is_one_contained_call() {
+        let runtime = crate::tests::TestRuntime::new().await;
+        let (directory, root) = served_root();
+        let connector = crate::remote::ServingConnector::serving(directory.path());
+        let policy = crate::tests::RecordingPolicy::allowing();
+        let (executor, router) = connected(&runtime, connector.clone(), root, policy.clone());
+        let read = serde_json::json!({"path": "inside.txt"});
+        let read = bounded(executor.run_host(&runtime.agent, "read", read)).await;
+        assert_eq!(connector.served(), ["ContainedRead"]);
+        let output = runtime.jobs.output(read.unwrap().job).await;
+        assert_eq!(output.test_bytes("/result/content").unwrap(), b"served");
+        let requests = std::mem::take(&mut *policy.requests.lock().unwrap());
+        let mut asked = requests.iter().flat_map(|request| &request.permissions);
+        assert!(
+            asked.all(|p| p.capability == Capability::Read),
+            "{requests:?}"
+        );
+        assert_eq!(connector.connects(), 1);
+        router.shutdown().await;
+    }
+
+    /// A call on a root its connector cannot connect fails as one on any target that
+    /// cannot be reached: its job fails with what kept the root, nothing started.
+    #[tokio::test]
+    async fn a_failing_connector_fails_the_call_before_it_starts() {
+        use skyhook_tools::diagnostic::ConnectionFault;
+        let runtime = crate::tests::TestRuntime::new().await;
+        let (directory, root) = served_root();
+        let connector = crate::remote::ServingConnector::serving(directory.path());
+        connector.fail(true);
+        let policy = Arc::new(crate::tool::policy::AllowAll);
+        let (executor, router) = connected(&runtime, connector, root, policy);
+        let read = serde_json::json!({"path": "inside.txt"});
+        let failed = bounded(executor.run_host(&runtime.agent, "read", read)).await;
+        let diagnostic = failed.unwrap_err().diagnostic();
+        let fault = ConnectionFault::Connector;
+        assert!(
+            matches!(&diagnostic.cause, Cause::Connection { fault: kept, .. } if *kept == fault),
+            "{diagnostic:?}"
+        );
+        assert_eq!(diagnostic.context.effects, Effects::NotStarted);
+        let [job] = (runtime.jobs.list(&runtime.agent).await.unwrap())
+            .try_into()
+            .unwrap();
+        assert_eq!(job.state, JobState::Failed);
         router.shutdown().await;
     }
 }

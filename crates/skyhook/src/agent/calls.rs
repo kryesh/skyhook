@@ -1,11 +1,11 @@
 //! Creating a response's tool calls as jobs, and the results of calls that never ran.
 
 use super::SessionRuntime;
-use crate::identity::AgentId;
-use crate::provider::protocol::{ToolCall, ToolResult};
-use crate::session::{Message, MessageSeq, SessionEvent};
 use crate::tool::executor::ToolExecutor;
-use crate::tool::policy::CapabilitySet;
+use skyhook_display::identity::AgentId;
+use skyhook_display::provider::protocol::{ToolCall, ToolResult};
+use skyhook_display::session::{Message, MessageSeq, SessionEvent};
+use skyhook_display::tool::policy::CapabilitySet;
 use skyhook_worker::job::JobId;
 
 /// A model call between its job's publication and its result.
@@ -72,12 +72,18 @@ fn failed_result(
 /// One `error` result per call, in call order, closing each exchange: the
 /// failure view of a call that never ran as a job.
 pub(super) fn unrun_results<'a>(
-    calls: impl Iterator<Item = (&'a AgentId, crate::session::ModelCallOrigin, &'a str)>,
+    calls: impl Iterator<
+        Item = (
+            &'a AgentId,
+            skyhook_display::session::ModelCallOrigin,
+            &'a str,
+        ),
+    >,
     error: &str,
 ) -> Vec<(AgentId, SessionEvent)> {
     calls
         .map(|(agent, origin, name)| {
-            let failure = crate::job::JobView::failure(error.into(), None, false);
+            let failure = skyhook_display::job::JobView::failure(error.into(), None, false);
             let output = crate::tool::ToolOutput::new(failure.into_value());
             let message = Message::Tool(failed_tool_result(origin.call_id, name.into(), output));
             (agent.clone(), SessionEvent::MessageCommitted { message })
@@ -91,9 +97,9 @@ pub(super) fn unrun_results<'a>(
 pub(super) fn released_result(
     call_id: &str,
     name: &str,
-    job: &crate::job::JobEnvelope,
+    job: &skyhook_display::job::JobEnvelope,
 ) -> SessionEvent {
-    let view = job.released_view(crate::job::Release::Restarted);
+    let view = job.released_view(skyhook_display::job::Release::Restarted);
     let result = ToolResult {
         call_id: call_id.into(),
         name: name.into(),
@@ -134,13 +140,14 @@ impl SessionRuntime {
         origin: MessageSeq,
         location: &skyhook_tools::target::ExecutionLocation,
         capabilities: &CapabilitySet,
-    ) -> Vec<CreatedCall> {
+    ) -> Result<Vec<CreatedCall>, super::HarnessError> {
+        let executor = &self.tools().await?.executor;
         let executors: Vec<_> = (calls.iter())
             .map(|call| {
-                (self.executor.clone())
+                (executor.clone())
                     .with_location(location.clone())
                     .with_capabilities(capabilities.clone())
-                    .with_model_origin(crate::session::ModelCallOrigin {
+                    .with_model_origin(skyhook_display::session::ModelCallOrigin {
                         message: origin,
                         call_id: call.id().to_owned(),
                     })
@@ -152,8 +159,8 @@ impl SessionRuntime {
             executor.plan(kind, agent.clone(), call.name(), arguments, parent)
         });
         let planned = futures_util::future::join_all(plans).await;
-        let created = self.executor.publish(planned).await;
-        (created.into_iter().zip(executors).zip(calls))
+        let created = executor.publish(planned).await;
+        Ok((created.into_iter().zip(executors).zip(calls))
             .map(|((created, executor), call)| match created {
                 Ok(created) => CreatedCall::Created {
                     executor,
@@ -162,7 +169,7 @@ impl SessionRuntime {
                 },
                 Err(error) => CreatedCall::Settled(failed_result(call, &executor, error)),
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -170,6 +177,7 @@ impl SessionRuntime {
 mod tests {
     use crate::agent::tests::*;
     use crate::tests::bounded;
+    use crate::tests::new_id;
 
     /// A call that fails before its job exists has no handle, and its metadata
     /// would only repeat the call.
@@ -204,16 +212,16 @@ mod tests {
             ];
             let provider = scripted_provider(&requests, [response(calls), answer("done")]);
             let harness = test_harness(root.path(), &sessions, provider).await;
-            let session = harness.new_session().await.unwrap();
+            let session = harness.new_session(new_id()).await.unwrap();
             let refused = (!commits).then(|| {
                 let rule = "BEFORE INSERT ON job WHEN NEW.id = 2";
                 crate::session::tests::refuse(&session.runtime.store, rule)
             });
             assert_eq!(session.prompt("run").await.is_ok(), commits);
             drop(refused);
-            let created = |jobs: Vec<crate::job::JobEnvelope>| {
+            let created = |jobs: Vec<skyhook_display::job::JobEnvelope>| {
                 (jobs.into_iter())
-                    .map(|job| (job.id.get(), job.origin.unwrap().call_id))
+                    .map(|job| (job.id.get(), job.spec.origin.clone().unwrap().call_id))
                     .collect::<Vec<_>>()
             };
             if commits {

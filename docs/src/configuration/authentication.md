@@ -23,10 +23,14 @@ drive root such as `C:\`, or a `\\server\share` path, on Windows) or starts with
 directory); the file must be a regular file of at most 4 KiB, owned by you and accessible to
 nobody else (`chmod 600`), and hold UTF-8 text that is not blank. On Windows, as OpenSSH for
 Windows requires of private keys, the file's owner and everyone its access list allows must be
-you, SYSTEM, Administrators or TrustedInstaller. Errors name the setting, the kind of source
-(and an environment variable's name) and its problem, such as
-`api_key from env PROXY_TOKEN: not set`, never the value, a command's text or output, or a file's
-contents.
+you, SYSTEM, Administrators or TrustedInstaller.
+
+A credential that cannot be read, or whose value no header can carry, fails naming only the
+entry it belongs to, such as ``provider `work` could not be initialized: its credential could not
+be read``, whoever reads the failure: never its source (a variable's name, a file's path or a
+command), what a command printed, or the value. To find out why, check that entry's credentials
+where they are read: that each variable is set, each command succeeds and prints the value, and
+each file meets the rules above.
 
 ```yaml
 providers:

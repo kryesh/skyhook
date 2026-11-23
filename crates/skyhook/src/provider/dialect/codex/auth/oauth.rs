@@ -3,8 +3,6 @@ use super::super::BodyError;
 use super::store::{Stored, store_fingerprint};
 use super::{AccountId, AuthManager, Issuer, Token, now, random_string};
 use crate::provider::{
-    ProviderError, ProviderErrorKind,
-    ProviderErrorKind::{Authentication, Timeout, Transport},
     codec::common::{lenient, lenient_count},
     dialect::{LoginFlow, LoginPresenter},
     http::transport::retry_after,
@@ -12,6 +10,11 @@ use crate::provider::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use skyhook_display::provider::login::Returned;
+use skyhook_display::provider::{
+    ProviderError,
+    ProviderErrorKind::{self, Authentication, Timeout, Transport},
+};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::{Zeroize, Zeroizing};
@@ -36,11 +39,59 @@ impl AuthManager {
         flow: LoginFlow,
         presenter: &dyn LoginPresenter,
     ) -> Result<(), ProviderError> {
-        self.sign_in(async {
-            match flow {
-                LoginFlow::Device => self.device_login(presenter, tokio::time::sleep).await,
-                LoginFlow::Browser => self.browser_login(presenter).await,
+        match flow {
+            LoginFlow::Device => {
+                let device = self.device_login(presenter, tokio::time::sleep);
+                self.sign_in(device).await
             }
+            LoginFlow::Browser => {
+                let loopback = Loopback::bind().await?;
+                let authorization = self.authorize()?;
+                presenter.authorize(authorization.url.as_str());
+                let state = authorization.state.clone();
+                self.redeem(authorization, loopback.returned(&state)).await
+            }
+        }
+    }
+
+    /// A browser sign-in's authorization: the address a browser grants it at, and the
+    /// state and PKCE verifier only this half holds.
+    pub(in crate::provider::dialect) fn authorize(&self) -> Result<Authorization, ProviderError> {
+        let verifier = Zeroizing::new(random_string()?);
+        let state = Zeroizing::new(random_string()?);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let mut url = self.inner.issuer.join("oauth/authorize");
+        url.query_pairs_mut().extend_pairs([
+            ("response_type", "code"),
+            ("client_id", CLIENT_ID),
+            ("redirect_uri", redirect().as_str()),
+            ("scope", "openid profile email offline_access"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("state", state.as_str()),
+            ("id_token_add_organizations", "true"),
+            ("codex_cli_simplified_flow", "true"),
+            ("originator", "skyhook"),
+        ]);
+        Ok(Authorization {
+            url,
+            state,
+            verifier,
+        })
+    }
+
+    /// Keep the login `authorization` grants once `returned` brings the browser's return,
+    /// checked against the state the authorization was made with. Its code is exchanged
+    /// with the authorization's verifier for its own redirect address.
+    pub(in crate::provider::dialect) async fn redeem(
+        &self,
+        authorization: Authorization,
+        returned: impl Future<Output = Result<Returned, ProviderError>>,
+    ) -> Result<(), ProviderError> {
+        self.sign_in(async {
+            let code = authorization.accept(returned.await?)?;
+            let verifier = &authorization.verifier;
+            self.exchange(&code, verifier, &redirect()).await
         })
         .await
     }
@@ -58,13 +109,13 @@ impl AuthManager {
             .await
             .map_err(|_| Authentication.error("Codex login timed out; start login again"))??;
         let stored = token.into_stored(&self.inner.issuer, None)?;
-        let (lock, current) = self.load().await?;
+        let (turn, current) = self.load().await?;
         if current.as_ref().map(store_fingerprint) != previous {
             return Err(
                 Authentication.error("Codex credentials changed during login; start login again")
             );
         }
-        self.save(lock, stored).await
+        self.save(turn, stored).await
     }
 
     /// Post `form` to the issuer's token endpoint as this client.
@@ -73,8 +124,8 @@ impl AuthManager {
         form: &[(&str, &str)],
     ) -> Result<TokenResponse, ProviderError> {
         let response = self
-            .inner
-            .client
+            .client()
+            .await?
             .post(self.inner.issuer.join("oauth/token"))
             .header(
                 reqwest::header::CONTENT_TYPE,
@@ -109,8 +160,8 @@ impl AuthManager {
         pace: impl Fn(Duration) -> F,
     ) -> Result<TokenResponse, ProviderError> {
         let response = self
-            .inner
-            .client
+            .client()
+            .await?
             .post(self.inner.issuer.join("api/accounts/deviceauth/usercode"))
             .json(&serde_json::json!({"client_id": CLIENT_ID}))
             .send()
@@ -139,7 +190,7 @@ impl AuthManager {
             .unwrap_or(DEFAULT_POLL_SECS)
             .clamp(MIN_POLL_SECS, MAX_POLL_SECS);
         loop {
-            let response = self.inner.client.post(self.inner.issuer.join("api/accounts/deviceauth/token"))
+            let response = self.client().await?.post(self.inner.issuer.join("api/accounts/deviceauth/token"))
                 .json(&serde_json::json!({"device_auth_id":device.device_auth_id,"user_code":device.user_code}))
                 .send().await.map_err(|_| Transport.error("Codex device authorization polling failed"))?;
             if matches!(response.status().as_u16(), 403 | 404) {
@@ -159,49 +210,77 @@ impl AuthManager {
                 .await;
         }
     }
+}
 
-    async fn browser_login(
-        &self,
-        presenter: &dyn LoginPresenter,
-    ) -> Result<TokenResponse, ProviderError> {
-        let listener =
-            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, CALLBACK_PORT))
-                .await
-                .map_err(|_| {
-                    Authentication.error(format!(
+/// Where a browser returns an authorization: the loopback address the client is
+/// registered with.
+fn redirect() -> String {
+    format!("http://localhost:{CALLBACK_PORT}{CALLBACK_PATH}")
+}
+
+/// A browser sign-in's authorization, held by the half that exchanges its code.
+pub struct Authorization {
+    url: reqwest::Url,
+    state: Zeroizing<String>,
+    verifier: Zeroizing<String>,
+}
+
+impl Authorization {
+    /// Where a browser grants it; the state rides in it, the verifier never.
+    pub fn url(&self) -> &str {
+        self.url.as_str()
+    }
+
+    /// The state its return names, which the [loopback address](Loopback) awaits.
+    pub fn state(&self) -> &str {
+        &self.state
+    }
+
+    /// The code of `returned`, if it is this authorization's return.
+    fn accept(&self, returned: Returned) -> Result<Zeroizing<String>, ProviderError> {
+        if returned.state != *self.state {
+            return Err(Authentication
+                .error("Codex login callback is of another sign-in; start login again"));
+        }
+        let code = &returned.code;
+        if code.is_empty() || code.len() > MAX_CALLBACK_BYTES {
+            return Err(Authentication.error("Invalid Codex login callback"));
+        }
+        Ok(Zeroizing::new(code.clone()))
+    }
+}
+
+/// The loopback address a browser sign-in returns to, on the machine whose browser
+/// signs in.
+pub struct Loopback(tokio::net::TcpListener);
+
+impl Loopback {
+    pub async fn bind() -> Result<Self, ProviderError> {
+        let address = (std::net::Ipv4Addr::LOCALHOST, CALLBACK_PORT);
+        let listener = tokio::net::TcpListener::bind(address).await.map_err(|_| {
+            Authentication.error(format!(
                 "Cannot listen on localhost:{CALLBACK_PORT}; stop the other login or use the device flow"
             ))
-                })?;
-        let redirect = format!("http://localhost:{CALLBACK_PORT}{CALLBACK_PATH}");
-        let verifier = Zeroizing::new(random_string()?);
-        let state = Zeroizing::new(random_string()?);
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let mut url = self.inner.issuer.join("oauth/authorize");
-        url.query_pairs_mut().extend_pairs([
-            ("response_type", "code"),
-            ("client_id", CLIENT_ID),
-            ("redirect_uri", redirect.as_str()),
-            ("scope", "openid profile email offline_access"),
-            ("code_challenge", challenge.as_str()),
-            ("code_challenge_method", "S256"),
-            ("state", state.as_str()),
-            ("id_token_add_organizations", "true"),
-            ("codex_cli_simplified_flow", "true"),
-            ("originator", "skyhook"),
-        ]);
-        presenter.authorize(url.as_str());
+        })?;
+        Ok(Self(listener))
+    }
+
+    /// The first return a browser brings that names `state`; any other request is
+    /// answered as invalid and waited past.
+    pub async fn returned(&self, state: &str) -> Result<Returned, ProviderError> {
         loop {
-            let (mut stream, _) = listener
+            let (mut stream, _) = self
+                .0
                 .accept()
                 .await
                 .map_err(|_| Authentication.error("Codex login callback listener failed"))?;
             let request =
                 tokio::time::timeout(CALLBACK_READ_TIMEOUT, read_callback(&mut stream)).await;
-            let code = match request {
-                Ok(Ok(request)) => parse_callback(&request, &state),
+            let returned = match request {
+                Ok(Ok(request)) => parse_callback(&request, state),
                 _ => Err(Authentication.error("Invalid Codex login callback")),
             };
-            let (status, body) = if code.is_ok() {
+            let (status, body) = if returned.is_ok() {
                 (
                     "200 OK",
                     "Authorization received. Return to the terminal to complete login.",
@@ -219,8 +298,8 @@ impl AuthManager {
             let _ =
                 tokio::time::timeout(CALLBACK_REPLY_TIMEOUT, stream.write_all(reply.as_bytes()))
                     .await;
-            if let Ok(code) = code {
-                return self.exchange(&code, &verifier, &redirect).await;
+            if let Ok(returned) = returned {
+                return Ok(returned);
             }
         }
     }
@@ -413,7 +492,7 @@ async fn read_callback(
         .map(Zeroizing::new)
         .map_err(|_| Authentication.error("Invalid Codex login callback"))
 }
-fn parse_callback(request: &str, state: &str) -> Result<Zeroizing<String>, ProviderError> {
+fn parse_callback(request: &str, awaited: &str) -> Result<Returned, ProviderError> {
     let invalid = || Authentication.error("Invalid Codex login callback");
     let mut line = request
         .lines()
@@ -431,26 +510,29 @@ fn parse_callback(request: &str, state: &str) -> Result<Zeroizing<String>, Provi
     if url.path() != CALLBACK_PATH {
         return Err(invalid());
     }
-    let mut received_state = None;
+    let mut state = None;
     let mut code = None;
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
-            "state" if received_state.is_none() => received_state = Some(value.into_owned()),
+            "state" if state.is_none() => state = Some(value.into_owned()),
             "code" if code.is_none() => code = Some(Zeroizing::new(value.into_owned())),
             "state" | "code" | "error" => return Err(invalid()),
             _ => {}
         }
     }
-    if received_state.as_deref() != Some(state) {
-        return Err(invalid());
+    match (code, state) {
+        (Some(mut code), Some(state)) if !code.is_empty() && state == awaited => Ok(Returned {
+            code: std::mem::take(&mut code),
+            state,
+        }),
+        _ => Err(invalid()),
     }
-    code.filter(|c| !c.is_empty()).ok_or_else(invalid)
 }
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::manager_at;
     use super::super::store::tests::stored;
+    use super::super::tests::manager_at;
     use super::*;
     use crate::tests::{Plan, Server, reply};
 
@@ -477,14 +559,14 @@ pub(super) mod tests {
 
     #[test]
     fn callback_requires_exact_state_path_and_single_code() {
+        let returned = parse_callback(
+            "GET /auth/callback?state=expected&code=abc%2B123 HTTP/1.1\r\n\r\n",
+            "expected",
+        )
+        .unwrap();
         assert_eq!(
-            parse_callback(
-                "GET /auth/callback?state=expected&code=abc%2B123 HTTP/1.1\r\n\r\n",
-                "expected"
-            )
-            .unwrap()
-            .as_str(),
-            "abc+123"
+            (returned.code.as_str(), returned.state.as_str()),
+            ("abc+123", "expected")
         );
         for target in [
             "/auth/callback?state=wrong&code=secret",
@@ -496,6 +578,79 @@ pub(super) mod tests {
         ] {
             assert!(parse_callback(&format!("GET {target} HTTP/1.1\r\n\r\n"), "expected").is_err());
         }
+    }
+
+    /// The loopback address hands over the first return naming the state it awaits, past
+    /// a request that is no return and one naming another state, each answered as invalid,
+    /// and the authorization's holder exchanges its code with the authorization's own
+    /// verifier and redirect address; a return of another state handed to the holder is
+    /// refused and exchanges nothing.
+    #[tokio::test]
+    async fn a_browser_return_is_redeemed_with_its_authorizations_verifier() {
+        use tokio::io::AsyncReadExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let server = mock(vec![(200, token_body())]).await;
+        let manager = manager_at(temp.path(), &Issuer::parse(&server.root()).unwrap());
+        let other = Returned {
+            code: "issued-code".to_owned(),
+            state: "another".to_owned(),
+        };
+        let refused = manager.redeem(manager.authorize().unwrap(), async { Ok(other) });
+        assert!(refused.await.is_err());
+
+        let authorization = manager.authorize().unwrap();
+        let url = reqwest::Url::parse(authorization.url()).unwrap();
+        let query = |name: &str| {
+            let mut pairs = url.query_pairs();
+            pairs.find(|(key, _)| key == name).unwrap().1.into_owned()
+        };
+        assert_eq!(query("redirect_uri"), redirect());
+        let (state, challenge) = (query("state"), query("code_challenge"));
+        assert_eq!(authorization.state(), state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let browser = tokio::spawn(async move {
+            let mut answers = Vec::new();
+            for target in [
+                "/favicon.ico".to_owned(),
+                "/auth/callback?state=another&code=stray-code".to_owned(),
+                format!("/auth/callback?state={state}&code=issued-code"),
+            ] {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                let request = format!("GET {target} HTTP/1.1\r\n\r\n");
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut answer = String::new();
+                stream.read_to_string(&mut answer).await.unwrap();
+                answers.push(answer.lines().next().unwrap().to_owned());
+            }
+            answers
+        });
+        let loopback = Loopback(listener);
+        let awaited = authorization.state().to_owned();
+        manager
+            .redeem(authorization, loopback.returned(&awaited))
+            .await
+            .unwrap();
+        let answers = browser.await.unwrap();
+        let invalid = "HTTP/1.1 400 Bad Request";
+        assert_eq!(answers, [invalid, invalid, "HTTP/1.1 200 OK"]);
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /oauth/token "));
+        let body = requests[0].rsplit("\r\n\r\n").next().unwrap();
+        let form = reqwest::Url::parse(&format!("http://form/?{body}")).unwrap();
+        let field = |name: &str| {
+            let mut pairs = form.query_pairs();
+            pairs.find(|(key, _)| key == name).unwrap().1.into_owned()
+        };
+        assert_eq!(field("code"), "issued-code");
+        assert_eq!(field("redirect_uri"), redirect());
+        let verifier = field("code_verifier");
+        assert_eq!(URL_SAFE_NO_PAD.encode(Sha256::digest(verifier)), challenge);
+        assert_eq!(
+            manager.credentials().await.unwrap().account_id.as_str(),
+            "account-123"
+        );
     }
 
     #[test]

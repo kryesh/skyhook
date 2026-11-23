@@ -38,6 +38,7 @@ impl From<io::Error> for OsError {
 }
 
 /// Why a regular file could not be opened, read or removed.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, thiserror::Error)]
 pub enum FsError {
     #[error("{0}")]
@@ -50,6 +51,19 @@ pub enum FsError {
     Live(#[from] crate::fs::LiveDatabase),
 }
 
+#[cfg(not(target_family = "wasm"))]
+impl From<FsError> for crate::diagnostic::Fault {
+    fn from(error: FsError) -> Self {
+        match error {
+            FsError::Os(error) => Self::Os(error),
+            FsError::NotRegular => Self::NotRegular,
+            FsError::TooLarge { limit } => Self::TooLarge { limit },
+            FsError::Live(_) => Self::Live,
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 impl From<io::Error> for FsError {
     fn from(error: io::Error) -> Self {
         Self::Os(error.into())

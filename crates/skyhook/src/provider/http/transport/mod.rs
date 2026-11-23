@@ -1,11 +1,11 @@
 //! Shared, cancellation-safe HTTP/SSE transport. A dropped stream drops its HTTP body.
 use super::Timeouts;
-use crate::provider::{ProviderError, ProviderErrorKind};
 use reqwest::{
     Client, Response,
     header::{CONTENT_TYPE, HeaderMap, RETRY_AFTER},
 };
 use serde_json::Value;
+use skyhook_display::provider::{ProviderError, ProviderErrorKind};
 use std::time::Duration;
 
 mod sse;

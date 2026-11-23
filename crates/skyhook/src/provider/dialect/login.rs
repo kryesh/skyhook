@@ -1,53 +1,16 @@
 //! Credentials the host's `auth` commands manage for a provider entry, in place of an `api_key`.
 
-use std::{fmt, time::Duration};
+use std::fmt;
 
 use super::{AdmissionError, BuildError, ConfigHome, Dialect, codex};
-use crate::identity::HostName;
-use crate::provider::{
-    ProviderError, ProviderErrorKind::Authentication, http::Headers, http::credentials::Pending,
-    model::ProviderName,
+use skyhook_display::identity::HostName;
+use skyhook_display::provider::login::LoginReason;
+use skyhook_display::provider::{
+    ProviderError, ProviderErrorKind::Authentication, model::ProviderName,
 };
 
 /// The credentials Skyhook manages for an entry whose dialect signs in.
-#[derive(Clone)]
-pub enum Login {
-    Codex(codex::Account),
-}
-
-impl Login {
-    pub async fn login(
-        &self,
-        flow: LoginFlow,
-        presenter: &dyn LoginPresenter,
-    ) -> Result<(), ProviderError> {
-        match self {
-            Self::Codex(account) => account.login(flow, presenter).await,
-        }
-    }
-
-    /// Local state only; the server is neither asked nor refreshed.
-    pub async fn status(&self) -> Result<AuthStatus, ProviderError> {
-        match self {
-            Self::Codex(account) => account.status().await,
-        }
-    }
-
-    /// Present the credentials to the service in a request that spends no
-    /// quota, refreshing them first if a request would.
-    pub async fn check(&self) -> Result<AccountUsage, BuildError> {
-        match self {
-            Self::Codex(account) => account.check().await,
-        }
-    }
-
-    /// The credential headers every request of the entry sends.
-    pub(super) fn into_headers(self) -> Headers<Pending> {
-        match self {
-            Self::Codex(account) => account.into_headers(),
-        }
-    }
-}
+pub type Login = codex::Account;
 
 /// Why a configured provider has no login to manage.
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +26,22 @@ pub enum LoginError {
     Admission(#[from] AdmissionError),
     #[error(transparent)]
     Provider(#[from] ProviderError),
+}
+
+/// Why a check found no credentials the service accepts.
+#[derive(Debug, thiserror::Error)]
+pub enum CheckError {
+    /// None to present, or the service rejected them.
+    #[error(transparent)]
+    Required(LoginRequired),
+    #[error(transparent)]
+    Failed(#[from] BuildError),
+}
+
+impl From<ProviderError> for CheckError {
+    fn from(error: ProviderError) -> Self {
+        Self::Failed(error.into())
+    }
 }
 
 /// How a human signs in.
@@ -82,37 +61,26 @@ pub trait LoginPresenter: Send + Sync {
     fn device_code(&self, url: &str, code: &str);
 }
 
-/// What the service reports for a signed-in account; what it omits is absent.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AccountUsage {
-    /// The service's name for the account's plan, shown as given.
-    pub plan: Option<String>,
-    pub windows: Vec<UsageWindow>,
-}
-
-/// One rate-limit window's use.
-#[derive(Clone, Debug, PartialEq)]
-pub struct UsageWindow {
-    pub used_percent: f64,
-    pub length: Option<Duration>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AuthStatus {
-    LoginRequired(LoginRequired),
-    LoggedIn { expires_at: u64 },
-}
-
 /// The host's `auth login` invocation that signs a provider in. Naming the
 /// defining file with `-c` selects the same entry wherever the command runs;
-/// options precede the provider, after `--` when its name looks like one.
+/// options precede the provider, after `--` when its name looks like one. A login a
+/// host's store keeps is made as that host says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoginCommand {
     /// The host command that manages the login.
     pub program: HostName,
     pub provider: ProviderName,
-    /// Where the entry is defined; its credentials live beside it.
+    /// Where the entry is defined, and its login kept.
     pub home: ConfigHome,
+}
+
+impl LoginCommand {
+    fn remedy(&self) -> String {
+        match &self.home {
+            ConfigHome::Store(store) => store.remedy(&self.provider),
+            ConfigHome::Unfiled | ConfigHome::File(_) => format!("run `{self}`"),
+        }
+    }
 }
 
 impl fmt::Display for LoginCommand {
@@ -141,20 +109,10 @@ fn shell_word(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// Stored credentials that cannot be used until the user logs in again.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("`{}` {reason}; run `{command}`", command.provider)]
+#[error("`{}` {reason}; {}", command.provider, command.remedy())]
 pub struct LoginRequired {
     pub command: LoginCommand,
     pub reason: LoginReason,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum LoginReason {
-    #[error("is not logged in")]
-    LoggedOut,
-    #[error("holds credentials another auth_url issued")]
-    OtherIssuer,
-    #[error("holds credentials the service rejected")]
-    Rejected,
 }
 
 impl From<LoginRequired> for ProviderError {

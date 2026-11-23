@@ -1,0 +1,6 @@
+# The build context is what the image build reads, and nothing else.
+*
+!Cargo.toml
+!Cargo.lock
+!justfile
+!crates

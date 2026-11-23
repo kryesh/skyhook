@@ -1,45 +1,46 @@
 //! The configuration a host parses or builds, its admission, and the providers an admitted
 //! configuration builds.
 
+use crate::config::mode::Instructions;
 use std::collections::BTreeMap;
 
-use crate::tool::policy::CapabilitySet;
 use crate::{
-    config::mode::{Mode, ModeName},
     mcp::config::McpServerConfig,
-    provider::{
-        dialect::{AdmittedProvider, Login, LoginError, RawProviderConfig},
-        model::{ModelProfile, ModelRef, ProviderName},
-    },
-    target::TargetsConfig,
-    tool::policy::ModeCapabilities,
+    provider::dialect::{AdmittedProvider, Login, LoginError, RawProviderConfig},
+    target::{Routes, TargetsConfig},
 };
 use serde::Serialize;
 use skyhook_base::decode::{Context, Decode, Diagnostics, Expected, Node};
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::{
+    config::mode::Mode,
+    interaction::ApprovalMode,
+    provider::model::{ModelProfile, ModelRef, ProviderName},
+    tool::policy::ModeCapabilities,
+};
 use thiserror::Error;
 
 mod builder;
 mod check;
+pub mod layer;
 pub mod mode;
-mod paths;
 mod runtime;
 
 pub use builder::ConfigBuilder;
 pub use check::{Refused, process, undeclared_capabilities};
 pub use runtime::{ConfiguredModel, RuntimeConfig, SelectionError};
 
-pub(crate) use paths::user_config_directory;
-pub use paths::{user_config_directories, workspace_directory, workspace_session_root};
-
 #[derive(Clone, Debug, Serialize, Decode)]
 #[serde(default)]
 pub struct Config {
     /// The mode a new session starts in: `general` or a declared mode.
     pub default_mode: ModeName,
+    /// The approval mode a session starts in each time it is loaded.
+    pub default_approvals: ApprovalMode,
     /// Named permission presets in declaration order, after the built-in `general`
     /// unless that name is declared.
     #[decode(with = "declared_modes")]
-    pub modes: indexmap::IndexMap<ModeName, Mode>,
+    pub modes: indexmap::IndexMap<ModeName, Mode<Instructions>>,
     /// Providers in declaration order, each with the models served through it.
     pub providers: indexmap::IndexMap<ProviderName, RawProviderConfig>,
     /// The model a new session starts with, as `provider/model`; without it, the first
@@ -59,6 +60,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             default_mode: default_mode(),
+            default_approvals: ApprovalMode::Ask,
             modes: default_modes(),
             providers: indexmap::IndexMap::new(),
             default_model: None,
@@ -69,20 +71,31 @@ impl Default for Config {
     }
 }
 
-fn default_mode() -> ModeName {
+/// The fields `value` serializes as.
+pub(crate) fn object(value: &impl Serialize) -> serde_json::Map<String, serde_json::Value> {
+    match serde_json::to_value(value).expect("configuration serializes") {
+        serde_json::Value::Object(fields) => fields,
+        _ => unreachable!("configuration fields serialize as a mapping"),
+    }
+}
+
+pub(crate) fn default_mode() -> ModeName {
     "general"
         .parse()
         .expect("the built-in mode name is nonblank")
 }
 
 /// Declared modes follow the built-in `general`, unless they declare it.
-fn declared_modes(node: &Node, cx: &mut Context) -> Option<indexmap::IndexMap<ModeName, Mode>> {
+fn declared_modes(
+    node: &Node,
+    cx: &mut Context,
+) -> Option<indexmap::IndexMap<ModeName, Mode<Instructions>>> {
     let mut modes = default_modes();
     modes.extend(indexmap::IndexMap::decode(node, cx)?);
     Some(modes)
 }
 
-fn default_modes() -> indexmap::IndexMap<ModeName, Mode> {
+pub(crate) fn default_modes() -> indexmap::IndexMap<ModeName, Mode<Instructions>> {
     let general = Mode {
         capabilities: ModeCapabilities::general(),
         instructions: None,
@@ -97,31 +110,34 @@ impl Config {
         ConfigBuilder::default()
     }
 
-    /// Every capability some mode grants: the most a session can switch to.
-    pub fn ceiling(&self) -> CapabilitySet {
-        let modes = self.modes.values();
-        modes
-            .flat_map(|mode| mode.capabilities.iter().cloned())
-            .collect()
+    /// Remove `blocked` from every mode, which leaves each as though it were defined
+    /// without them.
+    pub fn block(&mut self, blocked: &ModeCapabilities) {
+        for mode in self.modes.values_mut() {
+            mode.capabilities = mode.capabilities.without(blocked.set());
+        }
     }
 
     /// Serialize effective configuration, including defaults and caller overrides.
     pub fn to_yaml(&self) -> Result<String, ConfigError> {
-        crate::yaml::to_string(self).map_err(ConfigError::Serialize)
+        skyhook_config::yaml::to_string(self).map_err(ConfigError::Serialize)
     }
 
     /// Parse a single YAML document, refusing every bad value where it is written. The
     /// mode and model new sessions start with are checked by [`Config::into_runtime`].
     pub fn from_yaml(text: &str) -> Result<Self, ConfigError> {
-        let node = crate::yaml::read(text, None).map_err(ConfigError::Syntax)?;
-        process(&node, |config: &Self| config.refusals(None, true)).map_err(ConfigError::Invalid)
+        let node = skyhook_config::yaml::read(text, None).map_err(ConfigError::Syntax)?;
+        let check = |config: &Self| config.refusals(None, Routes::Complete);
+        process(&node, check).map_err(ConfigError::Invalid)
     }
 
-    /// Check what sealing refuses: every provider entry, and what the configuration's
-    /// parts say of each other, without external resources.
+    /// Check what sealing refuses, without external resources: every provider entry, and
+    /// what the configuration's parts say of each other, its targets' routes among them,
+    /// as a document of it is refused.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.admit()?;
-        self.sealable().map(drop).map_err(ConfigError::Refused)
+        let sealable = self.sealable(Routes::Complete);
+        sealable.map(drop).map_err(ConfigError::Refused)
     }
 
     /// Admit every provider entry; sealing keeps the admitted entries.
@@ -148,7 +164,7 @@ impl Config {
     pub fn login(
         &self,
         name: &ProviderName,
-        program: &crate::identity::HostName,
+        program: &skyhook_display::identity::HostName,
     ) -> Result<Login, LoginError> {
         let entry = (self.providers.get(name)).ok_or_else(|| LoginError::Unknown(name.clone()))?;
         entry
@@ -215,7 +231,7 @@ impl Config {
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("could not serialize configuration: {0}")]
-    Serialize(crate::yaml::YamlError),
+    Serialize(skyhook_config::yaml::YamlError),
     #[error("invalid configuration: invalid YAML: {0}")]
     Syntax(serde_saphyr::Error),
     /// Every value a document refuses, where it is written.
@@ -242,17 +258,29 @@ pub enum ConfigError {
         name: ModeName,
         declared: Expected<ModeName>,
     },
+    #[error("invalid MCP server `{name}`: server is not configured, {configured}")]
+    Mcp {
+        name: String,
+        configured: Expected<String>,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::policy::{Capability, HostCapabilityDeclaration};
     use skyhook_base::enums::NamedEnum;
+    use skyhook_display::tool::policy::{Capability, CapabilitySet, HostCapabilityDeclaration};
     use std::assert_matches;
 
     fn parse(text: &str) -> Result<Config, ConfigError> {
         Config::from_yaml(text)
+    }
+
+    #[test]
+    fn example_config_stays_valid() {
+        let config = parse(include_str!("../../../../config.example.yaml")).unwrap();
+        assert!(config.providers.contains_key("codex"));
+        config.into_runtime().unwrap();
     }
 
     #[test]
@@ -261,7 +289,7 @@ mod tests {
             "targets:\n  remote:\n    host: host\n    transport: {ssh: {}}\nmcp:\n  local:\n    transport: stdio\n    start_command: [server]\n",
         )
         .unwrap();
-        let value = crate::yaml::from_str(&config.to_yaml().unwrap()).unwrap();
+        let value = skyhook_config::yaml::from_str(&config.to_yaml().unwrap()).unwrap();
         let target = &value["targets"]["remote"];
         assert!(target.get("via").is_none());
         let ssh = &target["transport"]["ssh"];
@@ -272,6 +300,29 @@ mod tests {
         assert!(server.get("cwd").is_none());
         assert_eq!(server["start_command"], serde_json::json!(["server"]));
         Config::from_yaml(&config.to_yaml().unwrap()).unwrap();
+    }
+
+    /// Entry names YAML would read as something else, a comment, an alias, an anchor, a
+    /// mapping or a sequence among them, survive a dump and a reload as the same entries.
+    #[test]
+    fn names_yaml_would_misread_survive_a_dump() {
+        let names = [
+            "work",
+            "#work",
+            "*work",
+            "&work",
+            "work: prod",
+            "- work",
+            "'work",
+        ];
+        let provider = "{dialect: compatible, codec: chat_completions, base_url: 'http://127.0.0.1:1', models: {'#m': {model: m, max_context: 1000, max_output: 100}}}";
+        let providers = names.map(|name| format!("  {}: {provider}\n", serde_json::json!(name)));
+        let config = parse(&format!("providers:\n{}", providers.concat())).unwrap();
+        let dumped = config.to_yaml().unwrap();
+        let reloaded = parse(&dumped).unwrap();
+        let keys = Vec::from_iter(reloaded.providers.keys().map(ProviderName::to_string));
+        assert_eq!(keys, names);
+        assert_eq!(reloaded.to_yaml().unwrap(), dumped);
     }
 
     #[test]
@@ -294,11 +345,6 @@ mod tests {
             Capability::Mcp,
         ];
         assert!(general.modes["general"].capabilities.iter().eq(&expected));
-        assert!(
-            general.ceiling().iter().eq(CapabilitySet::default()
-                .iter()
-                .filter(|c| **c != Capability::Interactive))
-        );
         // Declared modes follow the built-in one, in declaration order.
         let declared = parse("modes:\n  z:\n    capabilities: []\n  a:\n    capabilities: [read, targets]\n    instructions: look").unwrap();
         assert_eq!(names(&declared), ["general", "z", "a"]);
@@ -308,7 +354,7 @@ mod tests {
             parse("modes:\n  z:\n    capabilities: []\n  general:\n    capabilities: [targets]")
                 .unwrap();
         assert_eq!(names(&replaced), ["general", "z"]);
-        let listed = |mode: &Mode| Vec::from_iter(mode.capabilities.iter().cloned());
+        let listed = |mode: &Mode<Instructions>| Vec::from_iter(mode.capabilities.iter().cloned());
         assert_eq!(listed(&replaced.modes["general"]), [Capability::Targets]);
         assert_eq!(
             listed(&declared.modes["a"]),
@@ -329,9 +375,25 @@ mod tests {
                 "{error}"
             );
         }
-        assert!(replaced.ceiling().iter().eq(&[Capability::Targets]));
         let error = mode("capabilities: [interactive]").unwrap_err();
         assert!(error.to_string().contains("controlled by the runtime host"));
+    }
+
+    /// Blocked capabilities leave every mode as a configuration defining it without them.
+    #[test]
+    fn blocking_capabilities_defines_every_mode_without_them() {
+        let modes = |general: &str, look: &str| {
+            let modes = format!(
+                "modes:\n  general:\n    capabilities: [{general}]\n  look:\n    capabilities: [{look}]\n    hint: Looks\n"
+            );
+            parse(&modes).unwrap()
+        };
+        let mut blocked = modes("read, exec, agents, mcp", "read, exec");
+        let block = [Capability::Exec, Capability::Network];
+        let block = CapabilitySet::from_iter(block).try_into().unwrap();
+        blocked.block(&block);
+        let defined = modes("read, agents, mcp", "read");
+        assert_eq!(blocked.to_yaml().unwrap(), defined.to_yaml().unwrap());
     }
 
     #[test]
@@ -348,22 +410,17 @@ providers:
         max_context: 128000
         max_output: 4096
 "#;
+        use skyhook_display::product::RootMode;
         let runtime = |top: &str, modes: &str| {
             parse(&format!("{top}\n{BASE}{modes}")).and_then(Config::into_runtime)
         };
         let two = "modes:\n  first:\n    capabilities: []\n  second:\n    capabilities: [read]\n";
         let config = runtime("default_mode: second", two).unwrap();
-        assert_eq!(config.select_mode(None).unwrap().as_str(), "second");
         assert_eq!(config.default_mode().as_str(), "second");
         let name = |name: &str| name.parse::<ModeName>().unwrap();
-        assert_eq!(
-            config.select_mode(Some(&name("first"))).unwrap(),
-            &name("first")
-        );
-        assert_matches!(
-            config.select_mode(Some(&name("missing"))),
-            Err(ConfigError::Mode { .. })
-        );
+        let select = |mode| config.select_mode(&name(mode), RootMode::Switchable);
+        assert_eq!(select("first").unwrap(), &name("first"));
+        assert_matches!(select("missing"), Err(ConfigError::Mode { .. }));
         let refused = runtime("default_mode: missing", two).err().unwrap();
         assert_eq!(
             refused.to_string(),
@@ -373,7 +430,7 @@ providers:
         // `general` stays the default, and declared, until the config says otherwise.
         for (top, modes) in [("", ""), ("", two), ("modes: {}", "")] {
             let config = runtime(top, modes).unwrap();
-            assert_eq!(config.select_mode(None).unwrap().as_str(), "general");
+            assert_eq!(config.default_mode().as_str(), "general");
         }
         for (top, modes) in [
             ("default_mode: missing", two),
@@ -392,15 +449,22 @@ providers:
     fn host_capabilities_must_be_declared_by_the_product() {
         let declared = [HostCapabilityDeclaration {
             name: "host.review".parse().unwrap(),
-            title: "Review",
+            title: "Review".into(),
         }];
-        let valid = skyhook_base::decode::one_of(
-            (Capability::ALL.iter().map(Capability::as_str)).chain(["host.review"]),
-        );
+        let valid = skyhook_base::decode::one_of([
+            "read",
+            "write",
+            "exec",
+            "network",
+            "targets",
+            "agents",
+            "mcp",
+            "host.review",
+        ]);
         let refused = |text: &str, declared: &[HostCapabilityDeclaration]| {
-            let node = crate::yaml::read(text, None).unwrap();
+            let node = skyhook_config::yaml::read(text, None).unwrap();
             let checked = process(&node, |config: &Config| {
-                config.refusals(Some(declared), true)
+                config.refusals(Some(declared), Routes::Complete)
             });
             checked.map(drop).map_err(|refused| refused.to_string())
         };
@@ -436,9 +500,10 @@ providers:
                     via: nope\nmodes:\n  m:\n    capabilities: [wirte]\n";
         let refused = Config::from_yaml(text).unwrap_err().to_string();
         let lines = Vec::from_iter(refused.lines().skip(1));
-        let codecs = skyhook_base::decode::one_of(crate::provider::codec::CodecName::NAMES);
-        let capabilities =
-            skyhook_base::decode::one_of(Capability::ALL.iter().map(Capability::as_str));
+        let codecs = skyhook_base::decode::one_of(skyhook_display::provider::CodecName::NAMES);
+        let capabilities = skyhook_base::decode::one_of([
+            "read", "write", "exec", "network", "targets", "agents", "mcp",
+        ]);
         assert_eq!(
             lines,
             [

@@ -5,24 +5,32 @@
 pub mod flow;
 mod frame;
 pub mod serve;
+mod set;
 use std::{
     num::NonZeroU64,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::op::{self, Operation};
+use crate::op;
 
 pub(crate) use frame::encoded_bytes;
-pub use frame::{FrameReader, FrameWriter, Outbox, write_frame};
+pub use frame::{Calls, FrameReader, FrameWriter, Outbox, write_frame};
+pub use set::{Carried, EventFrame, Op, Operations, Outcome, Payload, Set, Wire};
 
-/// What a worker writes before its first frame, so that its client can skip whatever
-/// a shell printed before the worker started, and tell a started worker from a shell
-/// that printed only a probe.
+/// What a worker writes first, so that its client can skip whatever a shell printed
+/// before the worker started, and tell a started worker from a shell that printed
+/// only a probe.
 pub const PREAMBLE: &[u8] = b"SKYHOOK\0";
 
-/// The shim's flag to serve one connection over its standard streams.
+/// The version of the wire a shim serves, [`Operations`]: bumped on every breaking
+/// change to the frames or the handshake, or to an operation of the worker's or
+/// anything one carries.
+pub const VERSION: u32 = 1;
+
+/// The flag by which a shim, or a daemon's process for one stream, serves one
+/// connection over its standard streams.
 pub const SERVE: &str = "--serve";
 /// The shim's flag to check its own hash before it is trusted.
 pub const SELF_CHECK: &str = "--self-check";
@@ -43,12 +51,13 @@ impl std::fmt::Display for CallId {
     }
 }
 
-/// Allocates a connection's call IDs in order from 1.
-pub struct CallIds(Mutex<NonZeroU64>);
+/// Allocates a connection's call IDs in order from 1; its clones allocate the same.
+#[derive(Clone)]
+pub struct CallIds(Arc<Mutex<NonZeroU64>>);
 
 impl Default for CallIds {
     fn default() -> Self {
-        Self(Mutex::new(NonZeroU64::MIN))
+        Self(Arc::new(Mutex::new(NonZeroU64::MIN)))
     }
 }
 
@@ -59,21 +68,23 @@ impl CallIds {
         *next = id.saturating_add(1);
         CallId(id)
     }
+
+    fn issued(&self, id: CallId) -> bool {
+        id.0 < *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
-/// What a client sends.
 #[derive(Debug, Deserialize, Serialize)]
-pub enum ClientFrame {
-    /// The first frame of every connection.
-    Hello,
+#[serde(bound = "")]
+pub enum ClientFrame<S: Set = Operations> {
     /// Perform `op`. A contained call first resolves its paths, then performs `op` on
     /// their resolutions: the client approved it in advance for every one resolving
     /// inside the authorization root, and for nothing else. Should any not, the call
     /// is held until the client resumes or cancels it. `op` names its paths as
-    /// requested, in [`Operation::paths`]'s order.
+    /// requested, in [`Operation::paths`](op::Operation::paths)'s order.
     Call {
         id: CallId,
-        op: Box<Op>,
+        op: Box<S::Op>,
         contained: Option<op::Resolve>,
     },
     /// Perform the held contained call on its paths' resolutions.
@@ -102,9 +113,9 @@ pub enum ClientFrame {
     End,
 }
 
-/// What a worker sends.
 #[derive(Debug, Deserialize, Serialize)]
-pub enum WorkerFrame {
+#[serde(bound = "")]
+pub enum WorkerFrame<S: Set = Operations> {
     /// The handshake's answer: what the worker's machine is.
     Ready(crate::target::Facts),
     /// The worker cannot serve this connection: a setting of it names nothing the
@@ -112,7 +123,7 @@ pub enum WorkerFrame {
     Refused(crate::target::SettingsError),
     /// A call's next events, as many as were waiting, up to a chunk's bytes unless
     /// one event alone is more; at most one window of these frames is unacknowledged.
-    Events { id: CallId, events: EventFrame },
+    Events { id: CallId, events: S::Events },
     /// One chunk of a call's input was taken.
     InputAck { id: CallId },
     /// A contained call's paths all resolved inside the root: its operation performs
@@ -128,7 +139,7 @@ pub enum WorkerFrame {
         resolved: Vec<op::Resolved>,
     },
     /// How a call ended; its last frame.
-    Done { id: CallId, outcome: Outcome },
+    Done { id: CallId, outcome: S::Outcome },
     /// The worker ended the connection the client ended.
     Ended,
 }
@@ -140,7 +151,7 @@ pub trait Frame: Serialize + serde::de::DeserializeOwned {
     fn call(&self) -> Option<CallId>;
 }
 
-impl Frame for ClientFrame {
+impl<S: Set> Frame for ClientFrame<S> {
     fn call(&self) -> Option<CallId> {
         match self {
             Self::Call { id, .. }
@@ -149,12 +160,12 @@ impl Frame for ClientFrame {
             | Self::InputEnd { id }
             | Self::EventAck { id }
             | Self::Cancel { id } => Some(*id),
-            Self::Hello | Self::End => None,
+            Self::End => None,
         }
     }
 }
 
-impl Frame for WorkerFrame {
+impl<S: Set> Frame for WorkerFrame<S> {
     fn call(&self) -> Option<CallId> {
         match self {
             Self::Events { id, .. }
@@ -171,11 +182,14 @@ impl Frame for WorkerFrame {
 /// the connection is unusable.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Deserialize, Serialize)]
 pub enum Violation {
-    /// The worker's view: what the client sent, rendered, instead of its hello.
-    #[error("expected hello, received {received}")]
-    ExpectedHello { received: String },
-    #[error("received a second hello")]
-    SecondHello,
+    /// The peer speaks another version of the connection's wire than this end's
+    /// `own`, which is this end's to know and never sent.
+    #[error("the peer speaks protocol version {peer}, this end speaks {own}")]
+    Version {
+        peer: u32,
+        #[serde(skip)]
+        own: u32,
+    },
     #[error("duplicate call {0}")]
     DuplicateCall(CallId),
     /// A contained call whose operation names other paths than those it resolves.
@@ -201,87 +215,23 @@ pub enum Violation {
     ForeignEvent,
     #[error("answer of another operation")]
     ForeignAnswer,
+    /// An answer of the operation that does not answer its request, as a batch's that
+    /// does not hold one answer for each item asked.
+    #[error("answer that does not fit its request")]
+    UnfitAnswer,
     #[error("shim closed before replying")]
     ClosedBeforeReply,
     #[error("remote response dispatcher stopped unexpectedly")]
     DispatcherStopped,
+    /// The peer's unfinished frames hold more bytes than a connection may hold.
+    #[error("too many bytes in unfinished frames")]
+    UnfinishedBytes,
+    /// The peer has more unfinished frames than a connection may hold.
+    #[error("too many unfinished frames")]
+    UnfinishedFrames,
+    #[error("a piece of call {0}, which was never issued")]
+    UnissuedCall(CallId),
 }
-
-/// An operation's wire form, and its events and end.
-pub trait Wire: Operation {
-    fn into_op(self) -> Op;
-    fn events(frame: EventFrame) -> Option<Vec<Self::Event>>;
-    fn answer(outcome: Outcome) -> Option<Result<Self::End, Self::Error>>;
-    fn event_frame(events: Vec<Self::Event>) -> EventFrame;
-    fn outcome(answer: Result<Self::End, Self::Error>) -> Outcome;
-}
-
-/// Declare the operations a connection carries, each once: its request, event and
-/// end variants and their typed conversions, so no call is paired with another
-/// operation's answer.
-macro_rules! operations {
-    ($($name:ident),+ $(,)?) => {
-        /// An operation a client asks a worker to perform.
-        #[derive(Debug, Deserialize, Serialize)]
-        pub enum Op { $($name(op::$name)),+ }
-
-        #[derive(Debug, Deserialize, Serialize)]
-        pub enum EventFrame { $($name(Vec<<op::$name as Operation>::Event>)),+ }
-
-        #[derive(Debug, Deserialize, Serialize)]
-        pub enum Outcome {
-            $($name(Result<<op::$name as Operation>::End, <op::$name as Operation>::Error>)),+
-        }
-
-        $(impl Wire for op::$name {
-            fn into_op(self) -> Op {
-                Op::$name(self)
-            }
-
-            fn events(frame: EventFrame) -> Option<Vec<Self::Event>> {
-                match frame {
-                    EventFrame::$name(events) => Some(events),
-                    _ => None,
-                }
-            }
-
-            fn answer(outcome: Outcome) -> Option<Result<Self::End, Self::Error>> {
-                match outcome {
-                    Outcome::$name(answer) => Some(answer),
-                    _ => None,
-                }
-            }
-
-            fn event_frame(events: Vec<Self::Event>) -> EventFrame {
-                EventFrame::$name(events)
-            }
-
-            fn outcome(answer: Result<Self::End, Self::Error>) -> Outcome {
-                Outcome::$name(answer)
-            }
-        })+
-
-        impl Op {
-            /// Perform this operation on `local`, sending its frames through `call`.
-            pub(crate) async fn serve(self, local: &crate::local::Local, call: serve::Call) {
-                match self {
-                    $(Op::$name(operation) => call.run(local, operation).await,)+
-                }
-            }
-
-            /// The paths the operation acts on, as [`Operation::paths`] names them.
-            pub(crate) fn paths(&mut self) -> Vec<&mut op::TargetPath> {
-                match self {
-                    $(Op::$name(operation) => operation.paths(),)+
-                }
-            }
-        }
-    };
-}
-
-operations![
-    Resolve, Read, Write, Replace, Remove, CreateDirs, Search, Glob, Exec, Fetch, Open, Workspace,
-];
 
 #[cfg(test)]
 pub(crate) mod tests {

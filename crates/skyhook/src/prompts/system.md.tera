@@ -1,20 +1,21 @@
 {#- An agent's whole system prompt: its parts are separated by blank lines. -#}
+You are an agent running in Skyhook. Use scripts to structure your logic and clean up results.
 {% if role == "root" %}{% include "skyhook/root.md" %}{% else %}{% include "skyhook/child.md" %}{% endif %}
 {%- if persona %}
 
 {{ persona }}
 {%- endif %}
 
-{% include "skyhook/workspace.md" %}
+{% if rooting == "Scratch" %}{% include "skyhook/scratch.md" %}{% else %}{% include "skyhook/workspace.md" %}{% endif %}
 
 {% include "skyhook/todo.md" %}
 
 {% include "skyhook/lifecycle.md" %}
-{%- if capabilities.targets %}
+{%- if capability_targets %}
 
 {% include "skyhook/targets.md" %}
 {%- endif %}
-{%- if capabilities.agents %}
+{%- if capability_agents %}
 
 {% include "skyhook/agents.md" %}
 {%- endif %}

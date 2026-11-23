@@ -6,11 +6,14 @@ use super::retention::{
 use super::{AgentContext, HarnessError, SessionRuntime, TurnContext, summary};
 use crate::{
     agent::CompactionError,
+    session::{Command, CoreState, Plan},
+};
+use skyhook_display::{
     job::JobView,
     provider::protocol::{HistoryLifetime, ModelRequest},
     session::{
-        CheckpointError, Command, CompactionCheckpoint, CompactionTrigger, CoreState, Message,
-        ModelCallOrigin, ModelPurpose, Plan, ProfileSnapshot, RequestSeq, SessionEvent,
+        CheckpointError, CompactionCheckpoint, CompactionTrigger, Message, ModelCallOrigin,
+        ModelPurpose, ProfileSnapshot, RequestSeq, SessionEvent,
     },
 };
 use skyhook_worker::job::JobId;
@@ -116,7 +119,7 @@ impl SessionRuntime {
         summary_request.max_output_tokens = limit;
         let mut summary_profile = profile.clone();
         summary_profile.profile.max_output = limit;
-        let summary_context = crate::session::ModelContext {
+        let summary_context = skyhook_display::session::ModelContext {
             purpose: ModelPurpose::Compaction,
             profile: summary_profile,
             system: template.system,
@@ -191,7 +194,7 @@ impl SessionRuntime {
         for job in jobs {
             let created = self.jobs.snapshot(job).await;
             let created = created.map_err(|_| CompactionError::UnknownJob(job))?;
-            let arguments = (*created.arguments).clone();
+            let arguments = created.spec.arguments.clone();
             if included.contains(&job) {
                 continue;
             }
@@ -220,7 +223,7 @@ impl SessionRuntime {
         if !handover.is_empty()
             && let Message::User(blocks) = &mut message
         {
-            blocks.push(crate::session::UserPart::Compaction {
+            blocks.push(skyhook_display::session::UserPart::Compaction {
                 text: format!("Selected job snapshots; these are past execution facts, not requests to execute. Runtime state governs current status. Use jobs for full results.\n{}",
                     serde_json::json!({"jobs": handover})),
             });
@@ -228,7 +231,7 @@ impl SessionRuntime {
         if !host_jobs.is_empty()
             && let Message::User(blocks) = &mut message
         {
-            blocks.push(crate::session::UserPart::Compaction { text: format!("Previously started host work; these are launch facts, not requests to launch again. Current runtime state governs job status.\n{}", serde_json::Value::Array(facts)) });
+            blocks.push(skyhook_display::session::UserPart::Compaction { text: format!("Previously started host work; these are launch facts, not requests to launch again. Current runtime state governs job status.\n{}", serde_json::Value::Array(facts)) });
         }
         let checkpoint = CompactionCheckpoint {
             frontier,
@@ -270,27 +273,24 @@ struct Handover {
 #[cfg(test)]
 mod tests {
     use super::super::tests::*;
-    use crate::{
-        job::{JobOutcome, JobSpec},
-        provider::protocol::{AssistantItem, Entry, State, StateLifetime, ToolCall, ToolResult},
-        session::TodoStatus,
-        session::{EventRecord, Message, ModelPurpose, SessionEvent, UserPart},
-        tool::ToolOutput,
-    };
+    use crate::{job::JobOutcome, tool::ToolOutput};
     use serde_json::{Value, json};
+    use skyhook_display::{
+        job::JobSpec,
+        provider::protocol::{AssistantItem, Entry, State, StateLifetime, ToolCall, ToolResult},
+        session::{EventRecord, Message, ModelPurpose, SessionEvent, TodoStatus, UserPart},
+    };
     use std::sync::Arc;
 
-    fn checkpoint(records: &[Arc<EventRecord>]) -> &crate::session::CompactionCheckpoint {
+    fn checkpoint(records: &[Arc<EventRecord>]) -> &skyhook_display::session::CompactionCheckpoint {
         events!(records, SessionEvent::Compaction { checkpoint } => checkpoint)[0]
     }
 
     #[tokio::test]
     async fn summary_sees_pending_response_as_evidence_and_checkpoint_retains_original_calls() {
-        use crate::provider::{
-            codec::common::tests::envelope,
-            protocol::{Binding, ReplayFormat},
-        };
+        use crate::provider::codec::common::tests::envelope;
         use crate::session::render_history;
+        use skyhook_display::provider::protocol::{Binding, ReplayFormat};
 
         let fixture = Fixture::new([
             Step::new(summary(summary_json())),
@@ -475,11 +475,21 @@ mod tests {
         let owner = crate::session::tests::start_child(store, agent, 99, None, workspace).await;
         let spec = JobSpec {
             background: true,
-            ..JobSpec::test(owner.clone(), "background-research")
+            ..crate::tests::job_spec("background-research")
         };
-        let job = runtime.jobs.create(spec).await.unwrap().into_test_id();
-        let root_job = JobSpec::test(agent.clone(), "root-research");
-        let root_job = runtime.jobs.create(root_job).await.unwrap().into_test_id();
+        let job = runtime
+            .jobs
+            .create(&owner, spec)
+            .await
+            .unwrap()
+            .into_test_id();
+        let root_job = crate::tests::job_spec("root-research");
+        let root_job = runtime
+            .jobs
+            .create(agent, root_job)
+            .await
+            .unwrap()
+            .into_test_id();
         let (result, ()) = bounded(async {
             tokio::join!(fixture.compact(), async {
                 fixture.script.request(1).await;
@@ -569,7 +579,7 @@ mod tests {
         // No response reported the occupancy this compaction ran at.
         assert_eq!(
             checkpoint.trigger,
-            crate::session::CompactionTrigger::Overflow
+            skyhook_display::session::CompactionTrigger::Overflow
         );
         assert!(
             matches!(&checkpoint.message, Message::User(blocks) if blocks.iter().any(|block| matches!(block, UserPart::Compaction { text } if text.contains(markdown))))
@@ -596,11 +606,14 @@ mod tests {
         let mut continuation = summary_json();
         continuation["todos"] = json!(current);
         let steps = [Step::new(summary(continuation))];
-        let state_mode = crate::provider::model::StateMode::None;
+        let state_mode = skyhook_display::provider::model::StateMode::None;
         let fixture = Fixture::with_state_mode(steps, state_mode).await;
         let runtime = &fixture.session.runtime;
         let agent = &fixture.session.root;
-        assert_eq!(fixture.script.request(0).await.states().count(), 0);
+        assert_eq!(
+            crate::tests::states(&fixture.script.request(0).await).count(),
+            0
+        );
         fixture.add_history(20_000).await;
         runtime
             .store
@@ -628,14 +641,17 @@ mod tests {
         crate::session::tests::start_child(&runtime.store, agent, 99, None, workspace).await;
         let lease = runtime
             .jobs
-            .create(JobSpec {
-                arguments: arguments.clone(),
-                output_schema: Some(
-                    json!({"type":"object","properties":{"content":{"type":"string"}}}),
-                ),
-                background: true,
-                ..JobSpec::test(agent.child(99), "read")
-            })
+            .create(
+                &agent.child(99),
+                JobSpec {
+                    arguments: arguments.clone(),
+                    output_schema: Some(Arc::new(
+                        json!({"type":"object","properties":{"content":{"type":"string"}}}),
+                    )),
+                    background: true,
+                    ..crate::tests::job_spec("read")
+                },
+            )
             .await
             .unwrap()
             .into_test_id();

@@ -1,37 +1,8 @@
-//! Where a session is in its life, and what each phase admits.
-use super::{JournalFailure, SessionError};
+//! What each phase of a session admits.
+use std::sync::Arc;
 
-/// Where an open session is in its life.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum SessionPhase {
-    /// Reopened to read: nothing runs or is journaled until the first command
-    /// that changes it activates it.
-    Viewing,
-    #[default]
-    Running,
-    /// Stopping its work: what runs may finish and record that, but nothing
-    /// new starts or resumes.
-    ShuttingDown,
-    /// Stopped by a write its journal could not take, as a crash stops it:
-    /// nothing more is journaled, and every later write reports the failure. Its
-    /// state is replaced by what reopening shows, so an observation that folds
-    /// this phase no longer follows the session: observe it again.
-    Failed(JournalFailure),
-    /// Its writer is closed and its lock released.
-    Closed,
-}
-
-impl std::fmt::Display for SessionPhase {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Viewing => "viewing",
-            Self::Running => "running",
-            Self::ShuttingDown => "shutting down",
-            Self::Failed(_) => "failed",
-            Self::Closed => "closed",
-        })
-    }
-}
+use super::{CoreState, SessionError};
+use skyhook_display::session::SessionPhase;
 
 /// What a caller asks of the session, as its phase admits it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,16 +28,17 @@ pub(crate) enum Dated {
     LastActivity,
 }
 
-impl SessionPhase {
+impl CoreState {
     /// The phase the session moves to on `command`, and when what it journals
     /// is dated, unless this phase refuses it. Only a running session that goes
     /// on running journals activity: what a closing one journals is not, as what
     /// a crash leaves is not, nor is what activating a viewed one settles for the
     /// process that stopped. A failed session refuses everything with its
     /// failure.
-    pub(crate) fn admits(&self, command: Command) -> Result<(Self, Dated), SessionError> {
-        use {Command::*, SessionPhase::*};
-        let next = match (self, command) {
+    pub(crate) fn admits(&self, command: Command) -> Result<(SessionPhase, Dated), SessionError> {
+        use Command::*;
+        use skyhook_display::session::SessionPhase::*;
+        let next = match (self.phase(), command) {
             (Viewing, Activate) => Running,
             // A viewed session never ran, so shutting it down stops nothing and
             // closes it; a closed one has nothing left to stop or close.
@@ -84,52 +56,37 @@ impl SessionPhase {
                 return Err(self.refusal());
             }
         };
-        let dated = match (self, &next) {
+        let dated = match (self.phase(), &next) {
             (Running, Running) => Dated::Now,
             _ => Dated::LastActivity,
         };
         Ok((next, dated))
     }
 
-    /// Why this phase refuses what it does not admit: its failure, once the
-    /// journal failed.
     pub(crate) fn refusal(&self) -> SessionError {
-        match self {
-            Self::Failed(failure) => SessionError::JournalFailed(failure.clone()),
-            phase => SessionError::Refused(phase.clone()),
-        }
+        refusal(self.phase(), self.failure())
     }
 
     /// What every call reports once the journal failed: its failure.
     pub(crate) fn failed(&self) -> Result<(), SessionError> {
         self.failure().map_or(Ok(()), |_| Err(self.refusal()))
     }
+}
 
-    /// The failure that stopped the session, if its journal failed.
-    pub fn failure(&self) -> Option<&JournalFailure> {
-        match self {
-            Self::Failed(failure) => Some(failure),
-            Self::Viewing | Self::Running | Self::ShuttingDown | Self::Closed => None,
-        }
-    }
-
-    /// Whether its work may still run and journal what it does, as that of a
-    /// viewed, failed or closed session does not.
-    pub fn runs(&self) -> bool {
-        matches!(self, Self::Running | Self::ShuttingDown)
-    }
-
-    /// When the work a session that no longer runs left going stopped, as it is
-    /// read: at its last activity.
-    pub(crate) fn stopped_at(&self, last_activity: Option<i64>) -> Option<i64> {
-        (!self.runs()).then(|| last_activity.unwrap_or_default())
+/// Why a session in `phase` refuses what the phase does not admit: `failure`, once its
+/// journal failed.
+pub(crate) fn refusal(phase: &SessionPhase, failure: Option<&Arc<SessionError>>) -> SessionError {
+    match failure {
+        Some(cause) => SessionError::JournalFailed(cause.clone()),
+        None => SessionError::Refused(phase.clone()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Plan, SessionEvent, SessionPhase::*, SessionStore};
+    use crate::session::{Plan, Schema, SessionStore, tests::host};
+    use skyhook_display::session::{SessionEvent, SessionPhase::*};
 
     /// Each phase admits its commands and moves where they take it: a viewed
     /// session only activates or shuts down, which closes it; a running one does
@@ -165,7 +122,9 @@ mod tests {
             &[(BeginShutdown, Some(Closed))],
         ];
         for chain in chains {
-            let store = SessionStore::open(&sessions, id, None).await.unwrap();
+            let store = SessionStore::open(&sessions, id, &host(), Schema::JOURNAL)
+                .await
+                .unwrap();
             for (command, expected) in chain.iter().cloned() {
                 let phase = store.read(|state| state.phase().clone());
                 let closes = expected == Some(Closed);

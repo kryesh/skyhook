@@ -6,12 +6,13 @@ mod facts;
 mod settings;
 mod shim;
 
-use std::future::Future;
-
+#[cfg(not(target_family = "wasm"))]
+pub use facts::computer_name;
 pub use facts::{Arch, Facts, Os, Platform, TimeZone};
 pub use settings::{Settings, SettingsError};
 pub use shim::{ShimName, UPLOAD_PREFIX};
 
+#[cfg(not(target_family = "wasm"))]
 use crate::{
     op::{Answer, Never, Running},
     protocol::Wire,
@@ -19,6 +20,7 @@ use crate::{
 
 /// A machine tools run on: the session's own ([`Local`](crate::local::Local)) or
 /// one reached over the protocol. Every operation runs there whole.
+#[cfg(not(target_family = "wasm"))]
 pub trait Target: Send + Sync {
     /// Why an operation could not reach the target, or its answer come back.
     type Unreachable: std::error::Error + Send + Sync + 'static;

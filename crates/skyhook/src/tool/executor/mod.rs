@@ -11,22 +11,23 @@ pub(crate) use results::failure_response;
 pub(crate) use results::{Reported, StartedExecution};
 
 use serde_json::Value;
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
-use crate::identity::AgentId;
-use crate::tool::policy::{Capability, CapabilitySet, PermissionUse};
 use crate::tool::{
     authorization::{Asking, AuthorizationError},
     catalog::{ExecutionEnvelope, InvocationKind, JobLaunch, ScriptBinding},
 };
 use crate::{
-    job::{JobManager, JobSpec, JobState},
+    job::JobManager,
     remote::{RemoteError, RemoteFault},
     target::TargetRouter,
     tool::authorization::AuthorizationSubject,
 };
+use skyhook_config::target::TargetRef;
+use skyhook_display::identity::AgentId;
+use skyhook_display::job::{JobSpec, JobState};
+use skyhook_display::tool::policy::{Capability, CapabilitySet, PermissionUse};
 use skyhook_tools::target::ExecutionLocation;
-use skyhook_tools::target::TargetRef;
 use skyhook_tools::{
     diagnostic,
     diagnostic::{Cause, FailureSite, PartialContext, PartialDiagnostic},
@@ -35,6 +36,7 @@ use skyhook_worker::diagnostic::{Effects, Operation, Subject};
 use skyhook_worker::job::JobId;
 
 use super::catalog::{ToolPlacement, ToolResultPolicy};
+use super::target_tools::ExecutionTarget;
 use super::{ToolContext, ToolError, ToolOutput, ToolRegistry};
 use resolution::Admission;
 
@@ -45,7 +47,7 @@ struct InvocationPlan {
 }
 
 struct PlannedCall {
-    origin: Option<crate::session::ModelCallOrigin>,
+    origin: Option<skyhook_display::session::ModelCallOrigin>,
     agent: AgentId,
     tool: Arc<crate::tool::RegisteredTool>,
     authorization_arguments: crate::tool::authorization::AuthorizationArguments,
@@ -60,8 +62,8 @@ struct PlannedCall {
     fit: crate::job::output::Fit,
     /// The schema the job's stored result follows.
     output_schema: Option<Value>,
-    /// The call's input, admitted once; its paths resolve in place where it runs.
-    admitted: super::catalog::Admitted,
+    /// What the call runs, admitted once; its paths resolve in place where it runs.
+    work: super::catalog::Work,
 }
 
 /// A call planned for its job, before the job exists.
@@ -92,7 +94,7 @@ impl CreatedInvocation {
 
 #[derive(Clone)]
 pub struct ToolExecutor {
-    model_origin: Option<crate::session::ModelCallOrigin>,
+    model_origin: Option<skyhook_display::session::ModelCallOrigin>,
     shared: Arc<ExecutorServices>,
     caller_location: ExecutionLocation,
     capabilities: CapabilitySet,
@@ -103,32 +105,27 @@ struct ExecutorServices {
     registry: ToolRegistry,
     jobs: JobManager,
     root_location: ExecutionLocation,
-    /// The session host, which runs calls and resolves paths like any target.
-    root: crate::tool::target_tools::ExecutionTarget,
-    /// The session's targets, whose authorization coordinator approves every call.
+    /// The session's root and targets, whose authorization coordinator approves
+    /// every call.
     router: TargetRouter,
 }
 
 impl ToolExecutor {
+    /// An executor of `registry`'s tools on `router`'s root and targets. `root` is what
+    /// the root reported about itself: its workspace is its authorization root.
     #[must_use]
     pub(crate) fn new(
         registry: ToolRegistry,
         jobs: JobManager,
-        workspace: PathBuf,
         router: TargetRouter,
+        root: skyhook_worker::target::Facts,
     ) -> Self {
-        // The session host is one machine: its jobs' spills go where its own do.
-        let local =
-            skyhook_worker::local::Local::new(workspace).spilling_in(jobs.spill().root.clone());
-        // The session host's workspace, its root as it reports it, which is text: a
-        // harness refuses a workspace that is not.
-        let caller_location = ExecutionLocation::root(local.facts().authorization_root);
+        let caller_location = ExecutionLocation::root(root.authorization_root);
         Self {
             model_origin: None,
             shared: Arc::new(ExecutorServices {
                 registry,
                 jobs,
-                root: crate::tool::target_tools::ExecutionTarget::Local(local),
                 root_location: caller_location.clone(),
                 router,
             }),
@@ -138,7 +135,10 @@ impl ToolExecutor {
     }
 
     #[must_use]
-    pub(crate) fn with_model_origin(mut self, origin: crate::session::ModelCallOrigin) -> Self {
+    pub(crate) fn with_model_origin(
+        mut self,
+        origin: skyhook_display::session::ModelCallOrigin,
+    ) -> Self {
         self.model_origin = Some(origin);
         self
     }
@@ -155,12 +155,6 @@ impl ToolExecutor {
         self
     }
 
-    /// What the session host reports about itself.
-    pub(crate) fn root_facts(&self) -> skyhook_worker::target::Facts {
-        self.shared.root.facts()
-    }
-
-    /// The session host, in its workspace.
     pub(crate) fn root_location(&self) -> &ExecutionLocation {
         &self.shared.root_location
     }
@@ -269,7 +263,7 @@ impl ToolExecutor {
             let calls: Vec<_> = (planned.into_iter())
                 .map(|planned| {
                     planned.map(|PlannedInvocation { kind, plan, spec }| {
-                        specs.push(spec);
+                        specs.push((plan.call.agent.clone(), spec));
                         (kind, plan)
                     })
                 })
@@ -329,17 +323,14 @@ impl ToolExecutor {
     ) -> futures_util::future::BoxFuture<'_, Reported> {
         Box::pin(async move {
             let CreatedInvocation { kind, plan, lease } = created;
-            let fallback = prepare_fallback(&plan);
             let purpose = match kind {
-                InvocationKind::Model => {
-                    return self.run_model_call(plan, lease, fallback, reader).await;
-                }
+                InvocationKind::Model => return self.run_model_call(plan, lease, reader).await,
                 InvocationKind::Script => results::CollectionPurpose::Public,
                 InvocationKind::Host => results::CollectionPurpose::Native,
             };
             let started = match self.start(plan, lease).await {
                 Ok(started) => started,
-                Err(error) => return Err(error.or(fallback)).into(),
+                Err(error) => return Err(error).into(),
             };
             self.collect_result(started, purpose, reader).await
         })
@@ -353,13 +344,13 @@ impl ToolExecutor {
         &self,
         plan: InvocationPlan,
         lease: crate::job::JobLease,
-        fallback: PartialContext,
         reader: Option<JobId>,
     ) -> Reported {
         let started = match movable(&plan) {
             false => self.start(plan, lease).await,
             true => {
                 let (job, executor) = (lease.id(), self.clone());
+                let fallback = prepare_fallback(&plan);
                 let jobs = &self.shared.jobs;
                 let starting = async move { executor.start(plan, lease).await };
                 let mut starting = jobs.supervisor().spawn(starting);
@@ -367,7 +358,7 @@ impl ToolExecutor {
                     biased;
                     started = &mut starting => match started {
                         Ok(Some(started)) => started,
-                        Ok(None) => Err(ToolError::cancelled_before_start()),
+                        Ok(None) => Err(ToolError::cancelled_before_start().or(fallback)),
                         Err(panicked) => std::panic::resume_unwind(panicked.into_panic()),
                     },
                     moved = jobs.until_moved(job) => return match moved {
@@ -384,7 +375,7 @@ impl ToolExecutor {
                 self.collect_result(started, purpose, reader).await
             }
             Ok(started) => self.collect_model_started(started).await,
-            Err(error) => Err(error.or(fallback)).into(),
+            Err(error) => Err(error).into(),
         }
     }
 }
@@ -395,7 +386,7 @@ fn movable(plan: &InvocationPlan) -> bool {
     let call = &plan.call;
     !call.launch.background
         && call.tool.supports_background()
-        && call.tool.job_role() != crate::job::JobRole::Question
+        && call.tool.job_role() != skyhook_display::job::JobRole::Question
 }
 
 /// Job state lives on the session host; the caller names the failed stage.

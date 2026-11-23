@@ -1,17 +1,17 @@
 //! Encode Responses input history, replay, runtime state, and explicit cache checkpoints.
-use super::{Dialect, ProviderError};
-use crate::provider::{
-    codec::{
-        Cache,
-        common::{
-            PreparedImages, StateWire, image_url, is_sealed, own_replay, push_state,
-            signed_context, user_parts,
-        },
-        placement::{explicit_breakpoint, push_history},
+use super::{Dialect, Instructions, ProviderError};
+use crate::provider::codec::{
+    Cache,
+    common::{
+        PreparedImages, StateWire, image_url, is_sealed, own_replay, push_state, signed_context,
+        system_text, user_parts,
     },
-    protocol::{AssistantItem, Entry, Message, ModelRequest, Replay, ReplayFormat},
+    placement::{explicit_breakpoint, push_history},
 };
 use serde_json::{Value, json};
+use skyhook_display::provider::protocol::{
+    AssistantItem, Entry, Message, ModelRequest, Replay, ReplayFormat,
+};
 use skyhook_media::Image;
 
 pub(super) fn encode(
@@ -20,6 +20,12 @@ pub(super) fn encode(
     dialect: &Dialect,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut input = Input::default();
+    if dialect.instructions == Instructions::Developer
+        && let Some(system) = system_text(request)
+    {
+        let content = json!([{"type":"input_text", "text":system}]);
+        input.push((STATE.message)("developer", content), None);
+    }
     let unsigned =
         dialect.unsigned.replayed().is_some() && !signed_context(request, ReplayFormat::Responses);
     // Current state may coalesce into the prefix tail's wrapper, but not its marked text block.
@@ -179,12 +185,11 @@ mod tests {
     };
     use super::*;
     use crate::provider::codec::StateRole;
-    use crate::provider::{
-        codec::common::tests::{
-            envelope, image, image_data, loaded, notes, request, tool_result, user,
-        },
-        protocol::{Binding, HistoryLifetime, Outcome, UserContent, entries},
+    use crate::provider::codec::common::tests::{
+        envelope, image, image_data, loaded, notes, request, tool_result, user,
     };
+    use crate::tests::entries;
+    use skyhook_display::provider::protocol::{Binding, HistoryLifetime, Outcome, UserContent};
     use skyhook_media::AttachmentRef;
 
     fn assemble(output: Vec<Value>) -> Vec<AssistantItem> {
@@ -321,7 +326,7 @@ mod tests {
         assert_eq!(reduced.completion.outcome(), Outcome::ToolUse);
         let items = reduced.items().to_vec();
         assert_eq!(
-            items[0].reasoning_text().as_deref(),
+            crate::tests::reasoning_text(&items[0]).as_deref(),
             Some("native reasoning text")
         );
         req.context = entries(vec![
@@ -346,7 +351,8 @@ mod tests {
     /// omitted either way.
     #[test]
     fn states_take_the_dialects_role() {
-        use crate::provider::protocol::{StateLifetime::*, state};
+        use crate::tests::state;
+        use skyhook_display::provider::protocol::StateLifetime::*;
         let text = |text: &str| json!({"type":"input_text","text":text});
         let mut req = request("gpt-5");
         req.context = vec![
@@ -405,7 +411,8 @@ mod tests {
 
     #[test]
     fn dynamic_turns_retain_old_checkpoints_and_advance_before_current_state() {
-        use crate::provider::protocol::{StateLifetime::*, state};
+        use crate::tests::state;
+        use skyhook_display::provider::protocol::StateLifetime::*;
         for role in [StateRole::User, StateRole::System] {
             let dialect = explicit(role);
             let mut req = request("gpt-5");
@@ -462,7 +469,8 @@ mod tests {
 
     #[test]
     fn persisted_and_stateless_histories_reuse_the_complete_prior_prefix() {
-        use crate::provider::protocol::{StateLifetime::Persisted, state};
+        use crate::tests::state;
+        use skyhook_display::provider::protocol::StateLifetime::Persisted;
         for persisted in [false, true] {
             for role in [StateRole::User, StateRole::System] {
                 let dialect = explicit(role);
@@ -503,7 +511,8 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_tool_outputs_keep_arrays_ids_errors_and_image_sidecars_across_turns() {
-        use crate::provider::protocol::{StateLifetime::*, state};
+        use crate::tests::state;
+        use skyhook_display::provider::protocol::StateLifetime::*;
         let dialect = explicit(StateRole::User);
         let mut req = request("gpt-5");
         let Message::Tool(mut results) =
@@ -601,7 +610,8 @@ mod tests {
 
     #[test]
     fn a_detached_history_takes_no_checkpoints() {
-        use crate::provider::protocol::{StateLifetime::*, state};
+        use crate::tests::state;
+        use skyhook_display::provider::protocol::StateLifetime::*;
         let dialect = explicit(StateRole::User);
         let mut req = request("gpt-5");
         req.history_lifetime = HistoryLifetime::Detached;
@@ -644,7 +654,8 @@ mod tests {
 
     #[test]
     fn first_current_state_is_the_cutoff_even_when_filtered_and_rest_has_assistants() {
-        use crate::provider::protocol::{StateLifetime::*, state};
+        use crate::tests::state;
+        use skyhook_display::provider::protocol::StateLifetime::*;
         let mut req = request("gpt-5");
         req.context = vec![
             user("prefix").into(),

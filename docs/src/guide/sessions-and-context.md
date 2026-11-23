@@ -32,21 +32,20 @@ still waiting for its main agent is listed and opens as idle, as described below
 that was held open when the list was shown, by another Skyhook instance or because it was still
 closing here. Choosing one that was closing here opens it once it has closed; one another instance
 holds cannot be opened until that instance closes it, and choosing it says so. A saved session whose
-status cannot be read shows no status symbol. Each row's id, event count, mode, last activity
-time, and creating host sit at the right. When a row is too narrow, they give way from the left,
-id first and host last, so titles keep at least 30 columns; longer titles are cut short with `…`.
+status cannot be read shows no status symbol. Each row's id, event count, mode and last activity
+time sit at the right. When a row is too narrow, they give way from the left, id first and last
+activity last, so titles keep at least 30 columns; longer titles are cut short with `…`.
 Choosing an open session switches to it, choosing a saved one opens it alongside. Sessions you
 switch away from keep working, and the notice line reports when one of them has a pending question
 or permission request or has failed. A session you switch away from with nothing running, nothing
 waiting on you, and nothing typed or queued is closed, so other Skyhook instances can open it; it
 stays in the list as a saved session. `/close` shuts down the current session only; quitting shuts
-down all of them.
+down all of them, but for one a [tethered](tethering.md) terminal joined, which runs on where
+it is rooted.
 
-Sessions created by another Skyhook product are labelled with their host and **view-only** in
-history and the terminal header. You can inspect agents, requests, jobs and saved output, copy
-text, and export the conversation. The composer, rename, model/mode selection, continuation,
-interruption and job cancellation are unavailable; reopening and closing never activate these
-sessions. Use the creating product to continue or change them.
+Each Skyhook product lists and opens only the sessions it created, as this build of it records
+them: a session of another product, or one a build with a different session format left, is not in
+the list and cannot be resumed. Use the creating product, at a matching build, to open it.
 
 A session is named after the first message you send it. Rename it with `/rename` (`Ctrl+X L`) or
 by clicking its title in the sidebar. A title you set stays until you change it, whatever the

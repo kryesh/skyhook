@@ -11,6 +11,12 @@ const SERVICE_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 pub struct Authentication;
 
 impl Authentication {
+    /// The agent environment local processes receive: none, as they reach the user's
+    /// agent as this process does.
+    pub async fn agent_environment(&self) -> Result<ProcessEnvironment, TransportError> {
+        Ok(ProcessEnvironment::new())
+    }
+
     /// Environment for an SSH process started on this machine, which needs nothing
     /// to reach the user's agent.
     pub async fn route_environment(

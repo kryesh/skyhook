@@ -6,6 +6,7 @@ skyhook batch [OPTIONS] <--prompt TEXT|--script PATH>
 skyhook auth <login|status> <PROVIDER> [OPTIONS]
 skyhook dump [config|skills] [OPTIONS]
 skyhook stats <SESSION_ID|--list> [OPTIONS]
+skyhook register [--config PATH]
 ```
 
 Run `skyhook --help`, `skyhook --version`, or `skyhook <subcommand> --help` for the installed
@@ -17,20 +18,20 @@ binary's command help. `skyhook` itself requires an interactive terminal; `batch
 | Option | Meaning |
 | --- | --- |
 | `-c, --config PATH` | Use only this file (YAML regardless of suffix); disable user/workspace config searching and merging. |
-| `-w, --workspace PATH` | Set the workspace base directory (default `.`). |
+| `-w, --workspace PATH` | Set the workspace base directory (default `.`). A directory whose path, once resolved, is not valid UTF-8 is refused before anything starts. |
 | `--resume SESSION_ID` | Reopen a saved session. |
-| `-m, --model PROVIDER/MODEL` | Choose a configured model for a new session, named by its provider and model keys. With `--resume`, the session switches to it before anything runs, including a `--prompt` or `--script`. Otherwise a resumed session keeps its recorded model. |
+| `-m, --model PROVIDER/MODEL` | Choose a configured model for a new session, named by its provider and model keys; one that is not configured stops the command before anything runs. With `--resume`, the session switches to it before anything runs, including a `--prompt` or `--script`. Otherwise a resumed session keeps its recorded model. A session resumed with `--model` while its root is in the middle of a turn, as a tethered terminal can join one, opens at once and switches with the next work its root takes, not when that turn ends: a `--prompt` runs on the named model, and a `--script` is refused while the turn runs. |
 | `-p, --prompt TEXT` | Submit an initial user message. |
 | `-s, --script PATH` | Run a JavaScript workflow. Mutually exclusive with `--prompt`. |
 | `--image PATH` | Attach an image to the initial prompt; repeat for multiple images. Requires `--prompt`, conflicts with `--script`. |
-| `--mode NAME` | Start the new-session prompt in this configured [mode](../guide/permissions.md#modes) instead of the default. With `--resume`, the next message switches the session to it. |
-| `-a, --approve-all` | Bypass tool approval prompts, not capability gates. |
+| `--block-capabilities LIST` | Create the new session blocking these comma-separated capabilities: they are removed from every mode, for its root and every child agent, and no agent of it is granted one. They are the session's: resuming it, from any front end, keeps them, so the option is not accepted with `--resume`. It takes the names a mode's `capabilities` may list, the product's own declared ones among them, and never `interactive` or what the product's root cannot run without (for `skyhook-security`, see its [guide](../guide/security.md)). `--block-capabilities=` blocks none. |
+| `--mode NAME` | Start the new-session prompt in this configured [mode](../guide/permissions.md#modes) instead of the default. With `--resume`, the next message switches the session to it. A mode the session does not offer stops the command before any `--prompt` or `--script` runs. |
 | `-h, --help` | Print command help. |
 | `-V, --version` | Print the version. |
 
 An initial prompt or script runs in the terminal interface, which remains open afterward. If
-the session cannot start, the prompt stays queued for `/resume`, but the script is not run; run
-the command again to retry it.
+the session cannot start, or you interrupt before it has, the prompt stays queued for `/resume`,
+but the script is not run; run the command again to retry it.
 Startup without initial input opens an empty draft; no session is created until a message or
 script is submitted. These options belong to session execution only: a subcommand accepts
 just its own options, after its name.
@@ -44,14 +45,14 @@ recorded model is no longer configured needs `--model` to run either. Batch also
 | Option | Meaning |
 | --- | --- |
 | `--mode NAME` | Run in this configured mode instead of the default. With `--resume`, the prompt switches the session to it; a script has no prompt, so that combination is an error. |
-| `--capabilities LIST` | Run with exactly this comma-separated policy allowlist instead of a mode. `--capabilities=` grants none. Conflicts with `--mode`. |
 
 Stdout contains only the session ID and newline, flushed before execution; results remain in
 session logs. See the [headless guide](../guide/headless.md) for completion, errors, shutdown,
 signals, and interaction restrictions.
 
 Policy capability names are `read`, `write`, `exec`, `network`, `targets`,
-`agents`, and `mcp`. The terminal supplies `interactive`; a batch job never has it. See
+`agents`, and `mcp`. The terminal supplies `interactive`; a session a batch job opens never
+has it. See
 [permissions](../guide/permissions.md) for resolution and limitations.
 
 ## Dump
@@ -63,26 +64,25 @@ Policy capability names are `read`, `write`, `exec`, `network`, `targets`,
 | --- | --- |
 | `-w, --workspace PATH` | Workspace whose configuration or skills to inspect (default `.`). |
 | `-c, --config PATH` | `config` only: use only this file (YAML regardless of suffix), with no user/workspace merging. |
-| `-a, --approve-all` | `config` only: apply the approval override. |
 
 ```sh
 skyhook dump                          # Resolved effective YAML
 skyhook dump config > effective.yaml
 skyhook dump config --workspace /path/to/project
-skyhook dump config --config ./standalone.yaml --approve-all
+skyhook dump config --config ./standalone.yaml
 skyhook dump skills --workspace /path/to/project
 ```
 
 Both modes are inspection-only: they do not start a session, run provider credential commands,
 connect to MCP servers, access the network, or execute skill assets. API credentials are not
-required. `dump skills` rejects `--config` and `--approve-all` as irrelevant.
+required. `dump skills` rejects `--config` as irrelevant.
 
 ### Configuration dump
 
 The config dump writes the resolved effective configuration as YAML to **stdout**. It follows
 normal [file selection and layering](../configuration/overview.md#file-selection-and-layering),
 including explicit-file-only behavior for `--config`, and includes defaults (such as the
-built-in `general` mode) plus any `--approve-all` override. Source paths and diagnostics go to **stderr**,
+built-in `general` mode). Source paths and diagnostics go to **stderr**,
 so redirected stdout remains YAML. It exits with status **0** when a valid config can be produced,
 and **nonzero** otherwise; it does not require provider credentials to validate configuration.
 
@@ -90,6 +90,14 @@ The dump includes literal values stored in configuration, such as a literal `api
 value and MCP environment entries; treat its output as potentially sensitive. Environment-backed
 values are not expanded and credential commands are not executed. Diagnostic control characters
 are escaped for safe terminal display.
+
+On a [tethered command line](../guide/tethering.md#reports-and-inspection) the config dump
+prints, in the same form, the configuration a new session of the product launches with for
+your account on the server, defaults included: each entry or key your account's layer defines
+in full, and each the system's layer defines by its name alone, with no value. It takes no
+product option there. The skills dump lists the skills the server holds
+for your account, the system's and your own over them, each by the layer that holds it rather
+than a path, beneath the workspace's own.
 
 ### Skills dump
 
@@ -112,7 +120,8 @@ how its model requests ended, what each agent delegated, and which tools it call
 `--resume`, it finds the session in the selected workspace's history
 (`<workspace>/.skyhook/sessions`). It needs no configuration, credentials, or terminal, and it
 can read a session another process still has open. Sessions from other Skyhook products share
-this history; all report formats identify the creating host, and `--list` includes a Host column.
+this history; each binary reports only the sessions its own product made, refusing another's,
+and all report formats identify the creating host.
 
 | Option | Meaning |
 | --- | --- |
@@ -142,15 +151,19 @@ row, then totals per model and per tool.
   created by role, and calls, errors, and unanswered calls per tool; plus per-model and
   per-tool totals and the session totals.
 
-`--list` prints one row per session: id, start time, the initial prompt's first 60 characters,
-and the same totals as a report's total row. Sessions written by an earlier session format
-are left out.
+`--list` prints one row per session: id, host, start time, the initial prompt's first 60 characters,
+and the same totals as a report's total row. Other products' sessions, and sessions written by
+an earlier session format, are left out.
 
 Agent paths are built from names like directories: the root agent is `/`, and an agent named
 `bar` spawned by `/foo` is `/foo/bar`; a later sibling with the same name is `/foo/bar#2`.
 Names come from the job that spawned the agent. Model call counts
 cover agent turns only, while token figures include compaction requests. Sessions written by an
 earlier session format are refused with a nonzero exit.
+
+On a [tethered command line](../guide/tethering.md#reports-and-inspection) the server reports,
+on the sessions this command line rooted in the selected workspace, in the same formats; a
+session it did not root there is refused, and `--list` lists them all, of any product.
 
 ## Authentication commands
 
@@ -170,6 +183,44 @@ provider's `auth_url`. `auth status` checks that provider's stored credentials a
 contacting the service; `--check` also presents them to the service in a request that spends no
 quota, and fails unless the provider is logged in and the service accepts them. To sign out, delete the provider's credentials file.
 See [authentication](../configuration/authentication.md) for credential ownership and storage.
+
+On a [tethered command line](../guide/tethering.md#provider-logins) both commands work on the
+login the server keeps for the entry your account's configuration there defines: `auth login`
+signs it in on the server, the browser flow catching the browser's return on this machine and
+handing it to the server, `--headless` the device flow; `auth status` reports the server's
+login and its sign-in, `--check` presenting it to the service from the server. To sign a
+server's entry out, use its [API](../guide/server.md#provider-logins).
+
+## Register
+
+`skyhook register` registers the command line with the server the configuration file's
+`server` key names, as a client of your account: it asks for a name and for your account's
+enrolment token, and keeps a new key beside the configuration file. With a key kept there
+already, it first asks the server about that key: it refuses while the server accepts it, and
+registers anew, replacing the key once the server has enrolled the new one, when the server
+revoked it or no longer knows it. `--config PATH` reads the key from that file. See [tethered
+command line](../guide/tethering.md), which also lists the options not available
+while tethered.
+
+## Daemon
+
+```text
+skyhook-daemon [-h|--help|-V|--version]
+```
+
+The [daemon](../guide/daemon.md) is configured by its environment alone. `--help` prints its
+usage and `--version` its version, `skyhook-daemon <version>`; each then exits.
+
+## Server
+
+```text
+skyhook-server [--json]
+skyhook-server --hash-password
+```
+
+The [server](../guide/server.md#running-it) is configured by its environment alone.
+`--hash-password` prints the hash of a password for its
+[first admin](../guide/server.md#the-first-admin).
 
 ## Related settings
 

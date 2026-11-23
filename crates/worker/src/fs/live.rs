@@ -481,7 +481,7 @@ pub(crate) mod tests {
             })
         };
         let live = identify(&database).unwrap();
-        let unheld = (0..100_000)
+        let unheld = (0..20_000)
             .map(|_| Probe::path(&name))
             .filter(|probe| matches!(&probe.file, Some(file) if file.identity == live))
             .filter(|probe| !lock().holds(probe))

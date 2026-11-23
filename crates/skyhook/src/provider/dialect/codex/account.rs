@@ -6,20 +6,26 @@ use std::time::Duration;
 use reqwest::header::HeaderName;
 use serde::Deserialize;
 
-use super::{BodyError, ORIGINATOR, SKYHOOK, auth::AuthManager, body, subscription};
+use super::{
+    BodyError, ORIGINATOR, SKYHOOK,
+    auth::{AuthManager, Authorization},
+    body, subscription,
+};
 use crate::provider::{
-    ProviderError, ProviderErrorKind,
-    ProviderErrorKind::{Protocol, Timeout, Transport},
-    dialect::{
-        AccountUsage, AuthStatus, BuildError, Connection, LoginFlow, LoginPresenter, LoginReason,
-        UsageWindow,
-    },
+    dialect::{CheckError, Connection, LoginFlow, LoginPresenter, LoginRequired},
     http::{
         Headers, Timeouts,
         credentials::Pending,
         headers::Value,
         transport::{client, retry_after},
     },
+};
+use skyhook_display::Kept;
+use skyhook_display::provider::login::Returned;
+use skyhook_display::provider::{
+    ProviderError,
+    ProviderErrorKind::{self, Protocol, Timeout, Transport},
+    login::{AccountUsage, LoginReason, UsageWindow},
 };
 
 /// A codex entry's login: its credentials, and the usage endpoint and entry
@@ -46,7 +52,7 @@ impl Account {
         }
     }
 
-    pub(in crate::provider::dialect) async fn login(
+    pub async fn login(
         &self,
         flow: LoginFlow,
         presenter: &dyn LoginPresenter,
@@ -54,18 +60,46 @@ impl Account {
         self.manager.login(flow, presenter).await
     }
 
-    pub(in crate::provider::dialect) async fn status(&self) -> Result<AuthStatus, ProviderError> {
+    /// The browser flow's half that talks to the service, which holds what a browser's
+    /// return is checked and exchanged with: an authorization for a browser to grant.
+    pub fn authorize(&self) -> Result<Authorization, ProviderError> {
+        self.manager.authorize()
+    }
+
+    /// Keep the login `authorization` grants, once `returned` brings what the browser
+    /// returned to the [loopback address](super::auth::Loopback) and it proves to be its
+    /// return.
+    pub async fn redeem(
+        &self,
+        authorization: Authorization,
+        returned: impl Future<Output = Result<Returned, ProviderError>>,
+    ) -> Result<(), ProviderError> {
+        self.manager.redeem(authorization, returned).await
+    }
+
+    /// Local state only; the server is neither asked nor refreshed.
+    pub async fn status(&self) -> Result<Kept, ProviderError> {
         self.manager.status().await
+    }
+
+    /// What signing this login in again takes, for `reason`.
+    pub fn required(&self, reason: LoginReason) -> LoginRequired {
+        self.manager.required(reason)
     }
 
     pub(in crate::provider::dialect) fn into_headers(self) -> Headers<Pending> {
         subscription(self.manager)
     }
 
-    pub(in crate::provider::dialect) async fn check(&self) -> Result<AccountUsage, BuildError> {
+    /// Present the credentials to the service in a request that spends no
+    /// quota, refreshing them first if a request would.
+    pub async fn check(&self) -> Result<AccountUsage, CheckError> {
+        if let Kept::Required(reason) = self.status().await? {
+            return Err(CheckError::Required(self.required(reason)));
+        }
         let mut headers = self.headers.clone();
         headers.extend(subscription(self.manager.clone()));
-        let sent = headers.read().await?;
+        let sent = headers.read(self.manager.provider()).await?;
         // As a request does: startup bounds the response headers, read-idle
         // each read of the body.
         let request = client()?.get(self.usage.clone()).headers(sent);
@@ -77,7 +111,7 @@ impl Account {
             .map_err(|_| Transport.error("Cannot reach the Codex usage service"))?;
         let status = response.status().as_u16();
         if matches!(status, 401 | 403) {
-            return Err(ProviderError::from(self.manager.required(LoginReason::Rejected)).into());
+            return Err(CheckError::Required(self.required(LoginReason::Rejected)));
         }
         if !response.status().is_success() {
             // Bodies and URLs are never echoed: either may carry credentials.
@@ -138,7 +172,7 @@ impl From<Payload> for AccountUsage {
 
 #[cfg(test)]
 mod tests {
-    use super::super::auth::{login_required, oauth_mock, test_manager};
+    use super::super::auth::tests::{login_required, oauth_mock, test_manager};
     use super::*;
     use crate::provider::dialect::{BaseUrl, Common};
     use skyhook_worker::secret::Credential;
@@ -159,7 +193,7 @@ mod tests {
             ..Common::default()
         };
         let connection = common.admit(BaseUrl::Required).unwrap();
-        let account = Account::new(test_manager(temp.path().to_owned()), &connection);
+        let account = Account::new(test_manager(temp.path().to_owned()).await, &connection);
         let report = account.check().await.unwrap();
         assert_eq!(report.plan.as_deref(), Some("plus"));
         let windows: Vec<_> = (report.windows.iter())
@@ -170,10 +204,10 @@ mod tests {
             [(41.0, Some(Duration::from_secs(18000))), (12.5, None)]
         );
         let required = login_required(temp.path(), "test", LoginReason::Rejected);
-        let Err(BuildError::Provider(rejected)) = account.check().await else {
+        let Err(CheckError::Required(rejected)) = account.check().await else {
             panic!("a 401 is a rejection");
         };
-        assert_eq!(rejected, required.into());
+        assert_eq!(rejected, required);
         let requests = server.finish().await;
         let head = requests[0].to_ascii_lowercase();
         assert!(head.starts_with("get /wham/usage "), "{head}");
@@ -219,12 +253,15 @@ mod tests {
             };
             let connection = common.admit(BaseUrl::Required).unwrap();
             let temp = tempfile::tempdir().unwrap();
-            let account = Account::new(test_manager(temp.path().to_owned()), &connection);
+            let account = Account::new(test_manager(temp.path().to_owned()).await, &connection);
             match account.check().await {
                 Ok(usage) => assert!(completes, "{startup}s/{read_idle}s: {usage:?}"),
-                Err(BuildError::Provider(error)) => {
+                Err(CheckError::Failed(crate::provider::dialect::BuildError::Provider(error))) => {
                     assert!(!completes, "{startup}s/{read_idle}s: {error:?}");
-                    assert_eq!(error.kind(), crate::provider::ProviderErrorKind::Timeout);
+                    assert_eq!(
+                        error.kind(),
+                        skyhook_display::provider::ProviderErrorKind::Timeout
+                    );
                 }
                 Err(error) => panic!("{error}"),
             }

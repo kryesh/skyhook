@@ -9,7 +9,8 @@ use super::{
     protects,
     text::{ends, shorten},
 };
-use crate::job::output::{OutputTruncation, shape::COLLECTION_MEMBERS};
+use crate::job::output::shape::COLLECTION_MEMBERS;
+use skyhook_display::job::output::OutputTruncation;
 use skyhook_tools::output::FieldPointer;
 
 /// How much of each pooled value a fit shows.

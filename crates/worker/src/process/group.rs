@@ -4,6 +4,10 @@ use std::io;
 
 /// Every process a spawned child starts: on Unix the process group it leads, on
 /// Windows a job object it joined before it ran, which its descendants cannot leave.
+/// A Ctrl-C at the terminal or console this process shares with the tree reaches this
+/// process alone, which ends the tree in its own time: on Unix the group is not the
+/// terminal's foreground one; on Windows Ctrl-C is disabled for the whole tree, which
+/// cannot use it on its own processes either.
 /// The tree is killed at most once: by [`kill`](Self::kill) or on drop, unless
 /// [`release`](Self::release)d. On Windows the job also kills the tree when this
 /// process exits without dropping it.
@@ -15,6 +19,15 @@ type Tree = libc::pid_t;
 type Tree = std::os::windows::io::OwnedHandle;
 
 impl ProcessGroup {
+    /// What the process a tree starts with is created with: suspended until it is in
+    /// the job, so it starts nothing outside it, and leading a console process group,
+    /// for which Ctrl-C is disabled, as it then is for every process it starts.
+    #[cfg(windows)]
+    pub(crate) const CREATION: u32 = {
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED};
+        CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP
+    };
+
     /// Spawn `command` with its process tree. On Unix the command must already be set
     /// to lead its own group (`process_group(0)` or `setsid`); on Windows this sets its
     /// creation flags.
@@ -30,9 +43,8 @@ impl ProcessGroup {
         #[cfg(windows)]
         {
             let job = windows::job()?;
-            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+            command.creation_flags(Self::CREATION);
             let mut child = super::spawn(command)?;
-            // Suspended until it is in the job, so it starts nothing outside it.
             let started = match (child.raw_handle(), child.id()) {
                 (Some(process), Some(id)) => {
                     windows::start_in(&job, process, || windows::resume(id))
@@ -47,8 +59,8 @@ impl ProcessGroup {
         }
     }
 
-    /// The tree of `process`, created suspended with its one thread `thread`, which
-    /// runs once the process is in the tree.
+    /// The tree of `process`, created with [`CREATION`](Self::CREATION) and its one
+    /// thread `thread`, which runs once the process is in the tree.
     #[cfg(windows)]
     pub(crate) fn start(
         process: &std::os::windows::io::OwnedHandle,

@@ -1,13 +1,10 @@
 //! Native Anthropic content blocks: their types, and validation and
 //! conversion of tool blocks.
 use super::NATIVE;
-use crate::provider::{
-    ProviderError,
-    codec::common::{arguments_field, parse_tool_arguments},
-    protocol::ToolCall,
-};
+use crate::provider::codec::common::{arguments_field, parse_tool_arguments};
 use serde_json::Value;
 use skyhook_base::enums::NamedEnum;
+use skyhook_display::provider::{ProviderError, protocol::ToolCall};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, NamedEnum)]
 #[serde(rename_all = "snake_case")]
@@ -71,7 +68,10 @@ mod tests {
             ("call", "tool", json!("[1]")),
         ] {
             let error = tool_content(&tool_block(id, name, input), None).unwrap_err();
-            assert_eq!(error.kind(), crate::provider::ProviderErrorKind::Protocol);
+            assert_eq!(
+                error.kind(),
+                skyhook_display::provider::ProviderErrorKind::Protocol
+            );
         }
         // An incomplete JSON fragment is not an input.
         let block = tool_block("call", "tool", json!({}));

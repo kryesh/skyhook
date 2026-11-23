@@ -8,22 +8,17 @@ use super::{
     requests::reported_at,
     *,
 };
-use crate::identity::SessionId;
-use crate::session::{
-    CompletedRequest, EntryKind, Message, MessageRole, Projected, Projection, requests::PhaseKind,
-};
-
-/// The checkpoint a projection opens with.
-#[derive(Clone, Copy)]
-pub(in crate::session) enum Opening {
-    /// The agent's latest within the bound.
-    Latest,
-    /// The one a request named, if any.
-    Named(Option<RecordSeq>),
-}
+use crate::session::{CompletedRequest, Projected, Projection};
+use skyhook_display::identity::SessionId;
+use skyhook_display::session::{EntryKind, Message, MessageRole, requests::PhaseKind};
 
 /// `agent`'s latest entry of `kind` at or before `through`.
-fn latest(db: &Db, agent: i64, kind: EntryKind, through: RecordSeq) -> DbResult<Option<RecordSeq>> {
+pub(in crate::session) fn latest(
+    db: &Db,
+    agent: i64,
+    kind: EntryKind,
+    through: RecordSeq,
+) -> DbResult<Option<RecordSeq>> {
     let found = db.query_row(
         "SELECT max(seq) FROM entry WHERE agent = ?1 AND kind = ?2 AND seq <= ?3",
         params![agent, kind, through],
@@ -32,20 +27,16 @@ fn latest(db: &Db, agent: i64, kind: EntryKind, through: RecordSeq) -> DbResult<
     Ok(found.flatten())
 }
 
-/// `agent`'s history through `through`: the checkpoint `opening` names with its
-/// retained sources, then the history fold of the agent's records after its frontier,
-/// from the request the first response after it may answer.
+/// `agent`'s history through `through`: `checkpoint` with its retained sources, then
+/// the history fold of the agent's records after its frontier, from the request the
+/// first response after it may answer.
 pub(in crate::session) fn project(
     db: &Db,
     session: SessionId,
     agent: i64,
-    opening: Opening,
+    checkpoint: Option<RecordSeq>,
     through: RecordSeq,
 ) -> DbResult<Projection> {
-    let checkpoint = match opening {
-        Opening::Latest => latest(db, agent, EntryKind::Compaction, through)?,
-        Opening::Named(checkpoint) => checkpoint,
-    };
     let mut projection = Projection::default();
     let mut frontier = RecordSeq::default();
     if let Some(entry) = checkpoint {
@@ -127,7 +118,7 @@ pub(in crate::session) fn completed_requests(
         |row| {
             Ok(CompletedRequest {
                 context: sequence(row.get(0)?),
-                through: (row.get::<Option<i64>>(1)?).map(|through| sequence(through).message()),
+                through: message_at(row, 1)?,
                 usage: reported_at(row, 2)?,
             })
         },
@@ -195,26 +186,5 @@ pub(super) fn since_agent_request(agent: &str, bound: &str) -> String {
            JOIN model_context x ON x.entry = r.context \
            WHERE q.agent = {agent} AND q.kind = ?2 AND x.purpose = ?3 {bound} \
            ORDER BY q.seq DESC LIMIT 1), 0)"
-    )
-}
-
-/// The context of the request journaled at `entry`, if one was.
-pub(in crate::session) fn request_context(
-    db: &Db,
-    entry: RecordSeq,
-) -> DbResult<Option<RecordSeq>> {
-    db.query_row(
-        "SELECT context FROM model_request WHERE entry = ?1",
-        params![entry],
-        super::decode::entry,
-    )
-}
-
-/// The row of the agent that journaled `entry`.
-pub(in crate::session) fn author(db: &Db, entry: RecordSeq) -> DbResult<Option<i64>> {
-    db.query_row(
-        "SELECT agent FROM entry WHERE seq = ?1",
-        params![entry],
-        |row| Ok(row.get::<i64>(0)?),
     )
 }

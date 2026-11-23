@@ -8,9 +8,10 @@ completes, without a result, once the input is accepted. A running child receive
 without interrupting its current request or tools. Children do not need `receive()` for these
 updates.
 
-A retained child whose job is `completed`, `failed`, or `interrupted` resumes under the same
-job and agent identity, including after a session restart. New instructions are appended to its
-existing conversation. Explicitly `cancelled` children and non-agent jobs cannot be resumed.
+A retained child whose job is `completed`, `failed`, `interrupted`, or `cancelled` resumes under
+the same job and agent identity, including after a session restart. New instructions are appended
+to its existing conversation. A cancelled child is not restarted when the session continues or is
+reopened, only when it is sent input. Cancelled non-agent jobs cannot be resumed.
 `jobs({job})` then exposes the latest run's saved result, not an archive of earlier results;
 the child conversation and messages already delivered to the parent remain intact. A final reply
 whose completion the parent had yet to receive when the child resumed, as when input races that
@@ -21,6 +22,10 @@ After a session interruption, retry resumes every retained failed/interrupted ch
 selecting them individually. A child-only retry leaves a parent waiting on work untouched and
 does not add a root model request. Retrying without an instruction continues the same history
 without adding a synthetic message.
+
+A child whose turn fails on its model provider fails its job with only the failure's class, such
+as `the child's model request failed: Authentication`; the provider's message stays in the session's
+record for the person.
 
 A child's result is `{messages?, reply}`: `reply` is its final reply. A background child's
 earlier visible text replies arrive as message events without waiting for the child job to
@@ -175,9 +180,10 @@ waits on keep waiting.
 
 Launch with `bg: true`, do independent work, then yield for events and inspect status.
 `wait` resolves when the agent can act: if other foreground work is still running, it keeps
-waiting; otherwise any pending event resolves it. Each notification resolves a given caller's
-`wait` once, without consuming the notification content. The next model request receives the
-accumulated events together. A wait timeout ends the wait, not the job. A child must finish or
+waiting; otherwise pending input, a job notification, a child message, or the end of another
+call in the same response resolves it. Each notification resolves a given caller's `wait` once,
+without consuming the notification content. The next model request receives the accumulated
+events together. A wait timeout ends the wait, not the job. A child must finish or
 cancel all owned work before it can finish; root background services remain managed by the live
 session. In headless mode,
 shutdown cancels and drains outstanding work, so workflows must await work they need completed.

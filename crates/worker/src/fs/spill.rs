@@ -57,19 +57,9 @@ impl From<SpillName> for (String, String) {
     }
 }
 
-/// This machine's spill directory, when its user has a cache directory:
-/// `$XDG_CACHE_HOME/skyhook/spill`, else `~/.cache/skyhook/spill`; on Windows
-/// `%LOCALAPPDATA%\skyhook\spill`, whose inherited access is the user's alone.
+/// This machine's spill directory: `spill` in its [Skyhook cache directory](super::cache).
 pub fn root() -> Option<PathBuf> {
-    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    let cache = match cfg!(windows) {
-        true => PathBuf::from(set("LOCALAPPDATA")?),
-        false => match set("XDG_CACHE_HOME") {
-            Some(cache) => PathBuf::from(cache),
-            None => std::env::home_dir()?.join(".cache"),
-        },
-    };
-    Some(cache.join("skyhook").join("spill"))
+    Some(super::cache()?.join("spill"))
 }
 
 /// A spill file as its machine resolved it: the path that names it there, and that
@@ -136,21 +126,10 @@ impl From<SpillError> for io::Error {
 pub fn place(root: Option<&Path>, name: &SpillName) -> Result<SpillFile, SpillError> {
     let root = root.ok_or(SpillError::NoCacheDirectory)?;
     let directory = root.join(&name.session);
-    let mut create = fs::DirBuilder::new();
-    create.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut create, 0o700);
-    create.create(&directory).map_err(SpillError::At)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let found = fs::symlink_metadata(&directory).map_err(SpillError::At)?;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let own = found.uid() == unsafe { libc::geteuid() };
-        if !(found.is_dir() && own && found.mode() & 0o077 == 0) {
-            return Err(SpillError::Shared);
-        }
-    }
+    super::private_directory(&directory).map_err(|unprivate| match unprivate {
+        super::Unprivate::Shared => SpillError::Shared,
+        super::Unprivate::At(error) => SpillError::At(error),
+    })?;
     let directory = super::canonical(&directory).map_err(SpillError::At)?;
     let path = directory.join(&name.file);
     let text = |part: &std::ffi::OsStr| part.to_str().map(str::to_owned);

@@ -1,9 +1,11 @@
-//! Terminal status, output completeness, usage accounting, and safe tool discard.
+//! Terminal status, the terminal output as each item's latest statement, usage
+//! accounting, and safe tool discard.
+use super::decoder::Item;
 use super::events::Event;
-use super::native::NativeItem;
+use super::native::{self, ItemStatus, NativeItem, is_foreign};
 use super::*;
 use crate::provider::codec::{
-    common::StopReason,
+    common::{StopReason, position},
     usage::{Counters, InputAccounting, Observed, Spelling},
 };
 
@@ -44,94 +46,139 @@ impl Decoder {
             "completed" if kind == Event::Completed => cut(),
             _ => return Err(NATIVE.error("terminal response status disagrees with event")),
         };
-        // Some services leave out the items they streamed; those stand on their own.
-        let output = match response.get("output") {
-            None => &[][..],
-            Some(_) => array(response, "output")?.as_slice(),
-        };
-        // The one report is final; the prompt total includes its cached part.
-        let usage = response
-            .get("usage")
-            .and_then(|usage| Observed::read(usage, &USAGE))
-            .map(|observed| Counters::new(InputAccounting::PromptTotal).observe(observed));
-        self.complete_response(output, usage, finish, events)
-    }
-
-    fn complete_response(
-        &mut self,
-        output: &[Value],
-        usage: Option<Usage>,
-        finish: Finish,
-        events: &mut Vec<ResponseEvent>,
-    ) -> Result<(), ProviderError> {
         // An error finish fails the attempt whatever state its output is in.
         if let Finish::Error(_) = finish {
             return finish.complete(Vec::new()).map(drop);
         }
-        let truncated = finish != Finish::Normal;
-        let omitted = output.is_empty()
-            && self.items.values().all(|item| {
-                item.snapshot().is_some() || (truncated && item.kind() == ItemKind::ToolCall)
-            });
-        // Reserve stable identities before attempting semantic aliases:
-        // a new terminal-only item with equal text must not steal an
-        // existing item that is also explicitly present in the output.
-        let retained: BTreeSet<_> = output
-            .iter()
-            .filter_map(|native| self.item_by_id(native.get("id")?.as_str()?))
-            .collect();
-        let alias_candidates = self
-            .items
-            .keys()
-            .filter(|id| !retained.contains(id))
-            .copied()
-            .collect();
-        let mut seen = BTreeSet::new();
-        for native in output
-            .iter()
-            .filter(|native| !super::native::is_foreign(native))
-        {
-            let native = NativeItem::parse(native)?;
-            // Stable native IDs take precedence over terminal array
-            // position. Regenerated IDs require unique semantic evidence.
-            let id = self.snapshot_index(native, None, Some(&alias_candidates))?;
-            if !seen.insert(id) {
-                return Err(NATIVE.error("duplicate terminal output item"));
-            }
-            if truncated && self.items[&id].kind() == ItemKind::ToolCall {
-                if native.kind != ItemKind::ToolCall {
-                    return Err(NATIVE.error("final output item identity changed"));
+        // An output that holds items is the response, in its order, whatever IDs it
+        // regenerated and however few of its items are represented; some services
+        // leave the output empty, and the items as streamed stand.
+        let output = match response.get("output") {
+            None => &[][..],
+            Some(_) => array(response, "output")?.as_slice(),
+        };
+        let mut named = Vec::new();
+        for raw in output.iter().filter(|raw| !is_foreign(raw)) {
+            let native = NativeItem::parse(raw)?;
+            let at = self.item(Some(native.id), None, native.kind)?;
+            let item = self.items.get_mut(&at).expect("resolved item");
+            item.state(raw, native.status);
+            named.push(at);
+        }
+        if !output.is_empty() {
+            // Each item keeps its position unless that would put it before one the
+            // output names earlier. Positions move only here, after the last lookup
+            // by ID or output index, which the end of the response leaves behind.
+            let mut items = BTreeMap::new();
+            let mut next = 0;
+            for at in named {
+                if let Some(item) = self.items.remove(&at) {
+                    let at = at.max(next);
+                    next = at
+                        .checked_add(1)
+                        .ok_or_else(|| NATIVE.error("output index overflow"))?;
+                    items.insert(at, item);
                 }
+            }
+            self.items = items;
+        }
+        // Even syntactically complete tools are unsafe on an abnormal stop; they
+        // never become executable calls.
+        let truncated = finish != Finish::Normal;
+        let mut items = Vec::new();
+        for (at, item) in &self.items {
+            if truncated && item.kind == ItemKind::ToolCall {
                 continue;
             }
-            self.end(id, native, true)?;
+            // An item the server never stated did not provably finish, and tolerating
+            // omitted fields never overrides an item's own word that it stopped short.
+            match (&item.statement, item.status) {
+                _ if truncated => {}
+                (None, _) => {
+                    return Err(NATIVE.error("terminal response omitted a streamed output item"));
+                }
+                (Some(_), Some(ItemStatus::InProgress | ItemStatus::Incomplete)) => {
+                    return Err(NATIVE.error("normal response holds an unfinished output item"));
+                }
+                (Some(_), None | Some(ItemStatus::Completed)) => {}
+            }
+            items.push(self.build(*at, item)?);
         }
-        // Tolerating omitted fields never overrides an item's own word that it stopped short.
-        if !truncated && !self.unfinished.is_empty() {
-            return Err(NATIVE.error("normal response holds an unfinished output item"));
-        }
-        if !omitted
-            && self.items.iter().any(|(id, item)| {
-                !seen.contains(id) && !(truncated && item.kind() == ItemKind::ToolCall)
-            })
+        // The one report is final; the prompt total includes its cached part.
+        if let Some(usage) = response
+            .get("usage")
+            .and_then(|usage| Observed::read(usage, &USAGE))
         {
-            return Err(NATIVE.error("terminal response omitted a streamed output item"));
-        }
-        // Even syntactically complete tools are unsafe on an abnormal stop;
-        // they never become executable calls. Every other item is complete
-        // from its received state, whether the terminal output repeated it or not.
-        let items = self
-            .items
-            .iter()
-            .filter(|(_, item)| !(truncated && item.kind() == ItemKind::ToolCall))
-            .map(|(id, item)| item.build(*id, &self.model, &self.scope))
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(usage) = usage {
+            let usage = Counters::new(InputAccounting::PromptTotal).observe(usage);
             events.push(ResponseEvent::Usage(usage));
         }
         self.completed = true;
         events.push(ResponseEvent::End(finish.complete(items)?));
         Ok(())
+    }
+
+    /// An item as its latest statement says, with the text it leaves out as streamed.
+    fn build(&self, at: usize, item: &Item) -> Result<AssistantItem, ProviderError> {
+        let (id, position) = (item.id.clone(), position(at)?);
+        let stated = match (&item.statement, item.kind) {
+            (statement, ItemKind::ToolCall) => {
+                let raw = statement
+                    .as_ref()
+                    .expect("calls are built only once stated");
+                let call = native::function_call(raw)?;
+                // Placeholder final arguments must not erase streamed ones.
+                let call = if call.arguments().is_empty() && !item.arguments.trim().is_empty() {
+                    let arguments = Value::Object(arguments(&item.arguments)?);
+                    ToolCall::new(call.id(), call.name(), arguments)
+                        .map_err(|error| NATIVE.error(error.to_string()))?
+                } else {
+                    call
+                };
+                return Ok(AssistantItem::ToolCall { id, position, call });
+            }
+            (None, _) => BTreeMap::new(),
+            (Some(raw), kind) => final_parts(raw, kind)?,
+        };
+        let mut parts = item.parts.clone();
+        parts.extend(stated.clone());
+        if item.kind == ItemKind::Reasoning {
+            let received: Vec<_> = item.parts.keys().copied().collect();
+            if let Some(content) = reasoning::restated(&parts, &stated, &received) {
+                parts.retain(|part, _| reasoning::in_content(*part) != content);
+            }
+        }
+        let blocks = parts
+            .iter()
+            .map(|(part, text)| {
+                Ok(TextBlock {
+                    id: item.block_ref(*part).block,
+                    position: crate::provider::codec::common::position(*part)?,
+                    text: text.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, ProviderError>>()?;
+        Ok(match item.kind {
+            ItemKind::Reasoning => AssistantItem::Reasoning {
+                id,
+                position,
+                blocks,
+                replay: item.statement.as_ref().map(|raw| {
+                    let payload = reasoning::replayed(raw, &parts);
+                    replay(
+                        ReplayFormat::Responses,
+                        &self.model,
+                        &self.scope,
+                        payload,
+                        Binding::Free,
+                    )
+                }),
+            },
+            _ => AssistantItem::Text {
+                id,
+                position,
+                blocks,
+            },
+        })
     }
 }
 
@@ -139,7 +186,7 @@ impl Decoder {
 mod tests {
     use super::super::tests::*;
     use super::*;
-    use crate::provider::ProviderErrorKind;
+    use skyhook_display::provider::ProviderErrorKind;
 
     #[test]
     fn abnormal_terminal_discards_tools_but_preserves_reasoning_and_usage() {
@@ -216,8 +263,28 @@ mod tests {
         assert_eq!(error.kind(), ProviderErrorKind::Protocol);
     }
 
+    /// An output of items this codec does not represent is still the response: a call
+    /// it leaves out never runs.
+    #[test]
+    fn an_output_of_unrepresented_items_replaces_the_streamed_ones() {
+        let hosted = json!({"type":"web_search_call", "id":"ws_1", "status":"completed"});
+        let text = message("msg", "hello");
+        let frames = vec![
+            added(0, call_item()),
+            done(0, call_item()),
+            added(1, text.clone()),
+            done(1, text),
+            completed(vec![hosted]),
+        ];
+        let reduced = assemble(frames).unwrap();
+        assert_eq!(reduced.completion.outcome(), Outcome::Answer);
+        assert!(reduced.items().is_empty());
+    }
+
     /// An item's own word that it stopped short contradicts a normal finish, so it
-    /// never runs; a cut keeps such text and drops such a call, as for any cut.
+    /// never runs, whether the terminal output restates it, restates it silent on its
+    /// status or leaves it out; a cut keeps such text and drops such a call, as for
+    /// any cut.
     #[test]
     fn an_unfinished_item_fails_a_normal_finish_and_survives_a_cut() {
         for status in ["incomplete", "in_progress"] {
@@ -225,12 +292,9 @@ mod tests {
                 let text = item["type"] == "message";
                 let mut unfinished = item.clone();
                 unfinished["status"] = json!(status);
-                for restated in [true, false] {
-                    let output = if restated {
-                        vec![unfinished.clone()]
-                    } else {
-                        vec![]
-                    };
+                let mut silent = item.clone();
+                silent.as_object_mut().unwrap().remove("status");
+                for output in [vec![unfinished.clone()], vec![silent], vec![]] {
                     let frames = |terminal| {
                         vec![
                             added(0, item.clone()),

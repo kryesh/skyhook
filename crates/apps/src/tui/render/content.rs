@@ -11,7 +11,7 @@ use crate::tui::theme::theme;
 use ratatui::Frame;
 use ratatui::style::Style;
 use ratatui::text::Line;
-use skyhook::job::JobState;
+use skyhook_display::job::JobState;
 use unicode_width::UnicodeWidthStr;
 
 /// The transcript rows in view, with selection, focus, running spinners and
@@ -74,9 +74,9 @@ pub(super) fn draw_content(frame: &mut Frame, app: &mut App, navigation_active: 
     }
     // A job card's glyph gives way to the spinner only while it runs; waiting
     // for input keeps its glyph beside the counter.
-    let (projection, live, window) = (&app.projection, &app.snapshot, app.window.as_ref());
+    let (projection, live) = (&app.projection, &app.snapshot);
     let running = |job| {
-        let job = projection.job(live, window, &job);
+        let job = projection.job(live, &job);
         job.is_none_or(|job| job.state == JobState::Running)
     };
     let mut cursor_drawn = false;

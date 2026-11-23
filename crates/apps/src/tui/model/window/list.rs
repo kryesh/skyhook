@@ -1,6 +1,6 @@
 //! A run of consecutive keys read a page at a time.
 use super::super::Gap;
-use skyhook::session::Page;
+use skyhook_display::session::Page;
 use std::ops::{Range, RangeInclusive};
 
 /// Consecutive keys read a page at a time, those kept, and whether more lie past

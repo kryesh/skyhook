@@ -4,7 +4,7 @@
 use thiserror::Error;
 
 use super::{Command, SessionError, SessionStore, core, db};
-use crate::provider::protocol::ModelRequest;
+use skyhook_display::provider::protocol::ModelRequest;
 
 pub(super) fn read_blob(
     db: &crate::db::Db,
@@ -57,7 +57,7 @@ impl SessionStore {
         let bytes = bytes.to_vec();
         // A blob the journal cannot take stops the session, as an append does.
         let insert = move |writer: &mut core::Writer| {
-            writer.shared.read().phase().admits(Command::Journal)?;
+            writer.shared.read().admits(Command::Journal)?;
             writer.write(|db, _| Ok(db::insert_blob(db, blob.sha256, &bytes)?))
         };
         self.inner.core.call(insert).await??;
@@ -100,7 +100,7 @@ impl SessionStore {
         use skyhook_media::{AttachmentRef, ImageFormat, MAX_IMAGE_BYTES};
         // Image blobs carry the format they must sniff as; text blobs carry none.
         let mut blobs = Vec::new();
-        use crate::provider::protocol::{Message, UserContent};
+        use skyhook_display::provider::protocol::{Message, UserContent};
         for message in request.messages() {
             match message {
                 Message::User(content) => {

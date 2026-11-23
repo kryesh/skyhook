@@ -1,10 +1,11 @@
 //! Preserve whole available tool exchanges and identify outputs already carried by history.
-use crate::{
-    job::JobView,
-    session::{CompletedRequest, Message, MessageSeq, Projected, Projection, RecordSeq},
-};
+use crate::session::{CompletedRequest, Projected, Projection};
 use serde::Deserialize;
 use serde_json::Value;
+use skyhook_display::{
+    job::JobView,
+    session::{Message, MessageSeq, RecordSeq},
+};
 use skyhook_worker::job::JobId;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -139,7 +140,7 @@ fn included_view_jobs(view: &JobView, result: Option<&Value>, jobs: &mut BTreeSe
     }
     for capture in presentation
         .into_iter()
-        .flat_map(crate::job::Presentation::captures)
+        .flat_map(skyhook_display::job::Presentation::captures)
     {
         if let Some(page) = &capture.output {
             included_view_jobs(page, page.result.as_ref(), jobs);
@@ -197,9 +198,9 @@ pub(super) fn included_message_jobs(message: &Message, jobs: &mut BTreeSet<JobId
         }
         Message::User(blocks) => {
             for block in blocks {
-                if let crate::session::UserPart::JobEvents { events } = block {
+                if let skyhook_display::session::UserPart::JobEvents { events } = block {
                     for event in events {
-                        if let crate::session::JobEvent::Job(view) = event {
+                        if let skyhook_display::session::JobEvent::Job(view) = event {
                             included_view_jobs(view, view.result.as_ref(), jobs);
                         }
                     }
@@ -214,9 +215,11 @@ pub(super) fn included_message_jobs(message: &Message, jobs: &mut BTreeSet<JobId
 mod tests {
     use super::*;
     use crate::provider::codec::common::tests::envelope;
-    use crate::provider::protocol::{AssistantItem, Binding, ReplayFormat, ToolCall, ToolResult};
-    use crate::session::{SessionEvent, UserPart};
     use serde_json::json;
+    use skyhook_display::provider::protocol::{
+        AssistantItem, Binding, ReplayFormat, ToolCall, ToolResult,
+    };
+    use skyhook_display::session::{SessionEvent, UserPart};
 
     fn user(text: String) -> Message {
         Message::User(vec![UserPart::Text { text }])
@@ -228,7 +231,7 @@ mod tests {
         Projection {
             checkpoint: None,
             messages: messages
-                .map(|(sequence, message)| Projected::unbound(sequence.into(), message))
+                .map(|(sequence, message)| Projected::unbound(RecordSeq::new(sequence), message))
                 .collect(),
         }
     }
@@ -257,7 +260,7 @@ mod tests {
     /// exchange: the input before it is.
     #[test]
     fn committed_state_is_never_the_retained_exchange() {
-        let state = crate::session::RuntimeState {
+        let state = skyhook_display::session::RuntimeState {
             time: chrono::DateTime::UNIX_EPOCH,
             jobs: vec![],
             todos: vec![],
@@ -290,7 +293,10 @@ mod tests {
             });
             // Active creator is no longer visible after an earlier compaction.
             let projected = history([(3, user("tail".repeat(10_000)))]);
-            let exchanges = [(1.into(), exchange.clone()), (2.into(), results.clone())];
+            let exchanges = [
+                (RecordSeq::new(1).message(), exchange.clone()),
+                (RecordSeq::new(2).message(), results.clone()),
+            ];
             let retained = retained_sources(&projected, &[], &exchanges, Retain::Within(8_000));
             // Original message identity is retained, not a visible-only reconstruction.
             assert_eq!(retained[0].message(), &exchange);
@@ -313,8 +319,8 @@ mod tests {
             (18, user("answer".into())),
         ]);
         let reported = |through: u64, prompt| CompletedRequest {
-            context: 2.into(),
-            through: Some(RecordSeq::from(through).message()),
+            context: RecordSeq::new(2),
+            through: Some(RecordSeq::new(through).message()),
             usage: Some(crate::session::tests::usage(prompt, 0, 0)),
         };
         let requests = [reported(1, 1_000), reported(8, 5_000), reported(14, 6_000)];
@@ -344,7 +350,7 @@ mod tests {
         assert_eq!(kept(&shrunk, &projected, 8_000), [12, 14, 18]);
         // Prompts under different model contexts are not compared.
         let mut switched = requests.clone();
-        switched[2].context = 1.into();
+        switched[2].context = RecordSeq::new(1);
         assert_eq!(kept(&switched, &projected, 8_000), [18]);
     }
 
@@ -353,9 +359,10 @@ mod tests {
     /// with their exchange, whichever of them the retained tail starts at.
     #[tokio::test]
     async fn retention_sizes_a_retried_request_by_its_answer_and_keeps_reordered_results() {
-        use crate::provider::ProviderErrorKind;
-        use crate::session::{
-            AttemptFailure, AttemptRef, CompletedOutcome, ModelContext, ModelPurpose, tests,
+        use crate::session::tests;
+        use skyhook_display::provider::ProviderErrorKind;
+        use skyhook_display::session::{
+            AttemptFailure, AttemptRef, CompletedOutcome, ModelPurpose,
         };
         let runtime = crate::tests::TestRuntime::new().await;
         let (store, agent) = (&runtime.store, &runtime.agent);
@@ -374,7 +381,7 @@ mod tests {
             message: message.message(),
             outcome: CompletedOutcome::Answer,
         };
-        let context = ModelContext::test(ModelPurpose::Agent, tests::profile());
+        let context = crate::tests::model_context(ModelPurpose::Agent, tests::profile());
         let start = append(commit(user("start".into()))).await;
         let context = append(SessionEvent::ModelContext { context }).await;
         let requested = |through: RecordSeq| SessionEvent::ModelRequested {

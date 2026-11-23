@@ -4,10 +4,11 @@
 
 use super::entries::{Dep, presents};
 use super::window::List;
-use skyhook::session::{
-    EventRecord, Fact, JobEvent, Message, Page, PageFacts, RecordSeq, RequestRecord, RequestSeq,
-    SessionEvent, TranscriptPage, UserPart,
+use skyhook_display::session::{
+    EventRecord, Fact, Page, PageFacts, RecordSeq, RequestRecord, RequestSeq, SessionEvent,
+    TranscriptPage,
 };
+use skyhook_display::shown;
 use skyhook_worker::job::JobId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -117,7 +118,7 @@ impl Transcript {
     pub(super) fn retain_facts(&mut self) {
         let (run, records, facts) = (self.run.kept(), &self.records, &mut self.facts);
         let held = |sequence| held(run, records, sequence);
-        let message = |message: &skyhook::session::MessageSeq| held((*message).into());
+        let message = |message: &skyhook_display::session::MessageSeq| held((*message).into());
         facts.answers.retain(|answer, _| message(answer));
         facts.results.retain(|(call, _), _| message(call));
         facts.admitted.retain(|(call, _)| message(call));
@@ -150,21 +151,4 @@ impl Transcript {
 /// agent's records are in sequence order, as their ordinals are.
 fn held(run: &[u64], records: &HashMap<u64, Arc<EventRecord>>, sequence: RecordSeq) -> bool {
     (run.binary_search_by_key(&sequence, |ordinal| records[ordinal].sequence)).is_ok()
-}
-
-/// The jobs `record` shows: one it creates, and those its notifications name.
-pub fn shown(record: &EventRecord) -> Vec<JobId> {
-    match &record.event {
-        SessionEvent::JobCreated { job, .. } => vec![*job],
-        SessionEvent::MessageCommitted {
-            message: Message::User(parts),
-        } => {
-            let events = parts.iter().flat_map(|part| match part {
-                UserPart::JobEvents { events } => events.as_slice(),
-                _ => &[],
-            });
-            events.filter_map(JobEvent::job).collect()
-        }
-        _ => Vec::new(),
-    }
 }

@@ -1,100 +1,25 @@
 //! Registration: typed admission and the catalog builder.
 
-use std::{future::Future, sync::Arc};
+use std::sync::Arc;
 
 use schemars::JsonSchema;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use skyhook_tools::schema::input_schema_for;
 
 use super::{
-    AdmittedInput, Arguments, FlownInvocation, Invocation, JobLocation, PathArgument,
-    RegisteredTool, RegistryError, ToolOptions, ToolPlacement,
+    Admitted, Arguments, RegisteredTool, RegistryError, ToolOptions, ToolPlacement,
     envelope::{NAME, TARGET, name_schema},
-    options::{ArgumentHooks, SchemaOrigin},
+    options::SchemaOrigin,
     schema::{
-        add_conditional, check_conditional, compile_schema, tags_first, validate_name,
-        validate_output_schema, validate_schema,
+        add_conditional, check_conditional, tags_first, validate_name, validate_output_schema,
+        validate_schema,
     },
     surface::{CatalogTools, Compiled, GeneratedToolDefinition, OutputSchema, ToolRegistry},
 };
-use crate::remote::{Landed, PreparedConnection};
-use crate::tool::policy::{Capability, CapabilitySet, PermissionUse};
-use crate::tool::{ToolContext, ToolError};
-use futures_util::future::BoxFuture;
+use skyhook_display::tool::policy::{Capability, CapabilitySet};
 use skyhook_tools::target::ExecutionLocation;
 use skyhook_tools::{arguments::deserialize_arguments, error::AdmissionError};
-use tokio::sync::oneshot;
-
-/// A registration's admitted input with the hooks and handler that consume it.
-struct TypedInput<A> {
-    input: A,
-    hooks: Arc<ArgumentHooks<A>>,
-    invoke: Arc<dyn Fn(A) -> Invocation + Send + Sync>,
-    /// The invocation of its operation once that flew.
-    flown: Option<oneshot::Receiver<FlownInvocation<A>>>,
-}
-
-impl<A: Send + 'static> AdmittedInput for TypedInput<A> {
-    fn paths(&mut self) -> Vec<PathArgument<'_>> {
-        (self.hooks.paths.as_ref()).map_or_else(Vec::new, |paths| paths(&mut self.input))
-    }
-
-    fn permissions(
-        &self,
-        location: &ExecutionLocation,
-    ) -> Result<Vec<PermissionUse>, AdmissionError> {
-        (self.hooks.permissions.as_ref()).map_or(Ok(Vec::new()), |permissions| {
-            permissions(location, &self.input)
-        })
-    }
-
-    fn job_location(&self) -> Option<JobLocation> {
-        (self.hooks.location.as_ref()).map(|location| location(&self.input))
-    }
-
-    fn result_schema(&self) -> Option<Value> {
-        (self.hooks.result.as_ref()).map(|result| result(&self.input))
-    }
-
-    fn source(&self) -> Option<&skyhook_tools::target::TargetedPath> {
-        (self.hooks.source.as_ref()).and_then(|source| source(&self.input))
-    }
-
-    fn fly(
-        &mut self,
-        connection: &PreparedConnection,
-        location: &ExecutionLocation,
-        spills: skyhook_tools::spec::Spills,
-    ) -> Option<BoxFuture<'static, Result<Landed, AdmissionError>>> {
-        let (Some(fly), Some(paths)) = (&self.hooks.flight, &self.hooks.paths) else {
-            return None;
-        };
-        let request = skyhook_tools::path::request(&paths(&mut self.input), location)?;
-        let site = (location.clone(), spills);
-        let flight = fly(&mut self.input, request, connection.clone(), site);
-        let (flown, invocation) = oneshot::channel();
-        self.flown = Some(invocation);
-        Some(Box::pin(async move {
-            let (landed, invocation) = flight.await?;
-            let _ = flown.send(invocation);
-            Ok(landed)
-        }))
-    }
-
-    fn invoke(self: Box<Self>) -> Invocation {
-        let Self {
-            input,
-            invoke,
-            flown,
-            ..
-        } = *self;
-        match flown.and_then(|mut flown| flown.try_recv().ok()) {
-            Some(flown) => flown(input),
-            None => invoke(input),
-        }
-    }
-}
 
 #[derive(Default)]
 pub struct ToolRegistryBuilder {
@@ -116,159 +41,41 @@ impl ToolRegistryBuilder {
         Ok(self)
     }
 
-    /// Register a built-in tool whose typed input `I` admits into its handler's input
-    /// `A`; `invoke` runs the admitted input. Its schema compiles at its first call: a
-    /// test compiles every built-in's.
-    pub fn register_checked<I, A>(
+    /// Register a tool whose typed input `I` admits into its call: `admit` refuses,
+    /// before authorization, arguments the schema accepts but the call cannot hold,
+    /// such as a combination of fields. Its schema compiles at its first call: a test
+    /// compiles every built-in's.
+    pub fn register<I: DeserializeOwned + JsonSchema + 'static>(
         &mut self,
         name: impl Into<String>,
         description: impl Into<String>,
-        options: ToolOptions<A>,
-        admission: impl Fn(I) -> Result<A, AdmissionError> + Send + Sync + 'static,
-        invoke: impl Fn(A) -> Invocation + Send + Sync + 'static,
-    ) -> Result<&mut Self, RegistryError>
-    where
-        I: DeserializeOwned + JsonSchema + 'static,
-        A: Send + 'static,
-    {
+        options: ToolOptions,
+        admit: impl Fn(I) -> Result<Admitted, AdmissionError> + Send + Sync + 'static,
+    ) -> Result<&mut Self, RegistryError> {
         let schema = input_schema_for::<I>();
         let typed = schema.clone();
-        let admission =
-            move |arguments: &Arguments| admission(deserialize_arguments::<I>(&typed, arguments)?);
-        self.register_schema(name, description, schema, options, admission, invoke)
+        let admit = move |arguments: &Arguments, _: &ExecutionLocation| {
+            admit(deserialize_arguments::<I>(&typed, arguments)?)
+        };
+        self.register_schema(name, description, schema, options, admit)
     }
 
-    /// Register a host's tool: schemars accepts declared constraints, such as a
-    /// pattern, without checking them, so its typed schema compiles here.
-    fn register_host<I, A>(
-        &mut self,
-        name: impl Into<String>,
-        description: impl Into<String>,
-        options: ToolOptions<A>,
-        admission: impl Fn(I) -> Result<A, AdmissionError> + Send + Sync + 'static,
-        invoke: impl Fn(A) -> Invocation + Send + Sync + 'static,
-    ) -> Result<&mut Self, RegistryError>
-    where
-        I: DeserializeOwned + JsonSchema + 'static,
-        A: Send + 'static,
-    {
-        compile_schema(&input_schema_for::<I>())?;
-        self.register_checked(name, description, options, admission, invoke)
-    }
-
-    pub fn register<I, O, F, Fut>(
-        &mut self,
-        name: impl Into<String>,
-        description: impl Into<String>,
-        options: ToolOptions<I>,
-        handler: F,
-    ) -> Result<&mut Self, RegistryError>
-    where
-        I: DeserializeOwned + JsonSchema + Send + 'static,
-        O: Serialize + JsonSchema + Send + 'static,
-        F: Fn(ToolContext, I) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<O, ToolError>> + Send + 'static,
-    {
-        self.register_admitted::<I, I, O, _, _>(name, description, options, Ok, handler)
-    }
-
-    /// Register a tool whose typed input `I` admits into its handler's input `A`:
-    /// `admission` refuses, before authorization, arguments the schema accepts but
-    /// `A` cannot hold, such as a combination of fields.
-    pub fn register_admitted<I, A, O, F, Fut>(
-        &mut self,
-        name: impl Into<String>,
-        description: impl Into<String>,
-        mut options: ToolOptions<A>,
-        admission: impl Fn(I) -> Result<A, AdmissionError> + Send + Sync + 'static,
-        handler: F,
-    ) -> Result<&mut Self, RegistryError>
-    where
-        I: DeserializeOwned + JsonSchema + 'static,
-        A: Send + 'static,
-        O: Serialize + JsonSchema + Send + 'static,
-        F: Fn(ToolContext, A) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<O, ToolError>> + Send + 'static,
-    {
-        if !options.declares_result() {
-            options = options.result::<O>();
-        }
-        let handler = Arc::new(handler);
-        self.register_host(name, description, options, admission, move |input| {
-            let handler = handler.clone();
-            Invocation::new(move |context| {
-                let future = handler(context, input);
-                async move { super::serialized(future.await?) }
-            })
-        })
-    }
-
-    /// Register a typed input with an already-constructed output product; `O`
-    /// supplies only the advertised result schema. The product is never
-    /// serialized, so its captures and images survive to completion.
-    #[cfg(test)]
-    pub(crate) fn register_product<I, O, F, Fut>(
-        &mut self,
-        name: impl Into<String>,
-        description: impl Into<String>,
-        mut options: ToolOptions<I>,
-        handler: F,
-    ) -> Result<&mut Self, RegistryError>
-    where
-        I: DeserializeOwned + JsonSchema + Send + 'static,
-        O: JsonSchema + 'static,
-        F: Fn(ToolContext, I) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<crate::tool::ToolOutput, ToolError>> + Send + 'static,
-    {
-        if !options.declares_result() {
-            options = options.result::<O>();
-        }
-        let handler = Arc::new(handler);
-        self.register_host(name, description, options, Ok, move |input| {
-            let handler = handler.clone();
-            Invocation::new(move |context| handler(context, input))
-        })
-    }
-
-    /// Register a tool whose job completes without a result.
-    #[cfg(test)]
-    pub(crate) fn register_unit<I, F, Fut>(
-        &mut self,
-        name: impl Into<String>,
-        description: impl Into<String>,
-        options: ToolOptions<I>,
-        handler: F,
-    ) -> Result<&mut Self, RegistryError>
-    where
-        I: DeserializeOwned + JsonSchema + Send + 'static,
-        F: Fn(ToolContext, I) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<(), ToolError>> + Send + 'static,
-    {
-        let handler = Arc::new(handler);
-        self.register_host(name, description, options, Ok, move |input| {
-            let handler = handler.clone();
-            Invocation::unit(move |context| handler(context, input))
-        })
-    }
-
-    /// Register a tool described by `input_schema`, whose arguments `admission`
-    /// turns into its handler's input `A` before authorization; `invoke` runs the
-    /// admitted input.
-    pub fn register_schema<A: Send + 'static>(
+    /// Register a tool described by `input_schema`, whose arguments `admit` admits,
+    /// before authorization, at the location the call runs at.
+    pub fn register_schema(
         &mut self,
         name: impl Into<String>,
         description: impl Into<String>,
         input_schema: Value,
-        mut options: ToolOptions<A>,
-        admission: impl Fn(&Arguments) -> Result<A, AdmissionError> + Send + Sync + 'static,
-        invoke: impl Fn(A) -> Invocation + Send + Sync + 'static,
+        mut options: ToolOptions,
+        admit: impl Fn(&Arguments, &ExecutionLocation) -> Result<Admitted, AdmissionError>
+        + Send
+        + Sync
+        + 'static,
     ) -> Result<&mut Self, RegistryError> {
         let all: CapabilitySet = Capability::ALL.into_iter().collect();
-        // A computed root is validated in its widest built-in form. The typed schema is
-        // validated too; forms only a host capability selects rely on
-        // `ToolOptions::computed_schema`'s contract to select from it.
         // Only a typed schema with nothing computed into it is known to compile.
-        let fixed = options.computed_schema.is_none() && options.conditional_inputs.is_empty();
+        let fixed = options.conditional_inputs.is_empty();
         let compiled = match (fixed, options.schema_origin) {
             (true, SchemaOrigin::Native) => Compiled::OnFirstUse,
             _ => Compiled::AsOffered,
@@ -278,29 +85,21 @@ impl ToolRegistryBuilder {
             SchemaOrigin::External => Compiled::AsOffered,
         };
         validate_schema(&input_schema, typed)?;
-        let widest = match (options.computed_schema.as_ref()).and_then(|computed| computed(&all)) {
-            Some(widest) => {
-                validate_schema(&widest, Compiled::AsOffered)?;
-                widest
-            }
-            None => input_schema.clone(),
-        };
         if options.execution.placement == ToolPlacement::TargetedWorkspace {
-            if widest["properties"].get(TARGET).is_some() {
+            if input_schema["properties"].get(TARGET).is_some() {
                 return Err(RegistryError::ReservedTarget);
             }
             options = options.conditional_input(
                 TARGET,
                 Capability::Targets,
-                skyhook_tools::target::TargetRef::schema(),
+                skyhook_config::target::TargetRef::schema(),
             );
         }
         let name = name.into();
         validate_name(&name)?;
-        check_conditional(&widest, &options.conditional_inputs, "input")?;
+        check_conditional(&input_schema, &options.conditional_inputs, "input")?;
         let ToolOptions {
             execution,
-            hooks,
             supports_background,
             schema_origin,
             script_binding,
@@ -308,14 +107,8 @@ impl ToolRegistryBuilder {
             root_required,
             conditional_inputs,
             conditional_outputs,
-            computed_schema,
             output_schema,
         } = options;
-        if hooks.result.is_some() && !conditional_outputs.is_empty() {
-            return Err(RegistryError::Schema(
-                "internal result schemas cannot add conditional outputs".to_owned(),
-            ));
-        }
         let output_schema = match output_schema {
             Some(base) if !conditional_outputs.is_empty() => {
                 check_conditional(&base.generate(&all), &conditional_outputs, "output")?;
@@ -332,16 +125,13 @@ impl ToolRegistryBuilder {
             validate_output_schema(&schema.generate(&all))?;
         }
         let supports_name = execution.supports_name;
-        if supports_name && widest["properties"].get(NAME).is_some() {
+        if supports_name && input_schema["properties"].get(NAME).is_some() {
             return Err(RegistryError::Schema(
                 "named tools reserve the name argument for job metadata".to_owned(),
             ));
         }
         let schema = move |capabilities: &CapabilitySet| {
-            let mut schema = match &computed_schema {
-                Some(computed) => computed(capabilities)?,
-                None => input_schema.clone(),
-            };
+            let mut schema = input_schema.clone();
             if supports_name {
                 super::schema::add_schema_property(&mut schema, NAME, name_schema());
             }
@@ -351,8 +141,6 @@ impl ToolRegistryBuilder {
             tags_first(&mut schema);
             Some(schema)
         };
-        let hooks = Arc::new(hooks);
-        let invoke: Arc<dyn Fn(A) -> Invocation + Send + Sync> = Arc::new(invoke);
         let definition = GeneratedToolDefinition {
             name,
             description: description.into(),
@@ -373,14 +161,7 @@ impl ToolRegistryBuilder {
             Arc::new(RegisteredTool {
                 definition,
                 execution,
-                admit: Arc::new(move |arguments| {
-                    Ok(Box::new(TypedInput {
-                        input: admission(arguments)?,
-                        hooks: hooks.clone(),
-                        invoke: invoke.clone(),
-                        flown: None,
-                    }))
-                }),
+                admit: Arc::new(admit),
             }),
         );
         Ok(self)
@@ -395,6 +176,7 @@ impl ToolRegistryBuilder {
 mod tests {
     use super::*;
     use crate::tool::catalog::AgentLevel;
+    use serde::Serialize;
 
     #[derive(serde::Deserialize, JsonSchema)]
     struct Empty {}
@@ -428,11 +210,13 @@ mod tests {
         }
         let mut builder = ToolRegistryBuilder::default();
         builder
-            .register::<Input, Output, _, _>(
+            .register::<Input>(
                 "contracts",
                 "serde contracts",
-                ToolOptions::default(),
-                |_, _| async { unreachable!("schema-only fixture") },
+                ToolOptions::default().result::<Output>(),
+                crate::tests::serving::<Input, Output, _>(|_, _| async {
+                    unreachable!("schema-only fixture")
+                }),
             )
             .unwrap();
         let tool = builder.build().get("contracts").unwrap();
@@ -501,17 +285,22 @@ mod tests {
         let mut builder = ToolRegistryBuilder::default();
         let handler = |_, _: Input| async { Ok(String::new()) };
         builder
-            .register::<Input, String, _, _>(
+            .register::<Input>(
                 "nested",
                 "Nested input",
-                options("/$defs/Inner"),
-                handler,
+                options("/$defs/Inner").result::<String>(),
+                crate::tests::serving(handler),
             )
             .unwrap();
         let missing = options("/$defs/Missing");
         assert!(
             builder
-                .register::<Input, String, _, _>("bad", "Bad", missing, handler)
+                .register::<Input>(
+                    "bad",
+                    "Bad",
+                    missing.result::<String>(),
+                    crate::tests::serving(handler)
+                )
                 .is_err()
         );
         let registry = builder.build();
@@ -553,22 +342,29 @@ mod tests {
         let handler = |_, _: Input| async { Ok(String::new()) };
         let options = ToolOptions::default();
         builder
-            .register::<Input, String, _, _>("tagged", "Tagged", options, handler)
+            .register::<Input>(
+                "tagged",
+                "Tagged",
+                options.result::<String>(),
+                crate::tests::serving(handler),
+            )
             .unwrap();
         builder
-            .register::<Empty, String, _, _>(
+            .register::<Empty>(
                 "computed",
                 "Computed tagged input",
-                ToolOptions::default().computed_input("operation", |_| {
-                    Some(serde_json::json!({
-                        "oneOf":[{"type":"object","properties":{
-                            "value":{"type":"string"},"action":{"const":"record"}
-                        },"required":["value","action"]},{"type":"object","properties":{
-                            "value":{"type":"string"},"mode":{"enum":["x"]}
-                        }}]
-                    }))
-                }),
-                |_, _| async { Ok(String::new()) },
+                ToolOptions::default()
+                    .computed_input("operation", |_| {
+                        Some(serde_json::json!({
+                            "oneOf":[{"type":"object","properties":{
+                                "value":{"type":"string"},"action":{"const":"record"}
+                            },"required":["value","action"]},{"type":"object","properties":{
+                                "value":{"type":"string"},"mode":{"enum":["x"]}
+                            }}]
+                        }))
+                    })
+                    .result::<String>(),
+                crate::tests::serving(|_, _| async { Ok(String::new()) }),
             )
             .unwrap();
         let registry = builder.build();

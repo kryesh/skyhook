@@ -13,34 +13,34 @@ mod reader;
 mod saved;
 mod shape;
 mod stream;
-use args::Selection;
 pub(crate) use args::{DEFAULT_LIMIT, MAX_CONTEXT, Selectors, count};
-pub use args::{OutputArgs, PageLimit, PageUnit};
+pub use args::{OutputArgs, PageLimit};
 #[cfg(test)]
-pub(crate) use captures::create_capture;
-pub use captures::{CaptureDescriptor, FieldFile};
+pub(crate) use captures::StoredCapture;
 pub(crate) use captures::{CompletedCapture, HostOutput};
 pub(crate) use files::{HeldFile, Reach, TargetFiles};
 pub(crate) use finalization::prepare_completed;
-pub use products::{
-    Continuation, ElementPage, LinePage, Match, MatchPage, MemberPage, NumberedLine, OutputPreview,
-    OutputSelection, OutputTruncation, PageLines, PresentedOutput,
-};
+pub(crate) use preview::Preview;
+pub use products::{OutputSelection, PresentedOutput};
 pub(crate) use projection::{fill_absent, presented_fields};
 use reader::Source;
 use saved::{Held, Stored, hydrate, prepare_document};
-pub(crate) use saved::{Output, Saved, presented_size};
+pub(crate) use saved::{Output, Saved, presented};
 
-use super::{JobError, JobManager, ViewKind, views};
+use super::{JobError, JobManager};
+use skyhook_display::job::ViewKind;
 
-use crate::tool::policy::CapabilitySet;
 use crate::{
     session::{CaptureRow, OutputRows, SharedDb, StagedCapture},
     tool::ToolError,
 };
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use skyhook_display::job::output::{
+    CaptureDescriptor, FieldFile, FilePlace, LinePage, NumberedLine, OutputPreview, PageLines,
+    PageUnit,
+};
+use skyhook_display::tool::policy::CapabilitySet;
 use skyhook_tools::{
     diagnostic::DiagnosticViewer,
     output::{CaptureKind, FieldPointer, Presented},
@@ -76,8 +76,15 @@ pub(crate) struct Spill {
 
 impl Default for Spill {
     fn default() -> Self {
+        Self::kept_in(skyhook_worker::fs::spill::root())
+    }
+}
+
+impl Spill {
+    /// Large output kept in files under `root`, or with none not kept.
+    pub(crate) fn kept_in(root: Option<std::path::PathBuf>) -> Self {
         Self {
-            root: skyhook_worker::fs::spill::root(),
+            root,
             bytes: skyhook_base::limits::SAVED_FIELD_BYTES,
         }
     }
@@ -98,6 +105,9 @@ pub(crate) enum OutputOptions<'a> {
         fit: Fit,
         reach: Option<&'a dyn Reach>,
     },
+    /// Host inspection of a delivered job, presenting the projection its notification
+    /// was sized with when one was made.
+    Delivered(&'a Option<Option<Preview>>),
 }
 
 /// How much of a finished result a whole read presents.
@@ -117,40 +127,6 @@ impl JobManager {
         self.run_output(id, invocation)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn present_output(
-        &self,
-        args: OutputArgs,
-        capabilities: &CapabilitySet,
-    ) -> Result<Value, ToolError> {
-        let presented = self.present_output_with(
-            args,
-            super::CancellationToken::new(),
-            capabilities,
-            OutputOptions::Model {
-                kind: ViewKind::Inspection,
-                reader: None,
-                fit: Fit::Preview,
-                reach: None,
-            },
-        );
-        let presented = presented.await?;
-        self.acknowledge(presented.acknowledges).await?;
-        Ok(presented.into_view())
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn inspect_output(
-        &self,
-        args: OutputArgs,
-        cancellation: super::CancellationToken,
-        capabilities: &CapabilitySet,
-    ) -> Result<Value, ToolError> {
-        self.present_output_with(args, cancellation, capabilities, OutputOptions::Host)
-            .await
-            .map(PresentedOutput::into_view)
-    }
-
     /// Host inspection with automatic pages for captures absent from the whole
     /// presentation: a running job's from their last page, so that repeated
     /// inspection follows them. Any explicit selection (including `context: 0`)
@@ -163,7 +139,7 @@ impl JobManager {
     pub async fn inspect_output_with_captures(
         &self,
         args: OutputArgs,
-        cancellation: super::CancellationToken,
+        cancellation: crate::job::CancellationToken,
         capabilities: &CapabilitySet,
     ) -> Result<PresentedOutput, ToolError> {
         use futures_util::{StreamExt, stream};
@@ -220,19 +196,25 @@ impl JobManager {
     pub(crate) async fn present_output_with<'a>(
         &self,
         args: OutputArgs,
-        cancellation: super::CancellationToken,
+        cancellation: crate::job::CancellationToken,
         viewer: impl Into<DiagnosticViewer<'a>>,
         options: OutputOptions<'_>,
     ) -> Result<PresentedOutput, ToolError> {
         let viewer = viewer.into();
         let (model, kind, reader, fit, reach) = match options {
-            OutputOptions::Host => (false, ViewKind::Inspection, None, Fit::Preview, None),
+            OutputOptions::Host | OutputOptions::Delivered(_) => {
+                (false, ViewKind::Inspection, None, Fit::Preview, None)
+            }
             OutputOptions::Model {
                 kind,
                 reader,
                 fit,
                 reach,
             } => (true, kind, reader, fit, reach),
+        };
+        let projected = match options {
+            OutputOptions::Delivered(projected) => projected.clone(),
+            _ => None,
         };
         let query = args.admit()?;
         let output_selection = args.selection();
@@ -255,7 +237,7 @@ impl JobManager {
         let question = asked.is_some();
         let kind = if explicit { ViewKind::Inspection } else { kind };
         let mut result = None;
-        let mut annotations = views::Presentation::default();
+        let mut annotations = skyhook_display::job::Presentation::default();
         // The run the envelope shows: a later run's output never presents it.
         let output = self.run_output(args.job, envelope.invocation);
         let wanted = Wanted {
@@ -265,23 +247,28 @@ impl JobManager {
             question,
             fit,
             reaches: reach.is_some(),
+            projected,
         };
         // What the job's target holds of the output is read there with the session's
         // readers let go: a page of one field as it is asked for, and fields a read
         // needs whole before it reads on with them held.
-        let (ran, mut texts) = (&envelope.location, Vec::new());
+        let (ran, mut texts) = (&envelope.spec.location, Vec::new());
         let (saved, shown) = loop {
             let (rows, wanted, cancelled) = (output.clone(), wanted.clone(), cancellation.clone());
             let show = move || {
                 let saved = Saved::load(&rows)?.holding(texts);
-                saved.reading(|saved| wanted.clone().show(saved, &cancelled))
+                match wanted.show(&saved, &cancelled) {
+                    Ok(shown) => Ok((saved, shown)),
+                    Err(error) => Err(saved.failed(error)),
+                }
             };
             match output.reads.hold(show).await? {
                 (_, Shown::Held(held, limit)) => {
                     texts = files::texts(reach, ran, held, limit, &cancellation).await?;
                 }
                 (saved, Shown::File(file)) => {
-                    let page = files::page(reach, ran, file, query.text(), terminal, &cancellation);
+                    let page =
+                        files::page(reach, ran, file, query.clone(), terminal, &cancellation);
                     break (saved, Shown::Page(OutputPreview::Lines(page.await?)));
                 }
                 shown => break shown,
@@ -303,11 +290,12 @@ impl JobManager {
             });
         match shown {
             Shown::Whole(whole) => result = whole,
-            Shown::Projected(projected) => {
-                result = projected.result;
-                annotations.shape = projected.shape;
+            Shown::Projected(None) => {}
+            Shown::Projected(Some(preview)) => {
+                result = Some(preview.value);
+                annotations.shape = preview.shape;
                 annotations.truncated =
-                    (!projected.truncated.is_empty()).then_some(projected.truncated);
+                    (!preview.truncated.is_empty()).then_some(preview.truncated);
             }
             Shown::Question => annotations.question = asked,
             Shown::File(_) | Shown::Held(..) => unreachable!("read on the job's target above"),
@@ -323,8 +311,9 @@ impl JobManager {
         // However it is shown, a job says so of a capture that was cut, and of a
         // result it completed with while its output was: a failure's error already does.
         let cut = (saved.product.as_ref()).is_some_and(|product| !product.captures_complete);
-        if incomplete_capture || cut && envelope.state == crate::job::JobState::Completed {
-            annotations.notice = Some(views::Notice::OutputIncomplete);
+        if incomplete_capture || cut && envelope.state == skyhook_display::job::JobState::Completed
+        {
+            annotations.notice = Some(skyhook_display::job::Notice::OutputIncomplete);
         }
         let acknowledges =
             delivery.filter(|_| model && (terminal || annotations.question.is_some()));
@@ -349,7 +338,9 @@ impl JobManager {
         annotations.captures = (!captures.is_empty()).then_some(captures);
         // Where a field's bytes are kept is the session's user's to see.
         let files = match options {
-            OutputOptions::Host => captures::field_files(&saved, &envelope.location),
+            OutputOptions::Host | OutputOptions::Delivered(_) => {
+                captures::field_files(&saved, &envelope.spec.location)
+            }
             OutputOptions::Model { .. } => Vec::new(),
         };
         Ok(PresentedOutput {
@@ -368,7 +359,7 @@ impl JobManager {
     /// files are read whole through `reach`, with the session's readers let go.
     pub(crate) async fn saved_result(
         &self,
-        envelope: &super::JobEnvelope,
+        envelope: &skyhook_display::job::JobEnvelope,
         reach: Option<&dyn Reach>,
     ) -> Result<Option<crate::tool::ToolOutput>, JobError> {
         if !envelope.state.is_terminal() {
@@ -383,13 +374,13 @@ impl JobManager {
                 let saved = move || {
                     let saved = Saved::load(&rows)?.holding(texts);
                     let held = saved.on_target(&root);
-                    let whole = |saved: &Saved| held.is_empty().then(|| saved.result()).transpose();
-                    let (saved, result) = saved.reading(whole)?;
+                    let result = held.is_empty().then(|| saved.result()).transpose();
+                    let result = result.map_err(|error| saved.failed(error))?;
                     Ok::<_, ToolError>((result, held, saved.presented))
                 };
                 let (result, held, presented) = output.reads.hold(saved).await?;
                 let Some(result) = result else {
-                    let ran = &envelope.location;
+                    let ran = &envelope.spec.location;
                     texts = files::texts(reach, ran, held, None, &cancellation).await?;
                     continue;
                 };
@@ -415,6 +406,10 @@ struct Wanted {
     fit: Fit,
     /// Whether the reader reaches what the job's target holds.
     reaches: bool,
+    /// The finished result's projection, made already. A delivery presents the one it
+    /// was sized with: should its job have run again since, the delivery is stale and
+    /// is not committed.
+    projected: Option<Option<Preview>>,
 }
 
 impl Wanted {
@@ -429,7 +424,10 @@ impl Wanted {
             let held = match self.fit {
                 Fit::Whole => saved.on_target(&FieldPointer::root()),
                 Fit::Preview => {
-                    let projected = projection::project(saved, cancellation)?;
+                    let projected = match self.projected.take() {
+                        Some(projected) => projected,
+                        None => projection::project(saved, cancellation)?,
+                    };
                     return Ok(Shown::Projected(projected));
                 }
             };
@@ -452,7 +450,7 @@ impl Wanted {
                     "the result is saved when the job finishes: query it then",
                 ));
             }
-            let empty = reader::empty(&query.text(), None, false);
+            let empty = reader::empty(query, None, false);
             return Ok(Shown::Page(OutputPreview::Lines(empty)));
         }
         page(saved, query, (terminal, self.reaches), cancellation)
@@ -462,7 +460,7 @@ impl Wanted {
 /// What a presentation shows of its saved output besides the envelope.
 enum Shown {
     Whole(Option<Value>),
-    Projected(projection::Projected),
+    Projected(Option<preview::Preview>),
     Question,
     Page(OutputPreview),
     /// A page of the file that holds the selected field on the job's target.
@@ -500,12 +498,12 @@ fn page(
         }) => stream::Reading::Whole,
         Position::Page(_) => stream::Reading::SAMPLED,
     };
-    let text = |text| reader::page(text, &query.text(), terminal, cancellation);
+    let text = |text| reader::page(text, query, terminal, cancellation);
     let lines = || match query.position {
         Position::Query { .. } => Err(ToolError::invalid_arguments(
             "field is text: query applies to a JSON object or array",
         )),
-        Position::Page(_) => query.starts_in(args::PageUnit::Lines),
+        Position::Page(_) => query.starts_in(PageUnit::Lines),
     };
     let selected = saved.captures.get(&query.field);
     if let Some(crate::session::CaptureBytes::Target(file)) = selected.map(|capture| &capture.bytes)
@@ -544,7 +542,7 @@ fn page(
                 ),
             };
             query.starts_in(match filter {
-                Some(_) => args::PageUnit::Matches,
+                Some(_) => PageUnit::Matches,
                 None => container.unit(),
             })?;
             let (field, first, limit) = (&query.field, start - 1, query.limit);
@@ -572,8 +570,43 @@ fn shows(result: Option<&Value>, field: &FieldPointer) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::job::{AgentId, CancellationToken, JobOutcome, JobSpec, JobState, tests::runtime};
+    use crate::job::{AgentId, CancellationToken, JobOutcome, tests::runtime};
+    use skyhook_display::job::JobState;
     use std::assert_matches;
+
+    impl JobManager {
+        pub(crate) async fn present_output(
+            &self,
+            args: OutputArgs,
+            capabilities: &CapabilitySet,
+        ) -> Result<Value, ToolError> {
+            let presented = self.present_output_with(
+                args,
+                crate::job::CancellationToken::new(),
+                capabilities,
+                OutputOptions::Model {
+                    kind: ViewKind::Inspection,
+                    reader: None,
+                    fit: Fit::Preview,
+                    reach: None,
+                },
+            );
+            let presented = presented.await?;
+            self.acknowledge(presented.acknowledges).await?;
+            Ok(presented.into_view())
+        }
+
+        pub(crate) async fn inspect_output(
+            &self,
+            args: OutputArgs,
+            cancellation: crate::job::CancellationToken,
+            capabilities: &CapabilitySet,
+        ) -> Result<Value, ToolError> {
+            self.present_output_with(args, cancellation, capabilities, OutputOptions::Host)
+                .await
+                .map(PresentedOutput::into_view)
+        }
+    }
 
     /// A running job of `manager` that saves its output under `schema`, finished
     /// with `outcome` when one is given.
@@ -583,9 +616,9 @@ mod tests {
         schema: Option<Value>,
         outcome: Option<JobOutcome>,
     ) -> JobId {
-        let mut spec = JobSpec::test(agent.clone(), "fixture");
-        spec.output_schema = schema;
-        let id = manager.test_running(spec).await.into_test_id();
+        let mut spec = crate::tests::job_spec("fixture");
+        spec.output_schema = schema.map(std::sync::Arc::new);
+        let id = manager.test_running(agent, spec).await.into_test_id();
         if let Some(outcome) = outcome {
             manager.finish(id, outcome).await.unwrap();
         }
@@ -804,11 +837,11 @@ mod tests {
                 if outcome != "failed" && terminal {
                     assert_eq!(
                         view["presentation"]["notice"],
-                        crate::job::Notice::OutputIncomplete.as_str()
+                        skyhook_display::job::Notice::OutputIncomplete.as_str()
                     );
                     assert_eq!(
                         page["presentation"]["notice"],
-                        crate::job::Notice::OutputIncomplete.as_str()
+                        skyhook_display::job::Notice::OutputIncomplete.as_str()
                     );
                 }
                 if outcome != "unreferenced" || !terminal {
@@ -841,7 +874,7 @@ mod tests {
                     } else {
                         assert_eq!(
                             view["presentation"]["notice"],
-                            crate::job::Notice::OutputIncomplete.as_str()
+                            skyhook_display::job::Notice::OutputIncomplete.as_str()
                         );
                     }
                 }
@@ -953,30 +986,23 @@ mod tests {
     /// it is JSON.
     #[tokio::test]
     async fn a_line_position_does_not_continue_a_field_that_became_json() {
-        use std::io::Write as _;
         let (_root, manager, agent) = runtime().await;
         let schema = json!({"type":"object","properties":{
             "stdout":{"type":"string","contentMediaType":"application/json"}
         }});
         let id = fixture_with(&manager, &agent, Some(schema), None).await;
         let stdout: FieldPointer = "/result/stdout".parse().unwrap();
-        let mut writer = crate::job::output::create_capture(
-            &manager.output(id).await,
-            &stdout,
-            CaptureKind::Text,
-        )
-        .unwrap()
-        .open();
-        writer.write_all(b"[\n").unwrap();
-        writer.flush().unwrap();
+        let output = manager.output(id).await;
+        let mut capture = StoredCapture::reserve(&output, &stdout, CaptureKind::Text).unwrap();
+        capture.append(b"[\n").unwrap();
         let view = host(&manager, field_args(id, "/result/stdout")).await;
         let preview = &view["presentation"]["preview"];
         assert_eq!(
             (&preview["lines"], &preview["next_start"]),
             (&json!(["["]), &json!(2))
         );
-        writer.write_all(b"1, 2]").unwrap();
-        let receipt = writer.finish().unwrap();
+        capture.append(b"1, 2]").unwrap();
+        let receipt = capture.finish().unwrap();
         let completed = crate::tool::ToolOutput::new(json!({})).with_captures(vec![receipt]);
         manager.test_complete(id, completed).await;
         for unit in [Some(PageUnit::Lines), None] {
@@ -1078,7 +1104,7 @@ mod tests {
             .await
             .unwrap()
             .into_parts();
-        let schema = &crate::job::JOB_VIEW_SCHEMAS.view;
+        let schema = &skyhook_display::job::JOB_VIEW_SCHEMAS.view;
         assert!(jsonschema::is_valid(schema, &view), "{view}");
         (state, view)
     }

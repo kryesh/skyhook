@@ -1,7 +1,7 @@
 //! Lifecycle delivery, claims, and wait semantics.
 
 use super::*;
-use crate::session::{HostCursor, HostEvent, Message};
+use skyhook_display::session::{HostCursor, HostEvent, Message};
 
 /// Aggregate child-reply bytes one notification batches; a single oversized
 /// reply is still admitted.
@@ -94,6 +94,8 @@ pub(crate) struct Notification {
     envelopes: Vec<JobEnvelope>,
     /// What each envelope presents.
     deliveries: Vec<Delivery>,
+    /// The projection of each envelope's output its batch was sized with.
+    projections: Vec<Option<Option<output::Preview>>>,
     messages: Vec<AgentMessage>,
     /// The host's event, read after how far the owner's last one went then.
     host: Option<(Option<HostCursor>, HostEvent)>,
@@ -106,6 +108,10 @@ impl Notification {
 
     pub(crate) fn envelopes(&self) -> &[JobEnvelope] {
         &self.envelopes
+    }
+
+    pub(crate) fn projections(&self) -> &[Option<Option<output::Preview>>] {
+        &self.projections
     }
 
     pub(crate) fn host(&self) -> Option<&HostEvent> {
@@ -203,6 +209,46 @@ impl JobManager {
         let (envelope, presented) = self.until_job(id, ready, reader).await?;
         let presented = presented.filter(|_| envelope.state.is_terminal());
         Ok((envelope, presented))
+    }
+
+    /// How job `id` ended, once it has, whether the session still holds it or let go
+    /// of it since; in a session that no longer runs, as its reopen reads it.
+    pub async fn ended(&self, id: JobId) -> Result<Ended, JobError> {
+        let ended = move |state: &CoreState| match state.jobs.lookup(id) {
+            // Unfinished in a session that no longer runs reads interrupted, as its
+            // observation reads it.
+            Lookup::Held(entry) => entry.ended().map(Ok).or_else(|| {
+                let end = JobEnd::Interrupted;
+                (!state.phase().runs()).then_some(Ok(Ended {
+                    end,
+                    diagnostic: None,
+                }))
+            }),
+            // Let go since the wait last decided, so as it was then.
+            Lookup::Unheld(()) => None,
+            Lookup::Unknown => Some(Err(JobError::Unknown(id))),
+        };
+        match self
+            .inner
+            .store
+            .until(Wait::on([Key::Job(id)], ended))
+            .await
+        {
+            // Stopped as a crash stops it, which decides no wait: read as it reopens.
+            Err(SessionError::JournalFailed(_)) => {
+                let job = self.views(vec![id]).await?.pop();
+                let job = job.ok_or(JobError::Unknown(id))?;
+                let end = match job.state {
+                    JobState::Completed => JobEnd::Completed,
+                    JobState::Failed => JobEnd::Failed,
+                    JobState::Cancelled => JobEnd::Cancelled,
+                    _ => JobEnd::Interrupted,
+                };
+                let diagnostic = job.diagnostic;
+                Ok(Ended { end, diagnostic })
+            }
+            waited => waited?,
+        }
     }
 
     /// Job `id`'s envelope once its turn moved its call to the background.
@@ -319,14 +365,15 @@ impl JobManager {
                         let metadata = envelope.metadata_view(&CapabilitySet::default());
                         let metadata = serde_json::to_vec(&metadata)
                             .map_or(output::PAGE_BYTES, |bytes| bytes.len());
-                        let cost = output::presented_size(&output)
+                        let (projection, bytes) = output::presented(&output);
+                        let cost = bytes
                             .saturating_add(metadata)
                             .saturating_add(ENVELOPE_OVERHEAD);
                         if cost > remaining && !pending.is_empty() {
                             // A later completion may still fit; an oversized first one is admitted.
                             continue;
                         }
-                        pending.push((envelope, delivery));
+                        pending.push((envelope, (delivery, projection)));
                         remaining = remaining.saturating_sub(cost);
                     }
                     Ok(pending)
@@ -334,12 +381,13 @@ impl JobManager {
                 .await
                 .map_err(|error| JobError::Output(Box::new(error)))?
         };
-        let (envelopes, deliveries) = envelopes.into_iter().unzip();
+        let (envelopes, (deliveries, projections)) = envelopes.into_iter().unzip();
         Ok(Notification {
             manager: self.clone(),
             owner: owner.clone(),
             envelopes,
             deliveries,
+            projections,
             messages,
             host: None,
         })
@@ -383,6 +431,7 @@ impl JobManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skyhook_display::job::ViewKind;
     use std::assert_matches;
 
     impl JobManager {
@@ -394,13 +443,36 @@ mod tests {
         }
     }
 
+    /// A job a stopped process left running reads interrupted in the session reopened
+    /// to view it, which journals nothing that would end it.
+    #[tokio::test]
+    async fn a_job_left_running_ends_interrupted_in_a_viewed_reopen() {
+        use crate::session::{Schema, SessionStore, tests::host};
+        let crate::tests::TestRuntime {
+            root, jobs, agent, ..
+        } = crate::tests::TestRuntime::on_disk().await;
+        let lease = jobs
+            .test_running(&agent, crate::tests::job_spec("exec"))
+            .await;
+        let id = lease.id();
+        std::thread::spawn(move || drop(lease)).join().unwrap();
+        let session = jobs.store().id();
+        jobs.supervisor().drain().await;
+        drop(jobs);
+        let (sessions, host) = (root.path().join("sessions"), host());
+        let store = SessionStore::open(&sessions, session, &host, Schema::JOURNAL);
+        let viewed = JobManager::new(store.await.unwrap());
+        let ended = crate::tests::bounded(viewed.ended(id)).await.unwrap();
+        assert_eq!(ended.end, JobEnd::Interrupted);
+    }
+
     async fn completed_job() -> (tempfile::TempDir, JobManager, AgentId, JobId) {
         let (root, manager, owner) = crate::job::tests::runtime().await;
         let spec = JobSpec {
             background: true,
-            ..JobSpec::test(owner.clone(), "test")
+            ..crate::tests::job_spec("test")
         };
-        let job = manager.test_create(spec).await;
+        let job = manager.test_create(&owner, spec).await;
         manager.test_finish(job, serde_json::json!("answer")).await;
         (root, manager, owner, job)
     }
@@ -411,9 +483,9 @@ mod tests {
         let spec = JobSpec {
             background: true,
             role: JobRole::Agent,
-            ..JobSpec::test(owner.clone(), "agent")
+            ..crate::tests::job_spec("agent")
         };
-        let job = manager.test_running(spec).await.into_test_id();
+        let job = manager.test_running(&owner, spec).await.into_test_id();
         let ask = crate::job::tests::ask(&manager, job, "choose").await;
         (root, manager, owner, job, ask)
     }
@@ -449,9 +521,9 @@ mod tests {
             assert_eq!(read.envelopes()[0].id, job);
             let spec = JobSpec {
                 background: true,
-                ..JobSpec::test(owner.clone(), "other")
+                ..crate::tests::job_spec("other")
             };
-            let other = manager.test_create(spec).await;
+            let other = manager.test_create(&owner, spec).await;
             manager.test_finish(other, serde_json::json!("other")).await;
             let message = notification(job, JobState::Completed);
             if claim_first {
@@ -518,9 +590,9 @@ mod tests {
         let spec = JobSpec {
             background: true,
             role: JobRole::Question,
-            ..JobSpec::test(owner.clone(), "ask")
+            ..crate::tests::job_spec("ask")
         };
-        let job = manager.test_running(spec).await.into_test_id();
+        let job = manager.test_running(&owner, spec).await.into_test_id();
         let asked = crate::job::tests::asked_by(job, "choose");
         manager.request_input(job, asked).await.unwrap();
         assert_pending(&manager, &owner, false, "asking");
@@ -569,15 +641,15 @@ mod tests {
         let job =
             (manager.test_resumable(owner.clone(), "agent", serde_json::json!("again"))).await;
         let child = manager.facts(|jobs| jobs.get(job)?.child()?.agent.clone());
-        let answer = Message::Assistant(vec![crate::provider::protocol::AssistantItem::text(
-            "text", 0, "first",
-        )]);
+        let answer = Message::Assistant(vec![
+            skyhook_display::provider::protocol::AssistantItem::text("text", 0, "first"),
+        ]);
         (manager.commit_child_message(&child.unwrap(), job, answer, |_| Vec::new()))
             .await
             .unwrap();
         manager.test_reply(job, "first").await;
         let reader = manager
-            .test_create(JobSpec::test(owner.clone(), "script"))
+            .test_create(owner, crate::tests::job_spec("script"))
             .await;
         (job, reader)
     }
@@ -663,9 +735,9 @@ mod tests {
         let spec = JobSpec {
             accepts_input: true,
             role: JobRole::Agent,
-            ..JobSpec::test(agent.clone(), "agent")
+            ..crate::tests::job_spec("agent")
         };
-        let lease = manager.test_running(spec).await;
+        let lease = manager.test_running(&agent, spec).await;
         let job = lease.id();
         let asked = || {
             manager
@@ -695,7 +767,7 @@ mod tests {
         let (_root, manager, owner) = crate::job::tests::runtime().await;
         let (job, child) = running_child(&manager, &owner).await;
         let text = "released-answer";
-        let answer = crate::provider::protocol::AssistantItem::text("answer", 0, text);
+        let answer = skyhook_display::provider::protocol::AssistantItem::text("answer", 0, text);
         let answer = Message::Assistant(vec![answer]);
         let commit = manager.commit_child_message(&child, job, answer, |_| Vec::new());
         commit.await.unwrap();
@@ -720,9 +792,9 @@ mod tests {
         let spec = JobSpec {
             background: true,
             role: JobRole::Agent,
-            ..JobSpec::test(owner.clone(), "agent")
+            ..crate::tests::job_spec("agent")
         };
-        let job = manager.test_running(spec).await.into_test_id();
+        let job = manager.test_running(owner, spec).await.into_test_id();
         (job, manager.test_install(job).await)
     }
 
@@ -736,9 +808,9 @@ mod tests {
             if with_completion {
                 let spec = JobSpec {
                     background: true,
-                    ..JobSpec::test(owner.clone(), "test")
+                    ..crate::tests::job_spec("test")
                 };
-                let completed = manager.test_create(spec).await;
+                let completed = manager.test_create(&owner, spec).await;
                 manager
                     .test_finish(completed, serde_json::json!("done"))
                     .await;

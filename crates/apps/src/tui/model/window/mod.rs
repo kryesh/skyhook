@@ -9,19 +9,15 @@ use super::entries::Dep;
 use super::transcript::Transcript;
 use super::{Gap, Tab};
 pub use list::List;
-use skyhook::identity::AgentId;
-use skyhook::job::JobEnvelope;
-use skyhook::job::JobRole;
-use skyhook::session::{
-    EventRecord, Fact, Page, RequestRecord, RequestSeq, SessionEvent, TranscriptPage,
-};
+use skyhook_display::identity::AgentId;
+use skyhook_display::job::JobEnvelope;
+use skyhook_display::job::JobRole;
+use skyhook_display::session::{EventRecord, Fact, Page, RequestRecord, RequestSeq, SessionEvent};
+use skyhook_display::{ChildPage, Loaded, Read, Want};
 use skyhook_worker::job::JobId;
 use std::collections::{HashMap, HashSet};
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
-
-/// Children a card reads at a time.
-pub const CHILD_PAGE: usize = 16;
 
 /// How much a window reads at a time and keeps loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,41 +55,6 @@ impl Budget {
 pub enum Direction {
     Up,
     Down,
-}
-
-/// A load a window asks for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Want {
-    Transcript(Page<u64>),
-    Requests(Page<RequestSeq>),
-    Roots(Page<JobId>),
-    /// Parents' children, each after its key, or its first.
-    Children(Vec<(JobId, Option<JobId>)>),
-}
-
-/// A page of a parent's children, read after `after`, and whether more follow.
-pub struct ChildPage {
-    pub parent: JobId,
-    pub after: Option<JobId>,
-    pub jobs: Vec<JobEnvelope>,
-    pub more: bool,
-}
-
-/// What a load read: its own part, the jobs it shows, and the first children of each
-/// script among them.
-pub struct Loaded {
-    pub read: Read,
-    pub jobs: Vec<JobEnvelope>,
-    pub children: Vec<ChildPage>,
-}
-
-/// What a load read of its own kind.
-pub enum Read {
-    Transcript(Page<u64>, Box<TranscriptPage>),
-    Requests(Page<RequestSeq>, Vec<(RequestSeq, RequestRecord)>),
-    /// The roots are the jobs it read.
-    Roots(Page<JobId>),
-    Children,
 }
 
 /// What is not loaded near the view, as drawing found it, and whether it lies above the
@@ -185,8 +146,6 @@ pub struct Window {
     pub id: u64,
     pub content: Content,
     pub budget: Budget,
-    /// The jobs it shows, as their pages read them.
-    jobs: HashMap<JobId, JobEnvelope>,
     /// The requests it shows, as their pages read them or as a newer request of the
     /// agent left them.
     requests: HashMap<RequestSeq, RequestRecord>,
@@ -214,7 +173,6 @@ impl Window {
             id,
             content: Content::of(tab),
             budget,
-            jobs: HashMap::new(),
             requests: HashMap::new(),
             children: HashMap::new(),
             phase: Phase::Opening(Vec::new()),
@@ -238,31 +196,12 @@ impl Window {
         window
     }
 
-    /// `agent`'s whole transcript as `pages` of `budget` read it in order, for an export.
-    pub fn whole(agent: AgentId, id: u64, pages: Vec<Loaded>, budget: Budget) -> Self {
-        let mut window = Self::empty(agent, Tab::Conversation, id, budget);
-        for loaded in pages {
-            window.add(loaded);
-        }
-        window
-    }
-
     /// The conversation's transcript, while the conversation shows.
     pub fn transcript(&self) -> Option<&Transcript> {
         match &self.content {
             Content::Conversation(transcript) => Some(transcript),
             _ => None,
         }
-    }
-
-    /// A job as its page read it.
-    pub fn job(&self, job: &JobId) -> Option<&JobEnvelope> {
-        self.jobs.get(job)
-    }
-
-    /// Every job its pages read.
-    pub fn jobs(&self) -> impl Iterator<Item = JobId> + '_ {
-        self.jobs.keys().copied()
     }
 
     /// A request as its page read it, or as a newer one left it.
@@ -285,10 +224,10 @@ impl Window {
         self.loading.contains(&true)
     }
 
-    /// Let go of the jobs, children, requests and facts nothing kept shows, once what
-    /// it shows or what is kept beside it (`grown`) changed and no load in flight may
-    /// yet show them; returns the jobs it shows, to which what is kept for jobs beside
-    /// it may be let go of.
+    /// Let go of the children, requests and facts nothing kept shows, once what it
+    /// shows or what is kept beside it (`grown`) changed and no load in flight may yet
+    /// show them; returns the jobs it shows, to which what is kept for jobs beside it
+    /// may be let go of.
     pub fn take_pruned(&mut self, grown: bool) -> Option<HashSet<JobId>> {
         self.unpruned |= grown;
         if !self.unpruned || self.loading() {
@@ -297,7 +236,6 @@ impl Window {
         self.unpruned = false;
         let shown = self.shown();
         self.children.retain(|parent, _| shown.contains(parent));
-        self.jobs.retain(|job, _| shown.contains(job));
         let requests: HashSet<_> = match &mut self.content {
             Content::Conversation(transcript) => {
                 transcript.retain_facts();
@@ -463,11 +401,12 @@ impl Window {
     }
 
     /// Fold what the load on `direction` read, then the updates that arrived before
-    /// the first load, and let go of what lies far from the view. A first load that
-    /// found nothing from its focus on reads the end instead.
-    pub fn loaded(&mut self, direction: Direction, loaded: Loaded) {
+    /// the first load, and let go of what lies far from the view; returns the jobs it
+    /// read. A first load that found nothing from its focus on reads the end instead.
+    #[must_use = "the jobs a load read are shown from the projection"]
+    pub fn loaded(&mut self, direction: Direction, loaded: Loaded) -> Vec<JobEnvelope> {
         self.loading[direction as usize] = false;
-        self.add(loaded);
+        let jobs = self.add(loaded);
         if let Phase::Opening(early) = &mut self.phase {
             let empty = match &self.content {
                 Content::Conversation(transcript) => transcript.run.extent().is_none(),
@@ -476,7 +415,7 @@ impl Window {
             };
             if *self.shown.start() != Edge::End && empty {
                 self.shown = Edge::End..=Edge::End;
-                return;
+                return jobs;
             }
             let early = std::mem::take(early);
             self.phase = Phase::Open;
@@ -487,20 +426,17 @@ impl Window {
         self.trim();
         self.unpruned = true;
         self.shape += 1;
+        jobs
     }
 
-    fn add(&mut self, loaded: Loaded) {
+    /// Place what `loaded` read, as an export reads its pages in order, all kept;
+    /// returns the jobs it read.
+    pub fn add(&mut self, loaded: Loaded) -> Vec<JobEnvelope> {
         let Loaded {
             read,
-            jobs,
+            mut jobs,
             children,
         } = loaded;
-        // What the updates since the read left stays.
-        let read_jobs = |jobs: Vec<JobEnvelope>, held: &mut HashMap<_, _>| {
-            for job in jobs {
-                held.entry(job.id).or_insert(job);
-            }
-        };
         match (&mut self.content, read) {
             (Content::Conversation(transcript), Read::Transcript(page, read)) => {
                 for (request, record) in transcript.place(page, *read, self.budget.page) {
@@ -520,22 +456,22 @@ impl Window {
             }
             _ => {}
         }
-        read_jobs(jobs, &mut self.jobs);
         for page in children {
             let ChildPage {
                 parent,
                 after,
-                jobs,
+                jobs: read,
                 more,
             } = page;
             let list = self.children.entry(parent).or_default();
             list.insert(
                 after.map_or(Page::First, Page::After),
-                jobs.iter().map(|job| (job.id, true)),
+                read.iter().map(|job| (job.id, true)),
                 more,
             );
-            read_jobs(jobs, &mut self.jobs);
+            jobs.extend(read);
         }
+        jobs
     }
 
     /// Let go of what lies farthest from the view beyond what is kept.
@@ -596,28 +532,15 @@ impl Window {
             (Content::Requests(list), SessionEvent::ModelRequested { .. }) => {
                 list.push(record.sequence.request(), true)
             }
-            (
-                Content::Jobs(list),
-                SessionEvent::JobCreated {
-                    job,
-                    parent,
-                    origin,
-                    ..
-                },
-            ) if !skyhook::job::nests(*parent, origin) => list.push(*job, true),
+            (Content::Jobs(list), SessionEvent::JobCreated { job, spec }) if !spec.nests() => {
+                list.push(*job, true)
+            }
             _ => false,
         };
         let mut nested = false;
-        if let SessionEvent::JobCreated {
-            job,
-            parent,
-            origin,
-            role,
-            ..
-        } = &record.event
-        {
-            if skyhook::job::nests(*parent, origin)
-                && let Some(parent) = parent
+        if let SessionEvent::JobCreated { job, spec } = &record.event {
+            if spec.nests()
+                && let Some(parent) = &spec.parent
             {
                 // A load in flight may have read its parent's children before it was
                 // made: a list for it, left to read past them, survives the landing.
@@ -632,7 +555,7 @@ impl Window {
                 Content::Conversation(transcript) => transcript.record(ordinal).is_some(),
                 _ => shaped,
             };
-            if *role == JobRole::Script && (card || nested) {
+            if spec.role == JobRole::Script && (card || nested) {
                 self.children.entry(*job).or_insert_with(List::complete);
             }
         }
@@ -662,18 +585,24 @@ fn following<K>(before: Option<K>) -> Page<K> {
 mod tests {
     use super::*;
     use crate::tests::bounded;
-    use crate::tui::app::tests::fixture;
-    use skyhook::agent::SessionHandle;
+    use crate::tui::app::tests::{fixture, record_status, shutdown};
+    use skyhook::display::Viewer;
+    use skyhook_display::Load;
+
+    /// What `size` records of the root's transcript `page` read.
+    async fn read_sized(viewer: &Viewer, page: Page<u64>, size: usize) -> Loaded {
+        let load = Load {
+            agent: viewer.facts().root.clone(),
+            want: Want::Transcript(page),
+            page: size,
+            list: size,
+        };
+        bounded(viewer.call(load)).await.unwrap()
+    }
 
     /// What the root's transcript `page` reads.
-    async fn read(session: &SessionHandle, page: Page<u64>) -> Loaded {
-        let size = Budget::SMALL.page;
-        let transcript = session.store().transcript(session.root_agent(), page, size);
-        Loaded {
-            read: Read::Transcript(page, Box::new(bounded(transcript).await.unwrap())),
-            jobs: Vec::new(),
-            children: Vec::new(),
-        }
+    async fn read(viewer: &Viewer, page: Page<u64>) -> Loaded {
+        read_sized(viewer, page, Budget::SMALL.page).await
     }
 
     /// The transcript page `window`, viewed at `focus`, asks for first or past `gap`.
@@ -712,57 +641,58 @@ mod tests {
     #[tokio::test]
     async fn pages_landing_late_keep_the_run_whole() {
         let (_root, app) = fixture().await;
-        let session = app.session().unwrap().clone();
-        let agent = session.root_agent().clone();
+        let viewer = app.viewer().unwrap().clone();
+        let agent = viewer.facts().root.clone();
         let status = async |text: String| {
-            bounded(session.record_status(agent.clone(), text))
+            bounded(record_status(&viewer, agent.clone(), text))
                 .await
                 .unwrap();
-            let last = session.store().transcript(&agent, Page::Last, 1);
-            let last = bounded(last).await.unwrap();
+            let Read::Transcript(_, last) = read_sized(&viewer, Page::Last, 1).await.read else {
+                panic!("a transcript page");
+            };
             (last.first, last.records[0].clone())
         };
         let Budget {
             page: size, kept, ..
         } = Budget::SMALL;
         let statuses = (0..kept + 3 * size)
-            .map(|status| session.record_status(agent.clone(), format!("status {status}")));
+            .map(|status| record_status(&viewer, agent.clone(), format!("status {status}")));
         bounded(futures_util::future::try_join_all(statuses))
             .await
             .unwrap();
         let mut focus = Edge::At(Focus::Ordinal(size as u64));
         let mut window = Window::new(agent.clone(), Tab::Conversation, 1, focus, Budget::SMALL);
         let (direction, first) = want(&mut window, None, focus);
-        window.loaded(direction, read(&session, first).await);
+        let _ = window.loaded(direction, read(&viewer, first).await);
         let (up, earlier) = want(&mut window, Some(Gap::Earlier), focus);
-        let stale = read(&session, earlier).await;
+        let stale = read(&viewer, earlier).await;
         // The view moves down until the run's start is let go, then back up to it.
         while run(&window).0[0] == size as u64 {
             focus = Edge::At(Focus::Ordinal(run(&window).0.last().unwrap() - 10));
             let (down, later) = want(&mut window, Some(Gap::Later), focus);
-            window.loaded(down, read(&session, later).await);
+            let _ = window.loaded(down, read(&viewer, later).await);
         }
         let top = Edge::At(Focus::Ordinal(run(&window).0[0] + 6));
         window.plan(&[], top..=top);
-        window.loaded(up, stale);
+        let _ = window.loaded(up, stale);
         assert!(run(&window).1, "{:?}", run(&window).0);
         // At the end, a record commits after the last page's read, before it lands.
         let (down, last) = loop {
             focus = Edge::At(Focus::Ordinal(run(&window).0.last().unwrap() - 10));
             let (down, later) = want(&mut window, Some(Gap::Later), focus);
-            let page = read(&session, later).await;
+            let page = read(&viewer, later).await;
             match &page.read {
                 Read::Transcript(_, read) if read.records.len() < size => break (down, page),
-                _ => window.loaded(down, page),
+                _ => drop(window.loaded(down, page)),
             }
         };
         let (ordinal, record) = status("after the read".into()).await;
         window.observe(ordinal, &record, None, None);
-        window.loaded(down, last);
+        let _ = window.loaded(down, last);
         let (down, rest) = want(&mut window, Some(Gap::Later), focus);
-        window.loaded(down, read(&session, rest).await);
+        let _ = window.loaded(down, read(&viewer, rest).await);
         let (keys, whole) = run(&window);
         assert!(whole && keys.last() == Some(&ordinal), "{keys:?}");
-        session.shutdown().await.unwrap();
+        shutdown(&viewer).await;
     }
 }

@@ -19,7 +19,7 @@ pub struct EmbeddedShim {
 
 /// Reads a named shim's bytes. The catalog reads a shim when a connection first needs
 /// its name or its bytes, and keeps one read of it.
-pub type ShimLoader = fn(&str) -> Option<Cow<'static, [u8]>>;
+type ShimLoader = Arc<dyn Fn(&str) -> Option<Cow<'static, [u8]>> + Send + Sync>;
 
 #[derive(Debug)]
 struct ShimEntry {
@@ -31,7 +31,7 @@ struct ShimEntry {
 }
 
 impl ShimEntry {
-    fn read(&self, load: ShimLoader) -> Option<&EmbeddedShim> {
+    fn read(&self, load: &ShimLoader) -> Option<&EmbeddedShim> {
         if let Some(shim) = self.read.get() {
             return Some(shim);
         }
@@ -45,17 +45,23 @@ impl ShimEntry {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EmbeddedShimCatalog {
     shims: Arc<[ShimEntry]>,
     load: ShimLoader,
+}
+
+impl std::fmt::Debug for EmbeddedShimCatalog {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_list().entries(self.platforms()).finish()
+    }
 }
 
 impl Default for EmbeddedShimCatalog {
     fn default() -> Self {
         Self {
             shims: Arc::new([]),
-            load: |_| None,
+            load: Arc::new(|_| None),
         }
     }
 }
@@ -65,35 +71,40 @@ impl EmbeddedShimCatalog {
     /// Names with an extension, such as stray build outputs, are skipped.
     pub fn from_embedded_assets<N: AsRef<str>>(
         names: impl IntoIterator<Item = N>,
-        load: ShimLoader,
+        load: impl Fn(&str) -> Option<Cow<'static, [u8]>> + Send + Sync + 'static,
     ) -> Result<Self, ArtifactError> {
-        let shims = names
+        let artifacts = names
             .into_iter()
             .filter(|name| std::path::Path::new(name.as_ref()).extension().is_none())
-            .map(|name| {
-                let name = name.as_ref();
-                let invalid = || ArtifactError::InvalidName(name.to_owned());
-                let [os, arch] = name.split('-').collect::<Vec<_>>()[..] else {
-                    return Err(invalid());
-                };
-                Ok(ShimEntry {
-                    platform: Platform::parse(os, arch).ok_or_else(invalid)?,
-                    name: name.into(),
-                    read: OnceLock::new(),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            shims: shims.into(),
-            load,
-        })
+            .map(|name| name.as_ref().parse())
+            .collect::<Result<Vec<ShimArtifact>, _>>()?;
+        Ok(Self::from_artifacts(artifacts, load))
+    }
+
+    pub fn from_artifacts(
+        artifacts: impl IntoIterator<Item = ShimArtifact>,
+        load: impl Fn(&str) -> Option<Cow<'static, [u8]>> + Send + Sync + 'static,
+    ) -> Self {
+        let shims = (artifacts.into_iter()).map(|ShimArtifact { platform, name }| ShimEntry {
+            platform,
+            name,
+            read: OnceLock::new(),
+        });
+        Self {
+            shims: shims.collect(),
+            load: Arc::new(load),
+        }
+    }
+
+    pub fn platforms(&self) -> impl Iterator<Item = Platform> + '_ {
+        self.shims.iter().map(|shim| shim.platform)
     }
 
     /// The names the shims built for `os` that can be read install as.
     pub(crate) fn installed(&self, os: Os) -> Vec<ShimName> {
         (self.shims.iter())
             .filter(|shim| shim.platform.os == os)
-            .filter_map(|shim| Some(shim.read(self.load)?.installed_name()))
+            .filter_map(|shim| Some(shim.read(&self.load)?.installed_name()))
             .collect()
     }
 
@@ -107,7 +118,7 @@ impl EmbeddedShimCatalog {
             .find(|shim| shim.platform == platform)
             .ok_or(DeploymentError::NoShim { platform })?;
         entry
-            .read(self.load)
+            .read(&self.load)
             .ok_or_else(|| DeploymentError::Unreadable {
                 name: entry.name.clone(),
             })
@@ -118,6 +129,25 @@ impl EmbeddedShim {
     /// The file the shim installs as on its platform.
     pub fn installed_name(&self) -> ShimName {
         self.installed.clone()
+    }
+}
+
+/// A shim artifact's name, `<os>-<arch>` in lowercase, and the platform it names.
+#[derive(Clone, Debug)]
+pub struct ShimArtifact {
+    platform: Platform,
+    name: Box<str>,
+}
+
+impl std::str::FromStr for ShimArtifact {
+    type Err = ArtifactError;
+
+    fn from_str(name: &str) -> Result<Self, ArtifactError> {
+        let invalid = || ArtifactError::InvalidName(name.to_owned());
+        Ok(Self {
+            platform: Platform::parse(name).ok_or_else(invalid)?,
+            name: name.into(),
+        })
     }
 }
 
@@ -145,7 +175,7 @@ mod tests {
             "windows-x86_64",
         ];
         let shims = catalog(&names).unwrap();
-        let platform = Platform::parse("linux", "x86_64").unwrap();
+        let platform = Platform::parse("linux-x86_64").unwrap();
         let shim = shims.find(platform).unwrap();
         assert_eq!((shim.platform, &*shim.bytes), (platform, &b"abc"[..]));
         let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -169,7 +199,7 @@ mod tests {
 
     #[test]
     fn find_distinguishes_missing_from_unreadable_shims() {
-        let platform = Platform::parse("linux", "x86_64").unwrap();
+        let platform = Platform::parse("linux-x86_64").unwrap();
         let find = |catalog: EmbeddedShimCatalog| catalog.find(platform).map(drop);
         assert_matches!(
             find(EmbeddedShimCatalog::default()),

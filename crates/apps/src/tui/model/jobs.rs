@@ -8,10 +8,10 @@ use crate::tui::format::{Precision, local_time};
 use crate::tui::model::OutputStore;
 use chrono::Local;
 use serde_json::Value;
-use skyhook::identity::AgentId;
-use skyhook::job::{JobEnvelope, JobState};
-use skyhook::provider::protocol::ToolResult;
-use skyhook_tools::target::TargetRef;
+use skyhook_config::target::TargetRef;
+use skyhook_display::identity::AgentId;
+use skyhook_display::job::{JobEnvelope, JobState};
+use skyhook_display::provider::protocol::ToolResult;
 
 /// Characters of a card header's free-text detail, such as a command or name.
 pub(super) const HEADER_DETAIL: usize = 80;
@@ -19,7 +19,7 @@ pub(super) const HEADER_DETAIL: usize = 80;
 pub fn state_name(state: JobState) -> &'static str {
     match state {
         JobState::Queued => "Queued",
-        JobState::AwaitingApproval => "Waiting for permission",
+        JobState::Pending => "Pending",
         JobState::Running => "Running",
         JobState::WaitingInput => "Waiting for input",
         JobState::Completed => "Completed",
@@ -31,7 +31,7 @@ pub fn state_name(state: JobState) -> &'static str {
 pub fn state_glyph(state: JobState) -> &'static str {
     match state {
         JobState::Queued => "·",
-        JobState::AwaitingApproval => "◇",
+        JobState::Pending => "◇",
         JobState::Running => "●",
         JobState::WaitingInput => "?",
         JobState::Completed => "✓",
@@ -42,10 +42,12 @@ pub fn state_glyph(state: JobState) -> &'static str {
 pub fn state_role(state: JobState) -> Role {
     match state {
         JobState::Running => Role::Indicator,
-        JobState::AwaitingApproval | JobState::WaitingInput => Role::Warning,
+        JobState::WaitingInput => Role::Warning,
         JobState::Completed => Role::Success,
         JobState::Failed => Role::Error,
-        JobState::Queued | JobState::Cancelled | JobState::Interrupted => Role::Muted,
+        JobState::Queued | JobState::Pending | JobState::Cancelled | JobState::Interrupted => {
+            Role::Muted
+        }
     }
 }
 
@@ -129,11 +131,11 @@ pub(super) fn job_entry(
     } = presentation;
     let key = EntryKey::Job(job.id);
     let timing = Timing::from(job.timing);
-    let hints = Hints::new(&job.tool, &job.arguments);
+    let hints = Hints::new(&job.spec.tool, &job.spec.arguments);
     let mut header = vec![
         Run::new(state_glyph(job.state), state_role(job.state)),
         Run::new(" ", Role::Plain),
-        Run::new(job.tool.clone(), Role::ToolName),
+        Run::new(job.spec.tool.clone(), Role::ToolName),
         Run::new(requested_suffix(projection.job_target(job)), Role::Target),
         Run::new(
             format!(" {}", brief(&hints.summary(), HEADER_DETAIL)),
@@ -148,7 +150,10 @@ pub(super) fn job_entry(
     header.push(Run::new(format!(" · #{}", job.id), Role::Muted));
     let document = view.is_expanded(&key, all_details).then(|| {
         let mut body = Document::default();
-        let mut location = format!("{} · {}", job.location.target, job.location.workspace);
+        let mut location = format!(
+            "{} · {}",
+            job.spec.location.target, job.spec.location.workspace
+        );
         if let Some(since) = timing.since() {
             let started = local_time(since, today, &Local, Precision::Seconds);
             location.push_str(&format!(" · started {started}"));
@@ -185,12 +190,12 @@ mod tests {
     use crate::tui::app::{
         App,
         played::{observe_find, sleeping_script},
-        tests::{fixture, job_named, run_script},
+        tests::{cancel_job, execute, fixture, job_named, run_script},
     };
     use crate::tui::format::Timing;
     use crate::tui::format::clean;
-    use skyhook::job::JobState;
-    use skyhook::provider::protocol::ToolCall;
+    use skyhook_display::job::JobState;
+    use skyhook_display::provider::protocol::ToolCall;
 
     /// The job `app` shows once `ready` holds for it.
     async fn job(app: &mut App, ready: impl Fn(&JobEnvelope) -> bool) -> JobEnvelope {
@@ -221,7 +226,7 @@ mod tests {
     async fn job_cards_time_their_run_and_show_when_it_started_once_expanded() {
         let (_root, mut app) = fixture().await;
         let outputs = OutputStore::default();
-        let script = sleeping_script(app.session().unwrap());
+        let script = sleeping_script(app.viewer().unwrap());
         // A running job's counter is painted, never part of its header.
         for step in 0..3 {
             let job = match step {
@@ -229,7 +234,7 @@ mod tests {
                 1 => job(&mut app, |job| job.state == JobState::Running).await,
                 _ => {
                     let id = app.snapshot.jobs.keys().next().copied().unwrap();
-                    app.session().unwrap().cancel_job(id).await.unwrap();
+                    cancel_job(app.viewer().unwrap(), id).await.unwrap();
                     job(&mut app, |job| job.state.is_terminal()).await
                 }
             };
@@ -288,7 +293,7 @@ mod tests {
             images: vec![],
             is_error: false,
         };
-        let (_root, mut app) = fixture().await;
+        let (_root, mut app) = crate::tui::app::tests::approving_fixture().await;
         run_script(&mut app, "return await tool.exec({command:['true']});").await;
         let job = app.snapshot.jobs[&job_named(&app, "exec")].clone();
         let (projection, mut outputs) = (
@@ -312,13 +317,13 @@ mod tests {
     #[tokio::test]
     async fn failed_jobs_put_errors_in_expanded_output_and_keep_real_results() {
         let (_root, mut app) = fixture().await;
-        let session = app.session().unwrap().clone();
+        let viewer = app.viewer().unwrap().clone();
         // Its stack quotes its source line, which must not spell the message.
         let source = "throw new Error(['failed', 'exactly'].join(' '));";
-        let failed = session.run_script(source).await;
-        assert!(failed.is_err());
+        let failed = execute(&viewer, source).await;
+        assert_eq!(failed, Ok(skyhook_display::job::JobEnd::Failed));
         let job = job(&mut app, |job| {
-            job.tool == "script" && job.state.is_terminal()
+            job.spec.tool == "script" && job.state.is_terminal()
         })
         .await;
         assert_eq!(job.state, JobState::Failed);

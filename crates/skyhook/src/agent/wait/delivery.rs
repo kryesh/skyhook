@@ -1,9 +1,7 @@
 //! Snapshot and present durable child messages, job notifications and host events.
 use super::SessionRuntime;
-use crate::{
-    job::{CancellationToken, JobError, Notification},
-    session::{HostCursor, HostEvent, JobEvent, Message, MessageSeq, UserPart},
-};
+use crate::job::{CancellationToken, JobError, Notification};
+use skyhook_display::session::{HostCursor, HostEvent, JobEvent, Message, MessageSeq, UserPart};
 use skyhook_tools::diagnostic::DiagnosticViewer;
 
 /// Where a delivery is made, which decides whether it presents the host's events.
@@ -24,9 +22,9 @@ impl SessionRuntime {
     /// instead; None, committing nothing, once nothing is.
     pub(in crate::agent) async fn deliver_events<'a>(
         &self,
-        agent: &crate::identity::AgentId,
+        agent: &skyhook_display::identity::AgentId,
         viewer: impl Into<DiagnosticViewer<'a>> + Copy,
-        preceding: &[crate::session::SessionEvent],
+        preceding: &[skyhook_display::session::SessionEvent],
         boundary: Boundary<'_>,
     ) -> Result<Option<MessageSeq>, crate::agent::HarnessError> {
         loop {
@@ -53,18 +51,19 @@ impl SessionRuntime {
     /// What the host has for `agent` after `since`, read unless `cancellation` ends it first.
     async fn host_events(
         &self,
-        agent: &crate::identity::AgentId,
+        agent: &skyhook_display::identity::AgentId,
         since: Option<HostCursor>,
         cancellation: &CancellationToken,
     ) -> Result<Option<HostEvent>, crate::agent::HarnessError> {
-        let (Some(host), Some(extension)) = (&self.harness.host_state, self.store.extension())
-        else {
+        let Some(tables) = self.store.extension() else {
             return Ok(None);
         };
+        let root = &self.router.root_files();
+        let session = crate::agent::HostSession { tables, root };
         tokio::select! {
             biased;
             () = cancellation.cancelled() => Err(crate::agent::HarnessError::Interrupted),
-            events = host.events(extension, agent, since) => {
+            events = self.harness.extension.events(session, agent, since) => {
                 events.map_err(crate::agent::HarnessError::HostEvents)
             }
         }
@@ -81,18 +80,19 @@ impl SessionRuntime {
             .cloned()
             .map(JobEvent::Message)
             .collect();
-        for job in pending.envelopes() {
+        for (job, projected) in pending.envelopes().iter().zip(pending.projections()) {
             let view = self
                 .jobs
                 .present_output_with(
                     crate::job::output::OutputArgs::new(job.id),
                     crate::job::CancellationToken::new(),
                     viewer,
-                    crate::job::output::OutputOptions::Host,
+                    crate::job::output::OutputOptions::Delivered(projected),
                 )
                 .await
                 .map(crate::job::PresentedOutput::into_job_view);
-            let view = view.unwrap_or_else(|error| job.unpresentable_view(viewer, &error));
+            let view =
+                view.unwrap_or_else(|error| crate::job::unpresentable_view(job, viewer, &error));
             events.push(JobEvent::Job(Box::new(view)));
         }
         events.extend(pending.host().cloned().map(JobEvent::Host));
@@ -107,9 +107,12 @@ mod tests {
         Requests, count, pending, scripted_provider, shutdown_session, until_pending,
     };
     use crate::agent::*;
-    use crate::job::{JobSpec, JobState};
-    use crate::session::{HostCursor, HostEvent};
+    use crate::tests::new_id;
     use serde_json::Value;
+    use skyhook_display::job::{JobSpec, JobState};
+    use skyhook_display::session::UserPart;
+    use skyhook_display::session::{HostCursor, HostEvent};
+    use std::path::Path;
 
     /// Every runtime job-event envelope of the request, as its parsed entries.
     /// `agent_messages`/`events` flatten across envelopes; batching claims need the
@@ -121,7 +124,9 @@ mod tests {
         });
         blocks
             .filter_map(|block| match block {
-                SentPart::Runtime { text } => crate::session::JOB_EVENTS.body(text),
+                SentPart::Runtime { text } => {
+                    crate::tests::tag_body(&skyhook_display::session::JOB_EVENTS, text)
+                }
                 _ => None,
             })
             .map(|events| serde_json::from_str(events).unwrap())
@@ -302,9 +307,9 @@ mod tests {
     /// Asserts `view` is what the model's foreground call of job `job` returns
     /// once a child asked and moved it to the background: the child's own call,
     /// waiting for input, or a script's, still running.
-    fn assert_moved(view: &serde_json::Value, job: JobId, notice: crate::job::Notice) {
+    fn assert_moved(view: &serde_json::Value, job: JobId, notice: skyhook_display::job::Notice) {
         let state = match notice {
-            crate::job::Notice::ScriptChildAsked => "running",
+            skyhook_display::job::Notice::ScriptChildAsked => "running",
             _ => "waiting_input",
         };
         let expected = json!({"id": job.get(), "state": state,
@@ -414,7 +419,7 @@ mod tests {
         let turn = spawn_prompt(&session, "start");
         tracking.pass(0).await;
         tracking.pass(1).await;
-        let job = job_found(&session, &session.root, |job| job.tool == "agent").await;
+        let job = job_found(&session, &session.root, |job| job.spec.tool == "agent").await;
         // The script's wait wakes once the answered question is retired and the
         // other is asked again.
         let first = format!(
@@ -434,7 +439,7 @@ mod tests {
         let asked = tracking.pass(2).await;
         let (failed, view) = call_view(&asked, "kid");
         assert!(!failed, "{view}");
-        assert_moved(&view, job, crate::job::Notice::ChildAsked);
+        assert_moved(&view, job, skyhook_display::job::Notice::ChildAsked);
         assert_eq!(
             delivered(&asked, job),
             ["reply-before-asks", "question first"]
@@ -522,14 +527,18 @@ mod tests {
         tracking.pass(0).await;
         tracking.pass(1).await;
         let asked = tracking.pass(2).await;
-        let script = job_found(&session, &session.root, |job| job.tool == "script").await;
-        let job = job_found(&session, &session.root, |job| job.tool == "agent").await;
+        let script = job_found(&session, &session.root, |job| job.spec.tool == "script").await;
+        let job = job_found(&session, &session.root, |job| job.spec.tool == "agent").await;
         if background {
             assert_reason(&asked, "waiting", "event");
         } else {
             let (failed, view) = call_view(&asked, "work");
             assert!(!failed, "{view}");
-            assert_moved(&view, script, crate::job::Notice::ScriptChildAsked);
+            assert_moved(
+                &view,
+                script,
+                skyhook_display::job::Notice::ScriptChildAsked,
+            );
         }
         let before = ["reply-before-ask", "question pick"];
         assert_eq!(delivered(&asked, job), before);
@@ -653,7 +662,7 @@ mod tests {
             let sent = bounded(session.run_script(send)).await.unwrap();
             assert_eq!(sent.value["value"], serde_json::Value::Null);
             // The input is queued for the child while A's invoke is gated.
-            let queued = || runtime.agents(|agents| agents.get(&child).unwrap().inbox.len());
+            let queued = || runtime.agents(|agents| agents.get(&child).unwrap().queue.len());
             assert_eq!(queued(), 1);
         }
         tracking.release(1);
@@ -734,7 +743,7 @@ mod tests {
         bounded(session.run_script(send)).await.unwrap();
         let resumed = tracking.pass(3).await;
         assert_eq!(rendered(&resumed).matches(INPUT).count(), 1);
-        let resumed_run = crate::job::Invocation::nth(1);
+        let resumed_run = skyhook_display::job::Invocation::nth(1);
         until(&session, job, move |job| {
             job.invocation == resumed_run && job.state == JobState::Completed
         })
@@ -777,7 +786,7 @@ mod tests {
         tracking.pass(1).await;
         tracking.request(3).await;
         tracking.pass(2).await;
-        let resumed = crate::job::Invocation::nth(1);
+        let resumed = skyhook_display::job::Invocation::nth(1);
         until(&session, job, move |job| {
             job.invocation == resumed && job.state == JobState::Completed
         })
@@ -834,7 +843,7 @@ mod tests {
         tracking.pass(0).await;
         let script = running_job(&session, &session.root, "script").await;
         tracking.pass(1).await;
-        let job = job_found(&session, &session.root, |job| job.tool == "agent").await;
+        let job = job_found(&session, &session.root, |job| job.spec.tool == "agent").await;
         tracking.pass(2).await;
         let woken = tracking.pass(3).await;
         assert_reason(&woken, "waiting", "event");
@@ -1064,10 +1073,14 @@ mod tests {
         let runtime = &session.runtime;
         let spec = JobSpec {
             background: true,
-            role: crate::job::JobRole::Agent,
-            ..JobSpec::test(session.root.clone(), "agent")
+            role: skyhook_display::job::JobRole::Agent,
+            ..crate::tests::job_spec("agent")
         };
-        let id = runtime.jobs.test_running(spec).await.into_test_id();
+        let id = runtime
+            .jobs
+            .test_running(&session.root, spec)
+            .await
+            .into_test_id();
         let child = session.root.child(123);
         let started = crate::session::tests::child_started(
             Some(id),
@@ -1139,7 +1152,7 @@ mod tests {
 
     /// The events the notification committed at `sequence` presents.
     fn presented(session: &SessionHandle, sequence: MessageSeq) -> Vec<String> {
-        use crate::session::JobEvent;
+        use skyhook_display::session::JobEvent;
         let records = session.runtime.store.records();
         let record = records
             .iter()
@@ -1189,21 +1202,13 @@ mod tests {
         }
     }
 
-    impl crate::agent::HostState for Log {
-        fn state<'a>(
-            &'a self,
-            _: &'a crate::session::ExtensionDb,
-            _: &'a AgentId,
-        ) -> crate::agent::HostStateFuture<'a> {
-            Box::pin(std::future::ready(None))
-        }
-
+    impl crate::product::SessionExtension for Log {
         fn events<'a>(
             &'a self,
-            _: &'a crate::session::ExtensionDb,
+            _: crate::agent::HostSession<'a>,
             _: &'a AgentId,
             since: Option<HostCursor>,
-        ) -> crate::agent::HostEventsFuture<'a> {
+        ) -> crate::product::HookFuture<'a, Option<HostEvent>> {
             Box::pin(async move {
                 self.reads.send_modify(|reads| reads.push(since));
                 (self.open.subscribe().wait_for(|open| *open).await).unwrap();
@@ -1228,10 +1233,12 @@ mod tests {
     }
 
     /// A harness keeping host tables, answered by `provider`, whose host is `log`.
-    fn hosted(root: &Path, provider: Arc<Script>, log: &Arc<Log>) -> HarnessBuilder {
-        let builder =
-            crate::agent::tests::test_builder(root, &root.join("sessions"), provider, false);
-        (builder.session_schema(crate::session::tests::TABLES)).host_state(log.clone())
+    fn hosted(root: &Path, provider: Arc<Script>, log: &Arc<Log>) -> HarnessConfig {
+        HarnessConfig {
+            schema: crate::session::tests::TABLES,
+            extension: log.clone(),
+            ..crate::agent::tests::test_config(root, &root.join("sessions"), provider, false)
+        }
     }
 
     /// The entries of each host event the request presents.
@@ -1260,7 +1267,7 @@ mod tests {
         let log = Log::new(&[1], true);
         let root = tempfile::tempdir().unwrap();
         let harness = hosted(root.path(), tracking.clone(), &log);
-        let session = ephemeral_session(&harness.build().await.unwrap()).await;
+        let session = ephemeral_session(&Harness::new(harness).await.unwrap()).await;
         let turn = spawn_prompt(&session, "start");
         assert_eq!(host_entries(&tracking.request(0).await), [json!([1])]);
         log.push(2);
@@ -1288,7 +1295,7 @@ mod tests {
     async fn the_host_cursor_survives_retry_and_reopen() {
         use crate::agent::tests::answer;
         let requests = Default::default();
-        let failure = crate::provider::ProviderErrorKind::Protocol.error("not retried");
+        let failure = skyhook_display::provider::ProviderErrorKind::Protocol.error("not retried");
         let steps = [
             Step::fail(failure),
             Step::new(answer("recovered")),
@@ -1297,8 +1304,10 @@ mod tests {
         let log = Log::new(&[i64::MAX - 1], true);
         let root = tempfile::tempdir().unwrap();
         let script = Script::new(steps, &requests);
-        let harness = hosted(root.path(), script, &log).build().await.unwrap();
-        let session = harness.new_session().await.unwrap();
+        let harness = Harness::new(hosted(root.path(), script, &log))
+            .await
+            .unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         let id = session.id();
         bounded(session.prompt("fails")).await.unwrap_err();
         assert_eq!(bounded(session.continue_turn()).await.unwrap(), "recovered");
@@ -1332,7 +1341,9 @@ mod tests {
         let log = Log::new(&[1], false);
         let root = tempfile::tempdir().unwrap();
         let script = scripted_provider(&requests, steps);
-        let harness = hosted(root.path(), script, &log).build().await.unwrap();
+        let harness = Harness::new(hosted(root.path(), script, &log))
+            .await
+            .unwrap();
         let session = ephemeral_session(&harness).await;
         let interrupt = async {
             let mut reads = log.reads.subscribe();

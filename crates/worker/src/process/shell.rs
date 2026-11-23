@@ -20,7 +20,9 @@ pub enum CommandLine {
 }
 
 /// Why a command line names no process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, serde::Deserialize, serde::Serialize,
+)]
 pub enum InvalidCommand {
     #[error("`command` is a JSON array encoded as a string; send `command` as an array")]
     EncodedArray,
@@ -32,7 +34,7 @@ pub enum InvalidCommand {
 /// `Plain` does not (`/bin/sh -c`). On Windows both run in Windows PowerShell 5.1,
 /// which every supported release ships, without a profile.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Shell {
+pub enum Shell {
     Login,
     Plain,
 }
@@ -84,7 +86,7 @@ impl CommandLine {
 
 impl Program {
     /// The process this program runs, shell text as `shell` runs it.
-    pub(crate) fn command(&self, shell: Shell) -> tokio::process::Command {
+    pub fn command(&self, shell: Shell) -> tokio::process::Command {
         match self {
             Self::Shell(text) => shell.command(text),
             Self::Argv { program, args } => {

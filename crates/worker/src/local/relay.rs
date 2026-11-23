@@ -1,10 +1,11 @@
 //! Relaying a stream this machine starts as a route's origin.
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::op::{CHUNK_BYTES, Events, Input, Open, Operation, StreamOutput};
 use crate::origin::{Leg, error::TransportError, transport::Transport};
 
 impl Operation for Open {
+    type On = crate::local::Local;
     /// The command's output.
     type Event = StreamOutput;
     type End = ();
@@ -44,7 +45,7 @@ async fn relay(
 ) -> Result<(), TransportError> {
     let Transport {
         input: mut stdin,
-        output: mut stdout,
+        output: stdout,
         owner: _owner,
     } = stream;
     let mut input = input.into_reader();
@@ -52,22 +53,7 @@ async fn relay(
         tokio::io::copy(&mut input, &mut stdin).await?;
         stdin.shutdown().await
     };
-    let read = async {
-        let mut buffer = vec![0; CHUNK_BYTES];
-        loop {
-            let read = stdout.read(&mut buffer).await?;
-            if read == 0 {
-                return Ok::<_, std::io::Error>(());
-            }
-            if events
-                .send(StreamOutput(buffer[..read].to_vec()))
-                .await
-                .is_err()
-            {
-                return Ok(());
-            }
-        }
-    };
+    let read = forward(stdout, &events);
     tokio::pin!(read);
     let written = tokio::select! {
         written = write => written,
@@ -76,4 +62,19 @@ async fn relay(
     // Input has stopped, but the output still carries the command's remaining
     // result and the connection's exit diagnostic.
     read.await.and(written).map_err(TransportError::from)
+}
+
+/// Send what `output` reads as events, until it ends or nobody takes them any more.
+pub async fn forward(
+    mut output: impl AsyncRead + Unpin,
+    events: &Events<StreamOutput>,
+) -> std::io::Result<()> {
+    let mut buffer = vec![0; CHUNK_BYTES];
+    while let read @ 1.. = output.read(&mut buffer).await? {
+        let sent = StreamOutput(buffer[..read].to_vec());
+        if events.send(sent).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
 }

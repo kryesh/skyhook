@@ -1,58 +1,75 @@
 //! Public session submission, inspection, and shutdown API.
 
-use super::selection::Adopting;
 use super::{
-    AgentCommand, AgentContext, ContinueOutcome, Flow, Harness, HarnessError, Open,
-    RequestCompletion, Selection, SessionHandle, SessionMode, SessionModel, SessionRuntime, Turn,
-    TurnContext, queue,
+    AgentCommand, AgentContext, Answer, ContinueOutcome, Flow, Harness, HarnessError, Open,
+    RequestCompletion, Selection, SessionHandle, SessionMode, SessionModel, SessionRuntime,
+    Submitted, Turn, TurnContext,
 };
-use crate::config::mode::ModeName;
-use crate::identity::{AgentId, SessionId};
 use crate::job::{CancellationToken, JobManager};
-use crate::provider::model::ModelRef;
-use crate::session::TitleSource;
-use crate::session::{
-    Command, CoreState, Key, Plan, SessionError, SessionEvent, SessionStore, UserPart, Wait,
-};
+use crate::session::{Command, CoreState, Key, Plan, SessionError, SessionStore, Wait};
+use crate::tool::catalog::InvocationKind;
+use crate::tool::executor::{CreatedInvocation, ToolExecutor};
+use crate::tool::{ToolError, ToolOutput};
 use serde_json::json;
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::identity::{AgentId, SessionId};
+use skyhook_display::provider::model::ModelRef;
+use skyhook_display::session::TitleSource;
+use skyhook_display::session::{SessionEvent, UserPart};
 use skyhook_worker::job::JobId;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
 impl Harness {
-    pub async fn new_session(&self) -> Result<SessionHandle, HarnessError> {
+    /// A new session, kept as `id`.
+    pub async fn new_session(&self, id: SessionId) -> Result<SessionHandle, HarnessError> {
         let inner = &self.inner;
-        let store = SessionStore::create(
-            &inner.session_root,
-            inner.host.clone(),
-            inner.session_schema,
-        )
-        .await?;
-        let jobs = JobManager::new(store.clone());
+        let (host, schema) = (inner.host.clone(), inner.schema);
+        let store = SessionStore::create(&inner.sessions, id, host, schema).await?;
+        let jobs = inner.jobs(store.clone());
         let open = Arc::new(Open(store.clone(), jobs.supervisor().clone()));
-        // A session this launch creates has nothing to resume.
-        let runtime = SessionRuntime::build(self.inner.clone(), store, jobs, None).await?;
-        runtime.start_root(runtime.new_root()?, open).await
+        let runtime = SessionRuntime::build(self.inner.clone(), store, jobs).await?;
+        runtime.start_root(runtime.new_root().await?, open).await
     }
 }
+/// A host's script the session has taken on: its job exists, and [`end`](Self::end)
+/// runs it.
+pub(crate) struct StartedScript {
+    session: SessionHandle,
+    executor: ToolExecutor,
+    created: CreatedInvocation,
+}
+
+impl StartedScript {
+    pub(crate) fn job(&self) -> JobId {
+        self.created.job()
+    }
+
+    pub(crate) async fn end(self) -> Result<ToolOutput, HarnessError> {
+        let ran = self.executor.run(self.created).await;
+        let ran = ran.map(|result| result.output);
+        (self.session).outcome(ran.map_err(|error| self.session.refused(error)))
+    }
+}
+
 impl SessionHandle {
     pub fn id(&self) -> SessionId {
         self.root.session()
     }
 
-    /// The application that created the session, including when viewed by another host.
-    pub fn host(&self) -> &crate::identity::HostName {
+    pub fn host(&self) -> &skyhook_display::identity::HostName {
         self.store().host()
-    }
-
-    /// Whether this harness can activate and change the session. Foreign sessions
-    /// remain readable and may be shut down or closed without activation.
-    pub fn is_view_only(&self) -> bool {
-        !self.runtime.harness.owns(self.store())
     }
 
     pub fn root_agent(&self) -> &AgentId {
         &self.root
+    }
+
+    /// Where the session's root works, as the root resolved it, once it is reached: a
+    /// new session's was as it was created.
+    pub(crate) async fn workspace(&self) -> Result<skyhook_worker::op::TargetPath, HarnessError> {
+        let tools = self.runtime.tools().await?;
+        Ok(tools.executor.root_location().workspace.clone())
     }
 
     /// The session's journal: its observation, and its history, read in pages after
@@ -66,49 +83,51 @@ impl SessionHandle {
         &self.runtime.jobs
     }
 
-    /// Startup outcome of every configured MCP server.
-    pub fn mcp_servers(&self) -> std::collections::BTreeMap<String, crate::mcp::McpServerStatus> {
-        self.runtime.mcp.servers()
+    /// Every mode a message may send the root in, as [`selection`](Self::selection)
+    /// admits it, in configured order.
+    pub(crate) fn modes(&self) -> impl Iterator<Item = &ModeName> {
+        self.runtime
+            .harness
+            .modes
+            .root_modes()
+            .map(|(name, _)| name)
     }
 
     /// Whether sending the root agent's next message in `mode` changes what it runs:
     /// another mode, a configured redefinition of its own, or different grants. An
     /// unknown mode counts as a change, which sending it would refuse.
-    pub fn changes_mode(&self, mode: &ModeName) -> bool {
+    pub(crate) fn changes_mode(&self, mode: &ModeName) -> bool {
         let held = (self.runtime).held(&self.root, |contract, _, _| contract.mode.clone());
         let Some(current) = held else {
             return true;
         };
-        let change = (self.runtime).mode_change(&self.root, current.as_ref(), mode);
+        let facts = self.runtime.router.root().known_facts();
+        let change = (self.runtime).mode_change(&self.root, current.as_ref(), mode, facts);
         !matches!(change, Ok(None))
     }
 
     /// What the root would hold sent into the configured `mode`, under the session's
     /// ceiling and the depth it may delegate.
-    pub fn root_grants(&self, mode: &ModeName) -> Option<crate::tool::policy::CapabilitySet> {
+    pub(crate) fn root_grants(
+        &self,
+        mode: &ModeName,
+    ) -> Option<skyhook_display::tool::policy::CapabilitySet> {
         let runtime = &self.runtime;
         let depth = (runtime.store).read(|state| Some(runtime.granted(state, &self.root)?.0))?;
-        let mode = runtime.harness.modes.configured()?.0.get(mode)?;
+        let mode = runtime.harness.modes.modes.get(mode)?;
         Some(mode.grants(&runtime.capabilities, depth))
     }
 
     /// What `agent` holds now: its journaled capabilities, narrowed by the live
     /// capability ceiling and depth limit.
-    pub fn agent_capabilities(
+    pub(crate) fn agent_capabilities(
         &self,
         agent: &AgentId,
-    ) -> Option<crate::tool::policy::CapabilitySet> {
+    ) -> Option<skyhook_display::tool::policy::CapabilitySet> {
         let runtime = &self.runtime;
         runtime
             .store
             .read(|state| Some(runtime.granted(state, agent)?.1))
-    }
-
-    /// Host-only diagnostics of the configuration, instructions, skills, MCP
-    /// connections and the session's drift from them, which must not write
-    /// directly to a terminal and never reach agent context.
-    pub fn warnings(&self) -> &[String] {
-        &self.runtime.warnings
     }
 
     /// Name a session that has neither a title nor a first prompt to take one
@@ -118,7 +137,8 @@ impl SessionHandle {
         let root = self.root.clone();
         let plan = move |state: &crate::session::CoreState| {
             let source = TitleSource::Prompt;
-            let titled = (!state.titled).then(|| (root, SessionEvent::TitleSet { title, source }));
+            let titled =
+                (!state.titled()).then(|| (root, SessionEvent::TitleSet { title, source }));
             let entries = titled.into_iter().collect();
             Ok::<_, SessionError>(Plan::journal(entries))
         };
@@ -153,7 +173,7 @@ impl SessionHandle {
     /// Inspect output and hydrate eligible automatic capture text: a running
     /// job's from each capture's last page. Host inspection is not bound to any
     /// turn: interrupting the agent never aborts a page the host is reading.
-    pub async fn inspect_output_with_captures(
+    pub(crate) async fn inspect_output_with_captures(
         &self,
         job: JobId,
     ) -> Result<crate::job::PresentedOutput, crate::tool::ToolError> {
@@ -167,7 +187,10 @@ impl SessionHandle {
             .await
     }
 
-    pub async fn cancel_job(&self, job: JobId) -> Result<crate::job::JobEnvelope, HarnessError> {
+    pub async fn cancel_job(
+        &self,
+        job: JobId,
+    ) -> Result<skyhook_display::job::JobEnvelope, HarnessError> {
         self.running().await?;
         Ok(self.runtime.jobs.cancel(job).await?)
     }
@@ -183,53 +206,81 @@ impl SessionHandle {
         Ok(outcome.answer.unwrap_or_default())
     }
 
-    /// Continue a failed or interrupted turn without duplicating its input,
-    /// optionally on another model (a refusal is deterministic for a given
-    /// request). Retained interrupted children restart first, and those stopped
-    /// before they began begin, whether or not the root's turn is then refused;
-    /// a root still waiting on them is left alone and woken by their ordinary
-    /// completion.
-    pub async fn continue_turn_with(
+    /// [`continuation`](Self::continuation), then the root's answer where its turn
+    /// went on.
+    pub(crate) async fn continue_turn_with(
         &self,
         options: Selection,
     ) -> Result<ContinueOutcome, HarnessError> {
+        let taken = self.continuation(options).await?;
+        let answer = match taken.answer {
+            Some(answer) => {
+                let answer = answer.await.unwrap_or(Err(HarnessError::AgentStopped));
+                Some(self.outcome(answer)?)
+            }
+            None => None,
+        };
+        Ok(ContinueOutcome {
+            answer,
+            children_resumed: taken.children_resumed,
+            applied: taken.applied,
+        })
+    }
+
+    /// Continue a failed or interrupted turn without duplicating its input,
+    /// optionally on another model (a refusal is deterministic for a given
+    /// request). A batch the root holds that `options` would refuse refuses the
+    /// continue before anything restarts. Retained interrupted children restart,
+    /// and those stopped before they began begin, in one step with the root's turn
+    /// going on; a root still waiting on them is left alone and woken by their
+    /// ordinary completion. Returns once the continuation is taken: the root's
+    /// turn, where it goes on, has begun under `options`, its answer to come.
+    pub(crate) async fn continuation(
+        &self,
+        options: Selection,
+    ) -> Result<ContinueOutcome<Answer>, HarnessError> {
         self.outcome(self.continue_with(options).await)
     }
 
-    async fn continue_with(&self, options: Selection) -> Result<ContinueOutcome, HarnessError> {
+    async fn continue_with(
+        &self,
+        options: Selection,
+    ) -> Result<ContinueOutcome<Answer>, HarnessError> {
         self.runtime.admit_selection(&options)?;
         self.resume_work().await?;
         self.running().await?;
         // An immediate resume must not miss children still journaling.
         self.runtime.settle_interrupts().await;
-        let runtime = self.runtime.clone();
+        let (runtime, root) = (self.runtime.clone(), self.root.clone());
+        let (taken, answer) = oneshot::channel();
         let restart = move |state: &CoreState| {
+            runtime.admits_held(state, &root, (None, &[]), &options)?;
             let (running, restart) = runtime.jobs.continue_resumable(state);
             Ok::<_, HarnessError>(Plan::new(running, move |state, _| {
                 state.agents.set_flow(Flow::Open);
                 let resumed = restart(state);
+                let held = state.agents.holds(&root);
+                let goes_on = runtime.claim_root(state, options, taken);
                 // A held wait resumes with its children: busy as they restart.
                 for agent in state.agents.turned(&Turn::Held) {
                     let facts = state.agents.get_mut(&agent).expect("listed agents run");
                     facts.set_turn(Turn::Busy);
                 }
-                resumed
+                (resumed, goes_on, held)
             }))
         };
-        let children_resumed = self.runtime.store.commit(Command::Start, restart);
-        let children_resumed = children_resumed.await?;
-        let (done, answer) = oneshot::channel();
-        let runtime = self.runtime.clone();
-        let claim = move |state: &mut CoreState| runtime.claim_root(state, options, done);
+        let restarted = self.runtime.store.commit(Command::Start, restart);
+        let (children_resumed, goes_on, held) = restarted.await?;
         // Children alone resumed: a root still running or waiting on them is left
         // alone, and the selection is not applied.
-        let answer = match self.runtime.store.live(claim).await? {
+        let answer = match goes_on {
             true => Some(answer.await.map_err(|_| HarnessError::AgentStopped)??),
             false => None,
         };
         Ok(ContinueOutcome {
             answer,
             children_resumed,
+            applied: goes_on || held,
         })
     }
 
@@ -239,28 +290,44 @@ impl SessionHandle {
         if !self.runtime.root_outdated(&self.root) {
             return Ok(());
         }
-        self.adopt(Selection::default()).await
+        self.hand(Selection::default()).await
     }
 
-    /// Have the root adopt `options` between turns.
-    async fn adopt(&self, options: Selection) -> Result<(), HarnessError> {
+    /// Hand the root `options`. A model for a root in a turn is chosen for the work
+    /// naming none that it takes from then on, answered at once; the root adopts
+    /// anything else as it takes it, between turns, answered once it has.
+    async fn hand(&self, options: Selection) -> Result<(), HarnessError> {
         let (done, adopted) = oneshot::channel();
-        let command = AgentCommand::Select { options, done };
         let root = self.root.clone();
-        let send = move |state: &mut CoreState| state.agents.send(&root, command);
-        if !self.runtime.store.live(send).await {
-            return Err((self.runtime.store).read(|state| super::refused_input(state.phase())));
+        let hand = move |state: &mut CoreState| {
+            let chosen = (options.model.clone()).filter(|_| !state.agents.between_turns(&root));
+            match chosen {
+                Some(model) => state.agents.get_mut(&root).map(|facts| {
+                    facts.chosen.choose(model);
+                    None
+                }),
+                None => {
+                    let command = AgentCommand::Select { options, done };
+                    state.agents.send(&root, command).then_some(Some(adopted))
+                }
+            }
+        };
+        match self.runtime.store.live(hand).await {
+            None => Err((self.runtime.store).read(super::refused_input)),
+            Some(None) => Ok(()),
+            Some(Some(adopted)) => adopted.await.map_err(|_| HarnessError::AgentStopped)?,
         }
-        adopted.await.map_err(|_| HarnessError::AgentStopped)?
     }
 
-    /// Execute a JavaScript workflow through the session's registered `script` tool.
-    pub async fn run_script(
+    /// Take a JavaScript workflow on as the root's work, through the session's
+    /// registered `script` tool: its job exists once this answers, and an interrupt
+    /// from then on stops it.
+    pub(crate) async fn start_script(
         &self,
         source: impl Into<String>,
-    ) -> Result<crate::tool::ToolOutput, HarnessError> {
+    ) -> Result<StartedScript, HarnessError> {
         let source = source.into();
-        let run = async {
+        let start = async {
             self.resume_work().await?;
             self.running().await?;
             self.adopt_configured_mode().await?;
@@ -270,42 +337,56 @@ impl SessionHandle {
                 .agents(|agents| agents.contains_key(&self.root));
             let root = running.then(|| self.runtime.held(&self.root, |_, _, granted| granted));
             let root = root.flatten();
-            let capabilities = root.ok_or_else(|| {
-                (self.runtime.store).read(|state| super::refused_input(state.phase()))
-            })?;
-            let executor = self
-                .runtime
-                .executor
-                .clone()
-                .with_capabilities(capabilities);
+            let capabilities =
+                root.ok_or_else(|| (self.runtime.store).read(super::refused_input))?;
+            let executor =
+                (self.runtime.tools().await?.executor.clone()).with_capabilities(capabilities);
             let source = json!({"source": source});
-            let result = executor.execute(self.root.clone(), "script", source, None);
-            result.await.map(|result| result.output).map_err(|error| {
-                // A refusal is the session's own, whichever layer met it: its phase
-                // only moves on to refuse more, so it still refuses jobs.
-                let phase = |state: &CoreState| state.phase().admits(Command::Start).err();
-                (self.runtime.store.read(phase)).map_or(HarnessError::Execution(error), Into::into)
+            let created = executor.create(
+                InvocationKind::Host,
+                self.root.clone(),
+                "script",
+                source,
+                None,
+            );
+            let created = created.await.map_err(|error| self.refused(error))?;
+            Ok(StartedScript {
+                session: self.clone(),
+                executor,
+                created,
             })
         };
-        self.outcome(run.await)
+        self.outcome(start.await)
+    }
+
+    /// Execute a JavaScript workflow through the session's registered `script` tool,
+    /// to its end.
+    pub async fn run_script(&self, source: impl Into<String>) -> Result<ToolOutput, HarnessError> {
+        self.start_script(source).await?.end().await
+    }
+
+    /// A refusal is the session's own, whichever layer met it: its phase only moves
+    /// on to refuse more, so it still refuses jobs.
+    fn refused(&self, error: ToolError) -> HarnessError {
+        let phase = |state: &CoreState| state.admits(Command::Start).err();
+        (self.runtime.store.read(phase)).map_or(HarnessError::Execution(error), Into::into)
     }
 
     /// Run the session with its root on `model`, as one whose root's model the
     /// configuration no longer has must before the root runs again: a viewed
     /// session activates with the switch journaled in that commit, and a running
-    /// one's root adopts it between turns.
-    pub async fn activate_on(&self, model: &ModelRef) -> Result<(), HarnessError> {
+    /// one's root between turns adopts it as this answers. A root in a turn runs the
+    /// work naming no model that it takes next on it, which this does not wait for: the
+    /// turn may wait on a person its caller has yet to show it to.
+    pub(crate) async fn activate_on(&self, model: &ModelRef) -> Result<(), HarnessError> {
         let selection = self.selection(Some(model), None)?;
         self.running_on(Some(model.clone())).await?;
-        match self.runtime.root_model() == *model {
-            true => Ok(()),
-            false => self.adopt(selection).await,
-        }
+        self.hand(selection).await
     }
 
     /// Submit a user message and wait for the resulting turn to finish.
     /// Explicit request-boundary enqueues may change the model during that turn.
-    pub async fn prompt_with_options(
+    pub(crate) async fn prompt_with_options(
         &self,
         text: impl Into<String>,
         attachments: &[skyhook_media::Attachment],
@@ -315,16 +396,20 @@ impl SessionHandle {
             self.runtime.admit_message(attachments, &options)?;
             self.resume_work().await?;
             self.running().await?;
-            (self.runtime.store).read(|state| state.phase().admits(Command::Start).map(drop))?;
-            let text = vec![UserPart::Text { text: text.into() }];
-            let content = self.runtime.with_attachments(text, attachments).await?;
+            (self.runtime.store).read(|state| state.admits(Command::Start).map(drop))?;
+            let content = vec![UserPart::Text { text: text.into() }];
             let (done, answer) = oneshot::channel();
             let input = AgentCommand::Input {
-                options,
-                content,
+                input: super::queue::Input {
+                    content,
+                    attachments: attachments.to_vec(),
+                    options,
+                },
                 done: Some(RequestCompletion::Root(done)),
             };
-            self.runtime.redirect(&self.root, input).await?;
+            self.runtime
+                .redirect(&self.root, Submitted::Prompt(input))
+                .await?;
             answer.await.map_err(|_| HarnessError::AgentStopped)?
         };
         self.outcome(submitted.await)
@@ -333,19 +418,19 @@ impl SessionHandle {
     /// What a call the session's failure cut short returns: that failure,
     /// however the call itself ended.
     fn outcome<T>(&self, result: Result<T, HarnessError>) -> Result<T, HarnessError> {
-        let failed = || self.runtime.store.read(|state| state.phase().failed());
+        let failed = || self.runtime.store.read(|state| state.failed());
         result.map_err(|error| failed().map_or_else(Into::into, |()| error))
     }
 
     /// Where the session is in its life.
-    pub fn phase(&self) -> crate::session::SessionPhase {
+    pub(crate) fn phase(&self) -> skyhook_display::session::SessionPhase {
         self.runtime.store.read(|state| state.phase().clone())
     }
 
     /// The selection a message or continued turn can carry: a `provider/model` the
     /// harness has and one of this session's modes, each omitted to retain the
     /// active one. Rejected here, before anything is stored.
-    pub fn selection(
+    pub(crate) fn selection(
         &self,
         model: Option<&ModelRef>,
         mode: Option<&ModeName>,
@@ -361,18 +446,46 @@ impl SessionHandle {
             }),
             None => None,
         };
-        let modes = self.runtime.harness.modes.configured();
         let mode = match mode {
-            Some(name) if modes.is_some_and(|(modes, _)| modes.contains_key(name)) => {
+            Some(name) => {
+                self.runtime.harness.modes.sent(name)?;
                 Some(SessionMode {
                     runtime,
                     name: name.clone(),
                 })
             }
-            Some(name) => return Err(HarnessError::UnknownMode(name.clone())),
             None => None,
         };
         Ok(Selection { model, mode })
+    }
+
+    /// The selection a front end whose next message would go out on `model` in `mode`
+    /// continues the root with: each only where the root runs another next, as a root
+    /// left alone keeps its own, and both where it holds a refused batch, which retries
+    /// under them whatever the turn runs.
+    pub(crate) fn continuing(
+        &self,
+        model: &ModelRef,
+        mode: &ModeName,
+    ) -> Result<Selection, HarnessError> {
+        let root = &self.root;
+        let (model, mode) = self.runtime.store.read(|state| {
+            let holds = Self::holds(state, root);
+            let contract = state.contracts.get(root);
+            let own = contract.map(|contract| contract.profile.name.clone());
+            let runs = state.agents.runs_on(root, None).or(own).as_ref() == Some(model);
+            let within = contract.and_then(|contract| contract.mode.as_ref());
+            let within = within.is_some_and(|within| within.name == *mode);
+            (
+                (holds || !runs).then_some(model),
+                (holds || !within).then_some(mode),
+            )
+        });
+        self.selection(model, mode)
+    }
+
+    fn holds(state: &CoreState, root: &AgentId) -> bool {
+        state.agents.holds(root)
     }
 
     /// Stop runtime producers and drain their accepted work. The journal stays
@@ -383,7 +496,7 @@ impl SessionHandle {
         // it. Closing stops the session as a crash would, in one commit: every turn
         // is interrupted, every child invocation still live ends interrupted and
         // stays resumable, the waits held on them are released, and only other
-        // running work is cancelled. Either way, the calls waiting on the resume hook
+        // running work is cancelled. Either way, the calls waiting to begin work
         // are withdrawn.
         let (runtime, root) = (self.runtime.clone(), self.root.clone());
         let stop = move |state: &CoreState| {
@@ -424,10 +537,10 @@ impl SessionHandle {
         };
         // A failed session's work is already stopped; its connections still close.
         let stopped = stopped.await;
-        if let Some(resume) = &self.runtime.resume {
-            resume.ended().await;
+        self.runtime.gate.ended().await;
+        if let Some(tools) = self.runtime.tools.get() {
+            tools.mcp.shutdown().await;
         }
-        self.runtime.mcp.shutdown().await;
         self.runtime.router.shutdown().await;
         stopped?;
         Ok(self.runtime.store.drain().await?)
@@ -441,7 +554,7 @@ impl SessionHandle {
 
     /// Interrupt active turns while retaining child jobs for retry, and report
     /// how many turns and unbegun child invocations that stopped, and calls it
-    /// withdrew from waiting on the resume hook. Having stopped any turn or
+    /// withdrew from waiting to begin work. Having stopped any turn or
     /// invocation, the session is paused: deliveries start no turn until
     /// `continue` or new input. Cancelling a job remains the non-resumable
     /// cancellation path.
@@ -455,98 +568,77 @@ impl SessionHandle {
 }
 
 impl SessionRuntime {
-    /// Claim the root for `continue` under `options`, where its turn goes on:
-    /// the batch it holds is claimed and admitted in one step, so nothing
-    /// withdraws from it what that admits, and a batch it refuses is held again
-    /// as it was. One admitted makes the root busy in that step: no other
-    /// `continue` or interrupt finds it resting without its batch. Whether its
-    /// turn goes on, for `done` to hear its answer; one with nothing left to
-    /// continue rests.
+    /// Take the root on for `continue` under `options`: what its stop holds, which
+    /// the step's plan admitted, takes what `options` names, and its turn, where it
+    /// rests with something to try again, goes on, busy from this step, so no other
+    /// `continue` or interrupt finds it resting; its first request takes what was
+    /// held. Whether its turn goes on, for `taken` to hear once it has begun; one
+    /// with nothing left to continue rests.
     // Such a root has no live foreground child, as an interrupt holds one that
     // does and a redirect or reopen releases it, so an interrupt parks the turn
-    // its claim makes busy and hands back what it has yet to take.
+    // it makes busy and holds its queue again.
     fn claim_root(
         &self,
         state: &mut CoreState,
         options: Selection,
-        done: oneshot::Sender<Result<String, HarnessError>>,
-    ) -> Result<bool, HarnessError> {
+        taken: oneshot::Sender<Result<Answer, HarnessError>>,
+    ) -> bool {
         let root = AgentId::root(self.store.id());
+        let continues = super::agents::settle_held(state, &root);
+        let holds = state.agents.holds(&root);
         let Some(facts) = state.agents.get_mut(&root) else {
-            return Ok(false);
+            return false;
         };
-        let claimed = facts.held.take().and_then(queue::Batch::claimed);
-        let (batch, selection) = match claimed {
-            Some(claimed) => match claimed.admit(self, options) {
-                Ok((batch, selection)) => (Some(batch), selection),
-                Err(refusal) => {
-                    facts.held = refusal.batch.and_then(|batch| (*batch).held());
-                    return Err(refusal.error);
-                }
-            },
-            None => (None, options),
-        };
-        if batch.is_none() && !super::agents::settle_held(state, &root) {
-            return Ok(false);
+        // What is held takes what `options` names, which supersedes the model chosen
+        // for the root, as any submission's does, though no command carries it.
+        if holds {
+            facts.chosen.submitted(&options);
         }
-        let facts = state
-            .agents
-            .get_mut(&root)
-            .expect("a root that continues runs");
+        for queued in facts.queue.iter_mut().filter(|_| holds) {
+            let named = &mut queued.input.options;
+            named.model = options.model.clone().or(named.model.take());
+            named.mode = options.mode.clone().or(named.mode.take());
+        }
+        if !matches!(facts.turn, Turn::Idle | Turn::Parked(_)) || !(holds || continues) {
+            return false;
+        }
+        // The turn takes up the stop that held its queue, which a refusal restores.
+        facts.stopped |= holds;
         let command = AgentCommand::Continue {
-            selection,
-            batch,
+            selection: options,
             resting: Box::new(facts.set_turn(Turn::Busy)),
-            done: RequestCompletion::Root(done),
+            taken,
         };
         state.agents.send(&root, command);
-        Ok(true)
+        true
     }
 
-    /// Continue the root's turn as `continue` asked: prepare `selection` for it,
-    /// then commit it with the messages of `batch`, if any. A continuation
-    /// refused, or interrupted first, changes nothing: the root rests as it was,
-    /// unless interrupted, and holds its batch again.
+    /// Continue the root's turn as `continue` asked: claim what it held, then take it
+    /// under `selection`. A continuation refused, or interrupted first, changes
+    /// nothing: the root rests as it was, holding what it held, unless interrupted.
     pub(super) async fn continue_root(
         &self,
         turn: &mut TurnContext<'_>,
         context: &mut AgentContext,
         selection: Selection,
-        batch: Option<queue::Admitted>,
-        resting: Turn,
+        resting: super::agents::Resting,
     ) -> Result<(), HarnessError> {
-        let images = batch.as_ref().is_some_and(queue::Admitted::images);
+        let root = turn.agent.clone();
+        let taken = (self.store)
+            .live(move |state| state.agents.claim(&root))
+            .await;
         let continued = async {
-            let selected = self.select(turn, context, selection, images);
-            let selected = selected.await?;
-            let messages = match &batch {
-                Some(batch) => batch.messages(self).await?,
-                None => Vec::new(),
-            };
-            let adopting = Adopting::Joins(messages);
-            self.adopt(turn, context, selected, adopting).await
+            let selection = self.resolve(taken.iter(), selection)?;
+            self.take(turn, context, selection, &taken).await
         };
-        match continued.await {
-            Ok(()) => {
-                if let Some(batch) = batch {
-                    batch.committed(context, turn.settings);
-                }
-                Ok(())
-            }
-            // The root rests and holds its batch again in one step, so no other
-            // `continue` finds it resting without the batch.
-            Err(error) => {
-                let root = turn.agent.clone();
-                let rests = move |state: &mut CoreState| {
-                    state.agents.unwind(&root, resting);
-                    if let Some(batch) = batch {
-                        state.agents.hold_again(&root, batch);
-                    }
-                };
-                self.store.live(rests).await;
-                Err(error)
-            }
-        }
+        let Err(error) = continued.await else {
+            return Ok(());
+        };
+        let root = turn.agent.clone();
+        (self.store)
+            .live(move |state| state.agents.unwind(&root, resting))
+            .await;
+        Err(error)
     }
 }
 
@@ -585,25 +677,14 @@ impl SessionRuntime {
         }
         Ok(())
     }
-
-    /// `content` followed by `attachments`, once their blobs are stored.
-    pub(super) async fn with_attachments(
-        &self,
-        mut content: Vec<UserPart>,
-        attachments: &[skyhook_media::Attachment],
-    ) -> Result<Vec<UserPart>, HarnessError> {
-        for attachment in attachments {
-            let attachment = self.store.store_attachment(attachment).await?;
-            content.push(UserPart::Attachment { attachment });
-        }
-        Ok(content)
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::new_id;
 
     use crate::agent::tests::*;
+    use crate::session::{Schema, tests::host};
     use std::assert_matches;
 
     /// Once closing has begun, a host script is refused before its job exists,
@@ -614,10 +695,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
         let harness = test_harness(root.path(), &sessions, Arc::new(HangingProvider)).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         let begin = Command::BeginShutdown;
         (session.runtime.store).enter(begin).await.unwrap();
-        let closing = crate::session::SessionPhase::ShuttingDown;
+        let closing = skyhook_display::session::SessionPhase::ShuttingDown;
         let refused = |result: Result<_, HarnessError>| matches!(result, Err(HarnessError::Session(SessionError::Refused(phase))) if phase == closing);
         assert!(refused(session.run_script("return 1;").await.map(drop)));
         // Once held by the root's loop, then never taken once it ended.
@@ -628,7 +709,8 @@ mod tests {
         // Hosts record final status after shutdown so drain errors are not hidden.
         let status = session.record_status(session.root.clone(), "Completed".into());
         status.await.unwrap();
-        let durable = SessionStore::read_records(&sessions, session.id()).await;
+        let durable =
+            SessionStore::read_records(&sessions, session.id(), &host(), Schema::JOURNAL).await;
         let durable = durable.unwrap();
         assert_matches!(&durable.last().unwrap().event,
             SessionEvent::Status { message } if message == "Completed");
@@ -655,7 +737,8 @@ mod tests {
             for entry in std::fs::read_dir(&sessions).into_iter().flatten() {
                 let name = entry.unwrap().file_name();
                 let id = name.to_str().unwrap().parse().unwrap();
-                let records = SessionStore::read_records(&sessions, id).await;
+                let records =
+                    SessionStore::read_records(&sessions, id, &host(), Schema::JOURNAL).await;
                 let journaled = records.is_ok_and(|records| !records.is_empty());
                 if !journaled || SessionStore::is_open(&sessions, id).await.unwrap() {
                     open += 1;
@@ -669,7 +752,7 @@ mod tests {
         for awaits in 0.. {
             let woken = Arc::new(Woken(tokio::sync::Notify::new()));
             let waker = Waker::from(woken.clone());
-            let mut start = Box::pin(harness.new_session());
+            let mut start = Box::pin(harness.new_session(new_id()));
             let mut started = None;
             for _ in 0..awaits {
                 match start.as_mut().poll(&mut Context::from_waker(&waker)) {
@@ -701,8 +784,8 @@ mod tests {
         let harness = test_harness(root.path(), &sessions, Arc::new(HangingProvider)).await;
         let session = ephemeral_session(&harness).await;
         let jobs = session.runtime.jobs.clone();
-        let spec = crate::job::JobSpec::test(session.root.clone(), "stubborn");
-        let (_input, worker) = jobs.test_running(spec).await.split();
+        let spec = crate::tests::job_spec("stubborn");
+        let (_input, worker) = jobs.test_running(&session.root, spec).await.split();
         let ignores = std::future::pending::<crate::job::JobOutcome>();
         worker.launch(ignores, "tool handler panicked");
         drop(session);
@@ -715,18 +798,16 @@ mod tests {
     /// the previous mode's.
     #[tokio::test]
     async fn modes_switch_the_root_contract_and_survive_resume() {
-        use crate::tool::policy::{Capability, CapabilitySet};
+        use skyhook_display::tool::policy::Capability;
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
         let requests = Requests::default();
         let look = mode(&[Capability::Read, Capability::Agents], Some("Only look."));
-        // The session's ceiling has no targets, so no mode grants them. A mode is a
-        // set however it is listed.
+        // A mode is a set however it is listed.
         let work = [
             Capability::Write,
             Capability::Read,
             Capability::Agents,
-            Capability::Targets,
             Capability::Read,
         ];
         let modes: indexmap::IndexMap<_, _> = [
@@ -735,10 +816,9 @@ mod tests {
             (mode_name("same"), look),
         ]
         .into();
-        let builder = |provider| {
-            test_builder(root.path(), &sessions, provider, false)
-                .capabilities(CapabilitySet::default())
-                .modes(modes.clone())
+        let config = |provider| HarnessConfig {
+            modes: Modes::of(modes.clone(), mode_name("look")),
+            ..test_config(root.path(), &sessions, provider, false)
         };
         let delegate = tool_call(0, "delegate", "agent", json!({"prompt": "work"}));
         let responses = [
@@ -749,11 +829,10 @@ mod tests {
             answer("third"),
         ];
         let provider = scripted_provider(&requests, responses);
-        let session = builder(provider)
-            .build()
+        let session = Harness::new(config(provider))
             .await
             .unwrap()
-            .new_session()
+            .new_session(new_id())
             .await
             .unwrap();
         assert_eq!(session.prompt("delegate").await.unwrap(), "first");
@@ -813,7 +892,7 @@ mod tests {
             Capability::Interactive,
         ];
         // A mode's first use records its first edition.
-        let first_edition = |name: &str| crate::session::ModeSelection {
+        let first_edition = |name: &str| skyhook_display::session::ModeSelection {
             name: mode_name(name),
             definition: Some(edition(&modes[name])),
         };
@@ -827,8 +906,8 @@ mod tests {
         shutdown_session(session).await;
 
         // The launch's default mode does not replace the journaled one.
-        let rejected =
-            crate::provider::ProviderErrorKind::InvalidRequest.error("scripted rejection");
+        let rejected = skyhook_display::provider::ProviderErrorKind::InvalidRequest
+            .error("scripted rejection");
         let steps = [
             Step::new(answer("resumed")),
             Step::fail(rejected),
@@ -836,11 +915,8 @@ mod tests {
             Step::new(answer("same")),
         ];
         let provider = Script::new(steps, &requests);
-        let harness = builder(provider)
-            .mode(mode_name("look"))
-            .build()
-            .await
-            .unwrap();
+        let harness = Harness::new(config(provider));
+        let harness = harness.await.unwrap();
         let resumed = harness.resume_session(id).await.unwrap();
         assert_eq!(resumed.prompt("continue").await.unwrap(), "resumed");
         let captured = requests.lock().unwrap().clone();
@@ -872,7 +948,7 @@ mod tests {
             .unwrap();
         let repinned = records[switched..].iter().any(|record| {
             matches!(&record.event, SessionEvent::ModelContext { context }
-                if context.purpose == crate::session::ModelPurpose::Agent)
+                if context.purpose == skyhook_display::session::ModelPurpose::Agent)
         });
         assert!(repinned);
         shutdown_session(resumed).await;
@@ -882,7 +958,7 @@ mod tests {
     /// host scripts, while a child it already started keeps what it was given.
     #[tokio::test]
     async fn a_mid_turn_mode_switch_narrows_the_root_but_not_its_running_child() {
-        use crate::tool::policy::Capability;
+        use skyhook_display::tool::policy::Capability;
         let call = |id: &str, name: &str, arguments: serde_json::Value| {
             let call = ToolCall::new(id, name, arguments).unwrap();
             response(vec![AssistantItem::tool_call(id, 0, call)])
@@ -917,24 +993,20 @@ mod tests {
             hint: Some(model.parse().unwrap()),
             ..crate::tests::profile(model, false)
         };
-        let harness = HarnessBuilder::new(root.path(), "test".parse().unwrap())
-            .session_root(root.path().join("sessions"))
-            .provider(
-                provider_name("test"),
-                tracking.clone(),
-                models([("root", profile("root")), ("child", profile("child"))]),
-            )
-            .default_model(model_ref("root"))
-            .modes(
-                [
-                    (mode_name("work"), work),
-                    (mode_name("look"), mode(&[Capability::Read], None)),
-                ]
-                .into(),
-            )
-            .build()
-            .await
-            .unwrap();
+        let sessions = root.path().join("sessions");
+        let workspace = Root::Local(root.path().into());
+        let profiles = [("root", profile("root")), ("child", profile("child"))];
+        let models = models("test", tracking.clone(), profiles);
+        let host = "test".parse().unwrap();
+        let modes = [
+            (mode_name("work"), work),
+            (mode_name("look"), mode(&[Capability::Read], None)),
+        ];
+        let harness = Harness::new(HarnessConfig {
+            modes: Modes::of(modes.into(), mode_name("work")),
+            ..HarnessConfig::new(workspace, sessions, host, models, model_ref("root"))
+        });
+        let harness = harness.await.unwrap();
         let session = Arc::new(ephemeral_session(&harness).await);
         let turn = spawn_prompt(&session, "delegate, then write");
         tracking.request(0).await;
@@ -943,11 +1015,10 @@ mod tests {
             text: "only look from here".into(),
             attachments: Vec::new(),
             options: session.selection(None, Some(&mode_name("look"))).unwrap(),
-            cancellation: Default::default(),
         };
-        let mut receipt = Box::pin(enqueue_prompts(&session, vec![queued]));
-        let sent = async || inbox(&session, &session.root) > 0;
-        pending_until(&mut receipt, sent).await;
+        bounded(enqueue_prompts(&session, vec![queued]))
+            .await
+            .unwrap();
         tracking.release(0);
         tracking.request(1).await;
         let narrowed = tracking.request(2).await;
@@ -961,7 +1032,6 @@ mod tests {
             !offered.contains(&"write") && !offered.contains(&"agent"),
             "{offered:?}"
         );
-        assert!(bounded(receipt).await.iter().all(Result::is_ok));
         // The model calls `write` regardless: it is refused.
         tracking.release(2);
         tracking.request(4).await;
@@ -970,7 +1040,7 @@ mod tests {
         // are both pending before the root's answer, so they reach it together.
         tracking.release(1);
         let records = session.runtime.store.records();
-        let child = events!(&records, SessionEvent::JobCreated { job, tool, .. } if tool == "agent" => *job)
+        let child = events!(&records, SessionEvent::JobCreated { job, spec, .. } if spec.tool == "agent" => *job)
             [0];
         terminal(&session, child).await;
         assert!(root.path().join("child.txt").exists());
@@ -993,19 +1063,19 @@ mod tests {
         let provider = scripted_provider(&requests, [answer("done"), answer("done")]);
         let harness = test_harness(root.path(), &sessions, provider).await;
         let title = async |session: &SessionHandle| {
-            let summary = SessionStore::summary(&sessions, session.id(), None);
-            let summary = summary.await;
+            let id = session.id();
+            let summary = SessionStore::summary(&sessions, id, &host(), Schema::JOURNAL).await;
             summary.unwrap().title.map(|title| title.text)
         };
         // A first prompt is the session's automatic title.
-        let prompted = harness.new_session().await.unwrap();
+        let prompted = harness.new_session(new_id()).await.unwrap();
         prompted.prompt("list me by my first prompt").await.unwrap();
         prompted.set_title("script title".into()).await.unwrap();
         let listed = title(&prompted).await;
         assert_eq!(listed.as_deref(), Some("list me by my first prompt"));
         shutdown_session(prompted).await;
 
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         session.set_title("first title".into()).await.unwrap();
         session.set_title("second title".into()).await.unwrap();
         session.prompt("a later prompt").await.unwrap();
@@ -1024,10 +1094,8 @@ mod tests {
         let responses = [answer("Image received"), answer("Image still present")];
         let provider = scripted_provider(&requests, responses);
         let vision = crate::tests::profile("vision-model", true);
-        let harness = serving(root.path(), provider, [("vision", vision)])
-            .build()
-            .await
-            .unwrap();
+        let harness = Harness::new(serving(root.path(), provider, [("vision", vision)]));
+        let harness = harness.await.unwrap();
         let session = ephemeral_session(&harness).await;
         let model = |name: &str| {
             session
@@ -1073,7 +1141,7 @@ mod tests {
     /// observer reading nothing once, so it never lags, and it reads the response whole.
     #[tokio::test]
     async fn a_long_stream_tells_an_idle_observer_once() {
-        use crate::provider::protocol::{BlockRef, ItemKind};
+        use skyhook_display::provider::protocol::{BlockRef, ItemKind};
         let root = tempfile::tempdir().unwrap();
         let requests = Requests::default();
         let delta = || ResponseEvent::Delta {
@@ -1103,8 +1171,11 @@ mod tests {
             }
         };
         assert_eq!(drained, tokio::sync::broadcast::error::TryRecvError::Empty);
-        let [(agent, request)] = told.try_into().unwrap();
-        let response = store.response(&agent, request).unwrap();
+        let [told] = told.try_into().unwrap();
+        let read = store.responses().read(&told, &mut Default::default());
+        let Some(skyhook_display::Change::Whole(response)) = read else {
+            panic!("a first read is whole");
+        };
         assert_eq!(response.blocks()[0].text, "x".repeat(4096));
         provider.release(0);
         assert_eq!(task.await.unwrap().unwrap(), "x".repeat(4096));
@@ -1145,7 +1216,10 @@ mod tests {
         assert_eq!(recorded, [spent]);
         let interrupted = count!(
             &records,
-            SessionEvent::ModelAttemptInterrupted(crate::session::AttemptRef { attempt: 1, .. })
+            SessionEvent::ModelAttemptInterrupted(skyhook_display::session::AttemptRef {
+                attempt: 1,
+                ..
+            })
         );
         assert_eq!((interrupted, assistant_commits(&records)), (1, 0));
         let status = session.record_status(session.root.clone(), "Interrupted".into());
@@ -1154,7 +1228,7 @@ mod tests {
         // does not wake the root, whose turn would spend the scripted answer: it
         // reaches the model with the next request instead.
         let arguments = json!({"source": "return 1", "bg": true});
-        let executor = &session.runtime.executor;
+        let executor = session.runtime.executor();
         let running = executor.execute(session.root.clone(), "script", arguments, None);
         let job = running.await.unwrap().job;
         bounded(session.runtime.jobs.wait_settled(job))
@@ -1171,7 +1245,7 @@ mod tests {
         assert_eq!(captured.len(), 2);
         let delivered = |message: &&Sent| {
             matches!(message, Sent::User(blocks) if blocks.iter().any(|block|
-                matches!(block, SentPart::Runtime { text } if crate::session::JOB_EVENTS.body(text).is_some())))
+                matches!(block, SentPart::Runtime { text } if crate::tests::tag_body(&skyhook_display::session::JOB_EVENTS, text).is_some())))
         };
         assert_eq!(captured[1].messages().filter(delivered).count(), 1);
         let continued = captured[1].messages().filter(|message| !delivered(message));
@@ -1189,18 +1263,17 @@ mod tests {
             scripted_provider(&requests, [answer("from b")]),
         );
         let profile = crate::tests::profile("same", false);
-        let harness = HarnessBuilder::new(root.path(), "test".parse().unwrap())
-            .session_root(root.path().join("sessions"))
-            .provider(
-                provider_name("a"),
-                first.clone(),
-                models([("m", profile.clone())]),
-            )
-            .provider(provider_name("b"), second.clone(), models([("m", profile)]))
-            .default_model("a/m".parse().unwrap())
-            .build()
-            .await
-            .unwrap();
+        let sessions = root.path().join("sessions");
+        let workspace = Root::Local(root.path().into());
+        let mut models = models("a", first.clone(), [("m", profile.clone())]);
+        models.extend(super::super::tests::models(
+            "b",
+            second.clone(),
+            [("m", profile)],
+        ));
+        let host = "test".parse().unwrap();
+        let config = HarnessConfig::new(workspace, sessions, host, models, "a/m".parse().unwrap());
+        let harness = Harness::new(config).await.unwrap();
         let session = ephemeral_session(&harness).await;
         assert_eq!(session.prompt("test:first").await.unwrap(), "from a");
         let options = session

@@ -16,15 +16,14 @@ use serde_json::json;
 
 use super::{BaseUrl, Dialect, DialectConfig, DialectError, Wire};
 use crate::provider::{
-    ProviderErrorKind,
     codec::{
-        BodyPath, CacheControl, CacheTtl, Codec, CodecName, Locations, NonEmpty, StateRole,
-        UnsignedReasoning,
+        BodyPath, CacheControl, CacheTtl, Codec, Locations, NonEmpty, StateRole, UnsignedReasoning,
         chat_completions::{self, EmptyContent, NativeReplay, ReasoningReplay, UsageRequest},
         header, messages, path, responses,
     },
     http::{Fields, Transport},
 };
+use skyhook_display::provider::{CodecName, ProviderErrorKind};
 
 fn chat() -> chat_completions::Dialect {
     chat_completions::Dialect {
@@ -382,12 +381,10 @@ mod tests {
     /// schema forces parameter support, with or without routing.
     #[tokio::test]
     async fn routing_rides_every_codec_body() {
-        use crate::provider::{
-            dialect::tests::{request, sent},
-            protocol::ResponseSchema,
-        };
+        use crate::provider::dialect::tests::{request, sent};
         use serde_json::json;
-        let parse = |text: &str| crate::yaml::parse::<Config>(text);
+        use skyhook_display::provider::protocol::ResponseSchema;
+        let parse = |text: &str| skyhook_config::yaml::parse::<Config>(text);
         assert!(parse("routing: {sort: price}").is_err());
         let routed = parse(
             "routing: {order: [a], only: [a, b/turbo], ignore: [c], allow_fallbacks: false, fallback_models: [x/y]}",
@@ -404,7 +401,7 @@ mod tests {
         // Placements stay clear of the fields routing adds.
         let wire = routed.admit(CodecName::Responses).unwrap();
         let placed: super::super::Placements =
-            crate::yaml::parse("cache_key: {body: provider.sort}").unwrap();
+            skyhook_config::yaml::parse("cache_key: {body: provider.sort}").unwrap();
         let codec = placed.apply(wire.codec).unwrap();
         assert_matches!(
             super::super::placements::check(&codec, &wire.transport.fields),
@@ -445,11 +442,9 @@ mod tests {
     /// mid-stream; it names the kind over the codec's code and the status.
     #[test]
     fn canonical_error_types_name_the_kind_on_every_codec() {
-        use crate::provider::{
-            ProviderErrorKind::*,
-            dialect::tests::{rejected, streamed},
-        };
+        use crate::provider::dialect::tests::{rejected, streamed};
         use serde_json::json;
+        use skyhook_display::provider::ProviderErrorKind::*;
         type Envelope = fn(&str) -> serde_json::Value;
         let chat: Envelope = |kind| json!({"error":{"message":"m","metadata":{"error_type":kind}}});
         let messages: Envelope = |kind| json!({"type":"error","error":{"type":"api_error","message":"m","error_type":kind}});
@@ -487,8 +482,9 @@ mod tests {
     /// authentication failure; a 402 is transient only with a retry hint.
     #[test]
     fn moderation_and_retry_hints_name_the_condition() {
-        use crate::provider::{ProviderErrorKind, dialect::tests::rejected};
+        use crate::provider::dialect::tests::rejected;
         use serde_json::json;
+        use skyhook_display::provider::ProviderErrorKind;
         use std::time::Duration;
         let chat = CodecName::ChatCompletions;
         let kind = |status, native, hint| rejected(&Config::default(), chat, status, native, hint);

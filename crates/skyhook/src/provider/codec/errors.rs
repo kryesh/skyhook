@@ -9,8 +9,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::provider::{ProviderError, ProviderErrorKind, codec::common::lenient};
+use crate::provider::codec::common::lenient;
 use skyhook_base::enums::NamedEnum;
+use skyhook_display::provider::{ProviderError, ProviderErrorKind};
 
 /// A vendor's reading of a native error from its status, body and retry
 /// hint, for kinds its servers name outside the codec's envelope; `None`
@@ -309,7 +310,7 @@ mod tests {
         assert_eq!(excerpt(&long).as_deref(), Some(long.as_str()));
     }
 
-    fn read_error(status: Option<u16>, native: &Value) -> crate::provider::ProviderError {
+    fn read_error(status: Option<u16>, native: &Value) -> skyhook_display::provider::ProviderError {
         classify(
             status,
             native,

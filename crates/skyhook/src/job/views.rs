@@ -1,7 +1,7 @@
 //! Job presentation and live metadata queries.
 use super::*;
-use crate::session::StateJob;
-use skyhook_tools::{diagnostic::DiagnosticViewer, output::complete};
+use skyhook_display::session::StateJob;
+use skyhook_tools::diagnostic::DiagnosticViewer;
 
 /// An agent's live work, as an interrupt and a `wait` each need to see it.
 #[derive(Default)]
@@ -25,6 +25,8 @@ pub(crate) enum Waiting {
     /// Foreground work holds the agent, which cannot act until it returns.
     Deferred,
     Open {
+        /// Another call of the model's response that called it has ended.
+        answered: bool,
         /// Something is pending that the caller has not been shown yet.
         unseen: bool,
         /// The input revision a script caller was last shown; the model is shown
@@ -47,7 +49,7 @@ impl Jobs {
             let mut next = Some(id);
             while let Some(job) = next.filter(|job| parked.insert(*job)) {
                 next = (self.get(job))
-                    .and_then(|entry| entry.parent)
+                    .and_then(|entry| entry.spec.parent)
                     .filter(|host| self.get(*host).is_some_and(|host| &host.agent == owner));
             }
         }
@@ -69,15 +71,29 @@ impl Jobs {
     }
 }
 
+impl Jobs {
+    /// Whether `owner` still waits in the foreground on a child agent's job besides
+    /// `job`: one no cancellation is already ending.
+    pub(crate) fn waits_on_another_child(&self, owner: &AgentId, job: JobId) -> bool {
+        (self.live(owner)).any(|(id, entry)| {
+            id != job
+                && entry.child().is_some()
+                && !entry.cancelling()
+                && !effectively_background(self, id)
+                && !launched_by_blocking(self, entry)
+        })
+    }
+}
+
 /// Whether `entry` descends from blocking work: a live non-agent job of the same
 /// agent, foreground wherever `entry` is.
 pub(super) fn launched_by_blocking(jobs: &Jobs, entry: &JobFacts) -> bool {
-    let mut next = entry.parent.and_then(|parent| jobs.get(parent));
+    let mut next = entry.spec.parent.and_then(|parent| jobs.get(parent));
     while let Some(host) = next.filter(|host| host.agent == entry.agent) {
         if host.live() && host.child().is_none() {
             return true;
         }
-        next = host.parent.and_then(|parent| jobs.get(parent));
+        next = host.spec.parent.and_then(|parent| jobs.get(parent));
     }
     false
 }
@@ -100,6 +116,7 @@ pub(super) fn effectively_background(jobs: &Jobs, id: JobId) -> bool {
             return true;
         }
         next = entry
+            .spec
             .parent
             .and_then(|parent| jobs.get(parent))
             .filter(|parent| parent.agent == entry.agent);
@@ -109,7 +126,7 @@ pub(super) fn effectively_background(jobs: &Jobs, id: JobId) -> bool {
 
 /// The script hosting a `wait`, with what it was last shown across its waits.
 fn script_host(jobs: &Jobs, caller: JobId) -> Option<(JobId, Option<WaitFloor>)> {
-    let host = jobs.get(caller)?.parent?;
+    let host = jobs.get(caller)?.spec.parent?;
     match jobs.get(host)?.role {
         RoleState::Script { wait_floor } => Some((host, wait_floor)),
         _ => None,
@@ -153,6 +170,12 @@ impl Jobs {
     /// Whether a child message or completion/question is ready, without reserving it.
     pub(crate) fn has_pending(&self, owner: &AgentId) -> bool {
         self.newest_pending(owner).is_some()
+    }
+
+    /// Whether any of `jobs` has no cancellation under way.
+    pub(crate) fn uncancelled(&self, jobs: &[JobId]) -> bool {
+        let mut entries = jobs.iter().filter_map(|job| self.get(*job));
+        entries.any(|entry| !entry.cancelling())
     }
 
     pub(crate) fn has_live(&self, owner: &AgentId) -> bool {
@@ -208,9 +231,9 @@ impl Jobs {
     }
 
     /// How `owner`'s jobs decide a `wait` by `caller`: foreground work defers it;
-    /// a script is shown each event once; and the model is also woken by another
-    /// call of its own response that ended, with or without a job, whose outcome
-    /// then returns with this batch.
+    /// a script is shown each pending delivery once; and the model is also woken by
+    /// another call of its own response that ended, with or without a job, whose
+    /// outcome then returns with this batch.
     pub(crate) fn waiting(&self, owner: &AgentId, caller: JobId) -> Waiting {
         let Some(entry) = self.get(caller).filter(|entry| !entry.cancel_requested()) else {
             return Waiting::Cancelled;
@@ -218,20 +241,18 @@ impl Jobs {
         if self.live_work(owner).holding.is_some() {
             return Waiting::Deferred;
         }
-        let response = entry.origin.as_ref().map(|origin| origin.message);
         let floor = script_host(self, caller).map(|(_, floor)| floor);
+        // The caller's own result commits only once it has returned.
         let answered = floor.is_none()
-            && response.is_some_and(|response| {
-                // The caller itself, ended, is not another call.
-                let own = usize::from(!entry.live());
-                self.jobless(owner) == Some(response) || self.ended_from(owner, response) > own
-            });
+            && (entry.spec.origin.as_ref())
+                .is_some_and(|origin| self.answered.get(owner) == Some(&origin.message));
         let since = floor.flatten().map_or(0, |floor| floor.stamp);
         let pending = self
             .newest_pending(owner)
             .is_some_and(|stamp| stamp > since);
         Waiting::Open {
-            unseen: answered || pending,
+            answered,
+            unseen: pending,
             seen_input: floor.flatten().map(|floor| floor.input),
             stamp: self.stamps.now(),
         }
@@ -264,390 +285,26 @@ impl Jobs {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct JobEnvelope {
-    pub id: JobId,
-    /// The agent whose job it is.
-    pub agent: AgentId,
-    /// What it was called with.
-    pub arguments: std::sync::Arc<Value>,
-    pub invocation: Invocation,
-    pub timing: RunTiming,
-    pub parent: Option<JobId>,
-    pub tool: String,
-    pub role: JobRole,
-    pub name: Option<JobName>,
-    pub state: JobState,
-    /// The images its finished run returned.
-    pub(crate) images: Vec<ImageRef>,
-    /// The model call that launched the job; its parent is then the calling
-    /// agent's own.
-    pub(crate) origin: Option<crate::session::ModelCallOrigin>,
-    /// Failure facts; every viewer renders them under its own capabilities.
-    pub diagnostic: Option<Diagnostic>,
-    pub location: ExecutionLocation,
-    /// Input would resume it after it ends.
-    pub(crate) resumable: bool,
-    /// What moved its call to the background, when its turn did.
-    pub(crate) moved: Option<MoveTrigger>,
-}
-
-/// The single public wire contract for both model and JavaScript job responses.
-/// Payload JSON is opaque; only these owned presentation groups are constructed.
-///
-/// Every absent optional is omitted rather than null, across every group. A
-/// completed response with nothing more to read or resume omits `id` and `state`
-#[serde_with::skip_serializing_none]
-#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
-#[schemars(transform = documented)]
-pub struct JobView {
-    /// None when the call settled before a job was published, or completed with
-    /// nothing more to read or resume
-    pub id: Option<JobId>,
-    pub(crate) state: Option<JobState>,
-    /// Precedes the result, so a reader learns what was left out before reading it
-    #[schemars(transform = complete)]
-    pub presentation: Option<Presentation>,
-    /// A present `null` is a real result, distinct from no result
-    #[serde(default, deserialize_with = "present")]
-    pub result: Option<Value>,
-    #[schemars(transform = complete)]
-    pub error: Option<String>,
-    pub(crate) meta: Option<JobMetadata>,
-}
-
-fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(value).map(Some)
-}
-
-/// Launch facts the viewer does not already know: `parent`, `target` and
-/// `workspace` only when they differ from the viewing agent's own
-#[serde_with::skip_serializing_none]
-#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
-pub struct JobMetadata {
-    pub(crate) parent: Option<JobId>,
-    pub(crate) tool: Option<String>,
-    #[schemars(with = "String")]
-    pub(crate) name: Option<JobName>,
-    pub(crate) target: Option<String>,
-    /// Display metadata; execution keeps its native PathBuf in JobEnvelope
-    pub(crate) workspace: Option<String>,
-    pub(crate) code: Option<crate::tool::DenialCode>,
-}
-
-#[serde_with::skip_serializing_none]
-#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
-pub struct Presentation {
-    pub preview: Option<output::OutputPreview>,
-    /// The whole result's type, with counts, when samples leave parts out
-    pub shape: Option<Value>,
-    pub(crate) truncated: Option<Vec<output::OutputTruncation>>,
-    /// Captures a presented result does not already show in full
-    pub(crate) captures: Option<Vec<output::CaptureDescriptor>>,
-    /// A waiting child agent returns a question batch rather than a result
-    #[schemars(transform = complete)]
-    pub(crate) question: Option<QuestionOutput>,
-    // The schema keeps the plain string the system prompt's JobView type shows.
-    #[schemars(with = "String")]
-    pub notice: Option<Notice>,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum)]
-pub enum Notice {
-    #[serde(rename = "Output incomplete; captured fields remain readable with jobs({job, field}).")]
-    OutputIncomplete,
-    #[serde(
-        rename = "The session restarted while this child agent ran; it is retained under this job ID and resumes when the session continues or when you send it input, and its result then arrives as a job event."
-    )]
-    ChildReleased,
-    #[serde(
-        rename = "This child agent asked a question, so it continues in the background under this job ID: its replies and question arrive as job events, and so does its result once you answer."
-    )]
-    ChildAsked,
-    #[serde(
-        rename = "A child agent this script started asked a question, so the script continues in the background under this job ID: the child's replies and question arrive as job events, and so does the script's result."
-    )]
-    ScriptChildAsked,
-    #[serde(
-        rename = "This call ran past 30 seconds while events arrived for you, so it continues in the background under this job ID: jobs({job}) reads its output so far, and its result arrives as a job event."
-    )]
-    MovedOnEvent,
-    #[serde(
-        rename = "This call ran for 3 minutes, so it continues in the background under this job ID: jobs({job}) reads its output so far, and its result arrives as a job event."
-    )]
-    MovedAtLimit,
-}
-
-impl Presentation {
-    pub fn truncated(&self) -> &[output::OutputTruncation] {
-        self.truncated.as_deref().unwrap_or_default()
-    }
-
-    pub fn captures(&self) -> &[output::CaptureDescriptor] {
-        self.captures.as_deref().unwrap_or_default()
-    }
-
-    pub fn questions(&self) -> &[crate::agent::Question] {
-        self.question.as_ref().map_or(&[], |batch| &batch.questions)
-    }
-
-    pub(crate) fn into_option(self) -> Option<Self> {
-        (self != Self::default()).then_some(self)
+/// The job as a view that could not present its output shows it: why not.
+pub(crate) fn unpresentable_view<'a>(
+    envelope: &JobEnvelope,
+    viewer: impl Into<DiagnosticViewer<'a>>,
+    error: &crate::tool::ToolError,
+) -> JobView {
+    JobView {
+        id: Some(envelope.id),
+        state: Some(envelope.state.presented()),
+        error: Some(error.diagnostic().render_for(viewer.into())),
+        ..JobView::default()
     }
 }
-
-impl JobMetadata {
-    fn into_option(self) -> Option<Self> {
-        (self != Self::default()).then_some(self)
-    }
-}
-
-/// A policy denial is marked so callers can branch without parsing the message.
-fn denial_code(denied: bool) -> Option<crate::tool::DenialCode> {
-    denied.then_some(crate::tool::DenialCode::PermissionDenied)
-}
-
-/// Whether a view answers the viewer's own foreground call, which already names
-/// the tool and job, or shows a job from elsewhere: a background handle, a
-/// listing, an inspection or an event.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ViewKind {
-    Response,
-    Inspection,
-}
-
-/// What moved a model's blocked foreground call to the background before its job ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MoveTrigger {
-    /// Something arrived for its agent once the call had run long enough to give way.
-    Event,
-    /// It ran as long as a foreground call may.
-    Limit,
-}
-
-/// Why the model's own foreground call let go of its unfinished job.
-#[derive(Clone, Copy)]
-pub(crate) enum Release {
-    /// Its child asked, or a script's child did; the job runs on.
-    Asked,
-    /// It ran long enough that its agent's turn moved it on; the job runs on.
-    Moved(MoveTrigger),
-    /// A restart interrupted it while its child ran: the restart journals the
-    /// interrupt in the same commit as the release, so the job ends interrupted.
-    Restarted,
-}
-
-impl JobView {
-    pub fn state(&self) -> JobState {
-        self.state.unwrap_or(JobState::Completed)
-    }
-
-    pub fn tool(&self) -> Option<&str> {
-        self.meta.as_ref().and_then(|meta| meta.tool.as_deref())
-    }
-
-    pub(crate) fn failure(message: String, output: Option<Value>, denied: bool) -> Self {
-        Self {
-            id: None,
-            state: Some(JobState::Failed),
-            result: output,
-            error: Some(message),
-            meta: JobMetadata {
-                code: denial_code(denied),
-                ..JobMetadata::default()
-            }
-            .into_option(),
-            presentation: None,
-        }
-    }
-
-    pub(crate) fn into_value(self) -> Value {
-        serde_json::to_value(self).expect("job view serializes")
-    }
-}
-
-impl JobEnvelope {
-    /// Why it failed, as its agent sees it: holding `capabilities`, when known, which
-    /// name targets only to an agent that may use them.
-    pub fn error_text(
-        &self,
-        capabilities: Option<&crate::tool::policy::CapabilitySet>,
-    ) -> Option<String> {
-        let targets = capabilities.map_or(
-            skyhook_tools::diagnostic::TargetView::Hidden,
-            crate::tool::policy::CapabilitySet::target_view,
-        );
-        Some(self.diagnostic.as_ref()?.render(targets))
-    }
-
-    /// Whether it shows under its parent rather than as a root of its owner's view:
-    /// its owner's script issued it.
-    pub fn nests(&self) -> bool {
-        super::nests(self.parent, &self.origin)
-    }
-
-    /// Failed or interrupted, and something can restart it: what continuing the
-    /// session restarts.
-    pub fn retryable(&self) -> bool {
-        matches!(self.state, JobState::Failed | JobState::Interrupted) && self.resumable
-    }
-
-    pub(crate) fn rendered_error<'a>(
-        &self,
-        viewer: impl Into<DiagnosticViewer<'a>>,
-    ) -> Option<String> {
-        let viewer = viewer.into();
-        self.diagnostic
-            .as_ref()
-            .map(|diagnostic| diagnostic.render_for(viewer))
-    }
-
-    /// The viewer's own foreground call with its saved `result`: launch
-    /// metadata only on failure.
-    pub(crate) fn response_view<'a>(
-        &self,
-        viewer: impl Into<DiagnosticViewer<'a>>,
-        result: Option<Value>,
-    ) -> JobView {
-        self.view(
-            viewer.into(),
-            ViewKind::Response,
-            result,
-            Presentation::default(),
-        )
-    }
-
-    /// The model's own foreground call that let go of its unfinished job, which
-    /// reports through delivery from then on, as `release` leaves it: a child that
-    /// asked, or a script whose child did, says so. A release is not the job's
-    /// outcome, so it presents no failure.
-    pub(crate) fn released_view(&self, release: Release) -> JobView {
-        let (state, notice) = match release {
-            Release::Asked => {
-                let notice = match self.role {
-                    JobRole::Script => Some(Notice::ScriptChildAsked),
-                    _ => (self.state == JobState::WaitingInput).then_some(Notice::ChildAsked),
-                };
-                (self.state.presented(), notice)
-            }
-            Release::Restarted => (JobState::Interrupted, Some(Notice::ChildReleased)),
-            Release::Moved(trigger) => {
-                let notice = match trigger {
-                    MoveTrigger::Event => Notice::MovedOnEvent,
-                    MoveTrigger::Limit => Notice::MovedAtLimit,
-                };
-                (self.state.presented(), Some(notice))
-            }
-        };
-        JobView {
-            id: Some(self.id),
-            state: Some(state),
-            presentation: Presentation {
-                notice,
-                ..Presentation::default()
-            }
-            .into_option(),
-            ..JobView::default()
-        }
-    }
-
-    /// The job as a view that could not present its output shows it: why not.
-    pub(crate) fn unpresentable_view<'a>(
-        &self,
-        viewer: impl Into<DiagnosticViewer<'a>>,
-        error: &crate::tool::ToolError,
-    ) -> JobView {
-        JobView {
-            id: Some(self.id),
-            state: Some(self.state.presented()),
-            error: Some(error.diagnostic().render_for(viewer.into())),
-            ..JobView::default()
-        }
-    }
-
-    /// Background handles, listings and inspection always retain launch metadata.
-    pub(crate) fn metadata_view<'a>(&self, viewer: impl Into<DiagnosticViewer<'a>>) -> JobView {
-        let viewer = viewer.into();
-        self.view(viewer, ViewKind::Inspection, None, Presentation::default())
-    }
-
-    pub(super) fn view(
-        &self,
-        viewer: DiagnosticViewer<'_>,
-        kind: ViewKind,
-        result: Option<Value>,
-        presentation: Presentation,
-    ) -> JobView {
-        let error = self.rendered_error(viewer);
-        let failed =
-            error.is_some() || (self.state.is_terminal() && self.state != JobState::Completed);
-        let presentation = presentation.into_option();
-        let settled = kind == ViewKind::Response
-            && !failed
-            && self.state == JobState::Completed
-            && !self.resumable
-            && presentation.is_none();
-        let inspection = kind == ViewKind::Inspection;
-        let own = viewer.location();
-        let named = viewer.targets() == skyhook_tools::diagnostic::TargetView::Named;
-        let target = (named.then_some(&self.location.target))
-            .filter(|_| own.is_none_or(|own| own.target != self.location.target));
-        let workspace = (own.is_none_or(|own| own.workspace != self.location.workspace))
-            .then(|| self.location.workspace.to_string());
-        let meta = (inspection || failed).then(|| JobMetadata {
-            parent: self.parent.filter(|_| inspection && self.origin.is_none()),
-            tool: inspection.then(|| self.tool.clone()),
-            name: self.name.clone().filter(|_| inspection),
-            target: target.map(ToString::to_string),
-            workspace,
-            code: denial_code(self.diagnostic.as_ref().is_some_and(Diagnostic::is_denial)),
-        });
-        JobView {
-            id: (!settled).then_some(self.id),
-            state: (!settled).then_some(self.state.presented()),
-            result,
-            error,
-            meta: meta.and_then(JobMetadata::into_option),
-            presentation,
-        }
-    }
-}
-
-/// The prompt spells the envelope out: result types name it.
-fn documented(schema: &mut schemars::Schema) {
-    let name = <JobView as JsonSchema>::schema_name();
-    schema.insert(crate::tool::catalog::DOCUMENTED.into(), name.into());
-}
-
-/// Jobs as a listing shows them: the newest, and how many older ones it leaves out
-#[serde_with::skip_serializing_none]
-#[derive(Debug, Serialize, JsonSchema)]
-pub(crate) struct JobListing {
-    pub(crate) jobs: Vec<JobView>,
-    pub(crate) older: Option<std::num::NonZeroUsize>,
-}
-
-/// The schemas of one job view and of a listing of them, as results declare them.
-pub(crate) struct JobViewSchemas {
-    pub(crate) view: Value,
-    pub(crate) listing: Value,
-}
-
-pub(crate) static JOB_VIEW_SCHEMAS: std::sync::LazyLock<JobViewSchemas> =
-    std::sync::LazyLock::new(|| {
-        use skyhook_tools::schema::result_schema;
-        JobViewSchemas {
-            view: result_schema::<JobView>(),
-            listing: result_schema::<JobListing>(),
-        }
-    });
 
 impl JobManager {
     /// Inspect launch provenance without claiming output or changing delivery state.
     pub(crate) fn active_launches(
         &self,
         agent: &AgentId,
-    ) -> Vec<(JobId, Option<crate::session::ModelCallOrigin>)> {
+    ) -> Vec<(JobId, Option<skyhook_display::session::ModelCallOrigin>)> {
         self.facts(|jobs| {
             let mut launches = Vec::new();
             for (id, entry) in jobs.unfinished(agent) {
@@ -656,10 +313,10 @@ impl JobManager {
                     if &current.agent != agent {
                         break None;
                     }
-                    if let Some(origin) = &current.origin {
+                    if let Some(origin) = &current.spec.origin {
                         break Some(origin.clone());
                     }
-                    let Some(parent) = current.parent.and_then(|id| jobs.get(id)) else {
+                    let Some(parent) = current.spec.parent.and_then(|id| jobs.get(id)) else {
                         break None;
                     };
                     current = parent;
@@ -671,8 +328,11 @@ impl JobManager {
     }
 
     /// The committed response whose call launched job `id` directly.
-    pub(crate) async fn call_origin(&self, id: JobId) -> Option<crate::session::MessageSeq> {
-        let origin = self.entry(id, |entry| Some(entry.origin.as_ref()?.message));
+    pub(crate) async fn call_origin(
+        &self,
+        id: JobId,
+    ) -> Option<skyhook_display::session::MessageSeq> {
+        let origin = self.entry(id, |entry| Some(entry.spec.origin.as_ref()?.message));
         origin.await.ok().flatten()
     }
 
@@ -682,7 +342,8 @@ impl JobManager {
 
     /// The schema job `id`'s result follows, when its invocation declares one.
     pub(crate) async fn output_schema(&self, id: JobId) -> Result<Option<Arc<Value>>, JobError> {
-        self.entry(id, |entry| entry.output_schema.clone()).await
+        self.entry(id, |entry| entry.spec.output_schema.clone())
+            .await
     }
 
     /// The token job `id` runs under, while it can still run.
@@ -757,274 +418,51 @@ impl JobManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skyhook_tools::output::FieldPointer;
-
-    fn envelope() -> JobEnvelope {
-        JobEnvelope {
-            id: JobId::new(1).unwrap(),
-            agent: AgentId::root(crate::identity::SessionId::from_bytes([1; 16])),
-            arguments: Default::default(),
-            invocation: Invocation::default(),
-            timing: RunTiming::Unstarted,
-            parent: None,
-            tool: "fixture".into(),
-            role: JobRole::Tool,
-            name: None,
-            state: JobState::Completed,
-            images: Vec::new(),
-            origin: None,
-            diagnostic: None,
-            location: ExecutionLocation::root("/work".into()),
-            resumable: false,
-            moved: None,
-        }
-    }
-
-    /// A view with every part a replayed job event can carry, including each
-    /// untagged preview, line and truncation shape.
-    fn presented() -> JobView {
-        let field = |field: &str| field.parse::<FieldPointer>().unwrap();
-        let page = JobView {
-            id: JobId::new(2).ok(),
-            state: Some(JobState::Completed),
-            result: Some(serde_json::json!("line")),
-            error: None,
-            meta: None,
-            presentation: None,
-        };
-        JobView {
-            id: JobId::new(2).ok(),
-            state: Some(JobState::Failed),
-            result: None,
-            error: Some("denied".into()),
-            meta: Some(JobMetadata {
-                parent: JobId::new(1).ok(),
-                tool: Some("read".into()),
-                name: Some("reader".parse().unwrap()),
-                target: Some("build".into()),
-                workspace: Some("/srv".into()),
-                code: Some(crate::tool::DenialCode::PermissionDenied),
-            }),
-            presentation: Some(Presentation {
-                preview: Some(output::OutputPreview::Lines(output::LinePage {
-                    field: Some(FieldPointer::result()),
-                    lines: output::PageLines::Numbered(vec![output::NumberedLine {
-                        line: 3,
-                        text: "line".into(),
-                    }]),
-                    total_lines: Some(1),
-                    next_start: None,
-                    next_offset: None,
-                })),
-                shape: Some(serde_json::json!({"items": [3, "integer"]})),
-                truncated: Some(vec![
-                    output::OutputTruncation::Elements {
-                        field: field("/result/items"),
-                        shown: 1,
-                        total_elements: 3,
-                        kept: None,
-                    },
-                    output::OutputTruncation::Text {
-                        field: field("/result/content"),
-                        total_lines: 9,
-                        next_start: 4,
-                        next_offset: None,
-                    },
-                    output::OutputTruncation::TextGap {
-                        field: field("/result/stdout"),
-                        total_lines: 9,
-                        next_start: 4,
-                        tail_start: 8,
-                    },
-                ]),
-                captures: Some(vec![output::CaptureDescriptor {
-                    field: field("/result/stdout"),
-                    complete: true,
-                    output: Some(Box::new(page)),
-                }]),
-                question: None,
-                notice: Some(Notice::OutputIncomplete),
-            }),
-        }
-    }
-
-    #[test]
-    fn views_omit_absent_fields_and_empty_lists_but_keep_a_null_result() {
-        let capabilities = CapabilitySet::default();
-        let validator = jsonschema::validator_for(&JOB_VIEW_SCHEMAS.view).unwrap();
-        let payload =
-            serde_json::json!({"nested": null, "array": [null], "presentation": {"preview": null}});
-        let job = envelope();
-        let view = job
-            .response_view(&capabilities, Some(payload.clone()))
-            .into_value();
-        assert_eq!(view, serde_json::json!({"result":payload}));
-        let full = job.metadata_view(&capabilities).into_value();
-        assert_eq!(
-            full["meta"],
-            serde_json::json!({"tool":"fixture", "workspace":"/work"})
-        );
-        let null = envelope().response_view(&capabilities, Some(Value::Null));
-        let missing = envelope().metadata_view(&capabilities);
-        let noticed = JobView {
-            presentation: Some(Presentation {
-                notice: Some(Notice::OutputIncomplete),
-                ..Presentation::default()
-            }),
-            ..missing.clone()
-        };
-        assert_eq!(
-            noticed.clone().into_value()["presentation"],
-            serde_json::json!({"notice":Notice::OutputIncomplete.as_str()})
-        );
-        assert_eq!(null.clone().into_value().get("result"), Some(&Value::Null));
-        assert_eq!(missing.clone().into_value().get("result"), None);
-        // A failure before admission has no job to name.
-        let failure = JobView::failure("denied".into(), Some(Value::Null), true);
-        assert_eq!(failure.clone().into_value().get("id"), None);
-        assert_eq!(
-            failure.clone().into_value().get("result"),
-            Some(&Value::Null)
-        );
-        for view in [null, missing, noticed, presented(), failure] {
-            let value = view.clone().into_value();
-            assert!(validator.is_valid(&value), "{value}");
-            assert_eq!(serde_json::from_value::<JobView>(value).unwrap(), view);
-        }
-    }
-
-    /// An agent's views omit what it already knows: its own call's tool and name,
-    /// its own parent, target and workspace, and a completed response's handle.
-    #[test]
-    fn agent_views_show_only_launch_facts_that_differ_from_the_viewer() {
-        let capabilities = CapabilitySet::default();
-        let own = ExecutionLocation::root("/work".into());
-        let viewer = DiagnosticViewer::new(capabilities.target_view(), &own);
-        let mut job = envelope();
-        job.parent = JobId::new(9).ok();
-        job.name = Some("reader".parse().unwrap());
-        job.origin = Some(crate::session::ModelCallOrigin {
-            message: 1.into(),
-            call_id: "call".into(),
-        });
-        assert_eq!(
-            job.metadata_view(viewer).meta,
-            Some(JobMetadata {
-                tool: Some("fixture".into()),
-                name: Some("reader".parse().unwrap()),
-                ..JobMetadata::default()
-            })
-        );
-        job.origin = None;
-        job.location.workspace = "/elsewhere".into();
-        let meta = job.metadata_view(viewer).meta.unwrap();
-        assert_eq!(
-            (meta.parent, meta.workspace.as_deref()),
-            (JobId::new(9).ok(), Some("/elsewhere"))
-        );
-        job.state = JobState::Failed;
-        job.diagnostic = Some(crate::tool::ToolError::denied("no").diagnostic());
-        assert_eq!(
-            job.response_view(viewer, Some(Value::Null)).meta,
-            Some(JobMetadata {
-                workspace: Some("/elsewhere".into()),
-                code: Some(crate::tool::DenialCode::PermissionDenied),
-                ..JobMetadata::default()
-            })
-        );
-        // A completed job that input resumes keeps the handle a follow-up needs.
-        let mut resumable = envelope();
-        resumable.resumable = true;
-        let view = resumable.response_view(viewer, None);
-        assert_eq!(
-            (view.id, view.state),
-            (Some(resumable.id), Some(JobState::Completed))
-        );
-    }
-
-    #[test]
-    fn a_waiting_job_presents_its_question_batch_in_place_of_a_result() {
-        for (schema, listed) in [
-            (&JOB_VIEW_SCHEMAS.view, false),
-            (&JOB_VIEW_SCHEMAS.listing, true),
-        ] {
-            assert!(
-                schema["$defs"]["QuestionOutput"]["properties"]
-                    .get("questions")
-                    .is_some()
-            );
-            let mut job = envelope();
-            job.state = JobState::WaitingInput;
-            let presentation = Presentation {
-                question: Some(crate::job::tests::question("choice")),
-                ..Presentation::default()
-            };
-            let capabilities = CapabilitySet::default();
-            let job = job.view(
-                (&capabilities).into(),
-                ViewKind::Inspection,
-                None,
-                presentation,
-            );
-            let job = job.into_value();
-            assert_eq!(
-                job["presentation"]["question"]["questions"][0]["header"],
-                "choice"
-            );
-            let value = if listed {
-                serde_json::json!({ "jobs": [job], "older": 1 })
-            } else {
-                job
-            };
-            assert!(jsonschema::is_valid(schema, &value));
-        }
-    }
 
     #[tokio::test]
     async fn active_launches_stop_at_agent_boundaries_and_prefer_the_nearest_call() {
         let (root, jobs, agent) = super::super::tests::runtime().await;
         // Origins name committed assistant calls.
         let call = async |agent: &AgentId, id: &str| {
-            let call = crate::provider::protocol::ToolCall::new(id, "agent", serde_json::json!({}))
-                .unwrap();
-            let message = crate::session::Message::Assistant(vec![
-                crate::provider::protocol::AssistantItem::tool_call(id, 0, call),
+            let call = skyhook_display::provider::protocol::ToolCall::new(
+                id,
+                "agent",
+                serde_json::json!({}),
+            )
+            .unwrap();
+            let message = skyhook_display::session::Message::Assistant(vec![
+                skyhook_display::provider::protocol::AssistantItem::tool_call(id, 0, call),
             ]);
-            let event = crate::session::SessionEvent::MessageCommitted { message };
-            crate::session::ModelCallOrigin {
+            let event = skyhook_display::session::SessionEvent::MessageCommitted { message };
+            skyhook_display::session::ModelCallOrigin {
                 message: jobs.test_append(agent.clone(), event).await.message(),
                 call_id: id.into(),
             }
         };
         let root_origin = call(&agent, "delegate").await;
-        let spec = |agent: &AgentId, tool, parent, origin| JobSpec {
+        let spec = |tool, parent, origin| JobSpec {
             parent,
             origin,
-            ..JobSpec::test(agent.clone(), tool)
+            ..crate::tests::job_spec(tool)
         };
         let owner = JobSpec {
             role: JobRole::Agent,
-            ..spec(&agent, "agent", None, Some(root_origin.clone()))
+            ..spec("agent", None, Some(root_origin.clone()))
         };
-        let owner = jobs.test_lease(owner).await;
+        let owner = jobs.test_lease(&agent, owner).await;
         let store = jobs.store();
         let child_agent =
             crate::session::tests::start_child(store, &agent, 1, Some(owner.id()), root.path())
                 .await;
         let child_origin = call(&child_agent, "child-script").await;
         let host = jobs
-            .test_lease(spec(&child_agent, "host-started", Some(owner.id()), None))
+            .test_lease(&child_agent, spec("host-started", Some(owner.id()), None))
             .await;
         assert_eq!(jobs.active_launches(&child_agent), vec![(host.id(), None)]);
-        let script = spec(
-            &child_agent,
-            "script",
-            Some(owner.id()),
-            Some(child_origin.clone()),
-        );
-        let child = jobs.test_lease(script).await;
+        let script = spec("script", Some(owner.id()), Some(child_origin.clone()));
+        let child = jobs.test_lease(&child_agent, script).await;
         let shell = jobs
-            .test_lease(spec(&child_agent, "exec", Some(child.id()), None))
+            .test_lease(&child_agent, spec("exec", Some(child.id()), None))
             .await;
         assert_eq!(
             jobs.active_launches(&agent),
@@ -1050,9 +488,9 @@ mod tests {
         let complete = async |value: &str| {
             let spec = JobSpec {
                 background: true,
-                ..JobSpec::test(root.clone(), "fixture")
+                ..crate::tests::job_spec("fixture")
             };
-            let id = jobs.test_running(spec).await.into_test_id();
+            let id = jobs.test_running(root, spec).await.into_test_id();
             let value = crate::tool::ToolOutput::new(serde_json::json!({"value": value}));
             jobs.finish(id, JobOutcome::Completed(value.into()))
                 .await
@@ -1060,12 +498,12 @@ mod tests {
         };
         let script = JobSpec {
             role: JobRole::Script,
-            ..JobSpec::test(root.clone(), "script")
+            ..crate::tests::job_spec("script")
         };
-        let script = jobs.test_create(script).await;
+        let script = jobs.test_create(root, script).await;
         let wait = || JobSpec {
             role: JobRole::Wait,
-            ..JobSpec::test(root.clone(), "wait")
+            ..crate::tests::job_spec("wait")
         };
         let hosted = || JobSpec {
             parent: Some(script),
@@ -1086,14 +524,14 @@ mod tests {
             runtime.store.live(decide).await
         };
         complete("first").await;
-        let first = jobs.test_create(hosted()).await;
+        let first = jobs.test_create(root, hosted()).await;
         assert!(unseen(first, true).await);
-        let second = jobs.test_create(hosted()).await;
+        let second = jobs.test_create(root, hosted()).await;
         assert!(!unseen(second, false).await);
         complete("second").await;
         assert!(unseen(second, false).await);
         // A model caller has no script floor: its request boundary consumes instead.
-        let model = jobs.test_create(wait()).await;
+        let model = jobs.test_create(root, wait()).await;
         assert!(unseen(model, false).await);
     }
 }

@@ -5,7 +5,7 @@ use super::*;
 /// finished one holds its published outcome.
 pub(super) enum Phase {
     Queued,
-    AwaitingApproval,
+    Pending,
     Running,
     WaitingInput(Asking),
     Finished(Box<Finished>),
@@ -41,7 +41,7 @@ pub(super) fn addressed(
     event: &SessionEvent,
     launched: impl FnOnce(&AgentId) -> Option<JobId>,
 ) -> Option<JobId> {
-    use crate::session::Message;
+    use skyhook_display::session::Message;
     match event {
         SessionEvent::JobStateChanged { job, .. }
         | SessionEvent::JobFinished { job, .. }
@@ -134,26 +134,26 @@ impl JobChange {
     }
 }
 
-impl JobState {
-    /// Whether a job in this state admits `step`.
-    pub(super) fn admits(self, step: JobStep) -> bool {
-        use JobTransition::{AwaitingApproval, Running, WaitingInput};
-        match (self, step) {
-            (Self::Queued, JobStep::Advance(AwaitingApproval))
-            | (Self::AwaitingApproval, JobStep::Advance(Running))
-            // A call asked again before it starts, as a redefined target replans it.
-            | (Self::Running, JobStep::Advance(AwaitingApproval))
-            | (Self::Running | Self::WaitingInput, JobStep::Advance(WaitingInput))
-            | (Self::WaitingInput, JobStep::Advance(Running)) => true,
-            // Input can restart a finished invocation, unless it was cancelled.
-            (Self::Completed | Self::Failed | Self::Interrupted, JobStep::Advance(Running)) => true,
-            // Cancelling an interruption ends its resumability; nothing else
-            // supersedes a published outcome.
-            (Self::Interrupted, JobStep::Finish(end)) => end == JobEnd::Cancelled,
-            (Self::Completed | Self::Failed | Self::Cancelled, JobStep::Finish(_)) => false,
-            (_, JobStep::Finish(_)) => true,
-            (_, JobStep::Advance(_)) => false,
-        }
+fn admits(state: JobState, step: JobStep) -> bool {
+    use JobTransition::{Pending, Running, WaitingInput};
+    match (state, step) {
+        (JobState::Queued, JobStep::Advance(Pending))
+        | (JobState::Pending, JobStep::Advance(Running))
+        // A restarted call is asked again before it starts.
+        | (JobState::Running, JobStep::Advance(Pending))
+        | (JobState::Running | JobState::WaitingInput, JobStep::Advance(WaitingInput))
+        | (JobState::WaitingInput, JobStep::Advance(Running)) => true,
+        // Input can restart a finished invocation.
+        (
+            JobState::Completed | JobState::Failed | JobState::Interrupted | JobState::Cancelled,
+            JobStep::Advance(Running),
+        ) => true,
+        // Cancelling an interruption ends its resumability; nothing else
+        // supersedes a published outcome.
+        (JobState::Interrupted, JobStep::Finish(end)) => end == JobEnd::Cancelled,
+        (JobState::Completed | JobState::Failed | JobState::Cancelled, JobStep::Finish(_)) => false,
+        (_, JobStep::Finish(_)) => true,
+        (_, JobStep::Advance(_)) => false,
     }
 }
 
@@ -184,16 +184,6 @@ impl RoleState {
             JobRole::Question => Self::Question(AskPhase::Issued),
             JobRole::Agent => Self::Agent(Child::default()),
             JobRole::Script => Self::Script { wait_floor: None },
-        }
-    }
-
-    pub(super) fn role(&self) -> JobRole {
-        match self {
-            Self::Tool => JobRole::Tool,
-            Self::Wait { .. } => JobRole::Wait,
-            Self::Question(_) => JobRole::Question,
-            Self::Agent(_) => JobRole::Agent,
-            Self::Script { .. } => JobRole::Script,
         }
     }
 }
@@ -401,21 +391,14 @@ impl Rejected {
 }
 
 pub(super) struct JobFacts {
-    pub(super) origin: Option<crate::session::ModelCallOrigin>,
-    pub(super) output_schema: Option<Arc<Value>>,
+    /// Its creation record's own, shared with every view of the job.
+    pub(super) spec: Arc<JobSpec>,
     pub(super) agent: AgentId,
-    pub(super) parent: Option<JobId>,
-    pub(super) tool: String,
     pub(super) role: RoleState,
-    pub(super) name: Option<JobName>,
-    /// Shared with every view of the job.
-    pub(super) arguments: Arc<Value>,
     pub(super) created_at_millis: i64,
     pub(super) phase: Phase,
-    pub(super) accepts_input: bool,
     pub(super) delivery: DeliveryState,
     pub(super) background: bool,
-    pub(super) location: ExecutionLocation,
     pub(super) invocation: Invocation,
     pub(super) timing: RunTiming,
     pub(super) cancel: CancelState,
@@ -439,47 +422,7 @@ pub(super) struct Live {
     /// capture until it ends, whether or not the read succeeds.
     pub(super) holds: Vec<Delivery>,
     /// What moved its call to the background, when its turn did.
-    pub(super) moved: Option<super::MoveTrigger>,
-}
-
-/// Which invocation of a job is current; each restart of a finished job starts the next.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Invocation(u32);
-
-impl Invocation {
-    pub(crate) fn nth(n: u32) -> Self {
-        Self(n)
-    }
-
-    pub(crate) fn number(self) -> u32 {
-        self.0
-    }
-}
-
-/// When a job's current invocation ran, in epoch milliseconds: from its first
-/// run, through waits for input, to its end.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RunTiming {
-    /// It has not run.
-    #[default]
-    Unstarted,
-    Since(i64),
-    Took {
-        since: i64,
-        until: i64,
-    },
-}
-
-impl RunTiming {
-    /// The timing once the job entered `state` at `at`.
-    pub(crate) fn after(self, state: JobState, at: i64) -> Self {
-        match (state, self) {
-            (JobState::Running | JobState::WaitingInput, Self::Since(_)) => self,
-            (JobState::Running | JobState::WaitingInput, _) => Self::Since(at),
-            (state, Self::Since(since)) if state.is_terminal() => Self::Took { since, until: at },
-            (_, timing) => timing,
-        }
-    }
+    pub(super) moved: Option<skyhook_display::job::MoveTrigger>,
 }
 
 /// Invocation `1` of job `0`: what a worker runs and a finish ends, and the key
@@ -490,13 +433,13 @@ pub(crate) struct Run(pub(crate) JobId, pub(crate) Invocation);
 impl Run {
     /// Its output rows' key columns: the job and the run's generation.
     pub(crate) fn key(self) -> (u64, i64) {
-        (self.0.get(), (self.1).0.into())
+        (self.0.get(), self.1.number().into())
     }
 }
 
 impl JobFacts {
     pub(super) fn role(&self) -> JobRole {
-        self.role.role()
+        self.spec.role
     }
 
     /// The launched agent of an agent job.
@@ -518,7 +461,7 @@ impl JobFacts {
     pub(super) fn state(&self) -> JobState {
         match &self.phase {
             Phase::Queued => JobState::Queued,
-            Phase::AwaitingApproval => JobState::AwaitingApproval,
+            Phase::Pending => JobState::Pending,
             Phase::Running => JobState::Running,
             Phase::WaitingInput(_) => JobState::WaitingInput,
             Phase::Finished(finished) => finished.end.into(),
@@ -534,6 +477,13 @@ impl JobFacts {
 
     pub(super) fn end(&self) -> Option<JobEnd> {
         self.finished().map(|finished| finished.end)
+    }
+
+    pub(super) fn ended(&self) -> Option<Ended> {
+        self.finished().map(|finished| Ended {
+            end: finished.end,
+            diagnostic: finished.diagnostic.clone(),
+        })
     }
 
     pub(super) fn asking(&self) -> Option<&Asking> {
@@ -554,14 +504,14 @@ impl JobFacts {
     /// Whether the phase admits `step`.
     pub(super) fn admits(&self, step: JobStep) -> Result<(), Rejected> {
         let state = self.state();
-        state.admits(step).then_some(()).ok_or(Rejected(state))
+        admits(state, step).then_some(()).ok_or(Rejected(state))
     }
 
     /// Whether the phase admits `step` within the invocation running now: only a
     /// resume starts the next, so a finished one takes no further step.
     pub(super) fn steps(&self, step: JobStep) -> Result<(), Rejected> {
         let state = self.state();
-        (self.end().is_none() && state.admits(step))
+        (self.end().is_none() && admits(state, step))
             .then_some(())
             .ok_or(Rejected(state))
     }
@@ -578,8 +528,8 @@ impl JobFacts {
     /// implies; the caller checked that the phase admits it.
     pub(super) fn enter(&mut self, change: JobChange, stamps: &Stamps) {
         match change {
-            JobChange::Advance(JobTransition::AwaitingApproval) => {
-                self.phase = Phase::AwaitingApproval;
+            JobChange::Advance(JobTransition::Pending) => {
+                self.phase = Phase::Pending;
             }
             JobChange::Advance(JobTransition::Running) => {
                 match self.end() {
@@ -595,7 +545,9 @@ impl JobFacts {
                             DeliveryState::Pending { stamp } => Some(stamp),
                             DeliveryState::Acknowledged => None,
                         };
-                        self.invocation.0 += 1;
+                        self.invocation = Invocation::nth(self.invocation.number() + 1);
+                        // A cancellation ended an invocation, not those input starts.
+                        self.cancel = CancelState::Open;
                         self.pend_delivery(stamps);
                         if let Some(child) = self.child_mut() {
                             child.supersede(presented, stamps);
@@ -654,23 +606,21 @@ impl JobFacts {
         self.asking().is_some() && self.role() != JobRole::Question
     }
 
-    /// What runs it again once it ends, unless a cancellation was requested.
+    /// What runs it again once it ends, unless a cancellation still in flight is
+    /// about to end it.
     pub(super) fn restart(&self) -> Option<Restart> {
-        self.restart_shape().filter(|_| !self.cancel_requested())
+        self.restart_shape().filter(|_| !self.cancelling())
     }
 
-    /// What its journaled facts let run it again: the child its call installed,
-    /// until cancelled, or the call itself, asked for again, while it is stopped
-    /// before installing one. A cancellation counts here once recorded: one an
-    /// interrupt or a close requested of a finished job in a tree it cancels is
-    /// live only, so it cannot decide what reopening would read.
+    /// What its journaled facts let input run again: the child its call installed,
+    /// however it ended, or the call itself, asked for again, while it is stopped
+    /// before installing one.
     fn restart_shape(&self) -> Option<Restart> {
-        let child = (self.child())
-            .filter(|_| self.accepts_input && self.cancel != CancelState::Recorded)?;
+        let child = (self.child()).filter(|_| self.spec.accepts_input)?;
         match (self.end(), &child.agent) {
-            (Some(JobEnd::Cancelled), _) | (Some(JobEnd::Completed | JobEnd::Failed), None) => None,
             (_, Some(_)) => Some(Restart::Child),
             (None | Some(JobEnd::Interrupted), None) => Some(Restart::Call),
+            (Some(_), None) => None,
         }
     }
 
@@ -703,30 +653,41 @@ impl JobFacts {
         self.cancel != CancelState::Open
     }
 
-    /// Finished, and restartable until a cancellation is recorded: cancelling it
-    /// changes no outcome, so the journal records the request.
+    /// Not ended cancelled, restartable, and its cancellation not yet recorded: the
+    /// journal records the request at once, whatever end the job has or comes to.
+    /// One still running can publish a failure its worker met first, and an
+    /// interruption's cancelled end comes only once the cancellation settles.
     pub(super) fn records_cancel(&self) -> bool {
-        !self.cancellable() && self.restart_shape().is_some()
+        self.end() != Some(JobEnd::Cancelled)
+            && !self.cancel_recorded()
+            && self.restart_shape().is_some()
+    }
+
+    pub(super) fn cancel_recorded(&self) -> bool {
+        matches!(self.cancel, CancelState::Recorded { .. })
     }
 
     /// Its current invocation's watchdog is armed and still changes its outcome.
     pub(super) fn cancelling(&self) -> bool {
-        matches!(self.cancel, CancelState::Requested { watched: Some(watched) } if watched == self.invocation)
-            && self.cancellable()
+        self.cancel.watched() == Some(self.invocation) && self.cancellable()
     }
 
-    /// Failed or interrupted and restartable: a session-wide retry restarts it.
-    /// Unlike an explicit send, it never restarts Completed.
+    /// Failed or interrupted, restartable and not cancelled: a session-wide retry
+    /// restarts it. Unlike an explicit send, it never restarts Completed, nor what
+    /// a recorded cancellation stopped.
     pub(super) fn retryable(&self) -> bool {
-        matches!(self.end(), Some(JobEnd::Failed | JobEnd::Interrupted)) && self.restart().is_some()
+        matches!(self.end(), Some(JobEnd::Failed | JobEnd::Interrupted))
+            && !self.cancel_recorded()
+            && self.restart().is_some()
     }
 
-    /// Finished in a way input can restart, if anything restarts it.
+    /// Finished in a way input can restart, if anything restarts it: once
+    /// cancelled, only an agent, whose conversation input resumes.
     pub(super) fn resumable_end(&self) -> bool {
-        matches!(
-            self.end(),
-            Some(JobEnd::Completed | JobEnd::Failed | JobEnd::Interrupted)
-        )
+        match self.end() {
+            Some(JobEnd::Cancelled) => self.restart_shape().is_some(),
+            end => end.is_some(),
+        }
     }
 
     pub(super) fn pend_delivery(&mut self, stamps: &Stamps) {
@@ -826,19 +787,13 @@ impl JobFacts {
         JobEnvelope {
             id,
             agent: self.agent.clone(),
-            arguments: Arc::clone(&self.arguments),
+            spec: Arc::clone(&self.spec),
             invocation: self.invocation,
             timing: self.timing,
-            parent: self.parent,
-            tool: self.tool.clone(),
-            role: self.role(),
-            name: self.name.clone(),
             state: self.state(),
             images: finished.map_or_else(Vec::new, |finished| finished.images.clone()),
-            origin: self.origin.clone(),
             diagnostic,
-            location: self.location.clone(),
-            resumable: self.restart().is_some(),
+            resumable: self.restart_shape().is_some() && !self.cancel_recorded(),
             moved: self.live.moved,
         }
     }
@@ -877,7 +832,8 @@ impl JobHandles {
 /// Whether cancellation was requested, and for which invocation it armed the
 /// forced-abort watchdog that settles whatever outcome it still changes; or,
 /// requested of a finished job that could still restart, as the journal records
-/// it.
+/// it, which no continue then restarts. Input starting its next invocation
+/// opens it again. The journal records no watchdog: a reopen arms none.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum CancelState {
     #[default]
@@ -885,5 +841,16 @@ pub(super) enum CancelState {
     Requested {
         watched: Option<Invocation>,
     },
-    Recorded,
+    Recorded {
+        watched: Option<Invocation>,
+    },
+}
+
+impl CancelState {
+    pub(super) fn watched(self) -> Option<Invocation> {
+        match self {
+            Self::Requested { watched } | Self::Recorded { watched } => watched,
+            Self::Open => None,
+        }
+    }
 }

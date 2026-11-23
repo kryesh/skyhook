@@ -7,15 +7,16 @@ use tokio::{
     task::{AbortHandle, JoinHandle},
 };
 
-use super::{CancellationToken, JobError, JobId, JobManager, JobOutcome, JobTransition, Run};
+use super::{CancellationToken, JobError, JobId, JobManager, JobOutcome, Run};
 use crate::tool::ToolError;
+use skyhook_display::job::JobTransition;
 
 /// The stages a job lease passes through before its worker starts.
 pub mod stage {
-    /// Created and queued; approval comes next.
+    /// Created and queued; pending comes next.
     pub struct Created;
-    /// Awaiting approval; running comes next.
-    pub struct Approving;
+    /// Pending; running comes next.
+    pub struct Pending;
     /// Approved and running; a worker may be attached.
     pub struct Running;
 }
@@ -94,27 +95,27 @@ impl<S> JobLease<S> {
 }
 
 impl JobLease<stage::Created> {
-    pub async fn await_approval(self) -> Result<JobLease<stage::Approving>, JobError> {
-        self.advance(JobTransition::AwaitingApproval).await
+    pub async fn pending(self) -> Result<JobLease<stage::Pending>, JobError> {
+        self.advance(JobTransition::Pending).await
     }
 
     /// Approve and run, for fixtures that start work without a policy.
     #[cfg(test)]
     pub(crate) async fn test_run(self) -> JobLease<stage::Running> {
-        self.await_approval().await.unwrap().run().await.unwrap()
+        self.pending().await.unwrap().run().await.unwrap()
     }
 }
 
-impl JobLease<stage::Approving> {
+impl JobLease<stage::Pending> {
     pub async fn run(self) -> Result<JobLease<stage::Running>, JobError> {
         self.advance(JobTransition::Running).await
     }
 }
 
 impl JobLease<stage::Running> {
-    /// Await approval again before the work starts.
-    pub(crate) async fn reapprove(self) -> Result<JobLease<stage::Approving>, JobError> {
-        self.advance(JobTransition::AwaitingApproval).await
+    /// Pending again before the work starts.
+    pub(crate) async fn reapprove(self) -> Result<JobLease<stage::Pending>, JobError> {
+        self.advance(JobTransition::Pending).await
     }
 
     /// The job's input mailbox and the authority to run its worker.
@@ -296,14 +297,18 @@ impl<T> Drop for WorkerGuard<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::policy::CapabilitySet;
     use crate::{
-        job::{JobError, JobId, JobManager, JobSpec, JobState},
+        job::{JobError, JobId, JobManager},
         tool::ToolOutput,
     };
+    use skyhook_display::job::JobState;
+    use skyhook_display::tool::policy::CapabilitySet;
     async fn leased(tool: &str) -> (tempfile::TempDir, JobManager, JobLease, JobId) {
         let (root, jobs, agent) = crate::job::tests::runtime().await;
-        let lease = jobs.create(JobSpec::test(agent, tool)).await.unwrap();
+        let lease = jobs
+            .create(&agent, crate::tests::job_spec(tool))
+            .await
+            .unwrap();
         let id = lease.id();
         (root, jobs, lease, id)
     }
@@ -320,7 +325,7 @@ mod tests {
     async fn startup_obligations_settle_through_the_drained_owner() {
         for (tool, expected, error) in [
             ("abandoned", JobState::Cancelled, None),
-            ("abandoned-approving", JobState::Cancelled, None),
+            ("abandoned-pending", JobState::Cancelled, None),
             ("abandoned-running", JobState::Cancelled, None),
             ("rejected", JobState::Failed, Some("startup rejected")),
             ("panic", JobState::Failed, Some("tool handler panicked")),
@@ -332,7 +337,7 @@ mod tests {
             let cancellation = lease.cancellation_token();
             match tool {
                 "abandoned" => drop(lease),
-                "abandoned-approving" => drop(lease.await_approval().await.unwrap()),
+                "abandoned-pending" => drop(lease.pending().await.unwrap()),
                 "abandoned-running" => drop(lease.test_run().await),
                 "rejected" => {
                     lease
@@ -347,10 +352,10 @@ mod tests {
                     );
                 }
                 "terminal" => {
-                    let approving = lease.await_approval().await.unwrap();
+                    let pending = lease.pending().await.unwrap();
                     jobs.test_finish(id, serde_json::json!(42)).await;
                     // A startup step never restarts what finished underneath it.
-                    let running = approving.run().await;
+                    let running = pending.run().await;
                     assert!(matches!(running, Err(JobError::AlreadyTerminal(_))));
                 }
                 "terminal-running" => {

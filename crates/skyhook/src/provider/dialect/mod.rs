@@ -15,6 +15,8 @@ use crate::provider::{
     },
 };
 use skyhook_base::enums::NamedEnum;
+use skyhook_display::provider::CodecName;
+use skyhook_display::provider::model::ProviderName;
 use skyhook_media::ImageLimits;
 
 pub mod anthropic;
@@ -24,26 +26,27 @@ pub(crate) mod config;
 pub(crate) mod entry;
 pub mod litellm;
 mod login;
+mod logins;
 pub(crate) mod models;
 pub mod openai;
 pub mod openrouter;
 mod placements;
 
-pub use crate::provider::codec::CodecName;
 use crate::provider::http::credentials::{Pending, Scheme, Sources};
 pub use crate::provider::http::{
     credentials::{BuildError, HeaderError, ValueError, ValueField, ValueProblem},
     headers::{HeaderText, InvalidHeaderText},
 };
 pub use crate::provider::settings::{MissingSetting, Setting};
+pub use codex::auth::{Authorization, Loopback};
 pub(crate) use config::Connection;
 pub use config::{AdmissionError, Common, EndpointError, ModelError, Unset};
 pub(crate) use entry::AdmittedProvider;
 pub use entry::{ConfigHome, ProviderModels, ProviderSettings, RawProviderConfig};
 pub use login::{
-    AccountUsage, AuthStatus, Login, LoginCommand, LoginError, LoginFlow, LoginPresenter,
-    LoginReason, LoginRequired, UsageWindow,
+    CheckError, Login, LoginCommand, LoginError, LoginFlow, LoginPresenter, LoginRequired,
 };
+pub use logins::{LoginFuture, LoginStore, LoginTurn, SavedLogin, UnfileableName};
 pub use models::{
     AccessPrograms, AccessProgramsPatch, ImageLimitSettings, ImageLimitSettingsPatch, ModelSpec,
     Request, RequestPatch, RequestSettings, ResponseSetting, ServiceTier,
@@ -189,7 +192,7 @@ pub(crate) trait DialectConfig {
 /// entry's `headers`, `credentials`, then the stream the transport reads. Only
 /// the environment values that remain are read.
 pub(crate) fn build(
-    name: &str,
+    name: &ProviderName,
     wire: Wire,
     connection: &Connection,
     credentials: Headers<Pending>,
@@ -202,9 +205,14 @@ pub(crate) fn build(
     headers.extend(credentials);
     let stream = Value::Fixed(HeaderValue::from_static(EVENT_STREAM));
     headers.insert(ACCEPT, Pending::Ready(stream));
-    let headers = headers.try_map(|pending| resources.sources.read(pending))?;
+    let headers = headers.try_map(|pending| resources.sources.read(name, pending))?;
     Ok(HttpProvider {
-        scope: reasoning_scope(name, endpoint.as_str(), wire.codec.name(), &wire.scope),
+        scope: reasoning_scope(
+            name.as_str(),
+            endpoint.as_str(),
+            wire.codec.name(),
+            &wire.scope,
+        ),
         client: resources.client.clone(),
         endpoint,
         codec: wire.codec,
@@ -260,7 +268,8 @@ pub(crate) mod tests {
         let connection = common.admit(BaseUrl::Required).unwrap();
         let credentials = connection.credentials(wire.key);
         let mut resources = Resources::default();
-        build(name, wire, &connection, credentials, &mut resources).unwrap()
+        let name = name.parse().unwrap();
+        build(&name, wire, &connection, credentials, &mut resources).unwrap()
     }
 
     /// An API root nothing listens on: requests are prepared, never posted.
@@ -280,7 +289,7 @@ pub(crate) mod tests {
         settings: &impl DialectConfig,
         codec: CodecName,
         api_key: &str,
-        request: crate::provider::protocol::ModelRequest,
+        request: skyhook_display::provider::protocol::ModelRequest,
     ) -> Sent {
         let common = common(ROOT, Some(Credential::Literal(api_key.into())));
         let provider = provider("test", settings, codec, &common);
@@ -292,7 +301,7 @@ pub(crate) mod tests {
     where
         C: DialectConfig + skyhook_base::decode::Decode,
     {
-        let settings = crate::yaml::parse::<C>(yaml).unwrap();
+        let settings = skyhook_config::yaml::parse::<C>(yaml).unwrap();
         settings.admit(codec).unwrap().scope
     }
 
@@ -303,7 +312,7 @@ pub(crate) mod tests {
         status: u16,
         body: serde_json::Value,
         retry_after: Option<std::time::Duration>,
-    ) -> crate::provider::ProviderErrorKind {
+    ) -> skyhook_display::provider::ProviderErrorKind {
         let wire = settings.admit(codec).unwrap();
         let rejection = crate::provider::http::transport::Rejection {
             status,
@@ -319,7 +328,7 @@ pub(crate) mod tests {
         settings: &impl DialectConfig,
         codec: CodecName,
         event: serde_json::Value,
-    ) -> crate::provider::ProviderErrorKind {
+    ) -> skyhook_display::provider::ProviderErrorKind {
         let wire = settings.admit(codec).unwrap();
         let scope = crate::provider::codec::common::tests::scope();
         let signals = wire.transport.errors;
@@ -328,8 +337,8 @@ pub(crate) mod tests {
         decoder.decode(&event).unwrap_err().kind()
     }
 
-    pub(crate) fn request() -> crate::provider::protocol::ModelRequest {
-        crate::provider::protocol::ModelRequest {
+    pub(crate) fn request() -> skyhook_display::provider::protocol::ModelRequest {
+        skyhook_display::provider::protocol::ModelRequest {
             max_output_tokens: std::num::NonZeroU64::new(16).unwrap(),
             ..crate::provider::codec::common::tests::request("test-model")
         }

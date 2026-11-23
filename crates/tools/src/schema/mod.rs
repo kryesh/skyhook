@@ -2,8 +2,38 @@
 
 pub mod navigate;
 
-use schemars::{JsonSchema, generate::SchemaSettings, transform::RecursiveTransform};
+use schemars::{
+    JsonSchema,
+    generate::SchemaSettings,
+    transform::{RecursiveTransform, Transform},
+};
 use serde_json::Value;
+
+/// The schema keyword declaring the value a result's absent member stands for, which a script
+/// reads in its place; serialized, the member stays absent.
+pub const ABSENT: &str = "x-skyhook-absent";
+
+/// The empty value a result's member stands for when it is absent, declared on the member:
+/// `#[schemars(transform = Absence::List)]` on a field.
+#[derive(Clone, Copy)]
+pub enum Absence {
+    Text,
+    List,
+    Zero,
+    False,
+}
+
+impl Transform for Absence {
+    fn transform(&mut self, schema: &mut schemars::Schema) {
+        let stands = match self {
+            Self::Text => Value::from(""),
+            Self::List => Value::Array(Vec::new()),
+            Self::Zero => Value::from(0),
+            Self::False => Value::Bool(false),
+        };
+        schema.insert(ABSENT.into(), stands);
+    }
+}
 
 /// Typed arguments keep the deserialization contract: defaults and `Option`
 /// fields remain omissible even when the output type would emit the same fields.
@@ -16,11 +46,15 @@ pub fn input_schema_for<I: JsonSchema + 'static>() -> Value {
 }
 
 /// How tool input schemas are generated: by the deserialization contract, each
-/// description reflowed from its doc comment.
+/// description reflowed from its doc comment. A type that is also a result declares what
+/// its absent members stand for only there.
 pub fn input_settings() -> SchemaSettings {
     SchemaSettings::default()
         .for_deserialize()
         .with_transform(RecursiveTransform(reflow_description))
+        .with_transform(RecursiveTransform(|schema: &mut schemars::Schema| {
+            schema.remove(ABSENT);
+        }))
 }
 
 /// Results are described by their serialization contract.

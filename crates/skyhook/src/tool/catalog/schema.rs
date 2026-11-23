@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 
-use crate::tool::policy::CapabilitySet;
+use skyhook_display::tool::policy::CapabilitySet;
 
 use super::{
     RegistryError,
@@ -369,14 +369,12 @@ mod tests {
     fn tool(schema: Value, options: ToolOptions) -> ToolSpec {
         let mut builder = ToolRegistryBuilder::default();
         builder
-            .register_schema(
-                "test",
-                "test",
-                schema,
-                options,
-                |arguments| Ok(Value::Object(arguments.clone())),
-                |_| super::super::Invocation::new(|_| async { Ok(ToolOutput::new(Value::Null)) }),
-            )
+            .register_schema("test", "test", schema, options, |_, _| {
+                let invoke = |_| async { Ok(ToolOutput::new(Value::Null)) };
+                Ok(super::super::Admitted::host(super::super::Invocation::new(
+                    invoke,
+                )))
+            })
             .unwrap();
         let tool = builder.build().get("test").unwrap();
         tool.spec(&CapabilitySet::default(), AgentLevel::Root)

@@ -3,136 +3,80 @@
 use super::App;
 use super::events::Work;
 use crate::tui::model;
-use model::{Budget, CHILD_PAGE, ChildPage, Direction, Edge, Loaded, Near, Read, Want};
-use skyhook::agent::HarnessError;
-use skyhook::agent::SessionHandle;
-use skyhook::identity::AgentId;
-use skyhook::job::JobRole;
-use skyhook::job::{JobEnvelope, JobScope};
-use skyhook::session::Page;
+use model::{Budget, Direction, Edge, Near};
+use skyhook::display::Viewer;
+use skyhook_display::identity::AgentId;
+use skyhook_display::job::{JobEnvelope, JobRole};
+use skyhook_display::session::Page;
+use skyhook_display::{ChildPage, Load, Loaded, Read, Refusal, Want};
 use skyhook_worker::job::JobId;
-use std::collections::VecDeque;
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
-/// Child pages a page load reads under the scripts it shows, nearest first.
-const FAMILY_PAGES: usize = 32;
-
-/// Read what `want` asks of `agent`'s history, a page of `budget` at a time.
-pub(super) async fn load(
-    session: &SessionHandle,
-    agent: &AgentId,
-    want: Want,
-    budget: Budget,
-) -> Result<Loaded, HarnessError> {
-    let (read, jobs, parents) = match want {
-        Want::Transcript(page) => {
-            let read = session.store().transcript(agent, page, budget.page).await?;
-            return shown(session, page, read, FAMILY_PAGES).await;
-        }
-        Want::Requests(page) => {
-            let requests = (session.store()).requests(agent, page, budget.list_page);
-            let requests = requests.await?;
-            (Read::Requests(page, requests), Vec::new(), Vec::new())
-        }
-        Want::Roots(page) => {
-            let scope = JobScope::Roots(agent.clone());
-            let jobs = session.jobs().page(scope, page, budget.list_page).await?;
-            (Read::Roots(page), jobs, Vec::new())
-        }
-        Want::Children(parents) => (Read::Children, Vec::new(), parents),
-    };
-    let children = families(session, &jobs, parents, FAMILY_PAGES).await?;
-    Ok(Loaded {
-        read,
-        jobs,
-        children,
-    })
-}
-
-/// What a transcript `page` read, the jobs it shows and their first children.
-async fn shown(
-    session: &SessionHandle,
-    page: Page<u64>,
-    read: skyhook::session::TranscriptPage,
-    budget: usize,
-) -> Result<Loaded, HarnessError> {
-    let named = read.records.iter().flat_map(|record| model::shown(record));
-    let jobs = session.jobs().views(named.collect()).await?;
-    let children = families(session, &jobs, Vec::new(), budget).await?;
-    Ok(Loaded {
-        read: Read::Transcript(page, Box::new(read)),
-        jobs,
-        children,
-    })
-}
-
-/// The children of each script among `jobs`, and of each parent in `parents` after
-/// its key, with theirs, a page each, `budget` pages at most.
-async fn families(
-    session: &SessionHandle,
-    jobs: &[JobEnvelope],
-    parents: Vec<(JobId, Option<JobId>)>,
-    budget: usize,
-) -> Result<Vec<ChildPage>, HarnessError> {
-    let scripts = |jobs: &[JobEnvelope]| -> Vec<(JobId, Option<JobId>)> {
-        let scripts = jobs.iter().filter(|job| job.role == JobRole::Script);
-        scripts.map(|job| (job.id, None)).collect()
-    };
-    let mut parents: VecDeque<_> = parents.into_iter().chain(scripts(jobs)).collect();
-    let mut pages = Vec::new();
-    while pages.len() < budget
-        && let Some((parent, after)) = parents.pop_front()
-    {
-        let page = after.map_or(Page::First, Page::After);
-        let read = (session.jobs())
-            .page(JobScope::Children(parent), page, CHILD_PAGE)
-            .await?;
-        let more = read.len() == CHILD_PAGE;
-        parents.extend(scripts(&read));
-        pages.push(ChildPage {
-            parent,
-            after,
-            jobs: read,
-            more,
-        });
+pub(super) fn load(agent: &AgentId, want: Want, budget: Budget) -> Load {
+    Load {
+        agent: agent.clone(),
+        want,
+        page: budget.page,
+        list: budget.list_page,
     }
-    Ok(pages)
 }
 
-/// `agent`'s whole transcript, every page and every child page, for an export.
+/// `agent`'s whole transcript, every page and every child page, for an export, with
+/// the jobs they read.
 pub(super) async fn whole(
-    session: &SessionHandle,
+    viewer: &Viewer,
     agent: &AgentId,
-) -> Result<model::Window, HarnessError> {
-    let (mut pages, budget) = (Vec::new(), Budget::DEFAULT);
+) -> Result<(model::Window, Vec<JobEnvelope>), Refusal> {
+    let budget = Budget::DEFAULT;
+    let mut window =
+        model::Window::empty(agent.clone(), model::Tab::Conversation, window_id(), budget);
+    let mut jobs = Vec::new();
     let mut following = Some(Page::First);
     while let Some(page) = following {
-        let read = session.store().transcript(agent, page, budget.page).await?;
+        let mut shown = viewer
+            .call(load(agent, Want::Transcript(page), budget))
+            .await?;
         // A page short of full reads the end.
-        let full = read.records.len() == budget.page;
-        let last = full.then(|| read.first + budget.page as u64 - 1);
-        following = last.map(Page::After);
-        let mut shown = shown(session, page, read, usize::MAX).await?;
-        // An export shows every child, so their pages are read to the end.
-        let more = |pages: &[ChildPage]| -> Vec<_> {
-            let more = pages.iter().filter(|page| page.more);
-            more.filter_map(|page| Some((page.parent, Some(page.jobs.last()?.id))))
-                .collect()
+        let last = match &shown.read {
+            Read::Transcript(_, read) if read.records.len() == budget.page => {
+                Some(read.first + budget.page as u64 - 1)
+            }
+            _ => None,
         };
-        let mut next = more(&shown.children);
-        while !next.is_empty() {
-            let read = families(session, &[], next, usize::MAX).await?;
-            next = more(&read);
+        following = last.map(Page::After);
+        // An export shows every child, where a load reads only the nearest: the rest
+        // of each child page, and the children of each script no page was read for.
+        let mut paged: HashSet<JobId> = HashSet::new();
+        let mut wanted = unread(&shown.jobs, &shown.children, &mut paged);
+        while !wanted.is_empty() {
+            let children = Want::Children(wanted.clone());
+            let read = viewer.call(load(agent, children, budget)).await?.children;
+            wanted.retain(|(parent, after)| {
+                !(read.iter()).any(|page| (page.parent, page.after) == (*parent, *after))
+            });
+            wanted.extend(unread(&[], &read, &mut paged));
             shown.children.extend(read);
         }
-        pages.push(shown);
+        jobs.extend(window.add(shown));
     }
-    Ok(model::Window::whole(
-        agent.clone(),
-        window_id(),
-        pages,
-        budget,
-    ))
+    Ok((window, jobs))
+}
+
+/// What `pages`, just read beside `jobs`, leave to read: the rest of each page that has
+/// more, and the first children of each script shown of which no page is `paged`.
+fn unread(
+    jobs: &[JobEnvelope],
+    pages: &[ChildPage],
+    paged: &mut HashSet<JobId>,
+) -> Vec<(JobId, Option<JobId>)> {
+    paged.extend(pages.iter().map(|page| page.parent));
+    let more = pages.iter().filter(|page| page.more);
+    let more = more.filter_map(|page| Some((page.parent, Some(page.jobs.last()?.id))));
+    let shown = jobs.iter().chain(pages.iter().flat_map(|page| &page.jobs));
+    let scripts = shown.filter(|job| job.spec.role == JobRole::Script);
+    let unpaged = scripts.filter(|job| paged.insert(job.id));
+    more.chain(unpaged.map(|job| (job.id, None))).collect()
 }
 
 /// Window ids, unique across sessions, so a load lands only in the window it was read for.
@@ -152,13 +96,13 @@ impl App {
         if self.window.as_ref().is_some_and(shown) {
             return;
         }
-        self.window = Some(match self.session() {
+        self.window = Some(match self.viewer() {
             Some(_) => model::Window::new(agent, tab, window_id(), focus, self.budget),
             // A draft has no history to read.
             None => model::Window::empty(agent, tab, window_id(), self.budget),
         });
         // What the new view reads, it reads as the session left it.
-        self.projection.retain_released(&Default::default());
+        self.projection.retain_seen(&Default::default());
         self.content_dirty = true;
     }
 
@@ -177,19 +121,24 @@ impl App {
     /// Ask for the loads what is not loaded `near` the view needs, keeping what is
     /// loaded around the entries `shown`, from the view's top to its bottom.
     pub(crate) fn load_near(&mut self, near: &[Near], shown: RangeInclusive<Edge>) {
-        let (Some(session), Some(window)) = (self.session().cloned(), self.window.as_mut()) else {
+        if self.viewer().is_none() {
+            return;
+        }
+        let Some(window) = self.window.as_mut() else {
             return;
         };
-        for (direction, want) in window.plan(near, shown) {
-            let (id, agent, tx) = (window.id, window.agent.clone(), self.tx.clone());
-            let (session, budget) = (session.clone(), window.budget);
-            tokio::spawn(async move {
-                let result = load(&session, &agent, want, budget).await;
-                let _ = tx.send(Work::Page {
+        let id = window.id;
+        let loads: Vec<_> = (window.plan(near, shown).into_iter())
+            .map(|(direction, want)| (direction, load(&window.agent, want, window.budget)))
+            .collect();
+        for (direction, load) in loads {
+            self.call(load, move |result| {
+                let result = result.map(Box::new);
+                Some(Work::Page {
                     window: id,
                     direction,
-                    result: result.map(Box::new),
-                });
+                    result,
+                })
             });
         }
     }
@@ -199,13 +148,13 @@ impl App {
         &mut self,
         window: u64,
         direction: Direction,
-        result: Result<Box<Loaded>, HarnessError>,
+        result: Result<Box<Loaded>, Refusal>,
     ) {
         let Some(shown) = self.window.as_mut().filter(|shown| shown.id == window) else {
             return;
         };
         match result {
-            Ok(loaded) => shown.loaded(direction, *loaded),
+            Ok(loaded) => self.projection.read(shown.loaded(direction, *loaded)),
             Err(error) => {
                 shown.fail(direction);
                 self.local_notice(format!("Could not read the session's history: {error}"));
@@ -237,7 +186,7 @@ mod tests {
     use crossterm::event::KeyCode;
     use crossterm::event::KeyModifiers as M;
     use serde_json::json;
-    use skyhook::provider::ProviderErrorKind;
+    use skyhook_display::provider::ProviderErrorKind;
 
     /// A view following a transcript as it grows keeps only its newest entries
     /// loaded: what lies far above is let go, to be read again when the view nears it.
@@ -245,17 +194,17 @@ mod tests {
     async fn a_followed_transcript_keeps_only_its_newest_entries_loaded() {
         let budget = Budget::SMALL;
         let (_root, mut app) = fixture_within(budget).await;
-        let session = app.session().unwrap().clone();
-        let root = session.root_agent().clone();
+        let viewer = app.viewer().unwrap().clone();
+        let root = viewer.facts().root.clone();
         let total = budget.kept + 2 * budget.page;
-        let shown = |event: &skyhook::session::SessionEvent| {
-            matches!(event, skyhook::session::SessionEvent::Status { .. })
+        let shown = |event: &skyhook_display::session::SessionEvent| {
+            matches!(event, skyhook_display::session::SessionEvent::Status { .. })
         };
         // A batch at a time, so the app keeps up with the updates.
         for batch in (0..total).collect::<Vec<_>>().chunks(budget.page) {
             let statuses = batch.iter().map(|status| {
                 let message = format!("status {status}");
-                session.record_status(root.clone(), message)
+                record_status(&viewer, root.clone(), message)
             });
             bounded(futures_util::future::try_join_all(statuses))
                 .await
@@ -278,7 +227,7 @@ mod tests {
         let newest = format!(
             "Status · {}",
             match &last.event {
-                skyhook::session::SessionEvent::Status { message } => message,
+                skyhook_display::session::SessionEvent::Status { message } => message,
                 event => panic!("{event:?}"),
             }
         );
@@ -294,19 +243,20 @@ mod tests {
     async fn home_reads_a_long_list_back_to_its_start() {
         use futures_util::StreamExt;
         let (_root, app) = fixture().await;
-        let session = app.session().unwrap().clone();
+        let viewer = app.viewer().unwrap().clone();
         // Four list pages kept, as the terminal keeps.
         let budget = Budget {
-            kept: 4 * Budget::SMALL.list_page,
+            list_page: 32,
+            kept: 4 * 32,
             ..Budget::SMALL
         };
         let total = budget.kept + budget.list_page + 2;
         // Run together: nothing below depends on the order the scripts ran in.
-        let scripts = futures_util::stream::repeat_with(|| session.run_script("return 1;"));
+        let scripts = futures_util::stream::repeat_with(|| execute(&viewer, "return 1;"));
         let scripts = scripts.take(total).buffer_unordered(64);
         let ran = bounded(scripts.collect::<Vec<_>>()).await;
         assert!(ran.into_iter().all(|ran| ran.is_ok()));
-        let (_viewer, mut app) = viewing_within(&session, Tab::Jobs, budget).await;
+        let (_viewer, mut app) = viewing_within(&viewer, Tab::Jobs, budget).await;
         let jobs = |app: &App| {
             app.entries()
                 .iter()
@@ -323,9 +273,13 @@ mod tests {
             settled(&mut app).await;
             assert!(jobs(&app) <= budget.kept);
         }
-        let roots = JobScope::Roots(app.selected.clone());
-        let first = bounded(session.jobs().page(roots, Page::First, 1)).await;
-        let first = first.unwrap()[0].id;
+        let roots = Load {
+            agent: app.selected.clone(),
+            want: Want::Roots(Page::First),
+            page: 1,
+            list: 1,
+        };
+        let first = bounded(viewer.call(roots)).await.unwrap().jobs[0].id;
         assert_eq!(app.entries()[0].job_id(), Some(first));
         // Let go of and shown again, the list reads where its view was.
         app.release();
@@ -339,16 +293,16 @@ mod tests {
     #[tokio::test]
     async fn a_job_let_go_while_a_window_opens_keeps_its_card() {
         let (_root, mut app) = fixture().await;
-        let session = app.session().unwrap().clone();
+        let viewer = app.viewer().unwrap().clone();
         let mut work = capture_work(&mut app);
         app.tab = Tab::Jobs;
         draw(&mut app);
         let page = recv(&mut work).await;
         assert!(matches!(page, Work::Page { .. }));
-        bounded(session.run_script("return 1;")).await.unwrap();
+        bounded(execute(&viewer, "return 1;")).await.unwrap();
         let created = |app: &App| {
             app.journal.iter().find_map(|record| match record.event {
-                skyhook::session::SessionEvent::JobCreated { job, .. } => Some(job),
+                skyhook_display::session::SessionEvent::JobCreated { job, .. } => Some(job),
                 _ => None,
             })
         };
@@ -369,9 +323,9 @@ mod tests {
     /// failure a failed turn ended on.
     #[tokio::test]
     async fn an_entry_read_alone_shows_what_the_whole_transcript_shows() {
-        let (_root, mut app, mut model, session) = played_fixture().await;
+        let (_root, mut app, mut model, _session) = played_fixture().await;
         let root = app.root_agent().clone();
-        let asked = ask(&session, "work");
+        let asked = ask(app.viewer().unwrap(), "work");
         let exec = call("exec", "exec", json!({"command": ["true"]}), 1);
         model.turn().await.end(vec![failing_call("failing"), exec]);
         let delay = Some(std::time::Duration::from_millis(10));
@@ -379,15 +333,18 @@ mod tests {
         model.turn().await.fail(unavailable.with_retry_after(delay));
         model.turn().await.answer("done");
         bounded(asked).await.unwrap().unwrap();
-        let failed = ask(&session, "again");
+        let failed = ask(app.viewer().unwrap(), "again");
         let rejected = ProviderErrorKind::Authentication.error("rejected");
         model.turn().await.fail(rejected);
         let _ = bounded(failed).await.unwrap();
-        let ended = |event: &skyhook::session::SessionEvent| {
-            matches!(event, skyhook::session::SessionEvent::AgentFailed { .. })
+        let ended = |event: &skyhook_display::session::SessionEvent| {
+            matches!(
+                event,
+                skyhook_display::session::SessionEvent::AgentFailed { .. }
+            )
         };
         observe_record(&mut app, ended).await;
-        let whole = read(&app, &session, &root).await;
+        let whole = read(&app, &root).await;
         let outputs = OutputStore::default();
         // History alone, its spacing between siblings aside: entries read alone have
         // no neighbours to sit tight against.
@@ -414,22 +371,26 @@ mod tests {
         let mut reads = Vec::new();
         for ordinal in 0..whole.live.views.entries[&root] {
             let page = ordinal.checked_sub(1).map_or(Page::First, Page::After);
-            let read = bounded(session.store().transcript(&root, page, 1))
-                .await
-                .unwrap();
-            let loaded = shown(&session, page, read, FAMILY_PAGES);
-            let loaded = bounded(loaded).await.unwrap();
+            let alone = Load {
+                agent: root.clone(),
+                want: Want::Transcript(page),
+                page: 1,
+                list: Budget::DEFAULT.list_page,
+            };
+            let viewer = app.viewer().unwrap();
+            let loaded = bounded(viewer.call(alone)).await.unwrap();
             let focus = Edge::At(model::Focus::Ordinal(ordinal));
             let id = window_id();
             let budget = Budget::DEFAULT;
             let mut window = model::Window::new(root.clone(), Tab::Conversation, id, focus, budget);
             window.plan(&[], focus..=focus);
-            window.loaded(Direction::Down, loaded);
+            let mut projection = whole.projection.clone();
+            projection.read(window.loaded(Direction::Down, loaded));
             reads.push(Whole {
                 live: whole.live.clone(),
                 window,
-                projection: whole.projection.clone(),
-                config: whole.config.clone(),
+                projection,
+                catalog: whole.catalog.clone(),
             });
         }
         for details in [false, true] {

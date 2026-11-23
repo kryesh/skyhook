@@ -1,16 +1,16 @@
 //! One agent's model-visible history: the journal's committed messages after its
 //! latest checkpoint, each with the state its request sent.
-use crate::identity::AgentId;
-use crate::{
+use skyhook_display::identity::AgentId;
+use skyhook_display::{
     provider::protocol::{Entry, State, StateLifetime, Usage},
     session::{Message, RuntimeState},
 };
 use std::sync::Arc;
 
-use super::{
-    CheckpointError, EntryKind, EventRecord, SessionError, SessionEvent, SessionStore, db,
-};
-use crate::session::{MessageSeq, RecordSeq, RequestSeq};
+use super::{SessionError, SessionStore, db};
+use skyhook_display::session::CheckpointError;
+use skyhook_display::session::{EntryKind, EventRecord, SessionEvent};
+use skyhook_display::session::{MessageSeq, RecordSeq, RequestSeq};
 
 /// One agent's model-visible history: its latest checkpoint's sequence, if any, and
 /// the messages in order, the checkpoint's own message first.
@@ -86,24 +86,6 @@ impl Projection {
         Some(self.messages[opening].sequence.message())
     }
 
-    /// Drop the history between the opening exchange and `from`, a cut `trim` may make;
-    /// false when `from` is no such cut.
-    pub(crate) fn trim_from(&mut self, from: MessageSeq) -> bool {
-        let from = RecordSeq::from(from);
-        let opening = self.opening();
-        let cut = self
-            .messages
-            .iter()
-            .position(|projected| projected.sequence == from);
-        match cut.filter(|cut| *cut > opening && self.is_cut(*cut)) {
-            Some(cut) => {
-                self.messages.drain(opening..cut);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// Where the history after the opening exchange begins.
     fn opening(&self) -> usize {
         let results = self.messages.iter().skip(1);
@@ -176,7 +158,7 @@ impl Projection {
 pub fn render_history<'a>(
     messages: impl IntoIterator<Item = (&'a Message, Option<&'a RuntimeState>)>,
 ) -> Vec<Entry> {
-    use crate::provider::protocol::Message;
+    use skyhook_display::provider::protocol::Message;
     let mut merged: Vec<Entry> = Vec::new();
     let mut calls: Vec<String> = Vec::new();
     for (message, sent) in messages {
@@ -288,9 +270,11 @@ impl SessionStore {
         agent: &AgentId,
         through: RecordSeq,
     ) -> Result<Projection, SessionError> {
-        let (session, opening) = (self.id(), db::history::Opening::Latest);
-        let read =
-            move |db: &crate::db::Db, row| db::history::project(db, session, row, opening, through);
+        let session = self.id();
+        let read = move |db: &crate::db::Db, row| {
+            let checkpoint = db::history::latest(db, row, EntryKind::Compaction, through)?;
+            db::history::project(db, session, row, checkpoint, through)
+        };
         self.read_agent(agent, Projection::default(), read).await
     }
 
@@ -346,19 +330,133 @@ impl SessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::params;
     use crate::{
         provider::codec::common::tests::envelope,
+        session::tests::{
+            committed, context, projected, requested_history, sequences, text_message,
+        },
+        tests::TestRuntime,
+    };
+    use serde_json::json;
+    use skyhook_display::{identity::SessionId, provider::model::ModelRef};
+    use skyhook_display::{
         provider::protocol::{
             AssistantItem, Binding, HistoryLifetime, ModelRequest, ReplayFormat, ToolCall,
             ToolResult,
         },
         session::{
             AttemptRef, CompactionCheckpoint, CompactionTrigger, ModelPurpose, SessionEvent,
-            tests::{committed, context, projected, requested_history, sequences, text_message},
         },
-        tests::TestRuntime,
     };
-    use serde_json::json;
+    use std::assert_matches;
+
+    /// Why a `ModelRequested` record cannot be replayed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ReplayError {
+        NotFound,
+        NotRequest,
+        /// Only a summary may drop older history, resuming after its opening exchange and
+        /// never at tool results.
+        From,
+    }
+
+    impl Projection {
+        /// Drop the history between the opening exchange and `from`, a cut `trim` may
+        /// make; false when `from` is no such cut.
+        fn trim_from(&mut self, from: MessageSeq) -> bool {
+            let from = RecordSeq::from(from);
+            let opening = self.opening();
+            let cut = (self.messages.iter()).position(|projected| projected.sequence == from);
+            match cut.filter(|cut| *cut > opening && self.is_cut(*cut)) {
+                Some(cut) => {
+                    self.messages.drain(opening..cut);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    /// The model the request journaled at `sequence` was issued under, and the exact
+    /// request, as `db` holds them.
+    fn reconstruct(
+        db: &crate::db::Db,
+        session: SessionId,
+        sequence: RequestSeq,
+    ) -> Result<(ModelRef, ModelRequest), ReplayError> {
+        let entry = RecordSeq::from(sequence);
+        let row = db.query_row(
+            "SELECT agent FROM entry WHERE seq = ?1",
+            params![entry],
+            |row| Ok(row.get::<i64>(0)?),
+        );
+        let row = row.unwrap().ok_or(ReplayError::NotFound)?;
+        let context = db.query_row(
+            "SELECT context FROM model_request WHERE entry = ?1",
+            params![entry],
+            |row| Ok(RecordSeq::new(db::u64_of(row.get(0)?))),
+        );
+        let context = context.unwrap().ok_or(ReplayError::NotRequest)?;
+        let records = db::decode_records(db, session, db::Entries::Only(&[context, entry]));
+        let [context, request] = records.unwrap().try_into().unwrap();
+        let (
+            SessionEvent::ModelContext { context },
+            SessionEvent::ModelRequested {
+                checkpoint,
+                through,
+                from,
+                tail,
+                history_lifetime,
+                ..
+            },
+        ) = (&context.event, &request.event)
+        else {
+            panic!("a request's context is missing");
+        };
+        let before = entry.preceding().unwrap_or_default();
+        let mut history = db::history::project(db, session, row, *checkpoint, before).unwrap();
+        // The history ends at `through`, after its checkpoint's opening.
+        let opening = checkpoint.map_or(0, |checkpoint| {
+            let compaction = db::history::compaction(db, checkpoint).unwrap();
+            compaction.map_or(0, |(.., retained)| 1 + retained.len())
+        });
+        let through = through.map(RecordSeq::from);
+        let kept = history.messages[opening..].partition_point(|projected| {
+            through.is_some_and(|through| projected.sequence <= through)
+        });
+        history.messages.truncate(opening + kept);
+        // A summary drops tools, which changes the conversation for all of it.
+        if context.purpose == ModelPurpose::Compaction {
+            history.unbind();
+        }
+        if let Some(from) = *from
+            && !history.trim_from(from)
+        {
+            return Err(ReplayError::From);
+        }
+        let request = ModelRequest {
+            context: history.context(tail),
+            history_lifetime: *history_lifetime,
+            ..context.template()
+        };
+        Ok((context.profile.name.clone(), request))
+    }
+
+    impl SessionStore {
+        /// The model a `model_requested` record's request was issued under, and the exact
+        /// request, read from the journal: the oracle for exact per-request recording.
+        /// Attachment and image references keep their blob digests; `load_blobs` loads
+        /// their contents for provider encoding.
+        pub(crate) async fn reconstruct_model_request(
+            &self,
+            sequence: RequestSeq,
+        ) -> Result<(ModelRef, ModelRequest), ReplayError> {
+            let session = self.id();
+            let read = self.snapshot(move |db| Ok(reconstruct(db, session, sequence)));
+            read.await.unwrap()
+        }
+    }
 
     /// Sequences the projection fixture journals, by role.
     struct Journaled {
@@ -445,18 +543,18 @@ mod tests {
 
     /// A switch to a mode first defined by it.
     fn switch_mode() -> SessionEvent {
-        let definition = crate::config::mode::Mode {
-            capabilities: crate::tool::policy::CapabilitySet::empty()
+        let definition = skyhook_display::config::mode::Mode {
+            capabilities: skyhook_display::tool::policy::CapabilitySet::empty()
                 .try_into()
                 .unwrap(),
             instructions: None,
             hint: None,
         };
-        let mode = crate::session::ModeSelection {
+        let mode = skyhook_display::session::ModeSelection {
             name: "plan".parse().unwrap(),
             definition: Some(definition),
         };
-        let capabilities = crate::tool::policy::CapabilitySet::empty();
+        let capabilities = skyhook_display::tool::policy::CapabilitySet::empty();
         SessionEvent::ModeChanged { mode, capabilities }
     }
 
@@ -521,7 +619,7 @@ mod tests {
         let (store, agent) = (&runtime.store, &runtime.agent);
         let answer = Message::Assistant(vec![AssistantItem::text("said", 0, "answer")]);
         // Each state is told apart by its time, in seconds.
-        let state = |marker: i64| crate::session::RuntimeState {
+        let state = |marker: i64| skyhook_display::session::RuntimeState {
             time: chrono::DateTime::from_timestamp(marker, 0).unwrap(),
             jobs: Vec::new(),
             todos: Vec::new(),
@@ -569,11 +667,13 @@ mod tests {
             message
         };
         let one = append(&runtime, requested(hello, 1)).await;
-        let answered = respond(one, crate::session::CompletedOutcome::Answer).await;
+        let answered = respond(one, skyhook_display::session::CompletedOutcome::Answer).await;
         let more = append(&runtime, committed(text_message("more"))).await;
         append(&runtime, requested(more, 2)).await;
         let stale = append(&runtime, requested(more, STALE)).await;
-        let cut = crate::session::CompletedOutcome::Cut(crate::session::Truncation::MaxTokens);
+        let cut = skyhook_display::session::CompletedOutcome::Cut(
+            skyhook_display::session::Truncation::MaxTokens,
+        );
         let cut = respond(stale, cut).await;
         let three = append(&runtime, requested(cut, 4)).await;
         let projection = projected(store, agent).await;
@@ -585,15 +685,17 @@ mod tests {
         let request = store.reconstruct_model_request(three.request());
         let (_, request) = request.await.unwrap();
         assert_eq!(request.context, projection.context(&tail(4)));
-        let lifetimes: Vec<_> = request.states().map(|state| state.lifetime).collect();
-        use crate::provider::protocol::StateLifetime::*;
+        let lifetimes: Vec<_> = crate::tests::states(&request)
+            .map(|state| state.lifetime)
+            .collect();
+        use skyhook_display::provider::protocol::StateLifetime::*;
         assert_eq!(lifetimes, [Superseded, Current]);
         let only = serde_json::to_string(&request.context).unwrap();
         assert_eq!(only.matches("request only").count(), 1);
         // After a mode switch only later responses carry their request's state.
         append(&runtime, switch_mode()).await;
         let four = append(&runtime, requested(cut, 5)).await;
-        respond(four, crate::session::CompletedOutcome::Answer).await;
+        respond(four, skyhook_display::session::CompletedOutcome::Answer).await;
         let switched = projected(store, agent).await;
         let sent: Vec<_> = switched.history().filter_map(|(_, sent)| sent).collect();
         assert_eq!(sent, [&state(5)]);
@@ -621,7 +723,7 @@ mod tests {
             checkpoint: None,
             messages: (1u64..)
                 .zip(messages.iter().cloned())
-                .map(|(sequence, message)| Projected::unbound(sequence.into(), message))
+                .map(|(sequence, message)| Projected::unbound(RecordSeq::new(sequence), message))
                 .collect(),
         };
         let trimmed = |messages: &[Message]| {
@@ -650,9 +752,145 @@ mod tests {
         assert_eq!(trimmed(&single), (None, vec![1, 2, 3, 4]));
         // Reconstruction resumes only where a trim could have cut.
         for from in [2u64, 3] {
-            assert!(!projection(&opened).trim_from(RecordSeq::from(from).message()));
+            assert!(!projection(&opened).trim_from(RecordSeq::new(from).message()));
         }
-        assert!(projection(&opened).trim_from(RecordSeq::from(4).message()));
+        assert!(projection(&opened).trim_from(RecordSeq::new(4).message()));
+    }
+
+    #[tokio::test]
+    async fn replay_preserves_context_boundaries_and_image_payloads() {
+        use crate::session::Schema;
+        use crate::session::tests::host;
+        use skyhook_display::provider::protocol::StateLifetime;
+        use skyhook_display::session::UserPart;
+        let TestRuntime {
+            root: directory,
+            store,
+            agent,
+            ..
+        } = TestRuntime::on_disk().await;
+        let child = agent.child(1);
+        let child_start = crate::session::tests::agent_started(directory.path());
+        store.append(child.clone(), child_start).await.unwrap();
+        let png = crate::tests::png(b"image payload").await;
+        let image = store
+            .store_image(Some("test.png".into()), &png)
+            .await
+            .unwrap();
+        let text = skyhook_media::Attachment::Text {
+            file: Some("notes.txt".into()),
+            content: "notes".into(),
+        };
+        let notes = store.store_attachment(&text).await.unwrap();
+        let user = Message::User(vec![
+            UserPart::Text {
+                text: "inspect".into(),
+            },
+            UserPart::Attachment {
+                attachment: skyhook_media::AttachmentRef::Image(image.clone()),
+            },
+            UserPart::Attachment {
+                attachment: notes.clone(),
+            },
+        ]);
+        // Opaque to the journal: nesting, key order, numbers and escapes must survive.
+        let payload =
+            json!({"signature":"pre\"serve\u{e9}","a":[1.5,{"z":null,"b":-0.0}],"n":1e300});
+        let replay = envelope(
+            ReplayFormat::Messages,
+            "original-model",
+            payload,
+            Binding::Free,
+        );
+        let reasoning = AssistantItem::reasoning("reasoning-item", 0, "reasoning", Some(replay));
+        let read = ToolCall::new("read-1", "read", json!({})).unwrap();
+        let assistant = Message::Assistant(vec![
+            reasoning,
+            AssistantItem::tool_call("read-item", 1, read),
+        ]);
+        let tool = Message::Tool(ToolResult {
+            call_id: "read-1".into(),
+            name: "read".into(),
+            result: json!({"ok":true}),
+            images: vec![image.clone()],
+            is_error: false,
+        });
+        let append =
+            async |agent: &AgentId, event| store.append(agent.clone(), event).await.unwrap();
+        let mut sources = Vec::new();
+        for message in [&user, &assistant, &tool] {
+            sources.push(append(&agent, committed(message.clone())).await.sequence);
+        }
+        let original = context(
+            ModelPurpose::Agent,
+            "original-provider",
+            "original-model",
+            "original instructions",
+        );
+        let SessionEvent::ModelContext { context: template } = &original else {
+            unreachable!()
+        };
+        let template = template.template();
+        let context_record = append(&agent, original.clone()).await;
+        let child_context = append(&child, original).await;
+        append(&child, committed(text_message("child only"))).await;
+        let history_lifetime = HistoryLifetime::Detached;
+        let request = requested_history(
+            context_record.sequence,
+            None,
+            &sources,
+            "exact call-time state",
+            history_lifetime,
+        );
+        let call = append(&agent, request).await;
+        let changed = context(
+            ModelPurpose::Agent,
+            "new-provider",
+            "new-model",
+            "new instructions",
+        );
+        append(&agent, changed).await;
+        append(&agent, committed(text_message("future message"))).await;
+        let id = store.id();
+        drop(store);
+        let sessions = directory.path().join("sessions");
+        let store = SessionStore::open(&sessions, id, &host(), Schema::JOURNAL)
+            .await
+            .unwrap();
+        let restored = store.reconstruct_model_request(call.sequence.request());
+        let (model, mut restored) = restored.await.unwrap();
+        assert_eq!(model.to_string(), "original-provider/test");
+        let mut expected = template;
+        let messages = [
+            &user,
+            &assistant,
+            &tool,
+            &text_message("exact call-time state"),
+        ];
+        expected.context = (messages.into_iter())
+            .map(|message| message.entry(StateLifetime::Persisted))
+            .collect();
+        expected.history_lifetime = history_lifetime;
+        assert_eq!(restored, expected);
+        // Value equality ignores key order and the sign of zero; the wire bytes must not.
+        let wire = |request: &ModelRequest| serde_json::to_string(&request.context[1]).unwrap();
+        assert_eq!(wire(&restored), wire(&expected));
+        let mut cache = skyhook_media::LoadedBlobs::default();
+        store.load_blobs(&mut restored, &mut cache).await.unwrap();
+        store.load_blobs(&mut expected, &mut cache).await.unwrap();
+        assert_eq!(restored, expected);
+        assert_eq!(restored.blobs.get(&image.blob).unwrap(), png.bytes());
+        let skyhook_media::AttachmentRef::Text(notes) = notes else {
+            panic!("text attachment")
+        };
+        assert_eq!(restored.blobs.text(&notes).unwrap(), "notes");
+
+        for (sequence, expected) in [
+            (RecordSeq::new(0).request(), ReplayError::NotFound),
+            (child_context.sequence.request(), ReplayError::NotRequest),
+        ] {
+            assert_matches!(store.reconstruct_model_request(sequence).await, Err(reason) if reason == expected);
+        }
     }
 
     #[tokio::test]

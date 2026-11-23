@@ -264,7 +264,8 @@ mod tests {
     /// unknown field is refused.
     #[test]
     fn left_out_keeps_the_default_null_sends_nothing_and_values_replace_it() {
-        let read = |yaml: &str| Example::resolve(&crate::yaml::parse(yaml).unwrap()).unwrap();
+        let read =
+            |yaml: &str| Example::resolve(&skyhook_config::yaml::parse(yaml).unwrap()).unwrap();
         let left_out = read("name: n");
         assert_eq!(left_out.level.or(Some("auto".into())), Some("auto".into()));
         assert_eq!(left_out.role, None);
@@ -276,7 +277,7 @@ mod tests {
         assert_eq!(chosen.role.as_deref(), Some("user"));
         let null = read("name: n\nlevel: null");
         assert_eq!(null.level.or(Some("auto".into())), None);
-        assert!(crate::yaml::parse::<ExamplePatch>("role: null").is_err());
+        assert!(skyhook_config::yaml::parse::<ExamplePatch>("role: null").is_err());
         for input in [
             json!({"enabled": null}),
             json!({"tags": null}),
@@ -288,12 +289,12 @@ mod tests {
         // A settings type without fields is an empty object, not an open map.
         assert!(crate::tests::decode::<EmptyPatch>(json!({"extra": 1})).is_err());
         assert_eq!(Empty::resolve(&EmptyPatch::default()).unwrap(), Empty {});
-        let lower: ExamplePatch = crate::yaml::parse("level: null").unwrap();
-        let higher: ExamplePatch = crate::yaml::parse("level: concise").unwrap();
+        let lower: ExamplePatch = skyhook_config::yaml::parse("level: null").unwrap();
+        let higher: ExamplePatch = skyhook_config::yaml::parse("level: concise").unwrap();
         let merged = Example::resolve(
             &lower
                 .overlay(&higher)
-                .overlay(&crate::yaml::parse("name: n").unwrap()),
+                .overlay(&skyhook_config::yaml::parse("name: n").unwrap()),
         )
         .unwrap();
         assert_eq!(merged.level, Nullable::Value("concise".into()));
@@ -302,8 +303,8 @@ mod tests {
             "level: detailed\nrole: user\n",
             "enabled: false\ntags: []\ntenant: null\n",
         ] {
-            let patch: ExamplePatch = crate::yaml::parse(yaml).unwrap();
-            assert_eq!(crate::yaml::to_string(&patch).unwrap(), yaml);
+            let patch: ExamplePatch = skyhook_config::yaml::parse(yaml).unwrap();
+            assert_eq!(skyhook_config::yaml::to_string(&patch).unwrap(), yaml);
         }
     }
 

@@ -21,7 +21,7 @@ pub struct OpenFile {
 
 impl OpenFile {
     /// The same descriptor for async readers, still under its registration.
-    pub(crate) fn into_async(self) -> AsyncFile {
+    pub fn into_async(self) -> AsyncFile {
         AsyncFile {
             file: std::sync::Arc::new(self),
             state: AsyncState::Idle {
@@ -55,7 +55,7 @@ impl io::Seek for OpenFile {
 /// An [`OpenFile`] read on blocking threads. Each read owns the file, registration and
 /// all, so one still running when this drops keeps the file registered until its
 /// descriptor closes.
-pub(crate) struct AsyncFile {
+pub struct AsyncFile {
     file: std::sync::Arc<OpenFile>,
     state: AsyncState,
 }
@@ -195,7 +195,7 @@ pub(crate) fn is_live(path: &Path) -> bool {
 /// Remove the file or symbolic link `path` unless it is a live database's file. The
 /// decision and the removal happen under the registry's lock, so no database opens there
 /// meanwhile; a link is checked as itself, never as its target.
-pub(crate) fn remove_file_unless_live(path: &Path) -> Result<(), FsError> {
+pub fn remove_file_unless_live(path: &Path) -> Result<(), FsError> {
     let registry = crate::fs::live::lock();
     let kind = fs::symlink_metadata(path)?.file_type();
     if !kind.is_symlink() && registry.holds(&crate::fs::live::Probe::path(path)) {
@@ -212,7 +212,7 @@ pub(crate) fn remove_file_unless_live(path: &Path) -> Result<(), FsError> {
 /// Remove the directory `path` with everything below it unless a live database lives
 /// there; nothing is removed when one does. The tree is reserved across the removal, so
 /// no database opens inside it meanwhile, while other files open and close beside it.
-pub(crate) fn remove_tree_unless_live(path: &Path) -> Result<(), FsError> {
+pub fn remove_tree_unless_live(path: &Path) -> Result<(), FsError> {
     let tree = fs::canonicalize(path)?;
     let reservation = crate::fs::live::lock().reserve(tree).ok_or(LiveDatabase)?;
     fs::remove_dir_all(path)?;

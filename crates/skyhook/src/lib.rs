@@ -1,11 +1,15 @@
 //! Skyhook is a provider-neutral coding-agent harness whose registered tools are
 //! available both as model tool calls and inside a sandboxed JavaScript runtime.
 
+// Whether the display connection's server loop is `Send` is proven through every type a
+// viewer of an open session holds, which nest deeper than the default limit.
+#![recursion_limit = "256"]
+
 pub mod agent;
 pub mod attachment;
 pub mod config;
 pub mod db;
-pub mod identity;
+pub mod display;
 pub mod interaction;
 pub mod job;
 pub mod launch;
@@ -17,9 +21,6 @@ pub mod remote;
 pub mod session;
 pub mod target;
 pub mod tool;
-pub mod yaml;
-
-pub use yaml::YamlError;
 
 #[cfg(test)]
 mod tests {
@@ -27,22 +28,33 @@ mod tests {
 
     use tokio_util::sync::CancellationToken;
 
-    use crate::identity::AgentId;
     use crate::{
         job::{JobLease, JobManager, JobWorker, stage},
-        provider::model::ModelProfile,
         session::SessionStore,
         tool::{
             ToolContext, ToolRegistryBuilder,
             authorization::AuthorizationSubject,
+            catalog::{Admitted, Invocation},
             executor::ToolExecutor,
-            policy::{
-                AllowAll, Approval, AuthorizationRequest, PermissionUse, Policy, PolicyDecision,
-            },
+            policy::{AllowAll, Approval, Policy, PolicyDecision},
         },
     };
-    use skyhook_tools::target::ExecutionLocation;
+    use skyhook_display::identity::AgentId;
+    use skyhook_display::provider::protocol::{
+        AssistantItem, Entry, Message, ModelRequest, State, StateLifetime,
+    };
+    use skyhook_display::tool::policy::ResourceId;
+    use skyhook_display::{
+        provider::model::ModelProfile,
+        tool::policy::{AuthorizationRequest, PermissionUse},
+    };
+    use skyhook_tools::{error::AdmissionError, target::ExecutionLocation};
     use skyhook_worker::job::JobId;
+
+    /// The id of a session no test has created.
+    pub(crate) fn new_id() -> skyhook_display::identity::SessionId {
+        skyhook_display::identity::SessionId::generate().unwrap()
+    }
 
     /// A test's own path as the session host spells it.
     pub(crate) fn text(path: impl AsRef<std::path::Path>) -> skyhook_worker::op::TargetPath {
@@ -101,8 +113,8 @@ mod tests {
     /// `value` decoded as configuration is.
     pub(crate) fn decode<T: skyhook_base::decode::Decode>(
         value: serde_json::Value,
-    ) -> Result<T, crate::YamlError> {
-        crate::yaml::parse(&value.to_string())
+    ) -> Result<T, skyhook_config::yaml::YamlError> {
+        skyhook_config::yaml::parse(&value.to_string())
     }
 
     pub(crate) fn limit(tokens: u64) -> std::num::NonZeroU64 {
@@ -118,6 +130,115 @@ mod tests {
             limit(4096),
             supports_images,
         )
+    }
+
+    /// A job of `tool` at the session root, with no arguments.
+    pub(crate) fn job_spec(tool: impl Into<String>) -> skyhook_display::job::JobSpec {
+        skyhook_display::job::JobSpec {
+            origin: None,
+            output_schema: None,
+            parent: None,
+            tool: tool.into(),
+            role: skyhook_display::job::JobRole::Tool,
+            name: None,
+            arguments: serde_json::Value::Object(serde_json::Map::new()),
+            accepts_input: false,
+            background: false,
+            location: ExecutionLocation::root(".".into()),
+        }
+    }
+
+    /// A context with no system prompt, tools or response schema.
+    pub(crate) fn model_context(
+        purpose: skyhook_display::session::ModelPurpose,
+        profile: skyhook_display::session::ProfileSnapshot,
+    ) -> skyhook_display::session::ModelContext {
+        skyhook_display::session::ModelContext {
+            purpose,
+            profile,
+            system: Vec::new(),
+            tools: Vec::new(),
+            response_schema: None,
+        }
+    }
+
+    /// An empty request for `model`: no history, tools or schema.
+    pub(crate) fn model_request(model: &str) -> ModelRequest {
+        ModelRequest {
+            model: model.parse().unwrap(),
+            system: Vec::new(),
+            context: Vec::new(),
+            history_lifetime: Default::default(),
+            tools: Vec::new(),
+            response_schema: None,
+            reasoning: None,
+            max_output_tokens: std::num::NonZeroU64::new(8192).unwrap(),
+            blobs: Default::default(),
+        }
+    }
+
+    /// The states of `request`, in send order.
+    pub(crate) fn states(request: &ModelRequest) -> impl Iterator<Item = &State> {
+        request.context.iter().filter_map(|entry| match entry {
+            Entry::State(state) => Some(state),
+            Entry::Message(_) => None,
+        })
+    }
+
+    /// A reasoning item's readable blocks, concatenated; other kinds project none.
+    pub(crate) fn reasoning_text(item: &AssistantItem) -> Option<String> {
+        match item {
+            AssistantItem::Reasoning { blocks, .. } => {
+                Some(blocks.iter().map(|block| block.text.as_str()).collect())
+            }
+            AssistantItem::Text { .. } | AssistantItem::ToolCall { .. } => None,
+        }
+    }
+
+    /// A question titled `header` without options.
+    pub(crate) fn question(header: &str) -> skyhook_display::agent::Question {
+        skyhook_display::agent::Question {
+            header: header.parse().unwrap(),
+            prompt: "Question?".parse().unwrap(),
+            options: Vec::new(),
+            multiple: false,
+        }
+    }
+
+    /// A context of `messages` alone.
+    pub(crate) fn entries(messages: impl IntoIterator<Item = Message>) -> Vec<Entry> {
+        messages.into_iter().map(Entry::from).collect()
+    }
+
+    /// A state entry.
+    pub(crate) fn state(text: &str, lifetime: StateLifetime) -> Entry {
+        Entry::State(State {
+            text: text.into(),
+            lifetime,
+        })
+    }
+
+    /// The body the first section in `text` tagged `tag` holds.
+    pub(crate) fn tag_body<'a>(
+        tag: &skyhook_display::session::Tag,
+        text: &'a str,
+    ) -> Option<&'a str> {
+        let (_, rest) = text.split_once(&format!("{}\n", tag.open()))?;
+        Some(rest.split_once(&format!("\n{}", tag.close()))?.0)
+    }
+
+    /// A test's own path, split as this host, the session's, splits it.
+    pub(crate) fn path_resource(
+        target: &skyhook_config::target::TargetRef,
+        path: impl AsRef<std::path::Path>,
+    ) -> ResourceId {
+        let components = (path.as_ref().components())
+            .map(|component| component.as_os_str().to_str().unwrap().to_owned())
+            .collect();
+        ResourceId::Path {
+            target: target.clone(),
+            components,
+        }
     }
 
     /// A loopback port that refuses connections: bound, never listening. It stays
@@ -256,7 +377,7 @@ mod tests {
     impl Policy for PromptingPolicy {
         fn authorize(&self, request: AuthorizationRequest) -> Approval<'_> {
             let grants = (request.permissions.iter())
-                .filter_map(crate::tool::policy::PermissionUse::proposed_grant)
+                .filter_map(skyhook_display::tool::policy::PermissionUse::proposed_grant)
                 .collect();
             Approval::Ask(Box::pin(async move {
                 let (reply, replied) = tokio::sync::oneshot::channel();
@@ -294,6 +415,7 @@ mod tests {
             let store = if durable {
                 SessionStore::create(
                     &sessions,
+                    new_id(),
                     "test".parse().unwrap(),
                     crate::session::Schema::JOURNAL,
                 )
@@ -334,18 +456,18 @@ mod tests {
             builder: ToolRegistryBuilder,
             policy: Arc<dyn Policy>,
         ) -> ToolExecutor {
-            let router = crate::target::TargetRouter::over(&self.store, policy);
+            let router = crate::target::TargetRouter::over(&self.jobs, self.root.path(), policy);
             self.routed_executor(builder, router)
         }
 
-        /// An executor reaching targets through `router`, approving with its policy.
+        /// An executor reaching its root and targets through `router`, approving with
+        /// its policy.
         pub(crate) fn routed_executor(
             &self,
             builder: ToolRegistryBuilder,
             router: crate::target::TargetRouter,
         ) -> ToolExecutor {
-            let root = self.root.path().to_path_buf();
-            ToolExecutor::new(builder.build(), self.jobs.clone(), root, router)
+            ToolExecutor::here(builder.build(), self.jobs.clone(), router)
         }
 
         pub fn subject(&self, job: JobId, cancellation: CancellationToken) -> AuthorizationSubject {
@@ -380,6 +502,53 @@ mod tests {
         png_bytes(b"attachment test")
     }
 
+    /// The admission of a host tool whose `handler` produces its output.
+    pub(crate) fn producing<I: Send + 'static, Fut>(
+        handler: impl Fn(ToolContext, I) -> Fut + Send + Sync + 'static,
+    ) -> impl Fn(I) -> Result<Admitted, AdmissionError> + Send + Sync + 'static
+    where
+        Fut: Future<Output = Result<crate::tool::ToolOutput, crate::tool::ToolError>>
+            + Send
+            + 'static,
+    {
+        let handler = Arc::new(handler);
+        move |input| {
+            let handler = handler.clone();
+            Ok(Admitted::host(Invocation::new(move |context| {
+                handler(context, input)
+            })))
+        }
+    }
+
+    /// The admission of a host tool whose `handler` returns its result, serialized.
+    pub(crate) fn serving<I: Send + 'static, O: serde::Serialize, Fut>(
+        handler: impl Fn(ToolContext, I) -> Fut + Send + Sync + 'static,
+    ) -> impl Fn(I) -> Result<Admitted, AdmissionError> + Send + Sync + 'static
+    where
+        Fut: Future<Output = Result<O, crate::tool::ToolError>> + Send + 'static,
+    {
+        producing(move |context, input| {
+            let served = handler(context, input);
+            async move { crate::tool::catalog::serialized(served.await?) }
+        })
+    }
+
+    /// The admission of a host tool whose job `handler` completes without a result.
+    pub(crate) fn completing<I: Send + 'static, Fut>(
+        handler: impl Fn(ToolContext, I) -> Fut + Send + Sync + 'static,
+    ) -> impl Fn(I) -> Result<Admitted, AdmissionError> + Send + Sync + 'static
+    where
+        Fut: Future<Output = Result<(), crate::tool::ToolError>> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        move |input| {
+            let handler = handler.clone();
+            Ok(Admitted::host(Invocation::unit(move |context| {
+                handler(context, input)
+            })))
+        }
+    }
+
     /// An executor offering the filesystem, job-control and script tools, and
     /// the slot through which its script tool reaches it.
     pub(crate) fn tool_executor(
@@ -391,8 +560,8 @@ mod tests {
         crate::tool::builtins::jobs::register(&mut builder, jobs.clone()).unwrap();
         let slot = Arc::new(std::sync::OnceLock::new());
         crate::tool::builtins::install_script_tool(&mut builder, Arc::downgrade(&slot)).unwrap();
-        let router = crate::target::TargetRouter::over(jobs.store(), Arc::new(AllowAll));
-        let executor = ToolExecutor::new(builder.build(), jobs, root.into(), router);
+        let router = crate::target::TargetRouter::over(&jobs, root, Arc::new(AllowAll));
+        let executor = ToolExecutor::here(builder.build(), jobs, router);
         assert!(slot.set(executor.clone()).is_ok());
         (executor, slot)
     }
@@ -420,21 +589,22 @@ mod tests {
     ) -> crate::tool::executor::ExecutionResult {
         let arguments = serde_json::json!({"source":source, "bg":bg});
         executor
-            .run_model(agent, crate::tool::builtins::names::SCRIPT, arguments)
+            .run_model(agent, skyhook_display::tool::names::SCRIPT, arguments)
             .await
             .unwrap()
     }
 
     /// `images` is one PNG whose bytes a model request loads as [`image_png`].
     pub(crate) async fn assert_loaded(store: &SessionStore, images: Vec<skyhook_media::ImageRef>) {
-        use crate::provider::{codec::common::tests::tool_result, protocol::ModelRequest};
+        use crate::provider::codec::common::tests::tool_result;
+        use skyhook_display::provider::protocol::ModelRequest;
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].format, skyhook_media::ImageFormat::Png);
         let blob = images[0].blob;
         let result = tool_result("output", "jobs", serde_json::json!({}), images, false);
         let mut request = ModelRequest {
-            context: crate::provider::protocol::entries(vec![result]),
-            ..ModelRequest::test("image-test")
+            context: crate::tests::entries(vec![result]),
+            ..crate::tests::model_request("image-test")
         };
         store
             .load_blobs(&mut request, &mut Default::default())

@@ -5,9 +5,8 @@ use std::{io, time::Duration};
 use serde::{Deserialize, Serialize};
 use skyhook_base::enums::{Kinds, NamedEnum};
 
-use crate::fs::{AtomicWriteError, AtomicWriteStage};
 use crate::job::JobId;
-use crate::op::{Directories, FsError, OsError, Pipe, Protected, TargetPath};
+use crate::op::{OsError, Pipe, Protected, TargetPath};
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum)]
 #[serde(rename_all = "snake_case")]
@@ -196,12 +195,15 @@ pub enum Fault {
     Loop,
     Traversal,
     NotDirectory,
-    /// A spill has nowhere to go: its user has no cache directory.
+    /// A spill or a skill's copy has nowhere to go: its user has no cache directory.
     NoCacheDirectory,
-    /// A spill directory that is not its user's alone.
+    /// A spill's directory, or one a file its user's alone is written in, that others
+    /// could have made or can use.
     NotPrivate,
     /// A spill directory whose path is not text.
     NotUnicode,
+    /// A skill's entry its root's filesystem cannot keep as a plain entry of its own.
+    Unkeepable(Unkeepable),
     /// A process's pipe was missing, or reading it failed.
     Pipe {
         pipe: Pipe,
@@ -227,6 +229,20 @@ pub enum Fault {
     SaveNotFile,
     /// The whole exchange's deadline elapsed.
     Timeout(Duration),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum Unkeepable {
+    /// A device name Windows reserves, such as `CON` or `LPT1`, with or without an
+    /// extension.
+    Reserved,
+    /// It ends with a dot or a space, which Windows drops.
+    Trailing,
+    /// It holds a character Windows does not allow in a name.
+    Character(char),
+    /// It differs from this other entry of its directory only by case, which the
+    /// filesystem ignores.
+    Case(String),
 }
 
 impl Failure {
@@ -255,62 +271,6 @@ impl Failure {
         Self::at(Operation::CreateDirectories, subject, Fault::Os(error))
             .effects(Effects::PartialChange)
     }
-
-    /// A failed atomic replacement of `path`: only a completed rename proves it was
-    /// replaced, and a commit proves nothing.
-    pub fn atomic(path: &TargetPath, error: AtomicWriteError) -> Self {
-        use AtomicWriteStage as Stage;
-        let target = || Subject::Path(path.clone());
-        let staging = || Subject::StagingFile(path.clone());
-        let (operation, subject, effects) = match error.stage {
-            Stage::Prepare => (Operation::Prepare, target(), Some(Effects::Unchanged)),
-            Stage::InspectDestination => (Operation::Inspect, target(), Some(Effects::Unchanged)),
-            Stage::CreateStaging => (Operation::Create, staging(), Some(Effects::Unchanged)),
-            Stage::WriteStaging => (Operation::Write, staging(), Some(Effects::Unchanged)),
-            Stage::SetPermissions => (
-                Operation::SetPermissions,
-                staging(),
-                Some(Effects::Unchanged),
-            ),
-            Stage::SyncStaging => (Operation::SyncFile, staging(), Some(Effects::Unchanged)),
-            Stage::Commit => (Operation::Rename, target(), None),
-            Stage::OpenDirectory(directory) => (
-                Operation::OpenDirectory,
-                Subject::ParentDirectory(directory),
-                Some(Effects::DestinationReplaced),
-            ),
-            Stage::SyncDirectory(directory) => (
-                Operation::SyncDirectory,
-                Subject::ParentDirectory(directory),
-                Some(Effects::DestinationReplaced),
-            ),
-        };
-        let mut failure = Self::at(operation, subject, Fault::Os(error.error));
-        failure.effects = effects;
-        if effects == Some(Effects::DestinationReplaced) {
-            failure.paths.push(PathFact {
-                role: PathRole::Resolved,
-                path: path.clone(),
-            });
-        }
-        failure
-    }
-
-    /// This failure as it leaves the directories `created` to hold what it makes.
-    #[must_use]
-    pub fn left_by(mut self, created: Directories) -> Self {
-        self.effects = created.left(self.effects).or(self.effects);
-        self
-    }
-}
-
-impl Directories {
-    /// What a failure with `effects` changed once these directories remain, when that is
-    /// more: created ones are a partial change unless the destination was replaced anyway.
-    pub fn left(self, effects: Option<Effects>) -> Option<Effects> {
-        let replaced = effects == Some(Effects::DestinationReplaced);
-        (self == Self::Created && !replaced).then_some(Effects::PartialChange)
-    }
 }
 
 impl From<Fault> for Failure {
@@ -333,16 +293,5 @@ impl From<OsError> for Fault {
 impl From<io::Error> for Fault {
     fn from(error: io::Error) -> Self {
         Self::Os(error.into())
-    }
-}
-
-impl From<FsError> for Fault {
-    fn from(error: FsError) -> Self {
-        match error {
-            FsError::Os(error) => Self::Os(error),
-            FsError::NotRegular => Self::NotRegular,
-            FsError::TooLarge { limit } => Self::TooLarge { limit },
-            FsError::Live(_) => Self::Live,
-        }
     }
 }

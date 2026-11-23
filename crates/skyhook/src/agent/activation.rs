@@ -5,10 +5,11 @@ use super::{
     Activation, AgentLaunch, Flow, Harness, HarnessError, Open, SessionHandle, SessionRuntime,
     agents, calls,
 };
-use crate::identity::{AgentId, SessionId};
-use crate::job::JobManager;
-use crate::provider::model::ModelRef;
-use crate::session::{Command, CoreState, Plan, SessionError, SessionEvent, SessionStore, Wait};
+use crate::session::{Command, CoreState, Plan, SessionError, SessionStore, Wait};
+use crate::target::TargetDefinition;
+use skyhook_display::identity::{AgentId, SessionId};
+use skyhook_display::provider::model::ModelRef;
+use skyhook_display::session::SessionEvent;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
@@ -18,22 +19,17 @@ impl Harness {
     /// first settles what the process that last ran it left open.
     pub async fn resume_session(&self, id: SessionId) -> Result<SessionHandle, HarnessError> {
         let inner = &self.inner;
-        // Another host's session opens with the journal's schema: its own tables, or
-        // their absence, belong to that host.
-        let owner = Some((&inner.host, inner.session_schema));
-        let store = SessionStore::open(&inner.session_root, id, owner).await?;
-        let jobs = JobManager::new(store.clone());
+        let opening = SessionStore::open(&inner.sessions, id, &inner.host, inner.schema);
+        let store = opening.await?;
+        let jobs = inner.jobs(store.clone());
         let open = Arc::new(Open(store.clone(), jobs.supervisor().clone()));
-        // Only the host's own sessions open with its tables.
-        let resume = (inner.resume_hook.clone())
-            .zip(store.extension().cloned())
-            .map(|(hook, extension)| super::resume::Resume::new(hook, extension));
-        let runtime = SessionRuntime::build(self.inner.clone(), store, jobs, resume).await?;
+        let runtime = SessionRuntime::build(self.inner.clone(), store, jobs).await?;
         let root = AgentId::root(runtime.store.id());
         Ok(SessionHandle {
             runtime,
             root,
             _open: open,
+            sets_up: false,
         })
     }
 }
@@ -41,9 +37,10 @@ impl Harness {
 impl SessionHandle {
     /// Run the session, once it is only viewed: the first call starts its
     /// activation, which runs on even if that call gives up, and a call while it
-    /// prepares the root joins it. A root that cannot be prepared leaves the
-    /// session viewed, with nothing journaled, for the next call to try again. A
-    /// session that no longer runs refuses the call.
+    /// prepares the root or its product sets it up joins it. A root that cannot be
+    /// prepared leaves the session viewed, with nothing journaled, and a set-up that
+    /// fails leaves it running unset, each for the next call to try again. A session
+    /// that no longer runs refuses the call.
     pub(super) async fn running(&self) -> Result<(), HarnessError> {
         self.running_on(None).await
     }
@@ -51,7 +48,13 @@ impl SessionHandle {
     /// Run the session as [`running`](Self::running) does, an activation this
     /// call starts resuming the root on `on` where named.
     pub(super) async fn running_on(&self, on: Option<ModelRef>) -> Result<(), HarnessError> {
-        self.owned()?;
+        // A session whose root is gone never runs, whatever would run it.
+        if let super::Root::Gone(gone) = &self.runtime.harness.root {
+            let unreached = crate::remote::RemoteError::root(gone.clone());
+            return Err(HarnessError::Unreachable(crate::mcp::RootUnreachable(
+                unreached,
+            )));
+        }
         enum Activating {
             Decided(Result<(), SessionError>),
             Started,
@@ -60,26 +63,39 @@ impl SessionHandle {
         loop {
             let (activated, outcome) = oneshot::channel();
             let (runtime, on) = (self.runtime.clone(), on.clone());
-            let decide =
-                move |state: &mut CoreState| match (state.phase(), state.agents.activation()) {
-                    (crate::session::SessionPhase::Viewing, Activation::Preparing) => {
-                        Activating::Joined
+            let (open, sets_up) = (Arc::downgrade(&self._open), self.sets_up);
+            let decide = move |state: &mut CoreState| {
+                let viewed = match (state.phase(), state.agents.activation()) {
+                    (_, Activation::Preparing) if sets_up => return Activating::Decided(Ok(())),
+                    (_, Activation::Preparing) => return Activating::Joined,
+                    (skyhook_display::session::SessionPhase::Viewing, Activation::Idle) => true,
+                    (phase, Activation::Unset) if phase.runs() => false,
+                    (phase, Activation::Idle) if phase.runs() => {
+                        return Activating::Decided(Ok(()));
                     }
-                    (crate::session::SessionPhase::Viewing, Activation::Idle) => {
-                        state.agents.set_activation(Activation::Preparing);
-                        let supervisor = runtime.jobs.supervisor().clone();
-                        let ends = EndsActivation(runtime.store.clone());
-                        let activate = async move {
-                            let activation = runtime.activate_root(on).await;
-                            drop(ends);
-                            activated.send(activation)
-                        };
-                        state.defer(move || drop(supervisor.spawn(activate)));
-                        Activating::Started
-                    }
-                    (phase, _) if phase.runs() => Activating::Decided(Ok(())),
-                    (phase, _) => Activating::Decided(Err(phase.refusal())),
+                    (_, _) => return Activating::Decided(Err(state.refusal())),
                 };
+                state.agents.set_activation(Activation::Preparing);
+                let supervisor = runtime.jobs.supervisor().clone();
+                let mut ends = EndsActivation(runtime.store.clone(), Activation::Idle);
+                let activate = async move {
+                    let prepared = match viewed {
+                        true => runtime.clone().activate_root(on).await,
+                        false => Ok(()),
+                    };
+                    let activation = match prepared {
+                        Ok(()) => runtime.set_up(open).await,
+                        unprepared => unprepared,
+                    };
+                    if let Err(HarnessError::SetUp(_)) = &activation {
+                        ends.1 = Activation::Unset;
+                    }
+                    drop(ends);
+                    activated.send(activation)
+                };
+                state.defer(move || drop(supervisor.spawn(activate)));
+                Activating::Started
+            };
             match self.runtime.store.live(decide).await {
                 Activating::Decided(decided) => return Ok(decided?),
                 Activating::Started => {
@@ -91,7 +107,7 @@ impl SessionHandle {
                 Activating::Joined => {
                     // Only a session-wide change ends it, which decides every wait.
                     let ended = |state: &CoreState| {
-                        (state.agents.activation() == Activation::Idle).then_some(())
+                        (state.agents.activation() != Activation::Preparing).then_some(())
                     };
                     self.runtime.store.until(Wait::on([], ended)).await?;
                 }
@@ -100,25 +116,19 @@ impl SessionHandle {
     }
 }
 
-impl SessionHandle {
-    /// Refuse a session another host created: this harness only views it.
-    pub(super) fn owned(&self) -> Result<(), HarnessError> {
-        match self.is_view_only() {
-            true => Err(HarnessError::HostMismatch {
-                session: self.host().clone(),
-                host: self.runtime.harness.host.clone(),
-            }),
-            false => Ok(()),
-        }
-    }
+fn upserted(root: AgentId, targets: &[TargetDefinition]) -> Option<(AgentId, SessionEvent)> {
+    let targets = crate::target::pins(targets);
+    (!targets.is_empty()).then(|| (root, SessionEvent::TargetsUpserted { targets }))
 }
 
-/// Ends the activation however its task does, so the calls that joined it decide again.
-struct EndsActivation(crate::session::SessionStore);
+/// Ends the activation however its task does, as it left the session, so the calls
+/// that joined it decide again.
+struct EndsActivation(crate::session::SessionStore, Activation);
 
 impl Drop for EndsActivation {
     fn drop(&mut self) {
-        (self.0).enqueue(|state| state.agents.set_activation(Activation::Idle));
+        let ended = self.1;
+        (self.0).enqueue(move |state| state.agents.set_activation(ended));
     }
 }
 
@@ -140,11 +150,14 @@ impl SessionRuntime {
         resume: impl FnOnce(&mut CoreState) + Send + 'static,
     ) -> Result<(), HarnessError> {
         let (mut events, outputs) = self.jobs.interrupt_running().await?;
+        let root = AgentId::root(self.store.id());
         let activate = move |state: &crate::session::CoreState| {
+            let targets = state.targets.reconfigured();
+            events.extend(upserted(root, &targets));
             let ledger = &state.requests;
             for (request, record) in ledger.iter() {
-                if let crate::session::RequestPhase::Open { attempt, .. } = record.phase {
-                    let attempt = crate::session::AttemptRef { request, attempt };
+                if let skyhook_display::session::RequestPhase::Open { attempt, .. } = record.phase {
+                    let attempt = skyhook_display::session::AttemptRef { request, attempt };
                     let interrupted = SessionEvent::ModelAttemptInterrupted(attempt);
                     events.push((record.agent.clone(), interrupted));
                 }
@@ -173,31 +186,53 @@ impl SessionRuntime {
                 state.agents.set_flow(Flow::Paused);
                 resume(state);
             };
-            Ok::<_, SessionError>(Plan::new(events, paused).saving(outputs))
+            Ok::<_, SessionError>((Plan::new(events, paused).defining(targets)).saving(outputs))
         };
         Ok(self.store.commit(Command::Activate, activate).await?)
     }
-    /// A new session's root: the default model, in the configured mode.
-    pub(super) fn new_root(&self) -> Result<AgentLaunch, HarnessError> {
-        let location = self.executor.root_location().clone();
+
+    /// Take `configured` as what the configuration gives the session now, as its root
+    /// reads it, on the machine named `machine` where it is rooted on one. The configured
+    /// targets a reopened session takes anew are journaled as it activates, or now, if it
+    /// already runs.
+    pub(super) async fn configure_targets(
+        &self,
+        configured: Vec<TargetDefinition>,
+        machine: Option<skyhook_config::target::TargetName>,
+    ) -> Result<(), HarnessError> {
+        let root = AgentId::root(self.store.id());
+        let reopened = root.clone();
+        let runs = self.store.live(move |state| {
+            state.targets.configure(configured, machine);
+            state.phase().runs() && state.contracts.get(&reopened).is_some()
+        });
+        if runs.await {
+            let journal = |state: &CoreState| {
+                let targets = state.targets.reconfigured();
+                let events = upserted(root, &targets).into_iter().collect();
+                Ok::<_, SessionError>(Plan::journal(events).defining(targets))
+            };
+            self.store.commit(Command::Journal, journal).await?;
+        }
+        self.router.retire();
+        Ok(())
+    }
+    /// A new session's root: the default model, in the configured mode, where its
+    /// root, reached, says it works.
+    pub(super) async fn new_root(&self) -> Result<AgentLaunch, HarnessError> {
+        let location = self.tools().await?.executor.root_location().clone();
         let available_depth = self.harness.max_child_depth;
-        let facts = Some(self.executor.root_facts());
-        let (mode, capabilities) = match self.harness.modes.configured() {
-            Some((_, name)) => {
-                let ceiling = &self.capabilities;
-                let applied =
-                    self.applied(name, 0, &location, available_depth, ceiling, facts.clone());
-                let (mode, granted) = applied?;
-                (Some(mode), granted)
-            }
-            None => (None, self.capabilities.clone()),
-        };
+        let root = self.router.root();
+        let facts = Some(root.facts(&crate::job::CancellationToken::new()).await?);
+        let (name, ceiling) = (&self.harness.modes.default, &self.capabilities);
+        let applied = self.applied(name, 0, &location, available_depth, ceiling, facts.clone());
+        let (mode, capabilities) = applied?;
         Ok(AgentLaunch::New {
             model: self.harness.default_model.clone(),
             todos: None,
             available_depth,
             location,
-            mode,
+            mode: Some(mode),
             capabilities,
             facts: facts.map(Box::new),
         })
@@ -213,6 +248,7 @@ impl SessionRuntime {
             runtime: self.clone(),
             root,
             _open: open,
+            sets_up: false,
         })
     }
     /// Activate the viewed session as its root resumes, then let a later first
@@ -236,97 +272,41 @@ impl SessionRuntime {
         };
         self.activate(started, resume).await
     }
+
+    /// Have the product set up what the reopened session runs with, on the session
+    /// `open` holds while it is held, as the last step of its activation.
+    async fn set_up(self: Arc<Self>, open: std::sync::Weak<Open>) -> Result<(), HarnessError> {
+        let Some(open) = open.upgrade() else {
+            return Ok(());
+        };
+        let id = self.store.id();
+        let context = crate::product::SessionContext {
+            sessions: &self.harness.sessions,
+            opening: crate::product::Opening::Resume(id),
+        };
+        let session = SessionHandle {
+            runtime: self.clone(),
+            root: AgentId::root(id),
+            _open: open,
+            sets_up: true,
+        };
+        let opened = self.harness.extension.opened(&session, context).await;
+        opened.map_err(HarnessError::SetUp)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent::tests::*;
-    use crate::job::JobState;
-    use crate::job::{JobRole, JobRole::Tool};
-    use crate::provider::ProviderErrorKind;
-    use crate::session::TodoStatus;
-    use crate::session::tests::{attempt, requested};
+    use crate::session::Schema;
+    use crate::session::tests::{attempt, host, requested};
+    use crate::tests::new_id;
+    use skyhook_display::job::JobRole::{self, Tool};
+    use skyhook_display::job::JobState;
+    use skyhook_display::provider::ProviderErrorKind;
+    use skyhook_display::session::TodoStatus;
     use std::assert_matches;
-
-    /// Another host can read a session, including undeclared host grants, but
-    /// nothing that activates it runs: not MCP startup, not a prompt.
-    #[tokio::test]
-    async fn foreign_host_sessions_are_view_only() {
-        use crate::identity::HostName;
-        use crate::tool::policy::HostCapability;
-
-        let root = tempfile::tempdir().unwrap();
-        let sessions = root.path().join("sessions");
-        let requests = Requests::default();
-        let provider = scripted_provider(&requests, [answer("recorded")]);
-        let origin: HostName = "other-host".parse().unwrap();
-        let review: HostCapability = "host.review".parse().unwrap();
-        let owner = test_builder_as(
-            origin.clone(),
-            root.path(),
-            &sessions,
-            provider.clone(),
-            false,
-        )
-        .host_capabilities([HostCapabilityDeclaration {
-            name: review.clone(),
-            title: "Review",
-        }])
-        .capabilities(
-            [Capability::Read, Capability::Host(review.clone())]
-                .into_iter()
-                .collect(),
-        )
-        .build()
-        .await
-        .unwrap();
-        let session = owner.new_session().await.unwrap();
-        let id = session.id();
-        assert!(!session.is_view_only());
-        assert_eq!(session.prompt("remember this").await.unwrap(), "recorded");
-        shutdown_session(session).await;
-        let journal = SessionStore::read_records(&sessions, id).await.unwrap();
-        assert!(journal.iter().any(|record| matches!(&record.event,
-            SessionEvent::AgentStarted { capabilities, .. }
-                if capabilities.contains(&Capability::Host(review.clone())))));
-
-        // If view-only startup were to connect MCP, this command would write a
-        // marker even though it is not an MCP server.
-        let marker = root.path().join("foreign-mcp-started");
-        let mcp = crate::tests::decode(json!({
-            "transport": "stdio",
-            "start_command": ["touch", marker],
-            "capabilities": [],
-        }))
-        .unwrap();
-        let reader = test_builder(root.path(), &sessions, provider, false)
-            .mcp(BTreeMap::from([("foreign".into(), mcp)]))
-            .build()
-            .await
-            .unwrap();
-        let viewed = reader.resume_session(id).await.unwrap();
-        assert!(viewed.is_view_only());
-        assert_eq!(viewed.store().host(), &origin);
-        assert!(!marker.exists());
-        assert_matches!(
-            viewed.mcp_servers()["foreign"],
-            crate::mcp::McpServerStatus::Skipped
-        );
-        assert_matches!(viewed.prompt("run").await,
-            Err(HarnessError::HostMismatch { session, host })
-                if session == origin && host == "test".parse().unwrap());
-        shutdown_session(viewed).await;
-        assert_eq!(
-            SessionStore::read_records(&sessions, id).await.unwrap(),
-            journal
-        );
-
-        let owned = owner.resume_session(id).await.unwrap();
-        owned.rename(Some("owned again".into())).await.unwrap();
-        assert_eq!(owned.phase(), crate::session::SessionPhase::Running);
-        shutdown_session(owned).await;
-    }
 
     /// What a process killed while `job` ran as `role` at `location` leaves
     /// journaled: the job, called from `origin` under `parent`, created, approved
@@ -335,32 +315,34 @@ mod tests {
         agent: &AgentId,
         job: JobId,
         role: JobRole,
-        (parent, origin): (Option<JobId>, Option<crate::session::ModelCallOrigin>),
+        (parent, origin): (
+            Option<JobId>,
+            Option<skyhook_display::session::ModelCallOrigin>,
+        ),
         location: &Path,
     ) -> Vec<(AgentId, SessionEvent)> {
-        use crate::job::JobTransition::{AwaitingApproval, Running};
-        let created = SessionEvent::JobCreated {
-            job,
+        use skyhook_display::job::JobTransition::{Pending, Running};
+        let spec = skyhook_display::job::JobSpec {
             parent,
             origin,
-            tool: role.as_str().into(),
             role,
-            name: None,
             arguments: json!({"prompt": "work"}),
-            output_schema: None,
             accepts_input: role == JobRole::Agent,
-            background: false,
             location: skyhook_tools::target::ExecutionLocation::root(crate::tests::text(location)),
+            ..crate::tests::job_spec(role.as_str())
         };
-        let started =
-            [AwaitingApproval, Running].map(|state| SessionEvent::JobStateChanged { job, state });
+        let created = SessionEvent::JobCreated {
+            job,
+            spec: Arc::new(spec),
+        };
+        let started = [Pending, Running].map(|state| SessionEvent::JobStateChanged { job, state });
         let events = std::iter::once(created).chain(started);
         events.map(|event| (agent.clone(), event)).collect()
     }
 
     /// A session list row's last activity.
-    async fn last_millis(sessions: &Path, id: crate::identity::SessionId) -> i64 {
-        SessionStore::summary(sessions, id, None)
+    async fn last_millis(sessions: &Path, id: skyhook_display::identity::SessionId) -> i64 {
+        SessionStore::summary(sessions, id, &host(), Schema::JOURNAL)
             .await
             .unwrap()
             .last_millis
@@ -375,7 +357,7 @@ mod tests {
         harness: Harness,
         store: SessionStore,
         agent: AgentId,
-        id: crate::identity::SessionId,
+        id: skyhook_display::identity::SessionId,
         context: RecordSeq,
     }
 
@@ -385,7 +367,7 @@ mod tests {
         let requests = Requests::default();
         let provider = scripted_provider(&requests, [answer("first")]);
         let harness = test_harness(root.path(), &sessions, provider).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         assert_eq!(session.prompt("hello").await.unwrap(), "first");
         let records = session.runtime.store.records();
         let context = (records.iter())
@@ -435,14 +417,14 @@ mod tests {
         let assistant = Message::Assistant(calls.collect());
         let committed = SessionEvent::MessageCommitted { message: assistant };
         let launch = store.append(root_agent.clone(), committed).await.unwrap();
-        let call = |call_id: &str| crate::session::ModelCallOrigin {
+        let call = |call_id: &str| skyhook_display::session::ModelCallOrigin {
             message: launch.sequence.message(),
             call_id: call_id.into(),
         };
         let [job, done] = [1, 2].map(|job| JobId::new(job).unwrap());
         let completed = SessionEvent::JobFinished {
             job: done,
-            state: crate::job::JobEnd::Completed,
+            state: skyhook_display::job::JobEnd::Completed,
             diagnostic: None,
             images: Vec::new(),
         };
@@ -453,8 +435,8 @@ mod tests {
         journaled.push((root_agent.clone(), completed));
         store.append_all(journaled).await.unwrap();
         // A compaction ahead of the calls' results, as one runs before tools.
-        let compaction = crate::session::ModelContext::test(
-            crate::session::ModelPurpose::Compaction,
+        let compaction = crate::tests::model_context(
+            skyhook_display::session::ModelPurpose::Compaction,
             crate::session::tests::profile(),
         );
         let compaction = SessionEvent::ModelContext {
@@ -470,7 +452,7 @@ mod tests {
         drop(store);
 
         for resume in 0..2 {
-            let opened = SessionStore::read_records(&sessions, id)
+            let opened = SessionStore::read_records(&sessions, id, &host(), Schema::JOURNAL)
                 .await
                 .unwrap()
                 .len();
@@ -527,7 +509,7 @@ mod tests {
         } = answered_then_reopened().await;
         // A response whose call ran and whose results committed, and nothing after.
         let text = "go".into();
-        let prompt = Message::User(vec![crate::session::UserPart::Text { text }]);
+        let prompt = Message::User(vec![skyhook_display::session::UserPart::Text { text }]);
         let prompt = SessionEvent::MessageCommitted { message: prompt };
         store.append(agent.clone(), prompt).await.unwrap();
         let request = store.append(agent.clone(), requested(context)).await;
@@ -541,7 +523,7 @@ mod tests {
         let call = SessionEvent::MessageCommitted { message: call };
         let message = store.append(agent.clone(), call).await.unwrap();
         let job = JobId::new(1).unwrap();
-        let origin = crate::session::ModelCallOrigin {
+        let origin = skyhook_display::session::ModelCallOrigin {
             message: message.sequence.message(),
             call_id: "s".into(),
         };
@@ -550,12 +532,12 @@ mod tests {
             agent.clone(),
             SessionEvent::JobFinished {
                 job,
-                state: crate::job::JobEnd::Completed,
+                state: skyhook_display::job::JobEnd::Completed,
                 diagnostic: None,
                 images: Vec::new(),
             },
         ));
-        let result = crate::provider::protocol::ToolResult {
+        let result = skyhook_display::provider::protocol::ToolResult {
             call_id: "s".into(),
             name: "script".into(),
             result: json!({"result": {"value": 42}}),
@@ -563,12 +545,12 @@ mod tests {
             is_error: false,
         };
         let completed = SessionEvent::ResponseCompleted {
-            attempt: crate::session::AttemptRef {
+            attempt: skyhook_display::session::AttemptRef {
                 request,
                 attempt: 1,
             },
             message: message.sequence.message(),
-            outcome: crate::session::CompletedOutcome::ToolUse,
+            outcome: skyhook_display::session::CompletedOutcome::ToolUse,
         };
         ran.push((agent.clone(), completed));
         let results = SessionEvent::MessageCommitted {
@@ -592,7 +574,7 @@ mod tests {
         assert_eq!(settled, [(&agent, &SessionEvent::AgentInterrupted)]);
         assert_eq!(bounded(resumed.continue_turn()).await.unwrap(), "continued");
         let last = requests.lock().unwrap().last().unwrap().request.clone();
-        use crate::provider::protocol::{Message as Sent, UserContent};
+        use skyhook_display::provider::protocol::{Message as Sent, UserContent};
         // Its history ends with the results; only the transient state follows them.
         let runtime = |message: &&Sent| match message {
             Sent::User(parts) => parts.iter().all(UserContent::is_runtime),
@@ -620,7 +602,7 @@ mod tests {
     /// and so does closing it again with the job still interrupted.
     #[tokio::test]
     async fn resume_settles_requests_left_waiting_for_an_attempt() {
-        use crate::session::{AttemptRef, EventRecord, RequestPhase, RequestSeq};
+        use skyhook_display::session::{AttemptRef, EventRecord, RequestPhase, RequestSeq};
         let Answered {
             root,
             sessions,
@@ -655,9 +637,9 @@ mod tests {
         store.append(root_agent.clone(), started).await.unwrap();
         let failed = SessionEvent::ModelFailed {
             attempt,
-            failure: crate::session::AttemptFailure::Retrying {
+            failure: skyhook_display::session::AttemptFailure::Retrying {
                 message: "connection lost".into(),
-                kind: crate::provider::ProviderErrorKind::Transport,
+                kind: skyhook_display::provider::ProviderErrorKind::Transport,
                 delay: std::time::Duration::from_secs(60).into(),
             },
         };
@@ -720,11 +702,11 @@ mod tests {
     /// session's last activity, which closing leaves where it was.
     #[tokio::test]
     async fn closing_cuts_running_work_short_at_the_last_activity() {
-        use crate::job::JobState;
+        use skyhook_display::job::JobState;
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
         let harness = test_harness(root.path(), &sessions, Arc::new(HangingProvider)).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         let script = tokio::spawn({
             let session = session.clone();
             async move { session.run_script("await sleep(60000);").await }
@@ -739,7 +721,9 @@ mod tests {
         crate::tests::past(before).await;
         shutdown_session(session).await;
         assert!(bounded(script).await.unwrap().is_err());
-        let records = SessionStore::read_records(&sessions, id).await.unwrap();
+        let records = SessionStore::read_records(&sessions, id, &host(), Schema::JOURNAL)
+            .await
+            .unwrap();
         let ended =
             events!(&records, SessionEvent::JobFinished { job: ended, .. } if *ended == job => ());
         assert_eq!(ended.len(), 1);
@@ -756,7 +740,7 @@ mod tests {
     /// settled interruption, with nothing left running, is not activity.
     #[tokio::test]
     async fn shutdown_releases_a_turn_whose_interrupted_child_stopped_first() {
-        use crate::job::JobState;
+        use skyhook_display::job::JobState;
         let root = tempfile::tempdir().unwrap();
         let (_harness, session, _, _, parent, job) = held_on_interrupted_child(
             root.path(),
@@ -789,9 +773,11 @@ mod tests {
     impl crate::provider::Provider for Unopenable {
         fn open_context(
             &self,
-            _: crate::provider::protocol::ContextId,
-        ) -> Result<Box<dyn crate::provider::ProviderContext>, crate::provider::ProviderError>
-        {
+            _: skyhook_display::provider::protocol::ContextId,
+        ) -> Result<
+            Box<dyn crate::provider::ProviderContext>,
+            skyhook_display::provider::ProviderError,
+        > {
             Err(ProviderErrorKind::Transport.error("unreachable"))
         }
     }
@@ -808,12 +794,14 @@ mod tests {
         let requests = Requests::default();
         let provider = scripted_provider(&requests, [answer("first")]);
         let harness = test_harness(root.path(), &sessions, provider).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         assert_eq!(session.prompt("hello").await.unwrap(), "first");
         let (id, agent) = (session.id(), session.root.clone());
         shutdown_session(session).await;
         let job = crashed_running(&sessions, id, &agent).await;
-        let crashed = SessionStore::read_records(&sessions, id).await.unwrap();
+        let crashed = SessionStore::read_records(&sessions, id, &host(), Schema::JOURNAL)
+            .await
+            .unwrap();
         let harness = test_harness(root.path(), &sessions, Arc::new(Unopenable)).await;
         let resumed = harness.resume_session(id).await.unwrap();
         // Concurrent first calls join an activation, or try again once it failed.
@@ -827,15 +815,24 @@ mod tests {
                 "{refused:?}"
             );
             let viewed = resumed.store().observe().snapshot;
-            assert_eq!(viewed.phase, crate::session::SessionPhase::Viewing);
-            assert_eq!(viewed.jobs[&job].state, crate::job::JobState::Interrupted);
+            assert_eq!(
+                viewed.phase,
+                skyhook_display::session::SessionPhase::Viewing
+            );
+            assert_eq!(
+                viewed.jobs[&job].state,
+                skyhook_display::job::JobState::Interrupted
+            );
         }
         // Shut down, a viewed session is closed: it reads as it did, can no longer
         // be activated or journal, and is released for another open at once.
         resumed.shutdown().await.unwrap();
         let viewed = resumed.store().observe().snapshot;
-        assert_eq!(viewed.jobs[&job].state, crate::job::JobState::Interrupted);
-        let closed = crate::session::SessionPhase::Closed;
+        assert_eq!(
+            viewed.jobs[&job].state,
+            skyhook_display::job::JobState::Interrupted
+        );
+        let closed = skyhook_display::session::SessionPhase::Closed;
         let prompted = resumed.prompt("late").await.map(drop);
         let recorded = resumed.record_status(agent.clone(), "late".into()).await;
         for refused in [prompted, recorded] {
@@ -844,9 +841,15 @@ mod tests {
                 "{refused:?}"
             );
         }
-        drop(SessionStore::open(&sessions, id, None).await.unwrap());
+        drop(
+            SessionStore::open(&sessions, id, &host(), Schema::JOURNAL)
+                .await
+                .unwrap(),
+        );
         resumed.close().await.unwrap();
-        let journal = SessionStore::read_records(&sessions, id).await.unwrap();
+        let journal = SessionStore::read_records(&sessions, id, &host(), Schema::JOURNAL)
+            .await
+            .unwrap();
         assert_eq!(journal, crashed);
     }
 
@@ -871,12 +874,12 @@ mod tests {
         };
         let provider = Script::new(steps, requests);
         let gone = crate::tests::profile("gone-model", false);
-        let harness = serving(root, provider, [("gone", gone)])
-            .default_model(model_ref("gone"))
-            .build()
-            .await
-            .unwrap();
-        let session = harness.new_session().await.unwrap();
+        let config = HarnessConfig {
+            default_model: model_ref("gone"),
+            ..serving(root, provider, [("gone", gone)])
+        };
+        let harness = Harness::new(config).await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         session.prompt("hello").await.unwrap_err();
         let id = session.id();
         shutdown_session(session).await;
@@ -889,15 +892,14 @@ mod tests {
         let answers = std::array::from_fn::<_, 4, _>(|_| answer("recovered"));
         let provider = scripted_provider(requests, answers);
         let unreachable = crate::tests::profile("unreachable", false);
-        serving(root, provider, [])
-            .provider(
-                provider_name("broken"),
-                Arc::new(Unopenable),
-                models([("unreachable", unreachable)]),
-            )
-            .build()
-            .await
-            .unwrap()
+        let mut config = serving(root, provider, []);
+        let broken = models(
+            "broken",
+            Arc::new(Unopenable),
+            [("unreachable", unreachable)],
+        );
+        config.models.extend(broken);
+        Harness::new(config).await.unwrap()
     }
 
     /// Once `continue` has restarted child `agent`, journaled since `since`, and
@@ -930,7 +932,7 @@ mod tests {
         let id = failed_on_gone(root.path(), &requests, false).await;
         let harness = without_gone(root.path(), &requests).await;
         let resumed = harness.resume_session(id).await.unwrap();
-        let warnings = resumed.warnings().join("\n");
+        let warnings = resumed.store().observe().snapshot.warnings.join("\n");
         assert!(
             warnings.contains("no longer has model `test/gone`"),
             "{warnings}"
@@ -946,12 +948,11 @@ mod tests {
         assert!(unknown(resumed.continue_turn().await.map(drop)));
         assert!(unknown(resumed.run_script("return 1;").await.map(drop)));
         let queued = vec![QueuedPrompt::default(), QueuedPrompt::default()];
-        let receipts = resumed.enqueue_prompts(queued).await.into_iter();
-        let receipts = futures_util::future::join_all(receipts.map(IntoFuture::into_future));
-        let receipts = bounded(receipts).await;
-        let refused = &receipts[0];
-        assert_matches!(refused, Err(HarnessError::UnknownModel(model)) if *model == gone);
-        assert_matches!(receipts[1], Err(HarnessError::Interrupted));
+        let seen = resumed.store().revision();
+        let refused = resumed
+            .enqueue_prompts(queued, skyhook_display::agent::Seen::At(seen))
+            .await;
+        assert_matches!(refused, Err(HarnessError::UnknownModel(model)) if model == gone);
         assert_eq!(resumed.runtime.store.records(), before);
         assert_eq!(requests.lock().unwrap().len(), asked);
         let test = resumed.selection(Some(&model_ref("test")), None).unwrap();
@@ -959,7 +960,7 @@ mod tests {
         assert_eq!(continued.answer.as_deref(), Some("recovered"));
         shutdown_session(resumed).await;
         let resumed = harness.resume_session(id).await.unwrap();
-        assert!(resumed.warnings().is_empty());
+        assert!(resumed.store().observe().snapshot.warnings.is_empty());
         shutdown_session(resumed).await;
     }
 
@@ -978,7 +979,10 @@ mod tests {
             matches!(refused, Err(HarnessError::Provider(_))),
             "{refused:?}"
         );
-        assert_eq!(resumed.phase(), crate::session::SessionPhase::Viewing);
+        assert_eq!(
+            resumed.phase(),
+            skyhook_display::session::SessionPhase::Viewing
+        );
         assert_eq!(resumed.runtime.store.records(), before);
         resumed.activate_on(&model_ref("test")).await.unwrap();
         assert_eq!(model_changes(&resumed, &resumed.root), ["test/test"]);
@@ -1001,7 +1005,7 @@ mod tests {
         // The restart the continue committed fails, leaving the call to continue.
         let job = job_found(&resumed, &resumed.root, |_| true).await;
         until(&resumed, job, |job| {
-            job.state == crate::job::JobState::Failed
+            job.state == skyhook_display::job::JobState::Failed
         })
         .await;
         resumed.activate_on(&model_ref("test")).await.unwrap();
@@ -1014,10 +1018,11 @@ mod tests {
         shutdown_session(resumed).await;
     }
 
-    /// A `continue` whose root's held batch is refused still restarts the
-    /// children: the error is reported, and the batch held for the root alone.
+    /// A `continue` its root's held batch refuses restarts no child and journals
+    /// nothing, the batch still held; once it is taken back, a `continue` restarts
+    /// the children and the root's failed turn goes on.
     #[tokio::test]
-    async fn a_refused_root_batch_still_restarts_the_children() {
+    async fn a_refused_root_batch_restarts_no_child() {
         let (root, requests) = (tempfile::tempdir().unwrap(), Requests::default());
         let resumed = activated_on_test(root.path(), &requests).await;
         let image = skyhook_media::Attachment::Image {
@@ -1029,26 +1034,37 @@ mod tests {
             attachments: vec![image; crate::agent::ImageBudget::MAX_IMAGES + 1],
             ..QueuedPrompt::default()
         };
-        let held = many.cancellation.clone();
-        let _receipts = resumed.enqueue_prompts(vec![many]).await;
-        let parked = Turn::Parked(crate::session::TurnFailure::from(&HarnessError::ImageLimit));
+        let seen = resumed.store().revision();
+        resumed
+            .enqueue_prompts(vec![many], skyhook_display::agent::Seen::At(seen))
+            .await
+            .unwrap();
+        let parked = Turn::Parked(skyhook_display::session::TurnFailure::from(
+            &HarnessError::ImageLimit,
+        ));
         let (key, agent) = (Key::Agent(resumed.root.clone()), resumed.root.clone());
         found(&resumed, [key], move |state| {
             (state.agents.get(&agent)?.turn == parked).then_some(())
         })
         .await;
-        assert!(held.is_retained());
+        let held = || crate::agent::queue::tests::held(&resumed);
+        assert_eq!(held().unwrap(), ["many"]);
         let since = resumed.store().applied();
+        let records = resumed.runtime.store.records().len();
         let refused = resumed.continue_turn().await;
         assert!(
             matches!(refused, Err(HarnessError::ImageLimit)),
             "{refused:?}"
         );
+        assert_eq!(resumed.runtime.store.records().len(), records);
+        assert_eq!(held().unwrap(), ["many"]);
+        assert!(crate::agent::queue::tests::withdraw(&resumed, "many").await);
+        let continued = resumed.continue_turn_with(Selection::default()).await;
+        assert_eq!(continued.unwrap().children_resumed, 1);
         let child = resumed.root.child(1);
         restarted(&resumed, &child, since).await;
         assert_eq!(model_changes(&resumed, &child), ["test/test"]);
-        assert_eq!(requests.lock().unwrap().len(), 4);
-        assert!(held.is_retained() && held.cancel());
+        assert_eq!(requests.lock().unwrap().len(), 5);
         shutdown_session(resumed).await;
     }
 
@@ -1061,7 +1077,7 @@ mod tests {
         let requests = Requests::default();
         let provider = scripted_provider(&requests, [answer("first"), answer("again")]);
         let harness = test_harness(root.path(), &sessions, provider).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         assert_eq!(session.prompt("hello").await.unwrap(), "first");
         let (id, agent) = (session.id(), session.root.clone());
         shutdown_session(session).await;
@@ -1084,7 +1100,7 @@ mod tests {
     /// continue.
     #[tokio::test]
     async fn reopened_failed_or_interrupted_turn_continues() {
-        use crate::session::{AgentActivity, Failure, TurnFailure};
+        use skyhook_display::session::{AgentActivity, Failure, TurnFailure};
         let stopped = async |session: &SessionHandle| {
             let activity = session.store().observe().snapshot.activity;
             match &activity[&session.root].state {
@@ -1094,7 +1110,7 @@ mod tests {
         };
         let root = tempfile::tempdir().unwrap();
         let requests = Requests::default();
-        let failure = crate::provider::ProviderErrorKind::Protocol.error("not retried");
+        let failure = skyhook_display::provider::ProviderErrorKind::Protocol.error("not retried");
         let steps = [
             Step::fail(failure),
             Step::new(answer("recovered")),
@@ -1104,7 +1120,7 @@ mod tests {
         let script = Script::new(steps, &requests);
         let sessions = root.path().join("sessions");
         let harness = test_harness(root.path(), &sessions, script.clone()).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         let id = session.id();
         session.prompt("fails").await.unwrap_err();
         shutdown_session(session).await;
@@ -1143,7 +1159,7 @@ mod tests {
         let requests = Requests::default();
         let provider = scripted_provider(&requests, [answer("first"), answer("second")]);
         let harness = test_harness(root.path(), &sessions, provider).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         let model = session.runtime.harness.default_model.clone();
         let stale = session.selection(Some(&model), None).unwrap();
         let id = session.id();
@@ -1159,46 +1175,58 @@ mod tests {
 
     /// A resumed agent keeps its journaled prompt, tools and capabilities. Live
     /// configuration narrows them: a pinned tool it no longer allows is shown but
-    /// never executed, a newly allowed capability is not granted, and a lower
-    /// depth limit applies.
+    /// never executed, and a newly allowed capability is not granted.
     #[tokio::test]
     async fn resumed_agents_keep_their_journaled_contract_and_config_only_narrows_it() {
-        use crate::tool::policy::{Capability, CapabilitySet};
+        use skyhook_display::tool::policy::Capability;
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
         let requests = Requests::default();
-        let provider = scripted_provider(&requests, [answer("first")]);
+        let delegate = tool_call(0, "delegate", "agent", json!({"prompt": "work"}));
+        let responses = [response(vec![delegate]), answer("child"), answer("first")];
+        let provider = scripted_provider(&requests, responses);
         let harness = test_harness(root.path(), &sessions, provider).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         session.prompt("hello").await.unwrap();
+        let records = session.runtime.store.records();
+        let job = events!(&records, SessionEvent::JobCreated { job, spec, .. } if spec.tool == "agent" => *job)
+            [0];
         let id = session.id();
         shutdown_session(session).await;
-        let original = requests.lock().unwrap()[0].clone();
+        let original = requests.lock().unwrap()[1].clone();
 
-        let mut narrowed = CapabilitySet::default();
-        narrowed.remove(&Capability::Write);
-        narrowed.insert(Capability::Targets);
+        // `general` without `write`, with `targets`.
+        let narrowed = [
+            Capability::Read,
+            Capability::Exec,
+            Capability::Network,
+            Capability::Targets,
+            Capability::Agents,
+            Capability::Mcp,
+        ];
         let write = json!({"path": "must-not-exist", "content": "unsafe"});
         let responses = [
             response(vec![tool_call(0, "write", "write", write)]),
             answer("done"),
         ];
         let provider = scripted_provider(&requests, responses);
-        let resumed = test_builder(root.path(), &sessions, provider, false)
-            .capabilities(narrowed)
-            // A lowered depth limit narrows the resumed root instead of refusing it.
-            .max_child_depth(0)
-            .build()
-            .await
-            .unwrap()
-            .resume_session(id)
-            .await
-            .unwrap();
-        assert_eq!(resumed.prompt("write it").await.unwrap(), "done");
+        let resumed = Harness::new(HarnessConfig {
+            modes: granting(&narrowed),
+            ..test_config(root.path(), &sessions, provider, false)
+        })
+        .await
+        .unwrap()
+        .resume_session(id)
+        .await
+        .unwrap();
+        resumed.running().await.unwrap();
+        let sent = resumed.runtime.jobs.send(job, json!("write it"));
+        sent.await.unwrap();
+        terminal(&resumed, job).await;
         let captured = requests.lock().unwrap().clone();
-        assert_eq!(captured[1].tools, original.tools);
-        assert_eq!(captured[1].system, original.system);
-        let Some(Sent::Tool(results)) = captured[2].messages().last() else {
+        assert_eq!(captured[3].tools, original.tools);
+        assert_eq!(captured[3].system, original.system);
+        let Some(Sent::Tool(results)) = captured[4].messages().last() else {
             panic!("expected the write result");
         };
         assert!(results[0].is_error);
@@ -1213,55 +1241,57 @@ mod tests {
     /// narrower than when it last ran. Viewing it, or work that does not run the
     /// root, only warns of a changed mode; the next work that runs the root decides
     /// its mode once, with the message it commits or before a script, moving onto
-    /// the configured edition or onto the default mode once its own is gone. A
-    /// ceiling that changes the root's grant, as one without the user does, switches
-    /// it into its own mode under that grant, prompted for the role it gives; an
-    /// unchanged grant switches nothing. The journal keeps every edition it applied.
+    /// the configured edition or onto the default mode once its own is gone. A grant
+    /// that changes as someone can be asked or not switches it into its own mode under
+    /// that grant, prompted for the role it gives; an unchanged grant switches
+    /// nothing. The journal keeps every edition it applied.
     #[tokio::test]
     async fn resume_follows_the_configured_modes_and_journals_their_editions() {
-        use crate::config::mode::Mode;
-        use crate::tool::policy::{Capability, CapabilitySet};
+        use skyhook_display::config::mode::Mode;
+        use skyhook_display::tool::policy::Capability;
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
         let requests = Requests::default();
-        let build = |ceiling: CapabilitySet, modes: &[(&str, Mode)], reply: &str| {
+        let build = |asked: bool,
+                     modes: &[(&str, Mode<crate::config::mode::Instructions>)],
+                     reply: &str| {
             let provider = scripted_provider(&requests, [answer(reply)]);
+            let default = mode_name(modes[0].0);
             let modes = modes.iter().cloned();
-            test_builder(root.path(), &sessions, provider, false)
-                .capabilities(ceiling)
-                .modes(
-                    modes
-                        .map(|(name, mode)| (name.parse().unwrap(), mode))
-                        .collect(),
-                )
-                .build()
+            let modes = modes.map(|(name, mode)| (name.parse().unwrap(), mode));
+            Harness::new(HarnessConfig {
+                modes: Modes::of(modes.collect(), default),
+                questions: asked.then(|| Arc::new(RecordingQuestions::default()) as _),
+                ..test_config(root.path(), &sessions, provider, false)
+            })
         };
         let look = ("look", mode(&[Capability::Read], Some("Look.")));
         let work = (
             "work",
             mode(&[Capability::Read, Capability::Write], Some("Work.")),
         );
-        let narrow: CapabilitySet = [Capability::Read].into_iter().collect();
-        let harness = build(narrow, &[look.clone(), work.clone()], "one").await;
-        let session = harness.unwrap().new_session().await.unwrap();
+        let narrow = ("work", mode(&[Capability::Read], Some("Work.")));
+        let harness = build(false, &[look.clone(), narrow], "one").await;
+        let session = harness.unwrap().new_session(new_id()).await.unwrap();
         session.prompt("start").await.unwrap();
         let id = session.id();
         shutdown_session(session).await;
 
-        let named = |name: &str, definition: Option<&Mode>| crate::session::ModeSelection {
-            name: mode_name(name),
-            definition: definition.map(edition),
+        let named = |name: &str, definition: Option<&Mode<crate::config::mode::Instructions>>| {
+            skyhook_display::session::ModeSelection {
+                name: mode_name(name),
+                definition: definition.map(edition),
+            }
         };
         let held = |session: &SessionHandle| session.agent_capabilities(session.root_agent());
         let in_mode = |session: &SessionHandle, mode: &str| {
             session.selection(None, Some(&mode_name(mode))).unwrap()
         };
         let mut expected = Vec::new();
-        // A wider live ceiling widens the session: `work` now grants write.
-        let wide = CapabilitySet::default;
-        let harness = build(wide(), &[look.clone(), work.clone()], "two");
+        // A wider configuration widens the session: `work` now grants write.
+        let harness = build(true, &[look.clone(), work.clone()], "two");
         let resumed = harness.await.unwrap().resume_session(id).await.unwrap();
-        assert!(resumed.warnings().is_empty());
+        assert!(resumed.store().observe().snapshot.warnings.is_empty());
         // The root's own mode now grants more too, but the message names `work`:
         // that is the one change.
         assert!(resumed.changes_mode(&mode_name("look")));
@@ -1275,9 +1305,9 @@ mod tests {
         // Redefining `look`, which the root no longer runs, warns of nothing; its
         // next use records the configured edition.
         let relook = ("look", mode(&[], Some("Changed.")));
-        let harness = build(wide(), &[relook.clone(), work.clone()], "three");
+        let harness = build(true, &[relook.clone(), work.clone()], "three");
         let resumed = harness.await.unwrap().resume_session(id).await.unwrap();
-        assert!(resumed.warnings().is_empty());
+        assert!(resumed.store().observe().snapshot.warnings.is_empty());
         assert!(resumed.changes_mode(&mode_name("look")));
         assert!(!resumed.changes_mode(&mode_name("work")));
         // Activating work that does not run the root leaves its mode alone.
@@ -1291,9 +1321,9 @@ mod tests {
 
         // Once `look`, which the root runs, is gone, viewing warns; a script runs the
         // root in the default mode, and the message after it changes nothing more.
-        let harness = build(wide(), std::slice::from_ref(&work), "four");
+        let harness = build(true, std::slice::from_ref(&work), "four");
         let resumed = harness.await.unwrap().resume_session(id).await.unwrap();
-        let warnings = resumed.warnings().join("\n");
+        let warnings = resumed.store().observe().snapshot.warnings.join("\n");
         assert!(warnings.contains("no longer has mode `look`"), "{warnings}");
         assert!(warnings.contains("default mode `work`"), "{warnings}");
         resumed.run_script("return 1;").await.unwrap();
@@ -1301,22 +1331,17 @@ mod tests {
         expected.push((named("work", None), held(&resumed).unwrap()));
         shutdown_session(resumed).await;
         // Adopted, it warns no more.
-        let harness = build(wide(), std::slice::from_ref(&work), "unused");
+        let harness = build(true, std::slice::from_ref(&work), "unused");
         let resumed = harness.await.unwrap().resume_session(id).await.unwrap();
-        assert!(resumed.warnings().is_empty());
+        assert!(resumed.store().observe().snapshot.warnings.is_empty());
         shutdown_session(resumed).await;
 
-        let unasked = || {
-            let mut ceiling = wide();
-            ceiling.remove(&Capability::Interactive);
-            ceiling
-        };
-        for (ceiling, reply, switches, interactive) in [
-            (unasked(), "five", true, false),
-            (wide(), "six", true, true),
-            (wide(), "seven", false, true),
+        for (reply, switches, interactive) in [
+            ("five", true, false),
+            ("six", true, true),
+            ("seven", false, true),
         ] {
-            let harness = build(ceiling, std::slice::from_ref(&work), reply);
+            let harness = build(interactive, std::slice::from_ref(&work), reply);
             let resumed = harness.await.unwrap().resume_session(id).await.unwrap();
             assert_eq!(resumed.prompt("again").await.unwrap(), reply);
             let granted = held(&resumed).unwrap();
@@ -1332,7 +1357,7 @@ mod tests {
             shutdown_session(resumed).await;
         }
 
-        let records = SessionStore::open(&sessions, id, None)
+        let records = SessionStore::open(&sessions, id, &host(), Schema::JOURNAL)
             .await
             .unwrap()
             .records();
@@ -1343,9 +1368,9 @@ mod tests {
             match (&earlier.event, &later.event) {
                 (SessionEvent::ModeChanged { .. }, next) => Some(match next {
                     SessionEvent::MessageCommitted {
-                        message: crate::session::Message::User(_),
+                        message: skyhook_display::session::Message::User(_),
                     } => "message",
-                    SessionEvent::JobCreated { tool, .. } if tool == "script" => "script",
+                    SessionEvent::JobCreated { spec, .. } if spec.tool == "script" => "script",
                     _ => "other",
                 }),
                 _ => None,
@@ -1367,8 +1392,8 @@ mod tests {
     /// transaction with the mode change its turn makes, ahead of the delivery.
     #[tokio::test]
     async fn a_retained_child_resumes_after_a_restart_and_reaches_its_reopened_root() {
-        use crate::config::mode::Mode;
-        use crate::tool::policy::Capability;
+        use skyhook_display::config::mode::Mode;
+        use skyhook_display::tool::policy::Capability;
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
         let requests = Requests::default();
@@ -1381,9 +1406,10 @@ mod tests {
             let modes = [(mode_name("look"), look(instructions))]
                 .into_iter()
                 .collect();
-            test_builder(root.path(), &sessions, provider, false)
-                .modes(modes)
-                .build()
+            Harness::new(HarnessConfig {
+                modes: Modes::of(modes, mode_name("look")),
+                ..test_config(root.path(), &sessions, provider, false)
+            })
         };
         let delegate = tool_call(0, "delegate", "agent", json!({"prompt": "work"}));
         let responses = [
@@ -1392,11 +1418,15 @@ mod tests {
             answer("root done"),
         ];
         let provider = scripted_provider(&requests, responses);
-        let session = build(provider, "Look.").await.unwrap().new_session().await;
+        let session = build(provider, "Look.")
+            .await
+            .unwrap()
+            .new_session(new_id())
+            .await;
         let session = session.unwrap();
         assert_eq!(session.prompt("delegate").await.unwrap(), "root done");
         let records = session.runtime.store.records();
-        let job = events!(&records, SessionEvent::JobCreated { job, tool, .. } if tool == "agent" => *job)
+        let job = events!(&records, SessionEvent::JobCreated { job, spec, .. } if spec.tool == "agent" => *job)
             [0];
         let id = session.id();
         shutdown_session(session).await;
@@ -1426,7 +1456,7 @@ mod tests {
             assert!(!matches!(event.event, RuntimeEvent::Activity { agent, .. } if agent == child));
         }
         resumed.runtime.jobs.send(job, json!("more")).await.unwrap();
-        let answered = move |records: &[Arc<crate::session::EventRecord>]| {
+        let answered = move |records: &[Arc<skyhook_display::session::EventRecord>]| {
             let answers = records.iter().filter(|record| {
                 matches!(
                     &record.event,
@@ -1486,13 +1516,13 @@ mod tests {
         let steps = [
             Step::new(response(vec![delegation("child", 1)])),
             Step::new(response(vec![delegation("grandchild", 0)])),
-            Step::fail(crate::provider::ProviderErrorKind::Protocol.error("not retried")),
+            Step::fail(skyhook_display::provider::ProviderErrorKind::Protocol.error("not retried")),
             Step::new(answer("child gave up")),
             Step::new(answer("root done")),
         ];
         let provider = Script::new(steps, &requests);
         let harness = test_harness(root.path(), &sessions, provider).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         assert_eq!(session.prompt("delegate").await.unwrap(), "root done");
         let id = session.id();
         shutdown_session(session).await;
@@ -1526,53 +1556,43 @@ mod tests {
         shutdown_session(resumed).await;
     }
 
-    /// A cancellation requested of a parked, completed child's job stops the child
-    /// for good: its job stays completed, no longer resumable and refusing input.
-    /// The cancel is journaled, so the reopened session cannot restart it either.
+    /// A session reopened on a root that is gone is read and never runs again: whatever
+    /// would run it is refused with the host's reason, and nothing is journaled.
     #[tokio::test]
-    async fn a_cancel_of_a_completed_childs_job_survives_reopening() {
+    async fn a_session_whose_root_is_gone_refuses_whatever_would_run_it() {
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
-        let arguments = json!({"prompt": "child task", "depth": 0});
-        let steps = [
-            Step::new(response(vec![tool_call(0, "child", "agent", arguments)])),
-            Step::new(answer("child done")),
-            Step::new(answer("root done")),
-        ];
-        let provider = Script::new(steps, &Requests::default());
+        let provider = scripted_provider(&Requests::default(), [answer("done")]);
         let harness = test_harness(root.path(), &sessions, provider).await;
-        let session = harness.new_session().await.unwrap();
-        assert_eq!(session.prompt("delegate").await.unwrap(), "root done");
-        let jobs = session.runtime.jobs.list(&session.root).await.unwrap();
-        let job = jobs.iter().find(|job| job.tool == "agent").unwrap().id;
-        until_parked(&session, &session.root.child(1)).await;
-        session.cancel_job(job).await.unwrap();
-        until_stopped(&session, &session.root.child(1)).await;
-        let stopped = async |jobs: &crate::job::JobManager| {
-            let metadata = jobs.snapshot(job).await.unwrap();
-            assert_eq!(metadata.state, crate::job::JobState::Completed);
-            assert!(!metadata.resumable);
-            let sent = jobs.send(job, json!("again")).await;
-            assert!(
-                matches!(
-                    sent,
-                    Err(crate::job::JobError::InputUnavailable {
-                        reason: crate::job::InputUnavailableReason::CancellationRequested,
-                        ..
-                    })
-                ),
-                "{sent:?}"
-            );
-        };
-        stopped(&session.runtime.jobs).await;
+        let session = harness.new_session(new_id()).await.unwrap();
+        session.prompt("start").await.unwrap();
         let id = session.id();
         shutdown_session(session).await;
-
-        let provider = Script::new([], &Requests::default());
-        let harness = test_harness(root.path(), &sessions, provider).await;
+        let gone = crate::remote::Said("its machine was deleted".into()).into();
+        let provider = scripted_provider(&Requests::default(), []);
+        let config = test_config_as(host(), Root::Gone(gone), &sessions, provider, false);
+        let harness = Harness::new(config).await.unwrap();
         let resumed = harness.resume_session(id).await.unwrap();
-        resumed.running().await.unwrap();
-        stopped(&resumed.runtime.jobs).await;
+        let records = resumed.runtime.store.records().len();
+        let queued = vec![QueuedPrompt {
+            text: "queued".into(),
+            ..Default::default()
+        }];
+        let refused = [
+            resumed.prompt("again").await.map(drop),
+            resumed.continue_turn().await.map(drop),
+            resumed
+                .enqueue_prompts(queued, skyhook_display::agent::Seen::At(0))
+                .await
+                .map(drop),
+            resumed.rename(Some("renamed".into())).await,
+            (resumed.record_status(resumed.root.clone(), "noted".into())).await,
+        ];
+        for refused in refused {
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains("its machine was deleted"), "{refused}");
+        }
+        assert_eq!(resumed.runtime.store.records().len(), records);
         shutdown_session(resumed).await;
     }
 
@@ -1582,43 +1602,46 @@ mod tests {
     /// it fails.
     #[tokio::test]
     async fn a_template_mode_drifts_when_it_renders_otherwise() {
-        use crate::tool::policy::Capability;
         use crate::{
-            config::mode::{Instructions, Mode},
+            config::mode::Instructions,
             prompts::{Prompts, Source, Templates},
         };
-        #[derive(serde::Serialize)]
-        struct Host {
-            look: &'static str,
-        }
+        use skyhook_display::config::mode::Mode;
+        use skyhook_display::tool::policy::Capability;
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
         let build = |look| {
             let sources = [
                 ("host/persona.md", Source::Template("Persona.")),
-                ("host/look.md", Source::Template("{{ look }}")),
+                ("host/look.md", Source::Template(look)),
             ];
-            let templates = Templates::with(sources, &Host { look }).unwrap();
+            let templates = Templates::with(sources, &[], &[]).unwrap();
             let persona = "host/persona.md".parse().unwrap();
-            let prompts = Prompts::host(&templates, &Host { look }, persona);
+            let prompts = Prompts::host(&templates, persona);
             let look = Mode {
                 capabilities: listed(&[Capability::Read]),
                 instructions: Some(Instructions::Template("host/look.md".parse().unwrap())),
                 hint: None,
             };
             let provider = scripted_provider(&Requests::default(), [answer("done")]);
-            test_builder(root.path(), &sessions, provider, false)
-                .modes([(mode_name("look"), look)].into_iter().collect())
-                .prompts(prompts.unwrap())
-                .build()
+            Harness::new(HarnessConfig {
+                modes: Modes::of([(mode_name("look"), look)].into(), mode_name("look")),
+                prompts,
+                ..test_config(root.path(), &sessions, provider, false)
+            })
         };
-        let session = build("Live.").await.unwrap().new_session().await.unwrap();
+        let session = build("Live.")
+            .await
+            .unwrap()
+            .new_session(new_id())
+            .await
+            .unwrap();
         session.prompt("start").await.unwrap();
         let id = session.id();
         shutdown_session(session).await;
         for (look, changed) in [("Live.", false), ("Quiet.", true)] {
             let resumed = build(look).await.unwrap().resume_session(id).await.unwrap();
-            let warnings = resumed.warnings().join("\n");
+            let warnings = resumed.store().observe().snapshot.warnings.join("\n");
             assert_eq!(
                 warnings.contains("changed mode `look`"),
                 changed,
@@ -1628,7 +1651,7 @@ mod tests {
             shutdown_session(resumed).await;
         }
         let resumed = build("").await.unwrap().resume_session(id).await.unwrap();
-        let warnings = resumed.warnings().join("\n");
+        let warnings = resumed.store().observe().snapshot.warnings.join("\n");
         assert!(
             warnings.contains("Mode `look`") && warnings.contains("renders blank"),
             "{warnings}"
@@ -1636,69 +1659,6 @@ mod tests {
         let run = resumed.prompt("again").await;
         assert_matches!(run, Err(HarnessError::Prompt(_)));
         shutdown_session(resumed).await;
-    }
-
-    /// A configured target's password stays in the configuration: a reopened session
-    /// reads the one the configuration then gives the target as the session started
-    /// with it. A target the configuration now defines otherwise, or gives no
-    /// password, opens with a warning and connects nothing: the session's host is not
-    /// the one the configuration's password is for.
-    #[tokio::test]
-    async fn a_configured_targets_password_is_the_configurations() {
-        use crate::{remote::RemoteFault, target::PasswordUnconfigured};
-        use skyhook_worker::secret::Credential;
-        let root = tempfile::tempdir().unwrap();
-        let sessions = root.path().join("sessions");
-        let build = |host: &str, password: Option<&str>| {
-            let targets = serde_json::json!({
-                "build": {"host": host, "transport": {"ssh": {"password": password}}},
-            });
-            let provider = scripted_provider(&Requests::default(), [answer("done")]);
-            test_builder(root.path(), &sessions, provider, false)
-                .targets_config(crate::tests::decode(targets).unwrap())
-                .build()
-        };
-        let password = |session: &SessionHandle| {
-            let [(_, password)] = session.runtime.router.list().try_into().unwrap();
-            password
-        };
-        let first = build("old.example", Some("old-secret")).await.unwrap();
-        let session = first.new_session().await.unwrap();
-        session.prompt("start").await.unwrap();
-        let literal = |text: &str| Some(Ok(Credential::Literal(text.into())));
-        assert_eq!(password(&session), literal("old-secret"));
-        let id = session.id();
-        shutdown_session(session).await;
-        let second = build("old.example", Some("second-secret")).await.unwrap();
-        let resumed = second.resume_session(id).await.unwrap();
-        assert_eq!(password(&resumed), literal("second-secret"));
-        assert!(resumed.warnings().is_empty());
-        shutdown_session(resumed).await;
-        for (host, secret) in [("new.example", Some("new-secret")), ("old.example", None)] {
-            let resumed = build(host, secret).await.unwrap();
-            let resumed = resumed.resume_session(id).await.unwrap();
-            assert_eq!(
-                password(&resumed),
-                Some(Err(PasswordUnconfigured)),
-                "{host}"
-            );
-            let warnings = resumed.warnings().join("\n");
-            assert!(warnings.contains("target `build`"), "{warnings}");
-            let router = &resumed.runtime.router;
-            let route = router.resolve(&"build".parse().unwrap()).unwrap();
-            assert_eq!(route.destination.host, "old.example");
-            let subject = crate::tool::authorization::AuthorizationSubject {
-                agent: AgentId::root(id),
-                job: JobId::new(1).unwrap(),
-                parent: None,
-                capabilities: Default::default(),
-                cancellation: Default::default(),
-            };
-            let connected = router.prepare(route, Vec::new(), &subject).await;
-            let fault = connected.err().map(|refused| refused.fault);
-            assert_matches!(fault, Some(RemoteFault::PasswordUnconfigured(_)));
-            shutdown_session(resumed).await;
-        }
     }
 
     /// A session whose turn in `look` ended as `last` says, reopened to answer
@@ -1709,8 +1669,8 @@ mod tests {
         last: Step,
         replies: [Step; N],
     ) -> SessionHandle {
-        use crate::config::mode::Mode;
-        use crate::tool::policy::Capability;
+        use skyhook_display::config::mode::Mode;
+        use skyhook_display::tool::policy::Capability;
         let requests = Requests::default();
         let build = |provider, instructions: &str| {
             let look = Mode {
@@ -1719,12 +1679,17 @@ mod tests {
                 hint: None,
             };
             let modes = [(mode_name("look"), look)].into_iter().collect();
-            test_builder(root, sessions, provider, false)
-                .modes(modes)
-                .build()
+            Harness::new(HarnessConfig {
+                modes: Modes::of(modes, mode_name("look")),
+                ..test_config(root, sessions, provider, false)
+            })
         };
         let provider = Script::new([last], &requests);
-        let session = build(provider, "Look.").await.unwrap().new_session().await;
+        let session = build(provider, "Look.")
+            .await
+            .unwrap()
+            .new_session(new_id())
+            .await;
         let session = session.unwrap();
         let _ = session.prompt("start").await;
         let id = session.id();
@@ -1736,7 +1701,7 @@ mod tests {
             .resume_session(id)
             .await;
         let resumed = resumed.unwrap();
-        let warnings = resumed.warnings().join("\n");
+        let warnings = resumed.store().observe().snapshot.warnings.join("\n");
         assert!(warnings.contains("changed mode `look`"), "{warnings}");
         resumed.running().await.unwrap();
         assert!(resumed.changes_mode(&mode_name("look")));
@@ -1749,7 +1714,8 @@ mod tests {
     async fn a_continue_during_a_scripts_mode_change_resumes_the_parked_turn() {
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
-        let rejected = crate::provider::ProviderErrorKind::InvalidRequest.error("rejected");
+        let rejected =
+            skyhook_display::provider::ProviderErrorKind::InvalidRequest.error("rejected");
         let replies = [Step::new(answer("continued"))];
         let resumed =
             reopened_in_a_redefined_mode(root.path(), &sessions, Step::fail(rejected), replies)
@@ -1831,7 +1797,7 @@ mod tests {
                     message: Message::Assistant(vec![call]),
                 };
                 let launch = store.append(root_agent.clone(), message).await.unwrap();
-                let origin = crate::session::ModelCallOrigin {
+                let origin = skyhook_display::session::ModelCallOrigin {
                     message: launch.sequence.message(),
                     call_id: "delegate".into(),
                 };
@@ -1856,14 +1822,14 @@ mod tests {
                 .unwrap();
             let finished = SessionEvent::JobFinished {
                 job: read,
-                state: crate::job::JobEnd::Completed,
+                state: skyhook_display::job::JobEnd::Completed,
                 diagnostic: None,
                 images: Vec::new(),
             };
             store.append(root_agent.clone(), finished).await.unwrap();
         }
         if let Crash::Answered = crash {
-            let result = crate::provider::protocol::ToolResult {
+            let result = skyhook_display::provider::protocol::ToolResult {
                 call_id: "delegate".into(),
                 name: "agent".into(),
                 result: json!({"error": "interrupted"}),
@@ -1875,7 +1841,7 @@ mod tests {
                     root_agent.clone(),
                     SessionEvent::JobFinished {
                         job,
-                        state: crate::job::JobEnd::Interrupted,
+                        state: skyhook_display::job::JobEnd::Interrupted,
                         diagnostic: Some(crate::tool::ToolError::interrupted().diagnostic()),
                         images: Vec::new(),
                     },
@@ -1890,7 +1856,7 @@ mod tests {
                     root_agent.clone(),
                     SessionEvent::JobStateChanged {
                         job,
-                        state: crate::job::JobTransition::Running,
+                        state: skyhook_display::job::JobTransition::Running,
                     },
                 ),
             ];
@@ -1916,7 +1882,7 @@ mod tests {
             assert_eq!(answer.result["id"], json!(job));
             assert_eq!(answer.result["state"], "interrupted");
             let state = resumed.store().observe().snapshot.jobs[&job].state;
-            assert_eq!(state, crate::job::JobState::Interrupted);
+            assert_eq!(state, skyhook_display::job::JobState::Interrupted);
         }
         assert!(resumed.runtime.jobs.is_background(job).await.unwrap());
         // What the host never read, cut short or not, reports to the root as well.
@@ -1926,10 +1892,10 @@ mod tests {
         bounded(resumed.continue_turn()).await.unwrap();
         // The child's answer reaches the root as a job event, which the root answers.
         let owner = resumed.root.clone();
-        let reports = move |events: &[crate::session::JobEvent]| {
+        let reports = move |events: &[skyhook_display::session::JobEvent]| {
             events.iter().any(|event| event.job() == Some(job))
         };
-        let answered = move |records: &[Arc<crate::session::EventRecord>]| {
+        let answered = move |records: &[Arc<skyhook_display::session::EventRecord>]| {
             let mut messages = (records.iter()).filter_map(|record| match &record.event {
                 SessionEvent::MessageCommitted { message } => Some(message),
                 _ => None,
@@ -1985,11 +1951,9 @@ mod tests {
             max_context: crate::tests::limit(64_000),
             ..crate::tests::profile("test", false)
         };
-        let harness = serving(root.path(), provider, [("test", profile)])
-            .build()
-            .await
-            .unwrap();
-        let session = harness.new_session().await.unwrap();
+        let config = serving(root.path(), provider, [("test", profile)]);
+        let harness = Harness::new(config).await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         let todos = &session.runtime.store;
         let root_todos = vec![todo("Inspect queue", TodoStatus::InProgress)];
         todos
@@ -2038,7 +2002,7 @@ mod tests {
             let captured = requests.lock().unwrap();
             assert_eq!(captured.len(), 4, "exactly one resumed provider invocation");
             let first = &captured[3];
-            let persisted = crate::provider::protocol::StateLifetime::Persisted;
+            let persisted = skyhook_display::provider::protocol::StateLifetime::Persisted;
             let opening = checkpoint.message.entry(persisted);
             assert_eq!(first.context.first(), Some(&opening));
             assert_eq!(first.system, prior_request.system);
@@ -2068,10 +2032,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
         let harness = test_harness(root.path(), &sessions, provider).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         assert_eq!(session.prompt("hello").await.unwrap(), "first");
         let arguments = json!({"source": "return await receive();", "bg": true});
-        let executor = &session.runtime.executor;
+        let executor = session.runtime.executor();
         let launched = executor.execute(session.root.clone(), "script", arguments, None);
         let job = launched.await.unwrap().job;
         until(&session, job, |job| job.state == JobState::Running).await;
@@ -2117,7 +2081,11 @@ mod tests {
             )
         };
         let before = failed(&session);
-        let receipts = session.enqueue_prompts(vec![refused]).await;
+        let seen = session.store().revision();
+        session
+            .enqueue_prompts(vec![refused], skyhook_display::agent::Seen::At(seen))
+            .await
+            .unwrap();
         let (key, root) = (Key::Agent(session.root.clone()), session.root.clone());
         found(&session, [key], move |state| {
             (state.agents.get(&root)?.turn == rests).then_some(())
@@ -2126,11 +2094,110 @@ mod tests {
         assert_eq!(failed(&session), before + 1);
         let id = session.id();
         shutdown_session(session).await;
-        for receipt in receipts {
-            assert!(bounded(receipt.into_future()).await.is_err());
-        }
         let resumed = harness.resume_session(id).await.unwrap();
         resumed.running().await.unwrap();
         resumed
+    }
+
+    /// A product whose set-up of a reopened session is counted, held at `gate`, fails
+    /// once where `fails` says, and otherwise journals a status as its last step, from a
+    /// task of its own.
+    struct SetUp {
+        fails: std::sync::atomic::AtomicBool,
+        runs: std::sync::atomic::AtomicUsize,
+        entered: tokio::sync::Notify,
+        gate: tokio::sync::Semaphore,
+    }
+
+    impl crate::product::SessionExtension for SetUp {
+        fn opened<'a>(
+            &'a self,
+            session: &'a SessionHandle,
+            context: crate::product::SessionContext<'a>,
+        ) -> crate::product::HookFuture<'a, ()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            Box::pin(async move {
+                if let crate::product::Opening::Resume(_) = context.opening {
+                    self.runs.fetch_add(1, SeqCst);
+                    self.entered.notify_one();
+                    self.gate.acquire().await.unwrap().forget();
+                    if self.fails.swap(false, SeqCst) {
+                        return Err("set-up failed".into());
+                    }
+                    let (session, root) = (session.clone(), session.root_agent().clone());
+                    let journaled =
+                        async move { session.record_status(root, "set up".into()).await };
+                    tokio::spawn(journaled).await.unwrap()?;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// A reopened session's product sets it up as the last step of its activation,
+    /// journaling through the handle it is given from another task as it does: another
+    /// call made meanwhile does its work only once the set-up has ended; and a set-up
+    /// that failed, which refuses the call that activated the session, is run again by
+    /// the next call.
+    #[tokio::test]
+    async fn a_reopened_session_is_set_up_before_any_work_and_again_after_a_failure() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for fails in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let sessions = root.path().join("sessions");
+            let provider = scripted_provider(&Requests::default(), [answer("first")]);
+            let extension = Arc::new(SetUp {
+                fails: fails.into(),
+                runs: Default::default(),
+                entered: tokio::sync::Notify::new(),
+                gate: tokio::sync::Semaphore::new(usize::from(fails) << 8),
+            });
+            let harness = Harness::new(HarnessConfig {
+                extension: extension.clone(),
+                ..test_config(root.path(), &sessions, provider, false)
+            });
+            let harness = harness.await.unwrap();
+            let session = harness.new_session(new_id()).await.unwrap();
+            let id = session.id();
+            shutdown_session(session).await;
+            let resumed = harness.resume_session(id).await.unwrap();
+            if fails {
+                let first = resumed.set_title("first".into()).await;
+                assert!(matches!(first, Err(HarnessError::SetUp(_))), "{first:?}");
+                bounded(resumed.set_title("second".into())).await.unwrap();
+                assert_eq!(extension.runs.load(SeqCst), 2);
+            } else {
+                let activating = tokio::spawn({
+                    let resumed = resumed.clone();
+                    async move { resumed.set_title("first".into()).await }
+                });
+                bounded(extension.entered.notified()).await;
+                let (store, caller) = (resumed.store().clone(), resumed.clone());
+                let second = caller.record_status(resumed.root_agent().clone(), "worked".into());
+                let mut second = std::pin::pin!(second);
+                // Each poll queues the call's next step on the session's core, which a
+                // change queued behind it waits out: its second is its wait or its work.
+                for _ in 0..2 {
+                    let poll = |cx: &mut std::task::Context<'_>| {
+                        std::task::Poll::Ready(second.as_mut().poll(cx))
+                    };
+                    assert!(std::future::poll_fn(poll).await.is_pending());
+                    store.live(|_| ()).await;
+                }
+                extension.gate.add_permits(1);
+                bounded(activating).await.unwrap().unwrap();
+                bounded(second).await.unwrap();
+                let records = store.records();
+                let at = |said: &str| {
+                    let status = |event: &SessionEvent| matches!(event, SessionEvent::Status { message } if message == said);
+                    records
+                        .iter()
+                        .position(|record| status(&record.event))
+                        .unwrap()
+                };
+                assert!(at("set up") < at("worked"), "work before the set-up ended");
+            }
+            shutdown_session(resumed).await;
+        }
     }
 }

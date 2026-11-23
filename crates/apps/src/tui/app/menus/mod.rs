@@ -6,10 +6,12 @@ use crate::tui::editor::{Editor, TextField};
 use crate::tui::format;
 use crate::tui::model;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
-use skyhook::config::mode::ModeName;
-use skyhook::identity::AgentId;
-use skyhook::provider::model::ModelRef;
-use skyhook::session::SessionTitle;
+use skyhook_display::CancelJob;
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::identity::AgentId;
+use skyhook_display::interaction::ApprovalMode;
+use skyhook_display::provider::model::ModelRef;
+use skyhook_display::session::SessionTitle;
 use skyhook_worker::job::JobId;
 use std::path::PathBuf;
 
@@ -42,10 +44,10 @@ impl ConfirmAction {
     fn question(
         &self,
         session: Option<&SessionTitle>,
-        identity: &skyhook::product::Identity,
+        profile: &skyhook_display::product::Profile,
     ) -> String {
         match (self, session) {
-            (Self::Exit, _) => format!("Quit {}?", identity.display_name),
+            (Self::Exit, _) => format!("Quit {}?", profile.display_name),
             (Self::CloseSession, Some(title)) => {
                 format!("Close session {}?", brief(&title.text, super::TITLE_CHARS))
             }
@@ -56,7 +58,7 @@ impl ConfirmAction {
     /// What saying yes does that the question does not ask.
     fn consequence(&self) -> &'static str {
         match self {
-            Self::Exit => "stops running work in all sessions",
+            Self::Exit => "stops running work in this terminal's sessions",
             Self::CloseSession => "stops running work in this session",
             Self::CancelJob(_) => "",
         }
@@ -144,6 +146,7 @@ pub enum MenuKind {
     Commands(Vec<Item<Command>>),
     Models(Vec<Item<ModelRef>>),
     Modes(Vec<Item<ModeName>>),
+    Approvals(Vec<Item<ApprovalMode>>),
     Agents(Vec<Item<AgentId>>),
     Sessions(Vec<Item<SessionRef>>),
     /// Workspace files, plus the composer offset just after the `@` that opened
@@ -183,6 +186,7 @@ impl MenuKind {
             Self::Commands(items) => rows(items),
             Self::Models(items) => rows(items),
             Self::Modes(items) => rows(items),
+            Self::Approvals(items) => rows(items),
             Self::Agents(items) => rows(items),
             Self::Sessions(items) => rows(items),
             Self::Files(items, _) => rows(items),
@@ -342,7 +346,8 @@ impl App {
         });
         items.collect()
     }
-    /// Rebuild an open menu that lists live state, keeping its selection.
+    /// Rebuild an open menu that lists live state, keeping its selection: what reads
+    /// its rows, drawing and input, calls this first, so none acts on stale ones.
     pub(crate) fn refresh_menu(&mut self) {
         let kind = match self.menu.as_ref().map(|menu| &menu.kind) {
             Some(MenuKind::Agents(_)) => MenuKind::Agents(self.agent_items()),
@@ -386,7 +391,7 @@ impl App {
         );
     }
     pub(super) fn confirm(&mut self, action: ConfirmAction) {
-        let question = action.question(self.title.as_ref(), self.launch.identity());
+        let question = action.question(self.title.as_ref(), &self.catalog().profile);
         let consequence = action.consequence();
         let items = vec![
             Item::new(ConfirmChoice::Yes(action), "Yes", consequence),
@@ -445,6 +450,9 @@ impl App {
             (MenuKind::Modes(items), Some(index)) => {
                 self.select_mode(&items[index].value);
             }
+            (MenuKind::Approvals(items), Some(index)) => {
+                self.choose_approvals(items[index].value);
+            }
             (MenuKind::Agents(items), Some(index)) => {
                 self.open_agent(items[index].value.clone());
             }
@@ -464,16 +472,11 @@ impl App {
                 ConfirmChoice::Yes(ConfirmAction::Exit) => self.host = Some(HostRequest::Quit),
                 ConfirmChoice::Yes(ConfirmAction::CloseSession) => self.shutdown(),
                 ConfirmChoice::Yes(ConfirmAction::CancelJob(id)) => {
-                    let Some(session) = self.session().cloned() else {
-                        return;
-                    };
-                    let tx = self.tx.clone();
-                    tokio::spawn(async move {
-                        let message = match session.cancel_job(id).await {
-                            Ok(job) => format!("Job {id}: {}", model::state_name(job.state)),
+                    self.call(CancelJob { job: id }, move |cancelled| {
+                        Some(Work::Toast(match cancelled {
+                            Ok(state) => format!("Job {id}: {}", model::state_name(state)),
                             Err(e) => e.to_string(),
-                        };
-                        let _ = tx.send(Work::Toast(message));
+                        }))
                     });
                 }
             },
@@ -719,14 +722,14 @@ mod tests {
         let yes = hits.find_map(|(rect, hit)| matches!(hit, Hit::Menu(0)).then_some(rect.y));
         let yes = usize::from(yes.unwrap());
         assert!(lines[yes - 1].contains("Quit Skyhook?"));
-        assert!(lines[yes].contains("Yes   stops running work in all sessions"));
+        assert!(lines[yes].contains("Yes   stops running work in this terminal's"));
         assert!(lines[yes + 2].contains("Enter choose"));
         // Below four rows the help line gives way first: the title's first line
         // still names the action above the choices, the selected one at least.
         app.menu = None;
         app.title = Some(SessionTitle {
             text: "a long automatic title from the first prompt".into(),
-            source: skyhook::session::TitleSource::Prompt,
+            source: skyhook_display::session::TitleSource::Prompt,
         });
         app.confirm(ConfirmAction::CloseSession);
         // A notice takes a row above the menu.

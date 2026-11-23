@@ -1,22 +1,27 @@
 //! Interrupting agents: stopping their turns, settling what an interrupt left, and
 //! breaking held links when a new prompt redirects the root.
 
-use super::{AgentCommand, Flow, HarnessError, SessionRuntime, Turn, Was, driver, refused_input};
-use crate::identity::AgentId;
+use super::{
+    AgentCommand, Flow, HarnessError, Selection, SessionRuntime, Submitted, Turn, Was, driver,
+    refused_input,
+};
 use crate::job::CancelScope;
 use crate::session::{Command, CoreState, Key, Plan, Wait};
+use skyhook_display::agent::RowId;
+use skyhook_display::identity::AgentId;
 use skyhook_worker::job::JobId;
 use std::sync::Arc;
 
 impl SessionRuntime {
-    /// Interrupt current turns without cancelling their owner jobs, in one step,
-    /// and pause the session if that stopped anything. Each agent's part depends
-    /// only on its own turn and work. A busy turn holding foreground child
-    /// invocations is held on them, and any other is stopped. A child invocation
-    /// yet to begin is stopped before it does, whether or not its owner's loop
-    /// runs: the work that begins it runs as an interrupted turn. An agent between turns gives up the input it had yet
-    /// to take, as a stopped turn gives up what was queued for it, and leaves its
-    /// deliveries pending. Each of those counts once.
+    /// Interrupt current turns without cancelling their owner jobs, in one step, and
+    /// pause the session if that stopped anything. Each agent's part depends only on its own turn and work. A busy turn
+    /// holding foreground child invocations is held on them, and any other is stopped.
+    /// A child invocation yet to begin is stopped before it does, whether or not its
+    /// owner's loop runs: the work that begins it runs as an interrupted turn. An agent
+    /// between turns gives up the input it had yet to take, as a stopped turn gives up
+    /// what was queued for it, and leaves its deliveries pending. An agent with no turn
+    /// to stop gives up the foreground work its host started for it, such as a script,
+    /// as a stopped turn gives up its own. Each of those counts once.
     ///
     /// Child agents are spared and restarted by `continue`; a holder keeps
     /// waiting for them, shown interrupted, until input redirects it (`redirect`).
@@ -25,36 +30,47 @@ impl SessionRuntime {
     /// jobs, so the turn cannot unwind otherwise. Cancelling a script cancels what
     /// it launched.
     pub(super) fn stop_turns(&self, state: &mut CoreState, root: &AgentId) -> usize {
-        let (mut stopped, mut blocking) = (Vec::new(), Vec::new());
+        let mut blocking = Vec::new();
         let mut count = state.jobs.preempt_unbegun();
         for agent in state.agents.within(root) {
             let work = state.jobs.live_work(&agent);
+            // No turn of its own left such work running: its host started it.
+            let hosted = state.jobs.uncancelled(&work.blocking);
             let takes = driver::takes_deliveries(state, &agent);
+            let queued = state.agents.queued(&agent);
             let facts = state.agents.get_mut(&agent).expect("listed agents run");
-            match facts.turn {
-                Turn::Busy if work.children => drop(facts.set_turn(Turn::Held)),
+            let stopped = match facts.turn {
+                Turn::Busy if work.children => {
+                    drop(facts.set_turn(Turn::Held));
+                    // A held child keeps what it was sent for when its wait goes on.
+                    if agent == *root {
+                        state.agents.hold(&agent, None);
+                    }
+                    true
+                }
                 Turn::Busy => {
                     facts.stop();
-                    // Input behind it has no turn left to join or follow; what
-                    // arrives from here on is new input.
                     state.agents.hand_back(&agent, &state.jobs);
+                    state.agents.hold(&agent, None);
+                    true
                 }
-                Turn::Held | Turn::Cancelled(Was::Held) => continue,
+                Turn::Held | Turn::Cancelled(Was::Held) => hosted,
                 Turn::Idle | Turn::Stopping | Turn::Parked(_) | Turn::Cancelled(Was::Idle) => {
                     let waits = takes && facts.turn == Turn::Idle;
                     // What begins an invocation yet to begin stays: its owner counted it.
                     let rejected = state.agents.hand_back(&agent, &state.jobs);
-                    count += usize::from(rejected || waits);
-                    continue;
+                    if queued {
+                        state.agents.hold(&agent, None);
+                    }
+                    rejected || waits || queued || hosted
                 }
-            }
-            // Blocking work is cancelled either way, each committing an error result
+            };
+            count += usize::from(stopped);
+            // Blocking work is cancelled either way: a turn's commits an error result
             // that `continue` resumes from.
             blocking.extend(work.blocking);
-            stopped.push(agent);
         }
         (self.jobs).cancel_trees(state, blocking, CancelScope::Outcome);
-        count += stopped.len();
         if count > 0 {
             state.agents.set_flow(Flow::Paused);
         }
@@ -102,7 +118,7 @@ impl SessionRuntime {
         let _ = self.store.until_after(running, published).await;
     }
 
-    /// Queue `command` for the root, in one commit with the release of every
+    /// Give the root what was `submitted`, in one commit with the release of every
     /// link new input breaks: the foreground child invocations held turns wait
     /// on, at every depth, and the root's suspended ones. They go on in the
     /// background and the waits return. A held descendant has no input to join,
@@ -110,24 +126,54 @@ impl SessionRuntime {
     /// it: one whose child it held, or stopped before it began, ends interrupted
     /// in the same commit, so its call reads so. Queued input joins the root's
     /// turn at its next request; a direct prompt ends a turn that held what was
-    /// released, to start the next. Refused as the session refuses input.
+    /// released, to start the next. While a stop holds the root's queue, input
+    /// queued by a caller that had not seen the stop waits with it and breaks
+    /// nothing; from one that had, it is a new prompt, taken after what is held,
+    /// with which it is admitted as one submission or refused whole, queueing
+    /// nothing. A direct prompt runs ahead of what the stop holds, which joins
+    /// its first request: refused where the session would refuse that. Refused as
+    /// the session refuses input.
     pub(super) async fn redirect(
         self: &Arc<Self>,
         root: &AgentId,
-        command: AgentCommand,
-    ) -> Result<(), HarnessError> {
+        submitted: Submitted,
+    ) -> Result<Vec<RowId>, HarnessError> {
         self.settle_interrupts().await;
-        let (root, jobs) = (root.clone(), self.jobs.clone());
+        let (root, jobs, runtime) = (root.clone(), self.jobs.clone(), self.clone());
         let queue = move |state: &CoreState| {
-            let admitted = state.phase().admits(Command::Start);
+            let admitted = state.admits(Command::Start);
             let Some(facts) = state.agents.get(&root).filter(|_| admitted.is_ok()) else {
-                let refusal = || refused_input(state.phase());
-                command.refuse(refusal);
+                let refusal = || refused_input(state);
+                if let Submitted::Prompt(command) = submitted {
+                    command.refuse(refusal);
+                }
                 return Err(refusal());
             };
+            // While a stop holds the queue, what a caller that had not seen it queues
+            // waits with it; a new prompt, queued or direct, is admitted with it.
+            let behind = matches!(&submitted,
+                Submitted::Queued { seen, .. } if state.agents.behind(&root, *seen));
+            let submitted = match submitted {
+                Submitted::Queued { inputs, .. } if behind => {
+                    let held =
+                        move |state: &mut CoreState, _: &[_]| state.agents.queue(&root, inputs);
+                    return Ok(Plan::new(Vec::new(), held));
+                }
+                submitted => submitted,
+            };
+            if state.agents.holding(&root) {
+                // A direct prompt goes first, its selection moving the root before
+                // what is held joins its request.
+                let (ahead, more) = match &submitted {
+                    Submitted::Queued { inputs, .. } => (None, inputs.as_slice()),
+                    Submitted::Prompt(AgentCommand::Input { input, .. }) => (Some(input), &[][..]),
+                    Submitted::Prompt(_) => (None, &[][..]),
+                };
+                runtime.admits_held(state, &root, (ahead, more), &Selection::default())?;
+            }
             let held = state.agents.turned(&Turn::Held);
             let links = state.jobs.releases(&root, &held);
-            let joins = matches!(command, AgentCommand::QueuedInputs(_));
+            let joins = matches!(submitted, Submitted::Queued { .. });
             let ends =
                 !joins && facts.turn == Turn::Busy && links.iter().any(|(_, owner)| owner == &root);
             let released = crate::job::release_records(&links);
@@ -148,7 +194,17 @@ impl SessionRuntime {
                 // Each link the interrupt stopped ends interrupted now, so its
                 // released wait returns that, and `continue` resumes it.
                 jobs.conclude(state, crate::job::Concluding::Released(&links));
-                state.agents.send(&root, command);
+                match submitted {
+                    Submitted::Prompt(command) => {
+                        state.agents.send(&root, command);
+                        Vec::new()
+                    }
+                    Submitted::Queued { inputs, .. } => {
+                        let facts = state.agents.get_mut(&root).expect("the root runs");
+                        facts.stopped = false;
+                        state.agents.queue(&root, inputs)
+                    }
+                }
             }))
         };
         self.store.commit(Command::Journal, queue).await
@@ -171,9 +227,9 @@ impl SessionRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::agent::tests::*;
-    use crate::job::JobState;
+    use crate::tests::new_id;
+    use skyhook_display::job::{JobEnd, JobState};
     use std::assert_matches;
 
     /// Root → child → grandchild, interrupted while the grandchild streams beside
@@ -203,21 +259,98 @@ mod tests {
         let sessions = root.path().join("sessions");
         let harness = test_harness(root.path(), &sessions, provider.clone()).await;
         let session = if durable {
-            harness.new_session().await.unwrap()
+            harness.new_session(new_id()).await.unwrap()
         } else {
             ephemeral_session(&harness).await
         };
         let parent = spawn_prompt(&session, "delegate");
         provider.held(2).await;
         let child = session.root.child(1);
-        let running =
-            |job: &crate::job::JobEnvelope| job.tool == "exec" && job.state == JobState::Running;
+        let running = |job: &skyhook_display::job::JobEnvelope| {
+            job.spec.tool == "exec" && job.state == JobState::Running
+        };
         let exec = job_found(&session, &child, running).await;
         assert_eq!(session.interrupt().await, 3);
         assert_eq!(turn(&session, &child), Turn::Held);
         assert_eq!(turn(&session, &session.root), Turn::Held);
         until(&session, exec, |job| job.state == JobState::Cancelled).await;
         (root, harness, provider, session, parent)
+    }
+
+    /// An interrupt stops the script a host started for a root with no turn to stop,
+    /// and the child agent the script launched, as it stops a turn's: each agent once,
+    /// and nothing an interrupt after it finds left.
+    #[tokio::test]
+    async fn interrupt_stops_a_host_script_and_what_it_launched() {
+        let requests = Requests::default();
+        let provider = Script::new([Step::new(Vec::new()).midstream()], &requests);
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        let harness = test_harness(root.path(), &sessions, provider.clone()).await;
+        let session = ephemeral_session(&harness).await;
+        let script = session.start_script("await tool.agent({prompt: 'child'});");
+        let script = bounded(script).await.unwrap();
+        let job = script.job();
+        let ended = tokio::spawn(script.end());
+        provider.held(0).await;
+        assert_eq!(turn(&session, &session.root), Turn::Idle);
+        assert_eq!(session.interrupt().await, 2);
+        assert_matches!(
+            bounded(ended).await.unwrap(),
+            Err(HarnessError::Execution(_))
+        );
+        let launched = job_found(&session, &session.root, |job| job.spec.tool == "agent").await;
+        for job in [job, launched] {
+            until(&session, job, |job| job.state == JobState::Cancelled).await;
+        }
+        assert_eq!(session.interrupt().await, 0);
+        session.shutdown().await.unwrap();
+    }
+
+    /// An interrupt takes nothing from what `continue` restarts: a child that had
+    /// already failed under the foreground script it cancels is restarted by a
+    /// continue, live and once the session is reopened alike.
+    #[tokio::test]
+    async fn continue_restarts_the_failed_child_of_a_script_an_interrupt_cancelled() {
+        use skyhook_display::provider::ProviderErrorKind;
+        let source = "await tool.agent({prompt: 'child', depth: 0}); await sleep(60000);";
+        for reopened in [false, true] {
+            let call = tool_call(0, "script", "script", json!({"source": source}));
+            let steps = vec![
+                Step::new(response(vec![call])),
+                Step::fail(ProviderErrorKind::Protocol.error("not retried")),
+                Step::new(answer("continued")),
+                Step::new(answer("child resumed")),
+            ];
+            let provider = Script::new(steps, &Requests::default());
+            let root = tempfile::tempdir().unwrap();
+            let sessions = root.path().join("sessions");
+            let harness = test_harness(root.path(), &sessions, provider.clone()).await;
+            let session = harness.new_session(new_id()).await.unwrap();
+            let prompted = spawn_prompt(&session, "delegate");
+            let failed = |job: &skyhook_display::job::JobEnvelope| {
+                job.spec.tool == "agent" && job.state == JobState::Failed
+            };
+            job_found(&session, &session.root, failed).await;
+            session.interrupt().await;
+            drop(bounded(prompted).await);
+            let session = match reopened {
+                true => {
+                    let id = session.id();
+                    bounded(session.shutdown()).await.unwrap();
+                    session.close().await.unwrap();
+                    harness.resume_session(id).await.unwrap()
+                }
+                false => session,
+            };
+            let continued = bounded(session.continue_turn_with(Selection::default())).await;
+            assert_eq!(
+                continued.unwrap().children_resumed,
+                1,
+                "reopened: {reopened}"
+            );
+            shutdown_session(session).await;
+        }
     }
 
     /// Continuing a held chain restarts the grandchild, and the whole tree answers
@@ -246,6 +379,17 @@ mod tests {
         assert!(turn(&session, &child).interrupted());
         assert_eq!(bounded(session.continue_turn()).await.unwrap(), "");
         assert_eq!(bounded(parent).await.unwrap().unwrap(), "parent done");
+        // The interrupt journals how the exec it stopped ended, and no cancellation.
+        let records = session.runtime.store.records();
+        let ended = count!(
+            &records,
+            SessionEvent::JobFinished {
+                state: JobEnd::Cancelled,
+                ..
+            }
+        );
+        let recorded = count!(&records, SessionEvent::JobCancelRequested { .. });
+        assert_eq!((ended, recorded), (1, 0));
         session.shutdown().await.unwrap();
     }
 
@@ -265,7 +409,7 @@ mod tests {
             matches!(
                 refused,
                 Err(HarnessError::Session(SessionError::Refused(
-                    crate::session::SessionPhase::ShuttingDown
+                    skyhook_display::session::SessionPhase::ShuttingDown
                 )))
             ),
             "{refused:?}"
@@ -276,7 +420,9 @@ mod tests {
         let child = resumed.root.child(1);
         let delegated = async |owner: &AgentId| {
             let jobs = resumed.runtime.jobs.list(owner).await.unwrap();
-            jobs.into_iter().find(|job| job.tool == "agent").unwrap()
+            jobs.into_iter()
+                .find(|job| job.spec.tool == "agent")
+                .unwrap()
         };
         for owner in [&resumed.root, &child] {
             let state = delegated(owner).await.state;
@@ -306,7 +452,7 @@ mod tests {
         let child = session.root.child(1);
         for owner in [&session.root, &child] {
             let jobs = session.runtime.jobs.list(owner).await.unwrap();
-            let agent = jobs.iter().find(|job| job.tool == "agent").unwrap();
+            let agent = jobs.iter().find(|job| job.spec.tool == "agent").unwrap();
             until(&session, agent.id, |job| job.state == JobState::Interrupted).await;
         }
         assert_eq!(turn(&session, &child), INTERRUPTED);
@@ -363,7 +509,7 @@ mod tests {
         session.runtime.jobs.cancel(job).await.unwrap();
         provider.request(3).await;
         let jobs = session.runtime.jobs.list(&session.root).await.unwrap();
-        assert!(jobs.iter().any(|job| job.tool == "script"), "{jobs:?}");
+        assert!(jobs.iter().any(|job| job.spec.tool == "script"), "{jobs:?}");
         assert_eq!(session.interrupt().await, 1);
         let ended = bounded(parent).await.unwrap();
         assert_matches!(ended, Err(HarnessError::Interrupted));
@@ -467,7 +613,7 @@ mod tests {
         // The record the interrupt lands behind, and whose record it is.
         type Landing = (fn(&SessionEvent) -> bool, fn(&AgentId) -> AgentId);
         let delegated: Landing = (
-            |event| matches!(event, SessionEvent::JobCreated { tool, .. } if tool == "agent"),
+            |event| matches!(event, SessionEvent::JobCreated { spec, .. } if spec.tool == "agent"),
             AgentId::clone,
         );
         let launched: Landing = (
@@ -493,36 +639,31 @@ mod tests {
             let sessions = root.path().join("sessions");
             let harness = test_harness(root.path(), &sessions, provider.clone()).await;
             let session = ephemeral_session(&harness).await;
-            // Owner input behind the launch is handed back; the work that begins
-            // the child is not.
-            let (committed, owner_input) = oneshot::channel();
-            let input = queue::QueuedInput {
-                content: Vec::new(),
+            // Owner input behind the launch goes with the stopped turn; the work
+            // that begins the child does not.
+            let input = queue::Input {
+                content: vec![skyhook_display::session::UserPart::Text {
+                    text: "owner input".into(),
+                }],
                 attachments: Vec::new(),
                 options: Selection::default(),
-                cancellation: Default::default(),
-                committed,
             };
-            let (child, queued) = (
-                session.root.child(1),
-                AgentCommand::QueuedInputs(vec![input]),
-            );
+            let (child, queued) = (session.root.child(1), vec![input]);
             // Both queued behind the landing commit, ahead of the child's first take.
             let interrupting = session.clone();
             let lander = lander(&session.root);
             let interrupted = on_commit(&session.runtime.store, &lander, landing, move || {
                 interrupting.runtime.store.enqueue(move |state| {
-                    state.agents.send(&child, queued);
+                    state.agents.queue(&child, queued);
                 });
                 async move { interrupting.interrupt().await }
             });
             let interrupted = interrupted.await;
             let parent = spawn_prompt(&session, "delegate");
             assert_eq!(bounded(interrupted).await, stopped);
-            assert!(!matches!(bounded(owner_input).await, Ok(Ok(_))));
             assert_eq!(turn(&session, &session.root), Turn::Held);
             let jobs = session.runtime.jobs.list(&session.root).await.unwrap();
-            let delegation = jobs.iter().find(|job| job.tool == "agent").unwrap().id;
+            let delegation = jobs.iter().find(|job| job.spec.tool == "agent").unwrap().id;
             until(&session, delegation, |job| {
                 job.state == JobState::Interrupted
             })
@@ -531,7 +672,9 @@ mod tests {
             assert_eq!(turn(&session, &session.root.child(1)), INTERRUPTED);
             assert_eq!(bounded(session.continue_turn()).await.unwrap(), "");
             assert_eq!(bounded(parent).await.unwrap().unwrap(), "root done");
-            assert!(rendered(&provider.request(1).await).contains("child task"));
+            let resumed = provider.request(1).await;
+            let inputs = crate::agent::queue::tests::parent_inputs(resumed.messages());
+            assert_eq!(inputs, ["child task"]);
             session.shutdown().await.unwrap();
         }
     }
@@ -545,7 +688,7 @@ mod tests {
     #[tokio::test]
     async fn every_link_above_a_child_yet_to_begin_stops_and_resumes() {
         type Landing = fn(&SessionEvent) -> bool;
-        let created: Landing = |event| matches!(event, SessionEvent::JobCreated { arguments, .. } if arguments["prompt"] == "last");
+        let created: Landing = |event| matches!(event, SessionEvent::JobCreated { spec, .. } if spec.arguments["prompt"] == "last");
         let installed: Landing = |event| {
             matches!(event, SessionEvent::MessageCommitted { message: Message::User(parts) }
             if matches!(parts.as_slice(), [UserPart::Text { text }] if text == "last"))
@@ -570,7 +713,7 @@ mod tests {
             let session = if redirect {
                 ephemeral_session(&harness).await
             } else {
-                harness.new_session().await.unwrap()
+                harness.new_session(new_id()).await.unwrap()
             };
             let links: Vec<_> =
                 std::iter::successors(Some(session.root.clone()), |link| Some(link.child(1)))
@@ -610,7 +753,9 @@ mod tests {
             let resumed = harness.resume_session(id).await.unwrap();
             let delegation = async |owner: &AgentId| {
                 let jobs = resumed.runtime.jobs.list(owner).await.unwrap().into_iter();
-                jobs.into_iter().find(|job| job.tool == "agent").unwrap()
+                jobs.into_iter()
+                    .find(|job| job.spec.tool == "agent")
+                    .unwrap()
             };
             for link in &links {
                 let delegated = delegation(link).await;
@@ -638,12 +783,14 @@ mod tests {
         }
     }
 
-    /// An interrupt hands back the input an agent had yet to take. Between turns
-    /// that is a prompt and a queued batch, sent in the interrupt's own step, as
-    /// when the agent's loop has yet to come back for them; behind a turn the
-    /// interrupt stops, a prompt that would have followed it.
+    /// An interrupt hands back the prompts an agent had yet to take, and the root
+    /// holds its queued input, its turn as it was, until a direct prompt runs ahead
+    /// of it and takes it at its first request. Between turns that is a prompt and
+    /// a queued batch, sent in the interrupt's own step, as when the agent's loop
+    /// has yet to come back for them; behind a turn the interrupt stops, a prompt
+    /// that would have followed it.
     #[tokio::test]
-    async fn interrupt_hands_back_untaken_input() {
+    async fn interrupt_hands_back_untaken_prompts_and_holds_queued_input() {
         let steps = [
             Step::new(Vec::new()).midstream(),
             Step::new(answer("unprompted")),
@@ -655,22 +802,24 @@ mod tests {
         let session = ephemeral_session(&harness).await;
         let (runtime, root) = (session.runtime.clone(), session.root.clone());
         let (done, prompted) = oneshot::channel();
-        let (committed, queued) = oneshot::channel();
         let interrupt = move |state: &mut CoreState| {
             let prompt = AgentCommand::Input {
-                options: Selection::default(),
-                content: Vec::new(),
+                input: queue::Input {
+                    content: Vec::new(),
+                    attachments: Vec::new(),
+                    options: Selection::default(),
+                },
                 done: Some(RequestCompletion::Root(done)),
             };
-            let batch = queue::QueuedInput {
-                content: Vec::new(),
+            let input = queue::Input {
+                content: vec![skyhook_display::session::UserPart::Text {
+                    text: "queued".into(),
+                }],
                 attachments: Vec::new(),
                 options: Selection::default(),
-                cancellation: Default::default(),
-                committed,
             };
             state.agents.send(&root, prompt);
-            (state.agents).send(&root, AgentCommand::QueuedInputs(vec![batch]));
+            state.agents.queue(&root, vec![input]);
             runtime.stop_turns(state, &root)
         };
         assert_eq!(session.runtime.store.live(interrupt).await, 1);
@@ -678,12 +827,14 @@ mod tests {
         assert!(interrupted(
             bounded(prompted).await.map(|answer| answer.map(drop))
         ));
-        assert!(interrupted(
-            bounded(queued).await.map(|queued| queued.map(drop))
-        ));
+        assert_eq!(turn(&session, &session.root), Turn::Idle);
+        let root = session.root.clone();
+        let held = |state: &CoreState| state.agents.held(&root);
+        assert_eq!(session.runtime.store.read(held).unwrap(), ["queued"]);
 
         let first = spawn_prompt(&session, "first");
         provider.held(0).await;
+        assert!(rendered(&provider.request(0).await).contains("queued"));
         let second = spawn_prompt(&session, "second");
         until_queued(&session, &session.root).await;
         assert_eq!(session.interrupt().await, 1);
@@ -715,7 +866,7 @@ mod tests {
         let provider = scripted_provider(&Requests::default(), steps);
         let mut tools = ToolRegistryBuilder::default();
         let options = crate::tool::catalog::ToolOptions::default()
-            .job_role(crate::job::JobRole::Agent)
+            .job_role(skyhook_display::job::JobRole::Agent)
             .input();
         let prepared = Arc::new(tokio::sync::Semaphore::new(0));
         let gate = prepared.clone();
@@ -726,28 +877,30 @@ mod tests {
                 Ok(crate::tool::ToolOutput::default())
             }
         };
-        let registered = tools
-            .register_product::<skyhook_tools::arguments::Arguments, serde_json::Value, _, _>(
-                "delegate",
-                "Delegate.",
-                options,
-                preparing,
-            );
+        let registered = tools.register::<skyhook_tools::arguments::Arguments>(
+            "delegate",
+            "Delegate.",
+            options.result::<serde_json::Value>(),
+            crate::tests::producing(preparing),
+        );
         registered.unwrap();
         let sessions = root.path().join("sessions");
-        let builder = test_builder(root.path(), &sessions, provider, false);
-        let session = ephemeral_session(&builder.tools(tools.build()).build().await.unwrap()).await;
+        let harness = Harness::new(HarnessConfig {
+            tools: tools.build(),
+            ..test_config(root.path(), &sessions, provider, false)
+        });
+        let session = ephemeral_session(&harness.await.unwrap()).await;
         let parent = spawn_prompt(&session, "delegate");
-        let running = |job: &crate::job::JobEnvelope| {
-            job.tool == "delegate" && job.state == JobState::Running
+        let running = |job: &skyhook_display::job::JobEnvelope| {
+            job.spec.tool == "delegate" && job.state == JobState::Running
         };
         job_found(&session, &session.root, running).await;
         (root, session, prepared, parent)
     }
 
-    async fn delegated(session: &SessionHandle) -> Option<crate::job::JobEnvelope> {
+    async fn delegated(session: &SessionHandle) -> Option<skyhook_display::job::JobEnvelope> {
         let jobs = session.runtime.jobs.list(&session.root).await.unwrap();
-        jobs.into_iter().find(|job| job.tool == "delegate")
+        jobs.into_iter().find(|job| job.spec.tool == "delegate")
     }
 
     /// A redirect ends a link an interrupt stopped before its child began, here
@@ -769,8 +922,9 @@ mod tests {
             text: "redirect".into(),
             ..Default::default()
         };
-        let receipts = bounded(enqueue_prompts(&session, vec![redirect])).await;
-        assert!(receipts[0].is_ok());
+        bounded(enqueue_prompts(&session, vec![redirect]))
+            .await
+            .unwrap();
         assert_eq!(bounded(parent).await.unwrap().unwrap(), "redirected");
         let job = delegated(&session).await.unwrap();
         assert_eq!(job.state, JobState::Interrupted);
@@ -779,6 +933,7 @@ mod tests {
         let test = session.selection(Some(&model_ref("test")), None).unwrap();
         let continued = bounded(session.continue_turn_with(test)).await.unwrap();
         assert!(continued.children_resumed == 1 && continued.answer.is_none());
+        assert!(!continued.applied);
         // Only the call asked for again still waits for the permit.
         prepared.add_permits(1);
         assert_eq!(terminal(&session, job.id).await.state, JobState::Completed);
@@ -797,12 +952,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
         // No turn is scripted for the completion: the held window keeps it.
-        let builder = test_builder(root.path(), &sessions, provider.clone(), false);
-        let harness = builder.coalescing(inbox::Coalescing::held().0).build();
+        let harness = Harness::new(HarnessConfig {
+            coalescing: inbox::Coalescing::held().0,
+            ..test_config(root.path(), &sessions, provider.clone(), false)
+        });
         let harness = harness.await.unwrap();
         let session = ephemeral_session(&harness).await;
         let arguments = json!({"prompt": "child task", "bg": true});
-        let executor = &session.runtime.executor;
+        let executor = session.runtime.executor();
         let launched = executor.execute(session.root.clone(), "agent", arguments, None);
         let job = launched.await.unwrap().job;
         provider.held(0).await;
@@ -849,7 +1006,11 @@ mod tests {
         // A child parks only once nothing below it runs.
         until_parked(&session, &child).await;
         let owned = session.runtime.jobs.list(&child).await.unwrap();
-        let job = owned.iter().find(|job| job.tool == "agent").unwrap().id;
+        let job = owned
+            .iter()
+            .find(|job| job.spec.tool == "agent")
+            .unwrap()
+            .id;
         let restarted: fn(&SessionEvent) -> bool =
             |event| matches!(event, SessionEvent::JobStateChanged { .. });
         let interrupted = interrupt_on(&session, &child, restarted).await;
@@ -904,7 +1065,7 @@ mod tests {
         };
         // Interrupt, and register its settling, right behind the second call's
         // creation and ahead of its launch.
-        let created = |event: &SessionEvent| matches!(event, SessionEvent::JobCreated { arguments, .. } if arguments["prompt"] == "second");
+        let created = |event: &SessionEvent| matches!(event, SessionEvent::JobCreated { spec, .. } if spec.arguments["prompt"] == "second");
         let (interrupting, runtime) = (session.clone(), session.runtime.clone());
         let interrupted = on_commit(store, &session.root, created, move || {
             let mut interrupted = Box::pin(async move { interrupting.interrupt().await });
@@ -940,7 +1101,7 @@ mod tests {
         let (_root, harness, _provider, session, parent) = held_chain(true, recovered).await;
         let (id, store, jobs) = (session.id(), &session.runtime.store, &session.runtime.jobs);
         let launch = json!({"command": "sleep 30", "bg": true});
-        let executor = &session.runtime.executor;
+        let executor = session.runtime.executor();
         let exec = executor.execute(session.root.clone(), "exec", launch, None);
         let exec = exec.await.unwrap().job;
         until(&session, exec, |job| job.state == JobState::Running).await;
@@ -954,17 +1115,13 @@ mod tests {
                 Err(HarnessError::Session(SessionError::JournalFailed(_)))
             )
         };
-        // The redirect's release meets the failure, which its receipt reports.
+        // The redirect's release meets the failure.
         let queued = QueuedPrompt {
             text: "new direction".into(),
             ..QueuedPrompt::default()
         };
-        let receipts = bounded(session.enqueue_prompts(vec![queued])).await;
-        for receipt in receipts {
-            assert!(failed(
-                bounded(receipt.into_future()).await.map(|_| String::new())
-            ));
-        }
+        let queued = bounded(enqueue_prompts(&session, vec![queued])).await;
+        assert!(failed(queued.map(|_| String::new())));
         assert!(failed(bounded(session.prompt("new direction")).await));
         assert!(failed(bounded(parent).await.unwrap()));
         assert!(failed(session.continue_turn().await));
@@ -973,12 +1130,24 @@ mod tests {
         assert_eq!(store.records(), records);
         let viewed = session.store().observe().snapshot;
         assert!(viewed.phase.failure().is_some());
-        let interrupted = crate::session::AgentActivity::Stopped(TurnFailure::Interrupted);
+        let interrupted =
+            skyhook_display::session::AgentActivity::Stopped(TurnFailure::Interrupted);
         assert_eq!(viewed.activity[&session.root].state, interrupted);
         assert_eq!(viewed.jobs[&exec].state, JobState::Interrupted);
         // Remote startups stop with the rest of the session's work.
-        let remote = session.runtime.router.agent_environment().await;
-        let stopped = remote.err().map(|stopped| stopped.fault);
+        let build = crate::target::tests::definition("build", "/build", None);
+        let name = build.name.clone();
+        let targets = crate::target::TargetRegistry::from_definitions([build]).unwrap();
+        let subject = crate::tool::authorization::AuthorizationSubject {
+            agent: session.root.clone(),
+            job: exec,
+            parent: None,
+            capabilities: Default::default(),
+            cancellation: Default::default(),
+        };
+        let route = targets.route(&name).unwrap().into();
+        let remote = (session.runtime.router).prepare(route, Vec::new(), &subject);
+        let stopped = remote.await.err().map(|stopped| stopped.fault);
         assert_matches!(stopped, Some(crate::remote::RemoteFault::Cancelled));
         assert!(failed(
             bounded(session.shutdown()).await.map(|()| String::new())
@@ -989,18 +1158,21 @@ mod tests {
         let records = resumed.runtime.store.records();
         let released = events!(&records, SessionEvent::JobReleased { job } => *job);
         let held = resumed.runtime.jobs.list(&resumed.root).await.unwrap();
-        let held = held.into_iter().find(|job| job.tool == "agent").unwrap();
+        let held = held
+            .into_iter()
+            .find(|job| job.spec.tool == "agent")
+            .unwrap();
         assert!(released.contains(&held.id));
         assert_eq!(held.state, JobState::Interrupted);
         // Its call is answered as the released job, not as a failure.
         let answered = records.iter().find_map(|record| match &record.event {
             SessionEvent::MessageCommitted {
-                message: crate::session::Message::Tool(result),
+                message: skyhook_display::session::Message::Tool(result),
             } if record.agent == resumed.root && result.name == "agent" => Some(result),
             _ => None,
         });
         let answered = answered.unwrap();
-        let notice = crate::job::Notice::ChildReleased.as_str();
+        let notice = skyhook_display::job::Notice::ChildReleased.as_str();
         let view =
             json!({"id": held.id, "state": "interrupted", "presentation": {"notice": notice}});
         assert_eq!(answered.result, view);
@@ -1008,5 +1180,196 @@ mod tests {
         bounded(resumed.continue_turn()).await.unwrap();
         assert_eq!(terminal(&resumed, held.id).await.state, JobState::Completed);
         shutdown_session(resumed).await;
+    }
+
+    fn row(text: &str) -> crate::agent::QueuedPrompt {
+        crate::agent::QueuedPrompt {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    fn released(session: &SessionHandle) -> Vec<JobId> {
+        let records = session.runtime.store.records();
+        events!(&records, SessionEvent::JobReleased { job } => *job)
+    }
+
+    /// What every viewer reads the root to hold, once a stop holds it.
+    fn shown_held(session: &SessionHandle) -> Option<Vec<String>> {
+        let snapshot = session.store().observe().snapshot;
+        let root = snapshot
+            .activity
+            .get(&session.root)
+            .filter(|root| root.held)?;
+        Some(root.queued.iter().map(|row| row.text.clone()).collect())
+    }
+
+    /// An interrupt that holds only a background agent's link stops the session,
+    /// though the root was idle: a row from a viewer that had not seen it waits,
+    /// shown held to every viewer, and the link stays, until a new prompt takes the
+    /// row and itself and breaks the link.
+    #[tokio::test]
+    async fn a_late_row_waits_with_a_link_an_idle_roots_interrupt_held() {
+        let steps = [
+            Step::new(response(vec![delegation("grandchild", 0)])),
+            Step::new(Vec::new()).midstream(),
+            Step::new(answer("root on both")),
+        ];
+        let provider = Script::new(steps, &Requests::default());
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        let harness = test_harness(root.path(), &sessions, provider.clone()).await;
+        let session = ephemeral_session(&harness).await;
+        let arguments = json!({"prompt": "child task", "bg": true, "depth": 1});
+        let executor = session.runtime.executor();
+        let launched = executor.execute(session.root.clone(), "agent", arguments, None);
+        launched.await.unwrap();
+        provider.held(1).await;
+        let child = session.root.child(1);
+        activity_is(&session, &child, |state| {
+            matches!(
+                state,
+                skyhook_display::session::AgentActivity::WaitingChildren
+            )
+        })
+        .await;
+        assert!(session.interrupt().await >= 1);
+        assert_eq!(turn(&session, &session.root), Turn::Idle);
+        bounded(
+            session.enqueue_prompts(vec![row("late-row")], skyhook_display::agent::Seen::At(0)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(turn(&session, &child), Turn::Held);
+        assert!(released(&session).is_empty());
+        assert_eq!(shown_held(&session).unwrap(), ["late-row"]);
+        bounded(enqueue_prompts(&session, vec![row("new-prompt")]))
+            .await
+            .unwrap();
+        let request = rendered(&provider.request(2).await);
+        let (late, new) = (request.find("late-row"), request.find("new-prompt"));
+        assert!(late.is_some() && late < new, "{request}");
+        assert_eq!(released(&session).len(), 1);
+        session.shutdown().await.unwrap();
+    }
+
+    /// Cancelling one of two children a held root waits on leaves it held on the
+    /// other: a row from a viewer that had not seen the interrupt waits, and the
+    /// other link stays.
+    #[tokio::test]
+    async fn cancelling_one_of_two_held_children_keeps_the_root_held_on_the_other() {
+        let calls = vec![
+            tool_call(0, "a", "agent", json!({"prompt": "a task", "depth": 0})),
+            tool_call(1, "b", "agent", json!({"prompt": "b task", "depth": 0})),
+        ];
+        let steps = [
+            Step::new(response(calls)),
+            Step::new(Vec::new()).midstream(),
+            Step::new(Vec::new()).midstream(),
+        ];
+        let provider = Script::new(steps, &Requests::default());
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        let harness = test_harness(root.path(), &sessions, provider.clone()).await;
+        let session = ephemeral_session(&harness).await;
+        let _parent = spawn_prompt(&session, "delegate twice");
+        provider.held(1).await;
+        provider.held(2).await;
+        root_waiting(&session).await;
+        assert!(session.interrupt().await >= 1);
+        let jobs = session.runtime.jobs.list(&session.root).await.unwrap();
+        let agents: Vec<_> = jobs.iter().filter(|job| job.spec.tool == "agent").collect();
+        session.runtime.jobs.cancel(agents[0].id).await.unwrap();
+        assert_eq!(turn(&session, &session.root), Turn::Held);
+        bounded(
+            session.enqueue_prompts(vec![row("late-row")], skyhook_display::agent::Seen::At(0)),
+        )
+        .await
+        .unwrap();
+        assert!(released(&session).is_empty());
+        assert_eq!(shown_held(&session).unwrap(), ["late-row"]);
+        session.shutdown().await.unwrap();
+    }
+
+    /// Once the last link that held the queue ends through another agent, as a
+    /// person cancels the background holder's child and the holder runs on, the
+    /// idle root takes the row the hold held.
+    #[tokio::test]
+    async fn a_late_row_runs_once_the_hold_that_held_it_ends() {
+        let steps = [
+            Step::new(response(vec![delegation("grandchild", 0)])),
+            Step::new(Vec::new()).midstream(),
+            Step::new(Vec::new()).midstream(),
+            Step::new(Vec::new()).midstream(),
+        ];
+        let provider = Script::new(steps, &Requests::default());
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        let harness = test_harness(root.path(), &sessions, provider.clone()).await;
+        let session = ephemeral_session(&harness).await;
+        let arguments = json!({"prompt": "child task", "bg": true, "depth": 1});
+        let executor = session.runtime.executor();
+        let launched = executor.execute(session.root.clone(), "agent", arguments, None);
+        launched.await.unwrap();
+        provider.held(1).await;
+        let child = session.root.child(1);
+        activity_is(&session, &child, |state| {
+            matches!(
+                state,
+                skyhook_display::session::AgentActivity::WaitingChildren
+            )
+        })
+        .await;
+        assert!(session.interrupt().await >= 1);
+        let late =
+            session.enqueue_prompts(vec![row("late-row")], skyhook_display::agent::Seen::At(0));
+        bounded(late).await.unwrap();
+        assert_eq!(shown_held(&session).unwrap(), ["late-row"]);
+        let jobs = session.runtime.jobs.list(&child).await.unwrap();
+        let grandchild = jobs.iter().find(|job| job.spec.tool == "agent").unwrap().id;
+        session.runtime.jobs.cancel(grandchild).await.unwrap();
+        // The holder's run-on request and the root's, in either order.
+        let requests = [provider.request(2).await, provider.request(3).await];
+        assert!(
+            requests
+                .iter()
+                .any(|request| rendered(request).contains("late-row"))
+        );
+        session.shutdown().await.unwrap();
+    }
+
+    /// Cancelling every child a held root waits on, one right after the other, runs
+    /// the root on once, with their results.
+    #[tokio::test]
+    async fn cancelling_every_held_child_runs_the_root_on() {
+        for children in [2, 3] {
+            let call = |index: u32| {
+                let id = format!("child-{index}");
+                let arguments = json!({"prompt": format!("{id} task"), "depth": 0});
+                tool_call(index, &id, "agent", arguments)
+            };
+            let calls = (0..children).map(call).collect();
+            let held = (0..children).map(|_| Step::new(Vec::new()).midstream());
+            let steps = std::iter::once(Step::new(response(calls)))
+                .chain(held)
+                .chain([Step::new(answer("ran on"))]);
+            let provider = Script::new(steps, &Requests::default());
+            let root = tempfile::tempdir().unwrap();
+            let sessions = root.path().join("sessions");
+            let harness = test_harness(root.path(), &sessions, provider.clone()).await;
+            let session = ephemeral_session(&harness).await;
+            let parent = spawn_prompt(&session, "delegate");
+            for request in 1..=children {
+                provider.held(request as usize).await;
+            }
+            root_waiting(&session).await;
+            assert!(session.interrupt().await >= 1);
+            let jobs = session.runtime.jobs.list(&session.root).await.unwrap();
+            for job in jobs.iter().filter(|job| job.spec.tool == "agent") {
+                session.runtime.jobs.cancel(job.id).await.unwrap();
+            }
+            assert_eq!(bounded(parent).await.unwrap().unwrap(), "ran on");
+            session.shutdown().await.unwrap();
+        }
     }
 }

@@ -13,6 +13,8 @@ mod std_impls;
 pub use node::{Entry, Map, Node, Number, Source, Value};
 pub use skyhook_macros::Decode;
 
+use crate::enums::NamedEnum;
+
 /// One step from a value to one within it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Segment {
@@ -83,14 +85,58 @@ impl fmt::Display for Diagnostics {
     }
 }
 
+/// What the process decoding a document may consult on the document's behalf.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// Its own environment, files and commands: the document is the process's own.
+    #[default]
+    Process,
+    /// Only what the document writes: its author may not have the process read anything
+    /// for it.
+    Document,
+}
+
+/// Who writes a document a host layers, most trusted first: the host's operator, whose
+/// entries the session's user may name but neither read nor change, or the session's
+/// user. A host whose documents are all its user's own writes each as
+/// [`User`](Self::User).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, NamedEnum,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Layer {
+    System,
+    #[default]
+    User,
+}
+
 /// The walk's place in the document and what it has refused.
 #[derive(Debug, Default)]
 pub struct Context {
     path: Vec<Segment>,
     diagnostics: Vec<Diagnostic>,
+    reach: Reach,
 }
 
 impl Context {
+    /// A walk of a document that may have the process consult what `reach` allows for
+    /// a value its user writes.
+    pub fn reaching(reach: Reach) -> Self {
+        Self {
+            reach,
+            ..Self::default()
+        }
+    }
+
+    /// What the process may consult for `node`: anything for a value the system's layer
+    /// writes, and what the walk allows for one its user writes.
+    pub fn reach(&self, node: &Node) -> Reach {
+        match node.at.layer {
+            Layer::System => Reach::Process,
+            Layer::User => self.reach,
+        }
+    }
+
     /// Refuse `node` at the walk's place.
     pub fn error(&mut self, node: &Node, message: impl fmt::Display) {
         self.report(&node.at, Vec::new(), message);
@@ -159,6 +205,10 @@ impl Context {
 
 /// A value decoded from a node of a configuration document.
 pub trait Decode: Sized {
+    /// Whether the value is a mapping of entries by name, which a later layer of a
+    /// document replaces one entry at a time.
+    const NAMED: bool = false;
+
     /// The value, or `None` once the context holds why not.
     fn decode(node: &Node, cx: &mut Context) -> Option<Self>;
 
@@ -172,6 +222,10 @@ pub trait Decode: Sized {
 pub trait Fields: Sized {
     /// The keys `map` may hold for this type; a tag among them can choose the rest.
     fn keys(map: &Map, keys: &mut Vec<&'static str>);
+
+    /// The keys this type always reads whose values are named entries
+    /// ([`Decode::NAMED`]).
+    fn named(_names: &mut Vec<&'static str>) {}
 
     /// The value from `map`, the mapping `node` holds. A key this type requires and
     /// `map` lacks is added to `missing`, for the containing mapping to report.
@@ -189,6 +243,10 @@ impl<T: Fields> Fields for Option<T> {
         T::keys(map, keys);
     }
 
+    fn named(names: &mut Vec<&'static str>) {
+        T::named(names);
+    }
+
     fn decode_fields(
         node: &Node,
         map: &Map,
@@ -202,6 +260,14 @@ impl<T: Fields> Fields for Option<T> {
             false => Some(None),
         }
     }
+}
+
+/// The keys of a mapping decoded as `T` whose values are named entries, which a host
+/// layering documents of `T` replaces one entry at a time.
+pub fn named_keys<T: Fields>() -> Vec<&'static str> {
+    let mut names = Vec::new();
+    T::named(&mut names);
+    names
 }
 
 /// A mapping decoded as `T`: every key it does not take and every key it lacks refused
@@ -220,16 +286,9 @@ pub fn decode_mapping<T: Fields>(node: &Node, cx: &mut Context) -> Option<T> {
             true
         }
     });
-    for entry in map
-        .iter()
-        .filter(|entry| !keys.contains(&entry.key.as_str()))
-    {
-        let message = format!(
-            "unknown field `{}`, expected one of {}",
-            entry.key,
-            one_of(&keys)
-        );
-        cx.within(Segment::Key(entry.key.clone()), |cx| {
+    for (key, entry) in map.iter().filter(|(key, _)| !keys.contains(&key.as_str())) {
+        let message = format!("unknown field `{key}`, expected one of {}", one_of(&keys));
+        cx.within(Segment::Key(key.clone()), |cx| {
             cx.report(&entry.at, Vec::new(), message)
         });
     }
@@ -306,7 +365,7 @@ pub fn variant<T>(
         Some(map) if map.len() == 1 => map.iter().next(),
         _ => None,
     };
-    let Some(entry) = entry else {
+    let Some((key, entry)) = entry else {
         let found = match node.as_map() {
             Some(map) => format!("{} keys", map.len()),
             None => node.kind().to_owned(),
@@ -318,15 +377,11 @@ pub fn variant<T>(
         );
         return None;
     };
-    cx.within(Segment::Key(entry.key.clone()), |cx| {
-        if names.contains(&entry.key.as_str()) {
-            return decode(&entry.key, &entry.value, cx);
+    cx.within(Segment::Key(key.clone()), |cx| {
+        if names.contains(&key.as_str()) {
+            return decode(key, &entry.value, cx);
         }
-        let message = format!(
-            "unknown variant `{}`, expected one of {}",
-            entry.key,
-            one_of(names)
-        );
+        let message = format!("unknown variant `{key}`, expected one of {}", one_of(names));
         cx.report(&entry.at, Vec::new(), message);
         None
     })
@@ -379,7 +434,7 @@ pub fn json(node: &Node) -> serde_json::Value {
         Value::Map(map) => {
             let entries = map
                 .iter()
-                .map(|entry| (entry.key.clone(), json(&entry.value)));
+                .map(|(key, entry)| (key.clone(), json(&entry.value)));
             serde_json::Value::Object(entries.collect())
         }
     }
@@ -414,6 +469,7 @@ mod tests {
                 file: Some(file.clone()),
                 line: *line,
                 column: 1,
+                layer: Layer::User,
             };
             let value = match value {
                 serde_json::Value::Null => Value::Null,
@@ -434,7 +490,7 @@ mod tests {
                     for (key, value) in entries {
                         let value = build(value, file, line);
                         let at = value.at.clone();
-                        map.insert(Entry { key, at, value });
+                        map.insert(key, Entry { at, value });
                     }
                     Value::Map(map)
                 }

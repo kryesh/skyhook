@@ -1,31 +1,37 @@
 //! The agent tool: launching a child agent for a call, and restarting or resuming
 //! one its owner's job runs again.
 
-use crate::session::TodoItem;
-use std::sync::{Arc, OnceLock, Weak};
+use crate::config::mode::Instructions;
+use skyhook_display::session::TodoItem;
+use std::sync::{Arc, Weak};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::config::mode::{Mode, ModeName};
-use crate::identity::AgentId;
 use crate::tool::catalog::{RegistryError, TARGET, ToolOptions};
-use crate::tool::policy::{Capability, CapabilitySet};
 use crate::{
-    provider::model::{ModelEntry, ModelRef},
-    session::{CoreState, Message, Plan, SessionEvent, UserPart},
+    provider::ModelEntry,
+    session::{CoreState, Plan},
     tool::{ToolError, ToolRegistryBuilder, catalog},
+};
+use skyhook_display::config::mode::Mode;
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::identity::AgentId;
+use skyhook_display::tool::policy::{Capability, CapabilitySet};
+use skyhook_display::{
+    provider::model::ModelRef,
+    session::{Message, SessionEvent, UserPart},
 };
 use skyhook_tools::diagnostic::FailureSite;
 use skyhook_worker::diagnostic::{Effects, Operation, Subject};
 use skyhook_worker::job::JobId;
 
 use super::{
-    AgentCommand, AgentLaunch, HarnessError, Invocation, SessionRuntime, TurnFailure,
+    AgentLaunch, HarnessError, Invocation, SessionRuntime, TurnFailure,
     launch::ChildAnswer,
-    queue::QueuedInput,
+    queue::Input,
     tools::{harness_error, runtime_unavailable},
 };
 
@@ -44,9 +50,9 @@ pub(super) struct AgentArgs {
     #[schemars(skip)]
     pub(super) mode: Option<String>,
     #[schemars(skip)]
-    pub(super) target: Option<skyhook_tools::target::TargetRef>,
+    pub(super) target: Option<skyhook_config::target::TargetRef>,
     /// Child workspace override: absolute, or relative to the workspace selected by target;
-    /// on the session host, created if missing
+    /// on root, created if missing
     pub(super) workspace: Option<skyhook_worker::op::TargetPath>,
 }
 
@@ -55,13 +61,6 @@ pub(super) struct AgentArgs {
 #[derive(Deserialize)]
 pub(crate) struct Brief {
     pub(crate) prompt: String,
-}
-
-/// Whether an agent holding `capabilities` may give a child this mode: it carries a
-/// hint and grants nothing the agent lacks.
-fn offers_mode(mode: &Mode, capabilities: &CapabilitySet) -> bool {
-    let held = |capability: &Capability| capabilities.contains(capability);
-    mode.hint.is_some() && mode.capabilities.iter().all(held)
 }
 
 /// A nullable choice among `(name, description)` pairs; None without any.
@@ -80,30 +79,30 @@ fn choice_input(summary: &str, choices: &[(&str, String)]) -> Option<Value> {
 
 pub(super) fn register_child_agent(
     builder: &mut ToolRegistryBuilder,
-    runtime_slot: Arc<OnceLock<Weak<SessionRuntime>>>,
+    runtime: Weak<SessionRuntime>,
     models: &indexmap::IndexMap<ModelRef, ModelEntry>,
-    modes: &super::builder::Modes,
+    modes: &super::Modes,
 ) -> Result<(), RegistryError> {
     let hinted = |(name, entry): (&ModelRef, &ModelEntry)| {
         let hint = entry.profile.hint.as_ref()?;
         Some((name.to_string(), format!(": {hint}")))
     };
     let models: Vec<_> = models.iter().filter_map(hinted).collect();
-    let modes = (modes.configured()).map_or_else(Default::default, |(modes, _)| modes.clone());
-    builder.register_checked(
-        crate::tool::builtins::names::AGENT,
-        "Start a child agent. Names are unique among your own installed children, including terminal children; other callers may reuse the same names. Send follow-ups or answers (keyed by question header for merged questions) with control({job: id, send: ...}); they arrive at its next model-request boundary. Earlier replies arrive as events; a foreground call's result carries them in `messages` instead. When a child asks, your own foreground call blocked on it moves to the background, so you can answer: an agent call returns the child's job in state waiting_input, a script call the script's job, still running; its question arrives as an event. Sending input to a completed, failed or interrupted child resumes its retained history under the same job ID",
-        ToolOptions::default().job_role(crate::job::JobRole::Agent)
+    let modes = modes.modes.clone();
+    builder.register(
+        skyhook_display::tool::names::AGENT,
+        "Start a child agent. Names are unique among your own installed children, including terminal children; other callers may reuse the same names. Send follow-ups or answers (keyed by question header for merged questions) with control({job: id, send: ...}); they arrive at its next model-request boundary. Earlier replies arrive as events; a foreground call's result carries them in `messages` instead. When a child asks, your own foreground call blocked on it moves to the background, so you can answer: an agent call returns the child's job in state waiting_input, a script call the script's job, still running; its question arrives as an event. Sending input to a completed, failed, interrupted or cancelled child resumes its retained history under the same job ID",
+        ToolOptions::default().job_role(skyhook_display::job::JobRole::Agent)
             .result::<crate::job::ChildResult>()
             .named()
             .requires(Capability::Agents)
-            .conditional_input(TARGET, Capability::Targets, skyhook_tools::target::TargetRef::schema())
+            .conditional_input(TARGET, Capability::Targets, skyhook_config::target::TargetRef::schema())
             .computed_input("model", move |_| {
                 let choices: Vec<_> = models.iter().map(|(name, text)| (name.as_str(), text.clone())).collect();
                 choice_input("Model for the child; omitted inherits yours", &choices)
             })
             .computed_input("mode", move |capabilities| {
-                let offered = modes.iter().filter(|(_, mode)| offers_mode(mode, capabilities));
+                let offered = modes.iter().filter(|(_, mode)| mode.offered_to(capabilities));
                 let choices: Vec<_> = offered
                     .map(|(name, mode)| {
                         let granted: Vec<_> = mode.capabilities.iter().map(|capability| capability.as_str()).collect();
@@ -115,16 +114,15 @@ pub(super) fn register_child_agent(
                 choice_input("Mode limiting what the child can do; omitted inherits what you can", &choices)
             })
             .background()
-            .input()
-            .job_location(|input: &AgentArgs| crate::tool::catalog::JobLocation {
+            .input(),
+        move |input: AgentArgs| {
+            let runtime = runtime.clone();
+            let job = Some(crate::tool::catalog::JobLocation {
                 target: input.target.clone(),
                 workspace: input.workspace.clone(),
-            }),
-        Ok,
-        move |input: AgentArgs| {
-            let runtime = runtime_slot.get().and_then(Weak::upgrade);
-            catalog::Invocation::reply(move |context| async move {
-                let runtime = runtime.ok_or_else(runtime_unavailable)?;
+            });
+            let invocation = catalog::Invocation::reply(move |context| async move {
+                let runtime = runtime.upgrade().ok_or_else(runtime_unavailable)?;
                 let owner = context.agent();
                 let unstarted = || ToolError::failed("parent agent never started")
                     .operation(Operation::Lookup, Subject::Label(format!("parent agent {owner}"))).effects(Effects::NotStarted);
@@ -145,6 +143,10 @@ pub(super) fn register_child_agent(
                     skyhook_tools::builtins::atomic::left_by(created, launch_error(error, &child))
                 })?;
                 run_child_request(&runtime, &context, &child, answer).await
+            });
+            Ok(catalog::Admitted {
+                job,
+                ..catalog::Admitted::host(invocation)
             })
         },
     )?;
@@ -152,7 +154,7 @@ pub(super) fn register_child_agent(
 }
 
 /// Why a child agent could not start, or start again.
-fn launch_error(error: HarnessError, child: &crate::identity::AgentId) -> ToolError {
+fn launch_error(error: HarnessError, child: &skyhook_display::identity::AgentId) -> ToolError {
     let subject = Subject::Label(format!("child agent {child}"));
     let error = match error {
         error if stopped_starting(&error) => (ToolError::interrupted()
@@ -195,14 +197,9 @@ fn child_launch(
     let (mode, capabilities) = match &input.mode {
         None => (None, caller.clone()),
         Some(name) => {
-            let offered = |(_, mode): &(&ModeName, &Mode)| offers_mode(mode, caller);
-            let Some((name, _)) = runtime
-                .harness
-                .modes
-                .configured()
-                .and_then(|(modes, _)| modes.get_key_value(name.as_str()))
-                .filter(offered)
-            else {
+            let offered = |(_, mode): &(&ModeName, &Mode<Instructions>)| mode.offered_to(caller);
+            let modes = &runtime.harness.modes.modes;
+            let Some((name, _)) = modes.get_key_value(name.as_str()).filter(offered) else {
                 return Err(invalid_argument(["mode"], format!("unknown mode `{name}`")));
             };
             // Interaction follows the caller, as the root's follows the host.
@@ -328,16 +325,13 @@ async fn owner_update(
         if facts.is_none_or(|facts| facts.invocation == Invocation::Resolved) {
             return restart(state, job, child, content, Some);
         }
-        let input = QueuedInput {
+        let input = Input {
             options: Default::default(),
             content,
             attachments: Vec::new(),
-            cancellation: Default::default(),
-            committed: oneshot::channel().0,
         };
-        let queued = AgentCommand::QueuedInputs(vec![input]);
         Ok(Plan::new(Vec::new(), move |state, _| {
-            state.agents.send(&child, queued);
+            state.agents.queue(&child, vec![input]);
             None
         }))
     };
@@ -375,7 +369,7 @@ fn restart<T: Send + 'static>(
 async fn run_child_request(
     runtime: &Arc<SessionRuntime>,
     context: &crate::tool::ToolContext,
-    child: &crate::identity::AgentId,
+    child: &skyhook_display::identity::AgentId,
     mut done_rx: super::launch::ChildAnswer,
 ) -> Result<String, ToolError> {
     let job = context.job();
@@ -395,7 +389,7 @@ async fn run_child_request(
                     .map_err(|_| failure(Operation::Receive, Effects::Unknown)(ToolError::failed("child agent stopped before returning a result")))?
                     .map_err(|error| failure(Operation::Wait, Effects::Unknown)(match error {
                         TurnFailure::Interrupted => ToolError::interrupted(),
-                        other => ToolError::failed(other),
+                        other => ToolError::failed(other.told_parent()),
                     }))?;
                 let inputs = context.drain_input_or_close().await;
                 if inputs.is_empty() { return Ok(reply); }
@@ -461,15 +455,18 @@ fn stopped_starting(error: &HarnessError) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::agent::tests::*;
-    use crate::provider::model::ModelProfile;
+    use crate::config::mode::Instructions;
+    use crate::session::{Schema, tests::host};
     use crate::tests::bounded;
+    use crate::tests::new_id;
+    use skyhook_display::provider::model::ModelProfile;
     use skyhook_tools::target::ExecutionLocation;
 
-    /// An agent may name only hinted models, and hinted modes within what it holds
-    /// itself; with none to name, the input is absent. A chosen mode is the child's.
+    /// An agent may name only hinted models and the modes offered to it, which it is told
+    /// per agent; with none to name, the input is absent. A chosen mode is the child's.
     #[tokio::test]
     async fn children_take_only_hinted_models_and_modes_their_parent_could_hold() {
-        use crate::config::mode::Mode;
+        use skyhook_display::config::mode::Mode;
         let root = tempfile::tempdir().unwrap();
         let requests = Requests::default();
         let agent_input = |index: usize, name: &str| {
@@ -480,10 +477,8 @@ mod tests {
                 .find(|tool| tool.name == "agent");
             agent.unwrap().input_schema["properties"][name].clone()
         };
-        let plain = builder(root.path(), requests.clone())
-            .build()
-            .await
-            .unwrap();
+        let plain = Harness::new(builder(root.path(), requests.clone()));
+        let plain = plain.await.unwrap();
         let session = ephemeral_session(&plain).await;
         session.prompt("root request").await.unwrap();
         assert!(agent_input(0, "model").is_null() && agent_input(0, "mode").is_null());
@@ -516,27 +511,22 @@ mod tests {
                     Some("Looks things up"),
                 ),
             ),
-            ("secret", mode(std::slice::from_ref(&read), None)),
         ];
         let cheap = ModelProfile {
             hint: Some("Cheap".parse().unwrap()),
             ..crate::tests::profile("cheap", false)
         };
         let provider = scripted_provider(&requests, (0..3).map(|_| answer("done")));
-        let harness = serving(root.path(), provider, [("cheap", cheap)])
-            .session_root(root.path().join("hinted"))
-            .max_child_depth(2)
-            .modes(
-                modes
-                    .map(|(name, mode)| (name.parse().unwrap(), mode))
-                    .into(),
-            )
-            .build()
-            .await
-            .unwrap();
+        let modes = modes.map(|(name, mode)| (name.parse().unwrap(), mode));
+        let harness = Harness::new(HarnessConfig {
+            max_child_depth: 2,
+            modes: Modes::of(modes.into(), mode_name("work")),
+            ..serving(root.path(), provider, [("cheap", cheap)])
+        });
+        let harness = harness.await.unwrap();
         let session = ephemeral_session(&harness).await;
         session.prompt("root request").await.unwrap();
-        // `work` holds no network, and `secret` has no hint.
+        // Only the modes offered to it are named: `work` holds no network.
         assert_eq!(agent_input(0, "model")["enum"], json!(["test/cheap", null]));
         let offered = agent_input(0, "mode");
         assert_eq!(offered["enum"], json!(["work", "scout", "idle", null]));
@@ -546,7 +536,7 @@ mod tests {
         assert!(!description.contains("interactive"));
 
         // Choices outside the offered enums are refused at admission.
-        for refused in ["{mode:'secret'}", "{mode:'online'}", "{model:'test'}"] {
+        for refused in ["{mode:'online'}", "{model:'test'}"] {
             let script =
                 format!("return (await tool.agent({{prompt:'no', ...{refused}}})).unwrap();");
             assert!(session.run_script(script).await.is_err(), "{refused}");
@@ -585,14 +575,14 @@ mod tests {
         use skyhook_worker::diagnostic::{Effects, Operation, Subject};
 
         let root = tempfile::tempdir().unwrap();
-        let harness = builder(root.path(), Requests::default())
-            .capabilities(Capability::ALL.into_iter().collect())
-            .build()
-            .await
-            .unwrap();
+        let harness = Harness::new(HarnessConfig {
+            modes: granting(&Capability::ALL),
+            ..builder(root.path(), Requests::default())
+        });
+        let harness = harness.await.unwrap();
         let session = ephemeral_session(&harness).await;
         for inherited in [false, true] {
-            let mut executor = session.runtime.executor.clone();
+            let mut executor = session.runtime.executor().clone();
             let mut args = json!({"prompt":"no"});
             if inherited {
                 executor = executor
@@ -629,7 +619,7 @@ mod tests {
     /// not hold is unknown to it, and a restart returns it to the mode it started in.
     #[tokio::test]
     async fn a_child_keeps_its_mode_through_depth_delegation_and_restart() {
-        use crate::config::mode::Mode;
+        use skyhook_display::config::mode::Mode;
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
         let requests = Requests::default();
@@ -639,7 +629,7 @@ mod tests {
             hint: Some("Hinted".parse().unwrap()),
         };
         let (read, write, agents) = (Capability::Read, Capability::Write, Capability::Agents);
-        let build = |scout: Mode, responses: Vec<Vec<ResponseEvent>>| {
+        let build = |scout: Mode<Instructions>, responses: Vec<Vec<ResponseEvent>>| {
             let provider = scripted_provider(&requests, responses);
             let modes = [
                 (
@@ -649,21 +639,19 @@ mod tests {
                 ("scout", scout),
             ];
             // No turn is scripted for the completions: the held window keeps them.
-            test_builder(root.path(), &sessions, provider, false)
-                .coalescing(inbox::Coalescing::held().0)
-                .max_child_depth(2)
-                .modes(
-                    modes
-                        .map(|(name, mode)| (name.parse().unwrap(), mode))
-                        .into(),
-                )
-                .build()
+            let modes = modes.map(|(name, mode)| (name.parse().unwrap(), mode));
+            Harness::new(HarnessConfig {
+                coalescing: inbox::Coalescing::held().0,
+                max_child_depth: 2,
+                modes: Modes::of(modes.into(), mode_name("work")),
+                ..test_config(root.path(), &sessions, provider, false)
+            })
         };
         let scout = mode(&[read.clone(), agents.clone()], "Scout.");
         let widen = tool_call(0, "widen", "agent", json!({"prompt": "no", "mode": "work"}));
         let responses = vec![answer("leaf"), response(vec![widen]), answer("held")];
         let session = build(scout.clone(), responses).await.unwrap();
-        let session = session.new_session().await.unwrap();
+        let session = session.new_session(new_id()).await.unwrap();
         let spawn = |depth: usize| {
             format!("return await tool.agent({{prompt:'go', mode:'scout', depth:{depth}}});")
         };
@@ -685,7 +673,7 @@ mod tests {
                 CapabilitySet::from_iter([read.clone(), agents.clone(), interactive.clone()])
             ]
         );
-        let job = events!(&records, SessionEvent::JobCreated { job, tool, .. } if tool == "agent" => *job)
+        let job = events!(&records, SessionEvent::JobCreated { job, spec, .. } if spec.tool == "agent" => *job)
             [1];
         {
             let captured = requests.lock().unwrap();
@@ -696,7 +684,7 @@ mod tests {
                     .any(|tool| tool.name == "agent")
             };
             assert_eq!((offers(0), offers(1)), (false, true));
-            let Some(crate::provider::protocol::Message::Tool(results)) =
+            let Some(skyhook_display::provider::protocol::Message::Tool(results)) =
                 captured[2].messages().last()
             else {
                 panic!("expected the refused delegation");
@@ -716,7 +704,7 @@ mod tests {
         resumed.runtime.jobs.send(job, json!("more")).await.unwrap();
         assert_eq!(
             terminal(&resumed, job).await.state,
-            crate::job::JobState::Completed
+            skyhook_display::job::JobState::Completed
         );
         let child = requests.lock().unwrap().last().unwrap().clone();
         assert!(
@@ -740,7 +728,8 @@ mod tests {
         shutdown_session(resumed).await;
         // As decoded from the journal: the first child recorded `scout`'s first
         // edition, with its hint, and the new child its second.
-        let opened = crate::session::SessionStore::open(&sessions, id, None).await;
+        let opened =
+            crate::session::SessionStore::open(&sessions, id, &host(), Schema::JOURNAL).await;
         let records = opened.unwrap().records();
         let recorded = events!(&records, SessionEvent::AgentStarted { mode: Some(mode), .. } if mode.name.as_str() == "scout" => mode.definition.clone());
         assert_eq!(
@@ -753,7 +742,7 @@ mod tests {
     /// edition once.
     #[tokio::test(flavor = "multi_thread")]
     async fn children_starting_together_record_their_mode_once() {
-        use crate::config::mode::Mode;
+        use skyhook_display::config::mode::Mode;
         let root = tempfile::tempdir().unwrap();
         let requests = Requests::default();
         let mode = |capabilities: &[Capability]| Mode {
@@ -766,16 +755,13 @@ mod tests {
             ("look", mode(&[Capability::Read])),
         ];
         let provider = scripted_provider(&requests, (0..8).map(|_| answer("done")));
-        let harness = test_builder(root.path(), &root.path().join("sessions"), provider, false)
-            .max_child_depth(1)
-            .modes(
-                modes
-                    .map(|(name, mode)| (name.parse().unwrap(), mode))
-                    .into(),
-            )
-            .build()
-            .await
-            .unwrap();
+        let modes = modes.map(|(name, mode)| (name.parse().unwrap(), mode));
+        let harness = Harness::new(HarnessConfig {
+            max_child_depth: 1,
+            modes: Modes::of(modes.into(), mode_name("work")),
+            ..test_config(root.path(), &root.path().join("sessions"), provider, false)
+        });
+        let harness = harness.await.unwrap();
         let session = ephemeral_session(&harness).await;
         let script = "const all = [...Array(8)].map(() => tool.agent({prompt:'go', mode:'look'})); \
                       return (await Promise.all(all)).length;";
@@ -800,14 +786,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let provider = scripted_provider(&Requests::default(), [answer("child done")]);
         // No turn is scripted for the completion: the held window keeps it.
-        let builder = test_builder(root.path(), &root.path().join("sessions"), provider, false);
-        let harness = builder.coalescing(inbox::Coalescing::held().0).build();
+        let harness = Harness::new(HarnessConfig {
+            coalescing: inbox::Coalescing::held().0,
+            ..test_config(root.path(), &root.path().join("sessions"), provider, false)
+        });
         let session = ephemeral_session(&harness.await.unwrap()).await;
-        let workspace = &session.runtime.harness.workspace;
+        let workspace = std::fs::canonicalize(root.path()).unwrap();
         std::fs::create_dir(workspace.join("sub")).unwrap();
         std::os::unix::fs::symlink("sub", workspace.join("alias")).unwrap();
         let arguments = json!({"prompt":"work", "workspace":"alias", "bg":true, "name":"worker"});
-        let executor = &session.runtime.executor;
+        let executor = session.runtime.executor();
         let launched = executor.execute(session.root.clone(), "agent", arguments, None);
         let launched = launched.await.unwrap();
         let written = workspace.join("alias");
@@ -817,7 +805,7 @@ mod tests {
             written.to_string_lossy().as_ref()
         );
         let job = terminal(&session, launched.job).await;
-        assert_eq!(job.location.workspace, crate::tests::text(&written));
+        assert_eq!(job.spec.location.workspace, crate::tests::text(&written));
         let records = session.runtime.store.records();
         let started = events!(&records, SessionEvent::AgentStarted { owner_job: Some(_), location, .. } => location.workspace.clone());
         let resolved = std::fs::canonicalize(workspace.join("sub")).unwrap();
@@ -839,6 +827,41 @@ mod tests {
             assert_eq!(refused.diagnostic().context.effects, effects, "{refused:?}");
             assert_eq!(fresh.is_dir(), effects == Effects::PartialChange);
         }
+        shutdown_session(session).await;
+    }
+
+    #[tokio::test]
+    async fn a_parent_is_told_only_the_class_of_its_childs_provider_failure() {
+        use skyhook_display::provider::ProviderErrorKind;
+        use skyhook_display::session::Failure;
+        let message = "HTTP 401 invalid x-api-key for model `fixture-large`; run `auth login`";
+        let requests = Requests::default();
+        let delegate = response(vec![tool_call(
+            0,
+            "delegate",
+            "agent",
+            json!({"prompt":"work"}),
+        )]);
+        let child = Step::fail(ProviderErrorKind::Authentication.error(message));
+        let steps = [Step::new(delegate), child, Step::new(answer("root done"))];
+        let provider = Script::new(steps, &requests);
+        let root = tempfile::tempdir().unwrap();
+        let harness = test_harness(root.path(), &root.path().join("sessions"), provider).await;
+        let session = ephemeral_session(&harness).await;
+        assert_eq!(session.prompt("delegate").await.unwrap(), "root done");
+        let records = session.runtime.store.records();
+        let results = events!(&records, SessionEvent::MessageCommitted { message: Message::Tool(result) } => result.clone());
+        let told = results
+            .iter()
+            .find(|result| result.name == "agent")
+            .unwrap();
+        assert_eq!(
+            told.result["error"],
+            "wait job 1 failed: the child's model request failed: Authentication"
+        );
+        let journaled = events!(&records, SessionEvent::AgentFailed { failure } => failure.clone());
+        let kept = Failure::Provider(message.into(), ProviderErrorKind::Authentication);
+        assert_eq!(journaled, [kept]);
         shutdown_session(session).await;
     }
 }

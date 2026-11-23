@@ -8,18 +8,22 @@ use serde_json::{Map, Value};
 use skyhook_base::decode::{Context, Decode, Fields, Node};
 
 use super::{
-    self as dialect, AdmissionError, BuildError, CodecName, Common, Connection, Dialect,
-    DialectConfig, DialectError, Login, ModelError, ModelSpec, Request, RequestSettings, Unset,
-    Wire, anthropic, codex, compatible, litellm, openai, openrouter,
+    self as dialect, AdmissionError, BuildError, Common, Connection, Dialect, DialectConfig,
+    DialectError, Login, ModelError, ModelSpec, Request, RequestSettings, Unset, Wire, anthropic,
+    codex, compatible, litellm, openai, openrouter,
 };
+use crate::config::object;
 use crate::provider::{
-    ProviderError,
-    ProviderErrorKind::Authentication,
-    dialect::LoginCommand,
-    model::{ModelName, ModelProfile, ProviderName},
+    dialect::{LoginCommand, LoginStore},
     settings::{Empty, MissingSetting, Patch, Settings},
 };
-use crate::{identity::HostName, yaml};
+use skyhook_display::identity::HostName;
+use skyhook_display::provider::CodecName;
+use skyhook_display::provider::{
+    ProviderError,
+    ProviderErrorKind::Authentication,
+    model::{ModelName, ModelProfile, ProviderName},
+};
 
 /// Where an entry's credentials come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +69,7 @@ impl<P: Patch, O> ProviderModels<P, O> {
     where
         O: Serialize,
     {
-        let mut fields = yaml::object(&self.options);
+        let mut fields = object(&self.options);
         fields.extend(self.defaults.fields());
         fields.insert("models".into(), serde_json::to_value(&self.models).unwrap());
         fields
@@ -215,26 +219,51 @@ providers! {
     Openrouter => openrouter,
 }
 
-/// The configuration file that defined an entry, and so where the state it
-/// owns is kept.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Where an entry was defined, and so where the logins of its provider are kept.
+#[derive(Clone, Default)]
 pub enum ConfigHome {
-    /// A document read from no file, homed in the user configuration directory.
+    /// A document read from no file: a login has nowhere to be kept.
     #[default]
     Unfiled,
+    /// A file: its logins are kept in `credentials/` beside it.
     File(PathBuf),
+    Store(Arc<dyn LoginStore>),
+}
+
+impl PartialEq for ConfigHome {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unfiled, Self::Unfiled) => true,
+            (Self::File(file), Self::File(other)) => file == other,
+            (Self::Store(store), Self::Store(other)) => Arc::ptr_eq(store, other),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ConfigHome {}
+
+impl Debug for ConfigHome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unfiled => f.write_str("Unfiled"),
+            Self::File(file) => f.debug_tuple("File").field(file).finish(),
+            Self::Store(_) => f.write_str("Store"),
+        }
+    }
 }
 
 impl ConfigHome {
-    /// Where the credentials `skyhook auth` stores are kept.
-    pub fn credentials(&self) -> Result<PathBuf, ProviderError> {
-        let directory = match self {
-            Self::Unfiled => crate::config::user_config_directory().ok_or_else(|| {
-                Authentication.error("Cannot locate the Skyhook configuration directory")
-            })?,
-            Self::File(file) => file.parent().unwrap_or(file).to_path_buf(),
-        };
-        Ok(directory.join("credentials"))
+    pub(crate) fn logins(&self) -> Result<Arc<dyn LoginStore>, ProviderError> {
+        match self {
+            Self::Unfiled => Err(Authentication
+                .error("A provider entry defined in no file has nowhere to keep a login")),
+            Self::File(file) => {
+                let directory = file.parent().unwrap_or(file).join("credentials");
+                Ok(Arc::new(super::logins::Directory(directory)))
+            }
+            Self::Store(store) => Ok(store.clone()),
+        }
     }
 }
 
@@ -250,11 +279,13 @@ pub struct RawProviderConfig {
     /// The file that defines the entry.
     #[decode(skip)]
     pub home: ConfigHome,
+    #[decode(skip)]
+    pub layer: skyhook_base::decode::Layer,
 }
 
 impl Serialize for RawProviderConfig {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut fields = yaml::object(&self.common);
+        let mut fields = object(&self.common);
         fields.insert(
             "dialect".into(),
             serde_json::to_value(self.settings.dialect()).unwrap(),
@@ -270,6 +301,7 @@ impl RawProviderConfig {
     }
 
     fn admitted(&mut self, node: &Node, cx: &mut Context) {
+        self.layer = node.at.layer;
         if let Some(file) = &node.at.file {
             self.home = ConfigHome::File(file.to_path_buf());
         }
@@ -338,13 +370,8 @@ impl<O: ProviderOptions> AdmittedEntry<O> {
                 let credentials = authentication
                     .clone()
                     .unwrap_or_else(|| self.connection.credentials(wire.key));
-                let provider = dialect::build(
-                    name.as_str(),
-                    wire,
-                    &self.connection,
-                    credentials,
-                    &mut resources,
-                )?;
+                let provider =
+                    dialect::build(name, wire, &self.connection, credentials, &mut resources)?;
                 Ok(BuiltModel {
                     name: model.clone(),
                     profile: admitted.profile.clone(),
@@ -360,8 +387,9 @@ mod tests {
     use super::*;
     use crate::{
         config::Config,
-        provider::{codec::CodecName, dialect::compatible, settings::Setting},
+        provider::{dialect::compatible, settings::Setting},
     };
+    use skyhook_display::provider::CodecName;
     use skyhook_media::ImageLimits;
 
     const LOCAL: &str = r#"
@@ -377,13 +405,23 @@ providers:
         max_output: 512
 "#;
 
+    /// A root in this process's working directory.
+    fn here() -> crate::agent::Root {
+        crate::agent::Root::Local(".".into())
+    }
+
     fn builds(text: &str) -> bool {
         let config = Config::from_yaml(text).unwrap();
         config
             .into_runtime()
             .and_then(|runtime| {
                 let model = runtime.select_model(&"local/local".parse().unwrap())?;
-                crate::agent::HarnessBuilder::configured(&model, ".", "test".parse().unwrap())
+                crate::agent::HarnessConfig::configured(
+                    &model,
+                    here(),
+                    ".",
+                    "test".parse().unwrap(),
+                )
             })
             .is_ok()
     }
@@ -393,7 +431,7 @@ providers:
     }
 
     fn admits(text: &str) -> bool {
-        crate::yaml::parse::<RawProviderConfig>(text)
+        skyhook_config::yaml::parse::<RawProviderConfig>(text)
             .ok()
             .and_then(|entry| entry.admit().ok())
             .is_some()
@@ -545,7 +583,7 @@ providers:
         for (field, expected) in [
             (
                 "    headers: {x-title: \"a\\nb\"}\n",
-                "`providers.local.headers.x-title`: literal is not a valid header value",
+                "`providers.local.headers.x-title`: its credential is not a valid header value",
             ),
             (
                 "    headers: {x-count: 1}\n",
@@ -601,22 +639,27 @@ providers:
         assert!(builds(&adaptive.replace("adaptive", "high")));
     }
 
-    /// A value missing when the provider is built is reported with its provider
-    /// and field.
+    /// A value missing when the provider is built is reported with its provider.
     #[test]
-    fn build_errors_name_the_provider_and_field() {
+    fn build_errors_name_the_provider() {
         let field = "    headers: {x-token: {env: SKYHOOK_TEST_UNSET_HEADER}}";
         let error = Config::from_yaml(&with(LOCAL, field))
             .unwrap()
             .into_runtime()
             .and_then(|runtime| {
                 let model = runtime.select_model(&"local/local".parse().unwrap())?;
-                crate::agent::HarnessBuilder::configured(&model, ".", "test".parse().unwrap())
+                crate::agent::HarnessConfig::configured(
+                    &model,
+                    here(),
+                    ".",
+                    "test".parse().unwrap(),
+                )
             })
             .err()
             .unwrap()
             .to_string();
-        let expected = "provider `local` could not be initialized: headers.x-token from env SKYHOOK_TEST_UNSET_HEADER: not set";
+        let expected =
+            "provider `local` could not be initialized: its credential could not be read";
         assert!(error.contains(expected), "{error}");
     }
 
@@ -655,9 +698,11 @@ providers:
                 tests::{tool_result, user},
             },
             http::tests::chat_request,
-            protocol::{AssistantItem, Binding, Message, ReplayFormat, ToolCall},
         };
         use serde_json::json;
+        use skyhook_display::provider::protocol::{
+            AssistantItem, Binding, Message, ReplayFormat, ToolCall,
+        };
         let text = LOCAL.replace(
             "        max_output: 512\n",
             "        max_output: 512\n      strict:\n        model: strict-model\n        max_context: 4096\n        max_output: 512\n        reasoning_replay: null\n        output_limit: max_tokens\n",

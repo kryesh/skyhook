@@ -1,6 +1,9 @@
 # Cargo build output, including generated embedded SSH shims.
 /target/
 
+# Release applications left by the container build.
+/bin/
+
 # Local Skyhook configuration, session data, and credentials.
 .skyhook/
 /config.yaml

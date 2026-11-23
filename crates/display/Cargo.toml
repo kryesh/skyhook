@@ -1,0 +1,37 @@
+[package]
+name = "skyhook-display"
+description = "Skyhook's display interface: a session's records and observable state, the operations a front end sends, their wire and the remote client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+chrono.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+indexmap.workspace = true
+jsonschema.workspace = true
+rmp-serde.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+serde_json.workspace = true
+serde_with.workspace = true
+skyhook-base.workspace = true
+skyhook-config.workspace = true
+skyhook-media.workspace = true
+skyhook-tools.workspace = true
+skyhook-worker.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+getrandom.workspace = true
+
+[dev-dependencies]
+image.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

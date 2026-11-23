@@ -7,12 +7,12 @@ use serde_json::{Map, Value};
 use struson::reader::JsonReader;
 
 use super::{
-    ElementPage, FieldPointer, MemberPage, OutputPreview, OutputTruncation, Presented, ToolError,
-    check_cancelled,
+    FieldPointer, Presented, ToolError, check_cancelled,
     json::saved_json,
     preview::{self, Accounting, Pooled},
     stream::JsonField,
 };
+use skyhook_display::job::output::{ElementPage, MemberPage, OutputPreview, OutputTruncation};
 
 /// Up to `limit` values of the container `json` is positioned at, from `index`.
 pub(super) fn page(
@@ -175,10 +175,10 @@ impl Container {
         }
     }
 
-    pub(super) fn unit(self) -> super::args::PageUnit {
+    pub(super) fn unit(self) -> skyhook_display::job::output::PageUnit {
         match self {
-            Self::Object => super::args::PageUnit::Members,
-            Self::Array => super::args::PageUnit::Elements,
+            Self::Object => skyhook_display::job::output::PageUnit::Members,
+            Self::Array => skyhook_display::job::output::PageUnit::Elements,
         }
     }
 }

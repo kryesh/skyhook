@@ -11,31 +11,31 @@ use std::{
 use super::{
     agent_state::agent_states,
     decode::*,
-    encode::json,
     history::since_agent_request,
     job::{JobRow, job_rows},
     message::Scope,
     requests::{Named, named_requests},
     *,
 };
-use crate::identity::{AgentId, SessionId};
 use crate::{
     job::JobSeeds,
-    session::todo::{self, AgentTodos},
     session::{
-        EntryKind, EventRecord, MessageSeq, ModelPurpose, RecordSeq, RequestRecord, RequestSeq,
-        ResidentLedger, agent_state::AgentState,
+        agent_state::AgentState,
+        todo::{self, AgentTodos},
     },
 };
-use skyhook_worker::job::JobId;
+use skyhook_display::identity::{AgentId, SessionId};
+use skyhook_display::session::{
+    EntryKind, EventRecord, MessageSeq, ModelPurpose, RecordSeq, RequestRecord, RequestSeq,
+    ResidentLedger,
+};
 
 /// What a session opens to, read from its rows.
 pub(in crate::session) struct Opening {
     pub ledger: ResidentLedger,
     pub agents: HashMap<AgentId, AgentState>,
-    /// The records the root's contract, the latest mode editions, each agent's todos
-    /// and each target's latest revision are journaled in, in sequence order, and the
-    /// root's highest child index.
+    /// The records the root's contract, the latest mode editions and each agent's
+    /// todos are journaled in, in sequence order, and the root's highest child index.
     pub records: Vec<Arc<EventRecord>>,
     pub children: u32,
     pub todos: BTreeMap<AgentId, AgentTodos>,
@@ -44,13 +44,14 @@ pub(in crate::session) struct Opening {
     /// The resident jobs, with their ancestors.
     pub jobs: Vec<JobRow>,
     pub seeds: JobSeeds,
-    /// Whether the session was given a title, or its root a prompt with text.
-    pub titled: bool,
+    /// The title its list row shows.
+    pub title: Option<skyhook_display::session::SessionTitle>,
     /// How many entries each agent's transcript holds.
     pub entries: BTreeMap<AgentId, u64>,
     /// The spill files the session's runs had their targets create, each as its run's
     /// route and its path's components.
-    pub spills: Vec<(crate::target::Revisions, Vec<String>)>,
+    pub spills: Vec<(skyhook_config::target::Revisions, Vec<String>)>,
+    pub targets: Vec<crate::target::TargetDefinition>,
 }
 
 /// What `session` opens to.
@@ -92,8 +93,7 @@ pub(in crate::session) fn opening(db: &Db, session: SessionId) -> DbResult<Openi
     let ledger = ResidentLedger::opened(requests, contexts, unanswered, awaiting);
     let mut wanted = db.query(
         "SELECT m.entry FROM mode m \
-         WHERE m.version = (SELECT max(version) FROM mode WHERE name = m.name) \
-         UNION SELECT max(entry) FROM target_revision GROUP BY target",
+         WHERE m.version = (SELECT max(version) FROM mode WHERE name = m.name)",
         Vec::new(),
         entry,
     )?;
@@ -162,10 +162,11 @@ pub(in crate::session) fn opening(db: &Db, session: SessionId) -> DbResult<Openi
         children,
         todos,
         jobs: job_rows(db, session, &resident)?,
-        seeds: job_seeds(db, &agents, &resident)?,
-        titled: titled(db)?,
+        seeds: job_seeds(db, &agents)?,
+        title: super::summary::title(db)?,
         entries,
         spills: super::output::own_spills(db)?,
+        targets: super::contract::definitions(db)?,
     })
 }
 
@@ -264,10 +265,9 @@ pub(in crate::session) fn agent(
 }
 
 /// What the job folds count across the whole journal, for the `loaded` jobs:
-/// every child launch and installed name (one each per child agent), the highest
-/// id, and per owner how many jobs of the latest response it has loaded jobs of are
-/// not loaded.
-fn job_seeds(db: &Db, agents: &HashMap<i64, AgentId>, loaded: &[JobId]) -> DbResult<JobSeeds> {
+/// every child launch and installed name (one each per child agent), and the
+/// highest job id.
+fn job_seeds(db: &Db, agents: &HashMap<i64, AgentId>) -> DbResult<JobSeeds> {
     let agent =
         |row: i64| (agents.get(&row).cloned()).ok_or_else(|| corrupt("job agent is missing"));
     let last = db.query_row("SELECT coalesce(max(id), 0) FROM job", Vec::new(), |row| {
@@ -280,7 +280,7 @@ fn job_seeds(db: &Db, agents: &HashMap<i64, AgentId>, loaded: &[JobId]) -> DbRes
          JOIN entry e ON e.seq = j.created ORDER BY a.owner_job",
         Vec::new(),
         |row| {
-            let name = row.get::<Option<String>>(3)?.map(parsed).transpose()?;
+            let name = parsed_at(row, 3)?;
             Ok((
                 agent(row.get(0)?)?,
                 job(row.get(1)?)?,
@@ -289,38 +289,5 @@ fn job_seeds(db: &Db, agents: &HashMap<i64, AgentId>, loaded: &[JobId]) -> DbRes
             ))
         },
     )?;
-    let ids: Vec<_> = loaded.iter().map(|job| job.get()).collect();
-    let ids = json(&ids)?;
-    let ended = db.query(
-        "WITH latest(owner, response) AS ( \
-           SELECT e.agent, max(c.entry) FROM job j JOIN entry e ON e.seq = j.created \
-           JOIN assistant_item i ON i.id = j.origin_call \
-           JOIN message_commit c ON c.message = i.message \
-           WHERE j.id IN (SELECT value FROM json_each(?1)) GROUP BY e.agent) \
-         SELECT l.owner, l.response, ( \
-           SELECT count(*) FROM message_commit c JOIN assistant_item i ON i.message = c.message \
-           JOIN job j ON j.origin_call = i.id WHERE c.entry = l.response) FROM latest l",
-        params![ids],
-        |row| {
-            Ok((
-                agent(row.get(0)?)?,
-                sequence(row.get(1)?).message(),
-                usize::try_from(row.get::<i64>(2)?).unwrap_or_default(),
-            ))
-        },
-    )?;
-    Ok(JobSeeds {
-        last,
-        launches,
-        ended,
-    })
-}
-
-/// Whether the session was titled or its root prompted with text, which its fold
-/// keeps once either is journaled.
-fn titled(db: &Db) -> DbResult<bool> {
-    let titled = db.query_row("SELECT EXISTS (SELECT 1 FROM title)", Vec::new(), |row| {
-        Ok(row.get::<bool>(0)?)
-    })?;
-    Ok(titled.unwrap_or_default() || super::summary::root_prompt(db)?.is_some())
+    Ok(JobSeeds { last, launches })
 }

@@ -1,4 +1,4 @@
-//! Atomic replacement of a file through a synced sibling staging file.
+//! Atomic replacement of a file through a synced staging file.
 
 use std::{
     fs,
@@ -11,7 +11,8 @@ use super::{
     LiveDatabase,
     guarded::{OpenFile, is_live},
 };
-use crate::op::{OsError, TargetPath};
+use crate::diagnostic::{Effects, Failure, Fault, Operation, PathFact, PathRole, Subject};
+use crate::op::{Mode, OsError, TargetPath};
 
 /// The operation owning a failed atomic replacement. Commit and later stages
 /// must not be treated as proof that the destination is unchanged. The directory
@@ -45,20 +46,69 @@ impl AtomicWriteError {
     }
 }
 
+impl Failure {
+    /// A failed atomic replacement of `path`: only a completed rename proves it was
+    /// replaced, and a commit proves nothing.
+    pub fn atomic(path: &TargetPath, error: AtomicWriteError) -> Self {
+        use AtomicWriteStage as Stage;
+        let target = || Subject::Path(path.clone());
+        let staging = || Subject::StagingFile(path.clone());
+        let (operation, subject, effects) = match error.stage {
+            Stage::Prepare => (Operation::Prepare, target(), Some(Effects::Unchanged)),
+            Stage::InspectDestination => (Operation::Inspect, target(), Some(Effects::Unchanged)),
+            Stage::CreateStaging => (Operation::Create, staging(), Some(Effects::Unchanged)),
+            Stage::WriteStaging => (Operation::Write, staging(), Some(Effects::Unchanged)),
+            Stage::SetPermissions => (
+                Operation::SetPermissions,
+                staging(),
+                Some(Effects::Unchanged),
+            ),
+            Stage::SyncStaging => (Operation::SyncFile, staging(), Some(Effects::Unchanged)),
+            Stage::Commit => (Operation::Rename, target(), None),
+            Stage::OpenDirectory(directory) => (
+                Operation::OpenDirectory,
+                Subject::ParentDirectory(directory),
+                Some(Effects::DestinationReplaced),
+            ),
+            Stage::SyncDirectory(directory) => (
+                Operation::SyncDirectory,
+                Subject::ParentDirectory(directory),
+                Some(Effects::DestinationReplaced),
+            ),
+        };
+        let mut failure = Self::at(operation, subject, Fault::Os(error.error));
+        failure.effects = effects;
+        if effects == Some(Effects::DestinationReplaced) {
+            failure.paths.push(PathFact {
+                role: PathRole::Resolved,
+                path: path.clone(),
+            });
+        }
+        failure
+    }
+}
+
 impl From<AtomicWriteError> for io::Error {
     fn from(error: AtomicWriteError) -> Self {
         io::Error::from(&error.error)
     }
 }
 
-/// Who may access a staged file once it is committed. On Windows the file takes its
-/// directory's inherited access control, and no attributes of the destination, either way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Who may access a staged file once it is committed, as unix permissions. Windows has
+/// no such permissions: there every policy is the same, the file taking its directory's
+/// inherited access control and no attributes of the destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum PermissionPolicy {
     /// Ordinary creation (0o666 less umask), keeping an existing destination's permissions.
     Inherit,
     /// Owner read and write only (0o600), whatever the destination had.
     Private,
+}
+
+impl PermissionPolicy {
+    pub fn private(self) -> bool {
+        self != Self::Inherit
+    }
 }
 
 /// How a commit treats an existing destination.
@@ -68,8 +118,12 @@ pub enum CommitMode {
     NoClobber,
 }
 
-/// A sibling staging file that atomically becomes its destination on commit.
-/// Dropping it uncommitted removes the staging file.
+/// What a staging file's name starts and ends with.
+const STAGING_PREFIX: &str = ".skyhook-";
+const STAGING_SUFFIX: &str = ".tmp";
+
+/// A staging file that atomically becomes its destination on commit. Dropping it
+/// uncommitted removes the staging file.
 pub struct StagedFile {
     file: tempfile::NamedTempFile,
     destination: PathBuf,
@@ -78,7 +132,22 @@ pub struct StagedFile {
 }
 
 impl StagedFile {
+    /// A staging file beside `destination`.
     pub fn create(destination: &Path, policy: PermissionPolicy) -> Result<Self, AtomicWriteError> {
+        let directory = destination
+            .parent()
+            .ok_or_else(|| io::Error::other("path has no parent"))
+            .map_err(AtomicWriteError::at(AtomicWriteStage::Prepare))?;
+        Self::create_in(directory, destination, policy)
+    }
+
+    /// A staging file in the directory `staging`, which is on `destination`'s filesystem
+    /// and is not its directory: the destination's directory never holds a write in flight.
+    pub fn create_in(
+        staging: &Path,
+        destination: &Path,
+        policy: PermissionPolicy,
+    ) -> Result<Self, AtomicWriteError> {
         use AtomicWriteStage as Stage;
         let directory = destination
             .parent()
@@ -98,17 +167,17 @@ impl StagedFile {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(error) => return Err(AtomicWriteError::at(Stage::InspectDestination)(error)),
             },
-            PermissionPolicy::Inherit | PermissionPolicy::Private => None,
+            _ => None,
         };
-        let mut staging = tempfile::Builder::new();
-        staging.prefix(".skyhook-").suffix(".tmp");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(STAGING_PREFIX).suffix(STAGING_SUFFIX);
         #[cfg(unix)]
-        staging.permissions(std::os::unix::fs::PermissionsExt::from_mode(match policy {
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(match policy {
             PermissionPolicy::Inherit => 0o666,
             PermissionPolicy::Private => 0o600,
         }));
-        let file = staging
-            .tempfile_in(&directory)
+        let file = builder
+            .tempfile_in(staging)
             .map_err(AtomicWriteError::at(Stage::CreateStaging))?;
         Ok(Self {
             file,
@@ -179,7 +248,7 @@ impl StagedFile {
 /// it: every later step waits for them first, and fails as their write did. Each step
 /// is blocking work its connection counts, so one still running when this drops is
 /// waited for before the connection says its work is done.
-pub(crate) struct StagedWriter {
+pub struct StagedWriter {
     /// Before the staged file, so ordinary drop closes it first.
     file: std::sync::Arc<fs::File>,
     staged: StagedFile,
@@ -189,13 +258,25 @@ pub(crate) struct StagedWriter {
 }
 
 impl StagedWriter {
-    pub(crate) async fn create(
+    pub async fn create(destination: &Path, policy: PermissionPolicy) -> Result<Self, OsError> {
+        let destination = destination.to_owned();
+        Self::staging(move || StagedFile::create(&destination, policy)).await
+    }
+
+    pub async fn create_in(
+        staging: &Path,
         destination: &Path,
         policy: PermissionPolicy,
     ) -> Result<Self, OsError> {
-        let destination = destination.to_owned();
+        let (staging, destination) = (staging.to_owned(), destination.to_owned());
+        Self::staging(move || StagedFile::create_in(&staging, &destination, policy)).await
+    }
+
+    async fn staging(
+        create: impl FnOnce() -> Result<StagedFile, AtomicWriteError> + Send + 'static,
+    ) -> Result<Self, OsError> {
         skyhook_base::blocking(move || {
-            let staged = StagedFile::create(&destination, policy).map_err(|error| error.error)?;
+            let staged = create().map_err(|error| error.error)?;
             let file = std::sync::Arc::new(staged.as_file().try_clone()?);
             Ok(Self {
                 file,
@@ -211,7 +292,7 @@ impl StagedWriter {
         self.staged.path()
     }
 
-    pub(crate) async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+    pub async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.taken.extend_from_slice(bytes);
         self.written().await
     }
@@ -233,18 +314,22 @@ impl StagedWriter {
         }
     }
 
-    pub(crate) async fn sync(&mut self) -> io::Result<()> {
+    pub async fn sync(&mut self) -> io::Result<()> {
         self.written().await?;
         let file = self.file.clone();
         skyhook_base::blocking(move || file.sync_all()).await
     }
 
-    /// [`StagedFile::commit`], which runs to its end once started.
-    pub(crate) async fn commit(mut self, mode: CommitMode) -> Result<(), AtomicWriteError> {
+    /// The staged file, once it holds every byte taken.
+    pub async fn staged(mut self) -> Result<StagedFile, AtomicWriteError> {
         let written = self.written().await;
         written.map_err(AtomicWriteError::at(AtomicWriteStage::WriteStaging))?;
-        let Self { file, staged, .. } = self;
-        drop(file);
+        Ok(self.staged)
+    }
+
+    /// [`StagedFile::commit`], which runs to its end once started.
+    pub(crate) async fn commit(self, mode: CommitMode) -> Result<(), AtomicWriteError> {
+        let staged = self.staged().await?;
         skyhook_base::blocking(move || staged.commit(mode)).await
     }
 }
@@ -260,12 +345,17 @@ pub(crate) enum Contents {
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Replace through a [`StagedFile`] with the [`PermissionPolicy::Inherit`] policy.
+/// Replace through a [`StagedFile`], with `mode`'s bits, or none for the
+/// [`PermissionPolicy::Inherit`] policy.
 ///
 /// Dropping the awaiter cancels an uncommitted write and cleans its staging file.
 /// Neither cancellation nor an error proves the destination is unchanged.
 /// Returns the number of bytes written.
-pub(crate) async fn atomic_write(path: &Path, contents: Contents) -> Result<u64, AtomicWriteError> {
+pub(crate) async fn atomic_write(
+    path: &Path,
+    contents: Contents,
+    mode: Option<Mode>,
+) -> Result<u64, AtomicWriteError> {
     let path = path.to_owned();
     let cancellation = CancellationToken::new();
     let _cancel_on_drop = cancellation.clone().drop_guard();
@@ -273,7 +363,7 @@ pub(crate) async fn atomic_write(path: &Path, contents: Contents) -> Result<u64,
     // installed after tokio::fs::open().await cannot own a late creation; a
     // dropped rename awaiter likewise cannot safely decide whether to clean up.
     skyhook_base::blocking(move || {
-        atomic_write_blocking(&path, contents, &cancellation, sync_directory)
+        atomic_write_blocking(&path, contents, mode, &cancellation, sync_directory)
     })
     .await
 }
@@ -281,12 +371,21 @@ pub(crate) async fn atomic_write(path: &Path, contents: Contents) -> Result<u64,
 fn atomic_write_blocking(
     path: &Path,
     contents: Contents,
+    mode: Option<Mode>,
     cancellation: &CancellationToken,
     sync_directory: impl FnOnce(&Path) -> Result<(), AtomicWriteError>,
 ) -> Result<u64, AtomicWriteError> {
     let cancelled = AtomicWriteError::at(AtomicWriteStage::Prepare);
     check_cancelled(cancellation).map_err(&cancelled)?;
-    let mut staged = StagedFile::create(path, PermissionPolicy::Inherit)?;
+    // A file given a mode is its user's alone while staged and takes the mode's bits as
+    // it commits, where the umask has no say.
+    let policy = mode.map_or(PermissionPolicy::Inherit, |_| PermissionPolicy::Private);
+    let mut staged = StagedFile::create(path, policy)?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        let permissions = std::os::unix::fs::PermissionsExt::from_mode(mode.bits());
+        staged.permissions = Some(permissions);
+    }
     let written = match contents {
         Contents::Bytes(bytes) => staged.write(&bytes).map(|()| bytes.len() as u64),
         Contents::File(mut source) => {
@@ -376,6 +475,7 @@ mod tests {
         let error = atomic_write_blocking(
             &path,
             Contents::Bytes(b"new".to_vec()),
+            None,
             &cancellation,
             sync_directory,
         )
@@ -393,7 +493,7 @@ mod tests {
         let path = root.path().join("destination");
         fs::create_dir(&path).unwrap();
         fs::write(path.join("child"), b"old").unwrap();
-        let error = atomic_write(&path, Contents::Bytes(b"new".to_vec()))
+        let error = atomic_write(&path, Contents::Bytes(b"new".to_vec()), None)
             .await
             .unwrap_err();
         assert_eq!(error.stage, AtomicWriteStage::Commit);
@@ -409,6 +509,7 @@ mod tests {
         let error = atomic_write_blocking(
             &path,
             Contents::Bytes(b"new".to_vec()),
+            None,
             &CancellationToken::new(),
             |_| {
                 Err(AtomicWriteError::at(AtomicWriteStage::SyncDirectory(
@@ -437,7 +538,9 @@ mod tests {
         let mut source = crate::fs::open_regular_blocking(&source_path, u64::MAX).unwrap();
         source.seek(io::SeekFrom::Start(5)).unwrap();
         let path = root.path().join("copy");
-        let written = atomic_write(&path, Contents::File(source)).await.unwrap();
+        let written = atomic_write(&path, Contents::File(source), None)
+            .await
+            .unwrap();
         assert_eq!(written, bytes.len() as u64);
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
@@ -456,7 +559,7 @@ mod tests {
         fs::set_permissions(&existing, fs::Permissions::from_mode(0o751)).unwrap();
         fs::write(&reference, b"").unwrap();
         for path in [&existing, &created] {
-            atomic_write(path, Contents::Bytes(b"new".to_vec()))
+            atomic_write(path, Contents::Bytes(b"new".to_vec()), None)
                 .await
                 .unwrap();
             assert_eq!(fs::read(path).unwrap(), b"new");
@@ -469,6 +572,28 @@ mod tests {
         private.commit(CommitMode::Replace).unwrap();
         assert_eq!(mode(&existing), 0o600);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_mode_sets_exactly_its_bits_whatever_the_umask_and_the_destination_had() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let root = tempfile::tempdir().unwrap();
+        let existing = root.path().join("existing");
+        fs::write(&existing, b"old").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o600)).unwrap();
+        for (umask, bits) in [(0o077, 0o755), (0o000, 0o640)] {
+            // SAFETY: umask only replaces the process's file mode creation mask.
+            let previous = unsafe { libc::umask(umask) };
+            let created = root.path().join(format!("created-{umask:o}"));
+            for path in [&created, &existing] {
+                let given = Some(Mode::try_from(bits).unwrap());
+                (atomic_write(path, Contents::Bytes(b"new".to_vec()), given).await).unwrap();
+                assert_eq!(mode(path), bits);
+            }
+            // SAFETY: as above.
+            unsafe { libc::umask(previous) };
+        }
     }
 
     /// A write whose awaiter is gone is still the work of the scope that started it:

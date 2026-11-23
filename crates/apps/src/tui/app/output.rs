@@ -8,8 +8,8 @@ impl App {
         let entries = &self.content_cache.entries()[shown];
         let cards = entries.iter().filter(|entry| entry.open());
         let jobs = cards.filter_map(|entry| entry.job_id());
-        let (projection, live, window) = (&self.projection, &self.snapshot, self.window.as_ref());
-        let jobs = jobs.filter(|job| projection.job(live, window, job).is_some());
+        let (projection, live) = (&self.projection, &self.snapshot);
+        let jobs = jobs.filter(|job| projection.job(live, job).is_some());
         let shown: Vec<_> = jobs.collect();
         for job in self.outputs.wanted(&shown) {
             self.fetch_output(job);
@@ -31,11 +31,11 @@ mod tests {
     async fn open_cards_load_at_most_the_capped_outputs_at_once() {
         use crate::tui::app::tests::*;
         let (_root, app) = fixture().await;
-        let session = app.session().unwrap().clone();
+        let viewer = app.viewer().unwrap().clone();
         for _ in 0..2 * MAX_LOADS {
-            bounded(session.run_script("return 1;")).await.unwrap();
+            bounded(execute(&viewer, "return 1;")).await.unwrap();
         }
-        let (_viewer, mut app) = viewing(&session, model::Tab::Jobs).await;
+        let (_viewer, mut app) = viewing(&viewer, model::Tab::Jobs).await;
         let _work = capture_work(&mut app);
         app.command(crate::tui::commands::Command::Details);
         draw_sized(&mut app, 80, 200);
@@ -57,15 +57,20 @@ mod tests {
     #[tokio::test]
     async fn a_shown_card_follows_its_output_then_its_result() {
         use crate::tui::app::tests::*;
-        let (_root, mut app, session) = approving_fixture().await;
+        let (_root, mut app) = approving_fixture().await;
+        let viewer = app.viewer().unwrap().clone();
         // The command never spells out what it prints, which its card also shows.
         let command = "printf 'live %s\\n' stdout; printf 'live %s\\n' stderr >&2; \
             while [ ! -e release ]; do sleep 0.01; done; printf 'more %s\\n' stdout; \
             while [ ! -e done ]; do sleep 0.01; done; exit 1";
         let call = json!({"command": command, "timeout": 10, "bg": true});
-        let launched = session.run_script(format!("return await tool.exec({call});"));
-        let launched = launched.await.unwrap();
-        let job: JobId = serde_json::from_value(launched.value["value"]["id"].clone()).unwrap();
+        let launched = execute(&viewer, format!("return await tool.exec({call});"));
+        launched.await.unwrap();
+        let launched = |app: &App| {
+            let mut jobs = app.snapshot.jobs.values();
+            jobs.find(|job| job.spec.tool == "exec").map(|job| job.id)
+        };
+        let job: JobId = crate::tui::app::played::observe_find(&mut app, launched).await;
         app.command(crate::tui::commands::Command::Details);
         let mut work = capture_work(&mut app);
         let mut shows = async |app: &mut App, shown: &dyn Fn(&App) -> bool| {
@@ -96,10 +101,10 @@ mod tests {
             card.contains("live stdout") && card.contains("live stderr")
         })
         .await;
-        std::fs::write(app.launch.workspace().join("release"), "").unwrap();
+        std::fs::write(app.workspace.join("release"), "").unwrap();
         shows(&mut app, &|app| card(app).contains("more stdout")).await;
         assert!(!app.snapshot.jobs[&job].state.is_terminal());
-        std::fs::write(app.launch.workspace().join("done"), "").unwrap();
+        std::fs::write(app.workspace.join("done"), "").unwrap();
         let result = |app: &App| {
             let (output, _) = app.outputs.get(&job)?.as_ref().ok()?;
             output.result.clone()
@@ -110,6 +115,6 @@ mod tests {
         for field in ["exit", "stdout", "stderr"] {
             assert_eq!(complete[field], expected[field]);
         }
-        session.shutdown().await.unwrap();
+        shutdown(&viewer).await;
     }
 }

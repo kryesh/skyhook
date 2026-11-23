@@ -1,140 +1,145 @@
 //! Agent-specific tools layered on top of the general coding tool set.
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::tool::catalog::{RegistryError, ToolOptions};
-use crate::tool::policy::Capability;
+use crate::tool::catalog::{Admitted, RegistryError, ToolOptions};
 use crate::{
-    agent::Question,
-    provider::model::{ModelEntry, ModelRef},
-    session::{ReplaceError, TodoItem, TodoStatus, TodoUpdate},
+    provider::ModelEntry,
+    session::{ReplaceError, TodoUpdate},
     tool::{ToolError, ToolRegistryBuilder, catalog},
+};
+use skyhook_display::tool::policy::Capability;
+use skyhook_display::{
+    agent::Question,
+    provider::model::ModelRef,
+    session::{TodoItem, TodoStatus},
 };
 use skyhook_tools::{diagnostic::FailureSite, error::AdmissionError};
 use skyhook_worker::diagnostic::{Effects, Operation, Subject};
 
 use super::{SessionRuntime, child::register_child_agent};
 
-/// Connect only root-eligible MCP servers; adapters enforce per-agent gates later.
-pub(super) async fn connect_mcp(
-    builder: &mut ToolRegistryBuilder,
-    harness: &super::HarnessInner,
-    capabilities: &crate::tool::policy::CapabilitySet,
-    store: &crate::session::SessionStore,
-) -> (Arc<crate::mcp::manager::McpManager>, Vec<String>) {
-    let capabilities = capabilities.for_agent(harness.max_child_depth);
-    let manager = Arc::new(
-        crate::mcp::manager::McpManager::connect(
-            &harness.mcp,
+impl SessionRuntime {
+    /// What a server may require to be started: what the root agent can hold.
+    pub(super) fn server_capabilities(&self) -> skyhook_display::tool::policy::CapabilitySet {
+        self.capabilities.for_agent(self.harness.max_child_depth)
+    }
+
+    /// Start only root-eligible MCP servers, on the session's root, which must be
+    /// reached for any to start; adapters enforce per-agent gates later.
+    pub(super) async fn connect_mcp(
+        &self,
+        builder: &mut ToolRegistryBuilder,
+    ) -> Result<(Arc<crate::mcp::manager::McpManager>, Vec<String>), crate::remote::RemoteError>
+    {
+        let (capabilities, root) = (self.server_capabilities(), self.router.root_machine());
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let manager = crate::mcp::manager::McpManager::connect(
+            &self.harness.mcp,
             &capabilities,
-            &harness.workspace,
-            tokio_util::sync::CancellationToken::new(),
-        )
-        .await,
-    );
-    let mut warnings = manager.warnings();
-    warnings.extend(crate::mcp::adapter::register(
-        builder,
-        manager.clone(),
-        store.clone(),
-    ));
-    (manager, warnings)
+            root,
+            cancellation,
+        );
+        let manager = Arc::new(manager.await?);
+        let mut warnings = manager.warnings();
+        warnings.extend(crate::mcp::adapter::register(
+            builder,
+            manager.clone(),
+            self.store.clone(),
+        ));
+        Ok((manager, warnings))
+    }
 }
 
 pub(super) fn register(
     builder: &mut ToolRegistryBuilder,
-    runtime_slot: Arc<OnceLock<Weak<SessionRuntime>>>,
+    runtime: Weak<SessionRuntime>,
     models: &indexmap::IndexMap<ModelRef, ModelEntry>,
-    modes: &super::builder::Modes,
+    modes: &super::Modes,
 ) -> Result<(), RegistryError> {
-    let (wait, ask, todo) = (
-        runtime_slot.clone(),
-        runtime_slot.clone(),
-        runtime_slot.clone(),
-    );
-    builder.register_checked(
+    let (wait, ask, todo) = (runtime.clone(), runtime.clone(), runtime.clone());
+    builder.register(
         "wait",
         "Wait for any notification or input relevant to this agent. Cancellation fails the wait with reason `cancelled`. A timeout ends this wait, not background work; wait again if still dependent on it",
-        ToolOptions::default().job_role(crate::job::JobRole::Wait).result::<super::wait::WaitOutput>(),
-        Ok,
+        ToolOptions::default().job_role(skyhook_display::job::JobRole::Wait).result::<super::wait::WaitOutput>(),
         move |args: super::wait::WaitArgs| {
-            let runtime = wait.get().and_then(Weak::upgrade);
-            catalog::Invocation::new(move |context| async move {
-                crate::tool::catalog::serialized(runtime.ok_or_else(runtime_unavailable)?.wait_for_event(&context, args).await?)
-            })
+            let runtime = wait.clone();
+            Ok(Admitted::host(catalog::Invocation::new(move |context| async move {
+                crate::tool::catalog::serialized(runtime.upgrade().ok_or_else(runtime_unavailable)?.wait_for_event(&context, args).await?)
+            })))
         },
     )?;
-    builder.register_checked(
+    builder.register(
         "ask",
         "Ask one structured question. Issue independent questions concurrently; the runtime merges calls that become ready together, each under its own header. Offer the real choices as options; never add a catch-all option that expects the user to type. Use bg:true to continue independent work while awaiting an answer",
-        ToolOptions::default().job_role(crate::job::JobRole::Question).background().input().requires_for_root(Capability::Interactive).result::<Value>(),
-        |question: Question| match question.refusal() {
-            None => Ok(question),
-            Some(refusal) => Err(AdmissionError::invalid_arguments(refusal)
-                .operation(Operation::Validate, Subject::argument(["options"])).effects(Effects::NotStarted)),
-        },
-        move |input: Question| {
-            let runtime = ask.get().and_then(Weak::upgrade);
-            catalog::Invocation::new(move |context| async move {
-                let runtime = runtime.ok_or_else(runtime_unavailable)?;
-                crate::tool::catalog::serialized(runtime.questions.coordinate_question(context, input).await?)
-            })
+        ToolOptions::default().job_role(skyhook_display::job::JobRole::Question).background().input().requires_for_root(Capability::Interactive).result::<Value>(),
+        move |question: Question| {
+            if let Some(refusal) = question.refusal() {
+                return Err(AdmissionError::invalid_arguments(refusal)
+                    .operation(Operation::Validate, Subject::argument(["options"])).effects(Effects::NotStarted));
+            }
+            let runtime = ask.clone();
+            Ok(Admitted::host(catalog::Invocation::new(move |context| async move {
+                let runtime = runtime.upgrade().ok_or_else(runtime_unavailable)?;
+                crate::tool::catalog::serialized(runtime.questions.coordinate_question(context, question).await?)
+            })))
         },
     )?;
-    builder.register_checked(
+    builder.register(
         "todo",
         "Read or edit your list. Give at most one of items and status; edits return no result",
         ToolOptions::default().result::<TodoList>(),
-        |TodoArgs { items, status }| match (items, status) {
-            (Some(items), None) => Ok(TodoRequest::Replace(items)),
-            (None, Some(status)) => Ok(TodoRequest::Status(status)),
-            (None, None) => Ok(TodoRequest::Inspect),
-            (Some(_), Some(_)) => Err(AdmissionError::invalid_arguments(
-                "give at most one of items and status",
-            )
-            .operation(Operation::Validate, Subject::argument(["items"]))
-            .effects(Effects::NotStarted)),
-        },
-        move |request| {
-            let runtime = todo.get().and_then(Weak::upgrade);
-            let update = match request {
-                TodoRequest::Replace(items) => TodoUpdate::Items(items),
-                TodoRequest::Status(statuses) => TodoUpdate::Statuses(statuses),
-                TodoRequest::Inspect => {
-                    return catalog::Invocation::new(move |context| async move {
-                        let runtime = runtime.ok_or_else(runtime_unavailable)?;
-                        crate::tool::catalog::serialized(TodoList {
-                            items: runtime.store.inspect_todos(context.agent()),
-                        })
-                    });
+        move |TodoArgs { items, status }| {
+            let runtime = todo.clone();
+            let update = match (items, status) {
+                (Some(items), None) => TodoUpdate::Items(items),
+                (None, Some(statuses)) => TodoUpdate::Statuses(statuses),
+                (None, None) => {
+                    return Ok(Admitted::host(catalog::Invocation::new(
+                        move |context| async move {
+                            let runtime = runtime.upgrade().ok_or_else(runtime_unavailable)?;
+                            crate::tool::catalog::serialized(TodoList {
+                                items: runtime.store.inspect_todos(context.agent()),
+                            })
+                        },
+                    )));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(AdmissionError::invalid_arguments(
+                        "give at most one of items and status",
+                    )
+                    .operation(Operation::Validate, Subject::argument(["items"]))
+                    .effects(Effects::NotStarted));
                 }
             };
-            catalog::Invocation::unit(move |context| async move {
-                let runtime = runtime.ok_or_else(runtime_unavailable)?;
-                let issued_by = runtime.jobs.call_origin(context.job()).await;
-                let subject = Subject::Label(format!("todos for agent {}", context.agent()));
-                runtime
-                    .store
-                    .replace_todos(context.agent(), update, issued_by)
-                    .await
-                    .map_err(|error| match error {
-                        ReplaceError::Superseded => ToolError::failed(error)
-                            .operation(Operation::Save, subject)
-                            .effects(Effects::Unchanged),
-                        ReplaceError::Statuses { .. } => ToolError::invalid_arguments(error)
-                            .operation(Operation::Validate, Subject::argument(["status"]))
-                            .effects(Effects::Unchanged),
-                        ReplaceError::Session(error) => harness_error(error.into())
-                            .operation(Operation::Save, subject)
-                            .effects(Effects::Unknown),
-                    })
-            })
+            Ok(Admitted::host(catalog::Invocation::unit(
+                move |context| async move {
+                    let runtime = runtime.upgrade().ok_or_else(runtime_unavailable)?;
+                    let issued_by = runtime.jobs.call_origin(context.job()).await;
+                    let subject = Subject::Label(format!("todos for agent {}", context.agent()));
+                    runtime
+                        .store
+                        .replace_todos(context.agent(), update, issued_by)
+                        .await
+                        .map_err(|error| match error {
+                            ReplaceError::Superseded => ToolError::failed(error)
+                                .operation(Operation::Save, subject)
+                                .effects(Effects::Unchanged),
+                            ReplaceError::Statuses { .. } => ToolError::invalid_arguments(error)
+                                .operation(Operation::Validate, Subject::argument(["status"]))
+                                .effects(Effects::Unchanged),
+                            ReplaceError::Session(error) => harness_error(error.into())
+                                .operation(Operation::Save, subject)
+                                .effects(Effects::Unknown),
+                        })
+                },
+            )))
         },
     )?;
-    register_child_agent(builder, runtime_slot, models, modes)
+    register_child_agent(builder, runtime, models, modes)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -144,12 +149,6 @@ struct TodoArgs {
     items: Option<Vec<TodoItem>>,
     /// Set every item's status, one per item in list order, keeping their text
     status: Option<Vec<TodoStatus>>,
-}
-
-enum TodoRequest {
-    Replace(Vec<TodoItem>),
-    Status(Vec<TodoStatus>),
-    Inspect,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -165,6 +164,11 @@ pub(super) fn harness_error(error: crate::agent::HarnessError) -> ToolError {
         HarnessError::Session(error) => error.into(),
         HarnessError::Job(error) => error.into(),
         HarnessError::Execution(error) => error,
+        HarnessError::Unreachable(crate::mcp::RootUnreachable(error)) => error.into(),
+        // Only starting a child can fail on a provider here, before its first request.
+        HarnessError::Provider(error) => ToolError::failed(
+            skyhook_display::session::TurnFailure::Failed((&error).into()).told_parent(),
+        ),
         error => ToolError::failed(error),
     }
 }
@@ -184,8 +188,9 @@ pub(super) fn runtime_unavailable() -> ToolError {
 mod tests {
     use crate::agent::tests::*;
     use crate::mcp::McpServerConfig;
+    use crate::tests::new_id;
     use crate::tool::catalog::InvocationKind;
-    use crate::tool::policy::CapabilitySet;
+    use skyhook_display::tool::policy::CapabilitySet;
     use skyhook_tools::target::ExecutionLocation;
     use std::{assert_matches, collections::BTreeMap, path::Path};
 
@@ -228,8 +233,10 @@ for line in sys.stdin:
     }
 
     fn mcp_names(session: &SessionHandle) -> Vec<String> {
-        let all = crate::tool::policy::Capability::ALL.into_iter().collect();
-        let tools = session.runtime.executor.registry();
+        let all = skyhook_display::tool::policy::Capability::ALL
+            .into_iter()
+            .collect();
+        let tools = session.runtime.executor().registry();
         let tools =
             crate::tool::catalog::definitions(&tools.surface_for_agent(&all, &session.root));
         let names = tools.iter().map(|tool| tool.name.clone());
@@ -238,7 +245,12 @@ for line in sys.stdin:
 
     fn mcp_name(session: &SessionHandle) -> String {
         let names = mcp_names(session);
-        assert_eq!(names.len(), 1, "{:?}", session.warnings());
+        assert_eq!(
+            names.len(),
+            1,
+            "{:?}",
+            session.store().observe().snapshot.warnings
+        );
         names[0].clone()
     }
 
@@ -254,17 +266,32 @@ for line in sys.stdin:
         std::fs::read_to_string(root.join("launched")).unwrap()
     }
 
+    #[test]
+    fn a_provider_failure_before_a_childs_first_request_is_told_by_class() {
+        use crate::tool::ToolError;
+        use skyhook_display::provider::ProviderErrorKind;
+        let error = ProviderErrorKind::Billing.error("HTTP 402 for entry `work`");
+        let told = super::harness_error(error.into());
+        let class = ToolError::failed("the child's model request failed: Billing");
+        assert_eq!(told.to_string(), class.to_string());
+    }
+
     #[tokio::test]
     async fn mcp_gates_prevent_stdio_launch_and_http_contact() {
         // The root's effective capabilities apply before transport startup, even with
         // an approve-all policy: a depth of 0 withholds `agents` as its absence does.
-        let mut without_agents = Capability::ALL.into_iter().collect::<CapabilitySet>();
-        without_agents.remove(&Capability::Agents);
+        let without_agents = Capability::ALL
+            .into_iter()
+            .filter(|c| *c != Capability::Agents);
         let cases = [
-            (CapabilitySet::default(), vec![Capability::Agents], 0),
-            (without_agents, Capability::ALL.to_vec(), 1),
+            (granting(&[Capability::Agents]), vec![Capability::Agents], 0),
+            (
+                granting(&without_agents.collect::<Vec<_>>()),
+                Capability::ALL.to_vec(),
+                1,
+            ),
         ];
-        for (capabilities, required, depth) in cases {
+        for (modes, required, depth) in cases {
             let root = tempfile::tempdir().unwrap();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -278,16 +305,16 @@ for line in sys.stdin:
                 ("stdio".into(), stdio_config(root.path(), required)),
                 ("http".into(), http),
             ]);
-            let harness = builder(root.path(), Requests::default())
-                .capabilities(capabilities)
-                .max_child_depth(depth)
-                .policy(Arc::new(crate::tool::policy::AllowAll))
-                .mcp(mcp)
-                .build()
-                .await
-                .unwrap();
+            let harness = Harness::new(HarnessConfig {
+                modes,
+                max_child_depth: depth,
+                policy: Arc::new(crate::tool::policy::AllowAll),
+                mcp,
+                ..builder(root.path(), Requests::default())
+            });
+            let harness = harness.await.unwrap();
             let session = ephemeral_session(&harness).await;
-            assert!(session.warnings().is_empty());
+            assert!(session.store().observe().snapshot.warnings.is_empty());
             assert!(mcp_names(&session).is_empty());
             shutdown_session(session).await;
             assert!(!root.path().join("launched").exists());
@@ -304,16 +331,16 @@ for line in sys.stdin:
         // Empty per-server requirements still need the global gate, but neither
         // Read nor Exec is implicitly required to use an MCP connection.
         let capabilities = [Capability::Mcp].into_iter().collect::<CapabilitySet>();
-        let harness = builder(root.path(), requests.clone())
-            .capabilities(capabilities.clone())
-            .mcp(servers(stdio_config(root.path(), vec![])))
-            .build()
-            .await
-            .unwrap();
+        let harness = Harness::new(HarnessConfig {
+            modes: granting(&[Capability::Mcp]),
+            mcp: servers(stdio_config(root.path(), vec![])),
+            ..builder(root.path(), requests.clone())
+        });
+        let harness = harness.await.unwrap();
         let session = ephemeral_session(&harness).await;
-        assert!(session.warnings().is_empty());
+        assert!(session.store().observe().snapshot.warnings.is_empty());
         let name = mcp_name(&session);
-        let executor = session.runtime.executor.clone();
+        let executor = session.runtime.executor().clone();
         let executor = executor.with_capabilities(capabilities);
         assert_eq!(session.prompt("list your tools").await.unwrap(), "done");
         let tools = requests.lock().unwrap()[0].tools.clone();
@@ -357,12 +384,9 @@ for line in sys.stdin:
         use skyhook_tools::diagnostic::Cause;
         use skyhook_worker::diagnostic::Subject;
         let root = tempfile::tempdir().unwrap();
-        let harness = builder(root.path(), Requests::default())
-            .build()
-            .await
-            .unwrap();
-        let session = ephemeral_session(&harness).await;
-        let executor = &session.runtime.executor;
+        let harness = Harness::new(builder(root.path(), Requests::default()));
+        let session = ephemeral_session(&harness.await.unwrap()).await;
+        let executor = session.runtime.executor();
         let todo = |arguments| bounded(executor.run_model(&session.root, "todo", arguments));
         let items = json!([{"text":"done","status":"completed"}]);
         let replaced = todo(json!({"items":items})).await.unwrap();
@@ -385,11 +409,11 @@ for line in sys.stdin:
     async fn depth_zero_child_omits_agent_gated_mcp_without_reconnecting() {
         let root = tempfile::tempdir().unwrap();
         let requests = Requests::default();
-        let harness = builder(root.path(), requests.clone())
-            .mcp(servers(stdio_config(root.path(), vec![Capability::Agents])))
-            .build()
-            .await
-            .unwrap();
+        let harness = Harness::new(HarnessConfig {
+            mcp: servers(stdio_config(root.path(), vec![Capability::Agents])),
+            ..builder(root.path(), requests.clone())
+        });
+        let harness = harness.await.unwrap();
         let session = ephemeral_session(&harness).await;
         let name = mcp_name(&session);
         session.prompt("root request").await.unwrap();
@@ -405,7 +429,7 @@ for line in sys.stdin:
             assert_eq!((requests.len(), offered(0), offered(1)), (2, true, false));
         }
         let child_capabilities = session.runtime.capabilities.for_agent(0);
-        let child_executor = session.runtime.executor.clone();
+        let child_executor = session.runtime.executor().clone();
         let child_executor = child_executor.with_capabilities(child_capabilities);
         let denied =
             child_executor.execute(session.root.clone(), &name, json!({"text":"denied"}), None);
@@ -416,32 +440,60 @@ for line in sys.stdin:
         assert_eq!(launched(root.path()), "launched\n");
     }
 
+    /// A session reopened on a root its host connects starts its servers there as
+    /// its work begins: until then each reports unstarted, and from then on what its
+    /// startup came to.
     #[tokio::test]
-    async fn mcp_stays_on_host_for_remote_location_and_failed_startup_is_reported() {
+    async fn a_reopened_session_starts_its_servers_on_a_connected_root_as_its_work_begins() {
+        use skyhook_display::mcp::McpServerStatus;
+        let served = served_root_with([answer("first"), answer("second")], "", |config, served| {
+            HarnessConfig {
+                mcp: servers(stdio_config(served, vec![])),
+                ..config
+            }
+        })
+        .await;
+        let session = bounded(served.harness.new_session(new_id())).await.unwrap();
+        assert_eq!(bounded(session.prompt("go")).await.unwrap(), "first");
+        let id = session.id();
+        shutdown_session(session).await;
+        let session = bounded(served.harness.resume_session(id)).await.unwrap();
+        let fixture = || session.store().observe().snapshot.mcp["fixture"].clone();
+        assert_matches!(fixture(), McpServerStatus::Unstarted);
+        assert_eq!(launched(&served.directory), "launched\n");
+        assert_eq!(bounded(session.prompt("again")).await.unwrap(), "second");
+        assert_matches!(fixture(), McpServerStatus::Connected { tools: 1 });
+        assert_eq!(launched(&served.directory), "launched\nlaunched\n");
+        shutdown_session(session).await;
+    }
+
+    #[tokio::test]
+    async fn mcp_calls_reach_the_roots_servers_from_a_remote_location_and_failed_startup_is_reported()
+     {
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("nonexistent-mcp");
         let failing = json!({"transport": "stdio", "start_command": [missing.to_string_lossy()]});
         let mut mcp = servers(stdio_config(root.path(), vec![]));
         mcp.insert("failing".into(), crate::tests::decode(failing).unwrap());
-        let harness = builder(root.path(), Requests::default())
-            .mcp(mcp)
-            .build()
-            .await
-            .unwrap();
+        let harness = Harness::new(HarnessConfig {
+            mcp,
+            ..builder(root.path(), Requests::default())
+        });
+        let harness = harness.await.unwrap();
         let session = ephemeral_session(&harness).await;
-        let warnings = session.warnings();
+        let warnings = session.store().observe().snapshot.warnings;
         assert!(
             warnings.len() == 1 && warnings[0].contains("failing"),
             "{warnings:?}"
         );
         let name = mcp_name(&session);
         // This location has no route/worker. A targeted dispatch would fail; Host
-        // dispatch must still use the session-owning process and its MCP manager.
+        // dispatch must still reach the session's own servers.
         let location = ExecutionLocation::named(
             "unconnected-remote".parse().unwrap(),
             "/remote/workspace".into(),
         );
-        let remote = session.runtime.executor.clone().with_location(location);
+        let remote = session.runtime.executor().clone().with_location(location);
         let output = remote.execute(session.root.clone(), &name, json!({"text":"host"}), None);
         let output = output.await.unwrap().output.value;
         assert_eq!(output["structuredContent"]["text"], "host");
@@ -464,15 +516,14 @@ for line in sys.stdin:
                 ..Default::default()
             };
             // No turn is scripted for the completions: the held window keeps them.
-            let harness = builder(root.path(), requests.clone())
-                .coalescing(inbox::Coalescing::held().0)
-                .capabilities(capabilities.clone())
-                .question_handler(Arc::new(questions))
-                .build()
-                .await
-                .unwrap();
+            let harness = Harness::new(HarnessConfig {
+                coalescing: inbox::Coalescing::held().0,
+                questions: enabled.then(|| Arc::new(questions) as _),
+                ..builder(root.path(), requests.clone())
+            });
+            let harness = harness.await.unwrap();
             let session = ephemeral_session(&harness).await;
-            let executor = session.runtime.executor.clone();
+            let executor = session.runtime.executor().clone();
             let executor = executor.with_capabilities(capabilities);
             session.prompt("list tools").await.unwrap();
             let tools = requests.lock().unwrap()[0].tools.clone();
@@ -516,16 +567,16 @@ for line in sys.stdin:
                 }
                 let output = terminal(&session, result.unwrap().job).await;
                 if enabled {
-                    assert_eq!(output.state, crate::job::JobState::Completed);
+                    assert_eq!(output.state, skyhook_display::job::JobState::Completed);
                     assert_eq!(output.output.unwrap()["value"], "host-answer");
                 } else {
-                    assert_eq!(output.state, crate::job::JobState::Failed);
+                    assert_eq!(output.state, skyhook_display::job::JobState::Failed);
                 }
             }
             assert_eq!(batches.lock().unwrap().len(), if enabled { 8 } else { 0 });
             if !enabled {
                 let jobs = session.runtime.jobs.list(&session.root).await.unwrap();
-                assert!(jobs.iter().all(|job| job.tool != "ask"));
+                assert!(jobs.iter().all(|job| job.spec.tool != "ask"));
             }
             shutdown_session(session).await;
         }
@@ -536,21 +587,19 @@ for line in sys.stdin:
     /// only at its first call.
     #[tokio::test]
     async fn builtin_input_schemas_compile() {
-        // `skill` is offered only when the host has skills.
+        // `skill` is offered only when the session has skills: its workspace's here.
         let root = tempfile::tempdir().unwrap();
         let skill = root.path().join(".agents/skills/demo");
         std::fs::create_dir_all(&skill).unwrap();
         std::fs::write(skill.join("SKILL.md"), "Demo instructions.").unwrap();
         let provider = scripted_provider(&Requests::default(), []);
-        let skills = crate::tool::builtins::HostSkills::discover(root.path()).await;
-        let harness = test_builder(root.path(), &root.path().join("sessions"), provider, false)
-            .skills(skills)
-            .build()
-            .await
-            .unwrap();
+        let config = test_config(root.path(), &root.path().join("sessions"), provider, false);
+        let harness = Harness::new(config).await.unwrap();
         let session = ephemeral_session(&harness).await;
-        let capabilities = crate::tool::policy::Capability::ALL.into_iter().collect();
-        let registry = session.runtime.executor.registry();
+        let capabilities = skyhook_display::tool::policy::Capability::ALL
+            .into_iter()
+            .collect();
+        let registry = session.runtime.executor().registry();
         let surface = registry.surface_for_agent(&capabilities, &session.root);
         let mut found = Vec::new();
         let mut checked = Vec::new();

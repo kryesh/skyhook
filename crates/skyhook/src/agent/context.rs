@@ -1,16 +1,18 @@
 //! One agent's context window and independently owned provider conversation.
 
-use crate::identity::AgentId;
 use crate::{
     agent::HarnessError,
+    provider::ProviderContext,
+    session::{OpenedHistory, Projection, Requested, SessionError, SessionStore},
+};
+use skyhook_display::identity::AgentId;
+use skyhook_display::{
     provider::{
-        ProviderContext,
         model::{ModelProfile, StateMode},
         protocol::{ModelRequest, Usage},
     },
     session::{
-        CompactionTrigger, EventRecord, Message, ModelContext, OpenedHistory, Projection,
-        RecordSeq, Requested, SessionError, SessionEvent, SessionStore, UserPart,
+        CompactionTrigger, EventRecord, Message, ModelContext, RecordSeq, SessionEvent, UserPart,
     },
 };
 use std::sync::{Arc, mpsc::Receiver};
@@ -124,16 +126,8 @@ impl AgentContext {
             .then_some(CompactionTrigger::Occupancy(tokens))
     }
 
-    /// Refused unless its model supports the images its history holds.
-    pub fn admits_images(&self) -> Result<(), HarnessError> {
-        let profile = &self.model.profile.profile;
-        match profile.supports_images || !self.contains_images() {
-            true => Ok(()),
-            false => Err(HarnessError::ImagesUnsupported(profile.model.clone())),
-        }
-    }
-
-    fn contains_images(&self) -> bool {
+    /// Whether its history holds an image, in a message or a tool result.
+    pub(super) fn holds_images(&self) -> bool {
         self.projected
             .messages
             .iter()
@@ -161,7 +155,7 @@ mod tests {
     use crate::agent::tests::{
         Requests, Script, Step, answer, child_launch, ephemeral_session, send, test_harness,
     };
-    use crate::provider::{ProviderErrorKind, protocol::ContextId};
+    use skyhook_display::provider::{ProviderErrorKind, protocol::ContextId};
 
     #[test]
     fn completed_usage_compacts_at_ninety_percent_after_reserving_configured_output() {
@@ -218,24 +212,22 @@ mod tests {
         let jobs = &session.runtime.jobs;
         for (index, fail) in [(1, false), (2, true)] {
             let child = session.root.child(index);
-            let spec = crate::job::JobSpec {
-                role: crate::job::JobRole::Agent,
-                ..crate::job::JobSpec::test(session.root.clone(), "agent")
+            let spec = skyhook_display::job::JobSpec {
+                role: skyhook_display::job::JobRole::Agent,
+                ..crate::tests::job_spec("agent")
             };
-            let owner_job = jobs.create(spec).await.unwrap().into_test_id();
+            let owner_job = jobs
+                .create(&session.root, spec)
+                .await
+                .unwrap()
+                .into_test_id();
             let launch = child_launch(&session, None);
             let spawned = session
                 .runtime
                 .spawn_agent(child.clone(), Some(owner_job), launch);
             spawned.await.unwrap();
             let (done, received) = oneshot::channel();
-            let input = AgentCommand::Input {
-                options: Default::default(),
-                content: vec![UserPart::Text {
-                    text: "work".into(),
-                }],
-                done: Some(RequestCompletion::Child(done)),
-            };
+            let input = crate::agent::tests::input("work", Default::default(), Some(done));
             send(&session, &child, input).await;
             if !fail {
                 script.request(0).await;

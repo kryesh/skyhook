@@ -14,8 +14,11 @@
 - [Sessions and context](guide/sessions-and-context.md)
 - [Permissions and capabilities](guide/permissions.md)
 - [Execution targets](guide/execution-targets.md)
+- [Machine daemon](guide/daemon.md)
 - [Instructions and skills](guide/instructions-and-skills.md)
 - [Security research](guide/security.md)
+- [Server](guide/server.md)
+- [Tethered command line](guide/tethering.md)
 
 # Configuration
 
@@ -43,5 +46,6 @@
 - [Setup](development/setup.md)
 - [Documentation and publishing](development/documentation.md)
 - [Library architecture](development/architecture.md)
+- [Trust model](development/trust-model.md)
 - [Embedding](development/embedding.md)
 - [Remote transport and shims](development/remote-transport-and-shims.md)

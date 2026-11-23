@@ -25,7 +25,7 @@ pub enum TransportError {
 /// A WinRM connection could not be made, or the command it ran failed.
 #[derive(Clone, Debug, Error, serde::Deserialize, serde::Serialize)]
 pub enum WinrmStreamError {
-    #[error("target `{target}` password {error}")]
+    #[error("target `{target}`: {error}")]
     Password {
         target: String,
         error: crate::secret::ResolveError,
@@ -46,11 +46,11 @@ pub enum WinrmStreamError {
 #[derive(Clone, Debug, Error, serde::Deserialize, serde::Serialize)]
 pub enum SshError {
     #[error(
-        "target `{target}` offers only SSH agent keys, but no agent is available where its SSH connection starts; set ssh.key or ssh.password, or provide an agent in SSH_AUTH_SOCK"
+        "target `{target}` offers only SSH agent keys, but no agent is available where its SSH connection starts"
     )]
     NoAgent { target: String },
     #[error(
-        "target `{target}` forwards an SSH agent, but no agent is available where its SSH connection starts; provide one in SSH_AUTH_SOCK"
+        "target `{target}` forwards an SSH agent, but no agent is available where its SSH connection starts"
     )]
     NoAgentToForward { target: String },
     #[error("SSH values cannot be empty or contain control characters")]
@@ -68,7 +68,7 @@ pub enum SshError {
     AgentTimeout,
     #[error("native path cannot be represented losslessly over SSH")]
     UnrepresentablePath,
-    #[error("target `{target}` password {error}")]
+    #[error("target `{target}`: {error}")]
     Password {
         target: String,
         error: HopPasswordError,
@@ -96,9 +96,9 @@ pub enum PromptFailure {
 pub enum HopPasswordError {
     #[error(transparent)]
     Unavailable(#[from] crate::secret::ResolveError),
-    #[error("contains a line break or control character, which a prompt cannot take")]
+    #[error("its password contains a line break or control character, which a prompt cannot take")]
     Control,
-    #[error("exceeds {MAX_PASSWORD_BYTES} bytes")]
+    #[error("its password exceeds {MAX_PASSWORD_BYTES} bytes")]
     TooLong,
 }
 

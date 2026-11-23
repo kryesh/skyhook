@@ -14,11 +14,11 @@ use super::changes::Changes;
 use super::live::{live_tail, live_tail_responses};
 use super::window::{Content, Window};
 use super::{Entry, EntryKey, EntryView, Focus, Gap, Projection, Surface, Tab, UnsavedStatus};
-use skyhook::config::RuntimeConfig;
-use skyhook::job::JobEnvelope;
-use skyhook::job::JobRole;
-use skyhook::session::ObservationSnapshot;
-use skyhook::session::{MessageSeq, RecordSeq, RequestRecord, RequestSeq, SessionEvent};
+use skyhook_display::Catalog;
+use skyhook_display::job::JobEnvelope;
+use skyhook_display::job::JobRole;
+use skyhook_display::session::ObservationSnapshot;
+use skyhook_display::session::{MessageSeq, RecordSeq, RequestRecord, RequestSeq, SessionEvent};
 use skyhook_worker::job::JobId;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -147,8 +147,8 @@ pub struct Inputs<'a> {
     pub presentation: EntryView<'a>,
     pub outputs: &'a OutputStore,
     pub unsaved: &'a [UnsavedStatus],
-    /// The configuration requests are sent under now.
-    pub config: &'a RuntimeConfig,
+    /// What the launch is configured with now.
+    pub catalog: &'a Catalog,
 }
 
 impl<'a> Inputs<'a> {
@@ -160,7 +160,7 @@ impl<'a> Inputs<'a> {
 
     /// A job as the session last showed it.
     pub fn job(&self, job: &JobId) -> Option<&'a JobEnvelope> {
-        self.projection.job(self.live, Some(self.window), job)
+        self.projection.job(self.live, job)
     }
 
     /// What decides which places there are.
@@ -228,7 +228,7 @@ impl<'a> Inputs<'a> {
         let Some(children) = self.window.children.get(&job) else {
             let script = self
                 .job(&job)
-                .is_some_and(|job| job.role == JobRole::Script);
+                .is_some_and(|job| job.spec.role == JobRole::Script);
             places.extend(script.then(|| Place::under(Some(parent), Source::More(job))));
             return;
         };
@@ -573,7 +573,7 @@ pub fn entries(inputs: Inputs<'_>, include_live: bool) -> Vec<Entry> {
 mod tests {
     use super::super::tests::replay;
     use super::*;
-    use crate::tests::{CONFIG, bounded};
+    use crate::tests::bounded;
     use crate::tui::app::{
         App,
         played::{
@@ -584,16 +584,16 @@ mod tests {
         tests::{journal, whole_entries},
     };
     use serde_json::json;
-    use skyhook::provider::ProviderErrorKind;
-    use skyhook::provider::protocol::{AssistantItem, Completion, CutReason, ItemKind};
-    use skyhook::session::AttemptFailure;
+    use skyhook_display::provider::ProviderErrorKind;
+    use skyhook_display::provider::protocol::{AssistantItem, Completion, CutReason, ItemKind};
+    use skyhook_display::session::AttemptFailure;
 
     /// An answer's footer times its response, and the turn when a tool round began
     /// it; an answer that is a turn of its own shows only its response.
     #[tokio::test]
     async fn answer_footers_time_their_response_and_a_longer_turn() {
-        let (_root, mut app, mut model, session) = played_fixture().await;
-        let first = ask(&session, "first");
+        let (_root, mut app, mut model, _session) = played_fixture().await;
+        let first = ask(app.viewer().unwrap(), "first");
         let exec = call("call", "exec", json!({"command": ["true"]}), 0);
         model.turn().await.end(vec![exec]);
         model.turn().await.answer("done");
@@ -601,7 +601,7 @@ mod tests {
         let answer = vec![AssistantItem::text("text", 0, "done")];
         exchange(&mut app, &mut model, "second", answer).await;
         observe_until(&mut app, |app| count(&app.journal, answered) == 2).await;
-        let records = journal(&session).await;
+        let records = journal(app.viewer().unwrap()).await;
         let seconds = crate::tui::format::span;
         let response = seconds(at(&records, requested, 1), at(&records, completed, 1));
         let turn = seconds(at(&records, requested, 0), at(&records, completed, 1));
@@ -628,7 +628,7 @@ mod tests {
     #[tokio::test]
     async fn admitted_results_use_exact_job_provenance() {
         let (_root, mut app, mut model, _session) = played_fixture().await;
-        let asked = ask(app.session().unwrap(), "run");
+        let asked = ask(app.viewer().unwrap(), "run");
         let admitted = call("reused", "exec", json!({"command": ["true"]}), 0);
         model.turn().await.end(vec![admitted]);
         model.turn().await.end(vec![failing_call("reused")]);
@@ -658,8 +658,8 @@ mod tests {
 
     #[tokio::test]
     async fn whitespace_only_turns_neither_create_agent_cards_nor_steal_the_answer_footer() {
-        let (_root, mut app, mut model, session) = played_fixture().await;
-        let _asked = ask(&session, "look");
+        let (_root, mut app, mut model, _session) = played_fixture().await;
+        let _asked = ask(app.viewer().unwrap(), "look");
         let reasoning = "Inspect the repository.";
         let whitespace = ["\n\n", "\n\n\n", " \t\r\n", "\u{2003}"];
         for (index, whitespace) in whitespace.into_iter().enumerate() {
@@ -702,7 +702,7 @@ mod tests {
         // Guards the journal-to-card wiring: rendering a refusal as an ordinary
         // failure would restore the silent-failure UX this classification exists
         // to prevent.
-        let (_root, mut app, mut model, session) = played_fixture().await;
+        let (_root, mut app, mut model, _session) = played_fixture().await;
         let failed = async |app: &mut App, failures: usize| {
             observe_until(app, |app| count(&app.journal, model_failed) == failures).await;
             let request = latest_request(&app.journal).unwrap();
@@ -712,7 +712,7 @@ mod tests {
                 .find(|entry| entry.key() == &EntryKey::Retry(request));
             card.expect("a failure is presented in the conversation")
         };
-        let asked = ask(&session, "question");
+        let asked = ask(app.viewer().unwrap(), "question");
         let refusal = Completion::cut(Vec::new(), CutReason::Refusal).unwrap();
         model.turn().await.complete(refusal);
         let _ = bounded(asked).await.unwrap();
@@ -720,7 +720,7 @@ mod tests {
         assert_eq!(card.surface, Surface::Error);
         assert!(card.text().contains(&super::super::retry::refusal_hint()));
         // An ordinary failure is an error too.
-        let asked = ask(&session, "again");
+        let asked = ask(app.viewer().unwrap(), "again");
         let rejected = ProviderErrorKind::Protocol.error("rejected");
         model.turn().await.fail(rejected);
         let _ = bounded(asked).await.unwrap();
@@ -739,7 +739,7 @@ mod tests {
             let text = entries.iter().map(Entry::text).collect::<Vec<_>>();
             (text.join("\n"), entries)
         };
-        let asked = ask(&session, "first");
+        let asked = ask(app.viewer().unwrap(), "first");
         let turn = model.turn().await;
         turn.delta("text", ItemKind::Text, "failed partial");
         observe_until(&mut app, |app| streamed(&app.snapshot, "failed partial")).await;
@@ -753,7 +753,7 @@ mod tests {
         });
         model.turn().await.answer("successful retry");
         bounded(continued).await.unwrap().unwrap();
-        let asked = ask(&session, "new followup");
+        let asked = ask(app.viewer().unwrap(), "new followup");
         let turn = model.turn().await;
         turn.delta("reasoning", ItemKind::Reasoning, "interrupted thinking");
         turn.delta("text", ItemKind::Text, "interrupted partial");
@@ -796,7 +796,7 @@ mod tests {
     #[tokio::test]
     async fn retry_card_lists_each_attempts_whole_failure() {
         let (_root, mut app, mut model, session) = played_fixture().await;
-        let _asked = ask(&session, "question");
+        let _asked = ask(app.viewer().unwrap(), "question");
         let soon = Some(std::time::Duration::from_millis(10));
         for _ in 1..=2 {
             let busy = ProviderErrorKind::Unavailable.error("upstream busy");
@@ -855,10 +855,5 @@ mod tests {
         let cards = whole_entries(&mut app, true).await;
         let card = cards.iter().find(|card| card.key() == &key).unwrap();
         assert_eq!(card.text(), format!("▾ {title}\n{whole}"));
-        // A model the configuration no longer has was sent nowhere it can name.
-        app.reconfigure(&CONFIG.replace("first:", "other:")).await;
-        let cards = whole_entries(&mut app, true).await;
-        let card = cards.iter().find(|card| card.key() == &key).unwrap();
-        assert_eq!(card.body(), failures);
     }
 }

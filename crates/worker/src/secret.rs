@@ -1,7 +1,11 @@
 //! Configured credentials: written literally, read from the environment or a private
 //! file, or printed by a command, on the machine that uses them.
 
-use std::{fmt, path::PathBuf, process::Stdio};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -11,10 +15,10 @@ use zeroize::Zeroizing;
 use crate::{
     op::{FsError, TargetPath},
     process::{CommandLine, InvalidCommand, Shell},
-    target::{Os, Platform},
+    target::Platform,
 };
 use skyhook_base::{
-    decode::{self, Context, Decode, Node, one_of},
+    decode::{self, Context, Decode, Node, Reach, one_of},
     enums::{Kinds, NamedEnum},
 };
 
@@ -72,6 +76,13 @@ impl Decode for Credential {
             cx,
             &names,
             |key, value, cx| match CredentialKind::parse(key)? {
+                // The document's author may not have the process that reads it consult
+                // its environment, its files or its commands.
+                _ if cx.reach(value) == Reach::Document => {
+                    let message = format!("only a literal value is admitted here, not `{key}`");
+                    cx.error(value, message);
+                    None
+                }
                 CredentialKind::Env => String::decode(value, cx).map(Self::Env),
                 CredentialKind::Command => CommandLine::decode(value, cx).map(Self::Command),
                 CredentialKind::File => TargetPath::decode(value, cx).map(Self::File),
@@ -94,21 +105,8 @@ impl fmt::Debug for Credential {
     }
 }
 
-/// A credential's source as an error names it: an environment variable by its name,
-/// any other source by its kind alone.
-impl fmt::Display for Credential {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Env(name) => write!(f, "env {name}"),
-            Self::Command(_) => f.write_str("command output"),
-            Self::File(_) => f.write_str("file contents"),
-            Self::Literal(_) => f.write_str("literal"),
-        }
-    }
-}
-
 /// Why a configured credential was refused before it is read.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, serde::Deserialize, serde::Serialize)]
 pub enum SourceProblem {
     #[error("must not be blank")]
     Blank,
@@ -120,30 +118,30 @@ pub enum SourceProblem {
     RelativeFile,
 }
 
-/// Why a credential could not be had, naming its source. Never carries the value,
-/// a command's text or output, or a file's contents.
+/// Why a credential could not be had. Never carries the value or where it is read from:
+/// no variable's name, command's text or output, or file's path or contents. Every
+/// failure says only that the credential could not be read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, serde::Deserialize, serde::Serialize)]
+#[error("its credential could not be read")]
 pub enum ResolveError {
-    #[error("from env {0}: not set")]
-    NotSet(String),
-    #[error("from command: {0}")]
+    Refused(#[from] SourceProblem),
+    NotSet,
     Command(CommandProblem),
-    #[error("from file: {0}")]
     File(FileProblem),
 }
 
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, serde::Deserialize, serde::Serialize,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum CommandProblem {
-    #[error("could not be run")]
     NotRun,
-    #[error("exited unsuccessfully")]
     Failed,
-    #[error("output exceeded {MAX_COMMAND_OUTPUT} bytes")]
     TooLarge,
-    #[error(transparent)]
-    Text(#[from] TextProblem),
+    Text(TextProblem),
+}
+
+impl From<TextProblem> for CommandProblem {
+    fn from(problem: TextProblem) -> Self {
+        Self::Text(problem)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, serde::Deserialize, serde::Serialize)]
@@ -200,15 +198,26 @@ pub enum TextProblem {
 }
 
 impl Credential {
-    /// Check the credential as configured, to be read on a machine running `reader`,
-    /// without reading the environment, running a command or opening a file.
-    pub fn admit(&self, reader: Os) -> Result<(), SourceProblem> {
+    /// Check the credential's own form, which holds wherever it is read, or nowhere: a
+    /// literal is not blank, a variable's name is a name, a command names a program.
+    pub fn check(&self) -> Result<(), SourceProblem> {
         match self {
             Self::Literal(value) if value.trim().is_empty() => Err(SourceProblem::Blank),
             Self::Env(name) if name.trim().is_empty() || name.contains(['=', '\0']) => {
                 Err(SourceProblem::InvalidEnvName)
             }
             Self::Command(command) => command.program().map(drop).map_err(Into::into),
+            _ => Ok(()),
+        }
+    }
+
+    /// Check the credential as configured, to be read on this machine, by its rules,
+    /// without reading the environment, running a command or opening a file. Every read
+    /// is admitted so first: no credential is read by another machine's rules.
+    fn admit(&self) -> Result<(), SourceProblem> {
+        self.check()?;
+        let reader = Platform::current().os;
+        match self {
             Self::File(file)
                 if !file.is_absolute(reader) && file.home_relative(reader).is_none() =>
             {
@@ -261,26 +270,22 @@ impl Credential {
     /// The value, when reading it starts no process and opens no file: a literal's
     /// or an environment variable's. Others are read by [`Self::resolve`] alone.
     pub fn read_now(&self) -> Option<Result<Secret, ResolveError>> {
+        if let Err(refused) = self.admit() {
+            return Some(Err(refused.into()));
+        }
         match self {
             Self::Literal(value) => Some(Ok(Zeroizing::new(value.clone()))),
             Self::Env(name) => Some(match std::env::var(name) {
                 Ok(value) if !value.is_empty() => Ok(Zeroizing::new(value)),
-                _ => Err(ResolveError::NotSet(name.clone())),
+                _ => Err(ResolveError::NotSet),
             }),
             Self::Command(_) | Self::File(_) => None,
         }
     }
 
-    /// As configured, but a literal's text replaced by its kind's name.
-    pub fn redacted(&self) -> Self {
-        match self {
-            Self::Literal(_) => Self::Literal(CredentialKind::Literal.to_string()),
-            credential => credential.clone(),
-        }
-    }
-
-    /// The value, read now.
+    /// The value, read now, once this machine admits it.
     pub async fn resolve(&self) -> Result<Secret, ResolveError> {
+        self.admit()?;
         match self {
             Self::Command(command) => run(command).await.map_err(ResolveError::Command),
             Self::File(file) => read_file(file).await.map_err(ResolveError::File),
@@ -323,10 +328,16 @@ async fn run(command: &CommandLine) -> Result<Secret, CommandProblem> {
 /// A private file's contents.
 async fn read_file(path: &TargetPath) -> Result<Secret, FileProblem> {
     let path = expand_home(path).ok_or(FileProblem::NoHome)?;
-    let file = crate::fs::open_regular(&path, MAX_FILE_BYTES).await?;
+    Ok(value(&private_file(&path).await?)?)
+}
+
+/// The bytes of the private file at `path`, which holds no more than a credential
+/// does. A file other users could read or replace is refused.
+pub async fn private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, FileProblem> {
+    let file = crate::fs::open_regular(path, MAX_FILE_BYTES).await?;
     check_private(&file)?;
     let bytes = crate::fs::read_to_limit(file, MAX_FILE_BYTES).await?;
-    Ok(value(&Zeroizing::new(bytes))?)
+    Ok(Zeroizing::new(bytes))
 }
 
 /// `path` with a leading `~/` naming the home directory, as OpenSSH reads key paths, by
@@ -374,8 +385,11 @@ fn value(bytes: &[u8]) -> Result<Secret, TextProblem> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn credentials_parse_one_named_source_or_a_literal() {
+    /// A credential parses as one named source or a literal. What this machine does not
+    /// admit is refused when it is read, before anything is read: a relative file is
+    /// never looked up from the reader's working directory.
+    #[tokio::test]
+    async fn credentials_parse_one_named_source_or_a_literal() {
         let shell = CommandLine::Shell("pass show x".into());
         let argv = CommandLine::Argv(vec!["pass".into(), "show".into(), "x".into()]);
         for (text, expected) in [
@@ -395,7 +409,7 @@ mod tests {
                 serde_json::from_value::<Credential>(written).unwrap(),
                 parsed
             );
-            assert_eq!(parsed.admit(Os::Linux), Ok(()), "{text}");
+            assert_eq!(parsed.admit(), Ok(()), "{text}");
         }
         for (text, problem) in [
             (r#"" ""#, SourceProblem::Blank),
@@ -405,7 +419,9 @@ mod tests {
             (r#"{"file": "pw"}"#, SourceProblem::RelativeFile),
         ] {
             let parsed = serde_json::from_str::<Credential>(text).unwrap();
-            assert_eq!(parsed.admit(Os::Linux), Err(problem), "{text}");
+            assert_eq!(parsed.admit(), Err(problem.clone()), "{text}");
+            let read = parsed.resolve().await.map(drop);
+            assert_eq!(read, Err(ResolveError::Refused(problem)), "{text}");
             // What is refused is still a credential a table's columns hold.
             let (kind, value, file, argv) = parsed.parts();
             let (value, file) = (value.map(str::to_owned), file.cloned());
@@ -424,7 +440,7 @@ mod tests {
         let home = std::env::home_dir().unwrap();
         for path in ["~/pw", "~//pw", "~pw", "~", "~user/pw", r"~\pw"] {
             let file = Credential::File(path.into());
-            let admitted = file.admit(Platform::current().os).is_ok();
+            let admitted = file.admit().is_ok();
             let expanded = expand_home(&path.into()).unwrap();
             assert_eq!(admitted, expanded.starts_with(&home), "{path}");
         }
@@ -490,6 +506,45 @@ mod tests {
             ),
         ] {
             assert_eq!(source.resolve().await.unwrap_err(), expected);
+        }
+    }
+
+    /// Every kind of failure to read a credential is told as one sentence that names
+    /// nothing of its source: no variable, path or command, and nothing a command printed.
+    #[tokio::test]
+    async fn a_read_failure_names_nothing_of_its_source() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
+        let shared = path("shared-secret-file");
+        std::fs::write(&shared, "pw").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let absent = path("absent-secret-file");
+        let shell = "printf printed-by-shell; exit 3";
+        let argv = ["sh", "-c", "printf printed-by-argv; exit 3"].map(String::from);
+        for (credential, printed) in [
+            (Credential::Env("SKYHOOK_TEST_UNSET_SOURCE".into()), None),
+            (Credential::Env("SOURCE=NAME".into()), None),
+            (Credential::File("relative-secret-file".into()), None),
+            (Credential::File(absent.as_str().into()), None),
+            (Credential::File(shared.as_str().into()), None),
+            (
+                Credential::Command(CommandLine::Shell(shell.into())),
+                Some("printed-by-shell"),
+            ),
+            (
+                Credential::Command(CommandLine::Argv(argv.to_vec())),
+                Some("printed-by-argv"),
+            ),
+        ] {
+            let told = credential.resolve().await.unwrap_err().to_string();
+            assert_eq!(told, "its credential could not be read", "{credential:?}");
+            let (_, text, file, argv) = credential.parts();
+            let file = file.map(|file| file.native().to_str().unwrap());
+            let argv = argv.iter().map(String::as_str);
+            for part in text.into_iter().chain(file).chain(argv).chain(printed) {
+                assert!(!told.contains(part), "{told} holds {part}");
+            }
         }
     }
 }

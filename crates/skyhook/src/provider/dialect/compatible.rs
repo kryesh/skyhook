@@ -3,9 +3,10 @@
 
 use super::{Dialect, DialectConfig, DialectError, Scheme, Wire};
 use crate::provider::{
-    codec::{Codec, CodecName, SchemaConstraint, StateRole, chat_completions, messages, responses},
+    codec::{Codec, SchemaConstraint, StateRole, chat_completions, messages, responses},
     http::Transport,
 };
+use skyhook_display::provider::CodecName;
 use skyhook_media::ImageLimits;
 
 /// What servers in general accept of an image: 4096 px and 3.5 MiB.

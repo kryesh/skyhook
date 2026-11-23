@@ -10,8 +10,8 @@ use super::{
     message::Scope,
     *,
 };
-use crate::identity::{AgentId, SessionId};
-use crate::session::{
+use skyhook_display::identity::{AgentId, SessionId};
+use skyhook_display::session::{
     AgentOutline, AgentSummary, AgentsPage, Answer, EntryKind, EventRecord, Message, Page,
     PageFacts, RecordSeq, SessionEvent, TranscriptPage,
 };
@@ -218,23 +218,6 @@ fn facts(
     .into_iter()
     .collect();
     Ok(facts)
-}
-
-/// Whether `agent` journaled a failed turn after `after`.
-pub(in crate::session) fn failed_after(
-    db: &Db,
-    agent: &AgentId,
-    after: RecordSeq,
-) -> DbResult<bool> {
-    let Some(row) = agent_row(db, agent)? else {
-        return Ok(false);
-    };
-    let failed = db.query_row(
-        "SELECT EXISTS (SELECT 1 FROM entry WHERE agent = ?1 AND kind = ?2 AND seq > ?3)",
-        params![row, EntryKind::AgentFailed, after],
-        |row| Ok(row.get::<i64>(0)? != 0),
-    )?;
-    Ok(failed == Some(true))
 }
 
 /// Up to `limit` of the jobs `owner` created that nest under no parent, at `page` in id

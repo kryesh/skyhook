@@ -23,12 +23,13 @@ impl JobManager {
         });
     }
 
-    /// The token job `entry` runs under: its own, or a fresh one under its
-    /// parent's while nothing runs it.
+    /// The token job `entry` runs under: its own, or, while nothing runs it or
+    /// once a cancellation of an earlier invocation took it, a fresh one under
+    /// its parent's.
     fn token_of(&self, jobs: &Jobs, entry: &JobFacts) -> CancellationToken {
         match &entry.live.handles {
-            Some(handles) => handles.cancellation.clone(),
-            None => self.token_under(jobs, entry.parent),
+            Some(handles) if !handles.cancellation.is_cancelled() => handles.cancellation.clone(),
+            _ => self.token_under(jobs, entry.spec.parent),
         }
     }
 
@@ -46,8 +47,8 @@ impl JobManager {
         let restarting = Restarting {
             job: id,
             owner: entry.agent.clone(),
-            parent: entry.parent,
-            location: entry.location.clone(),
+            parent: entry.spec.parent,
+            location: entry.spec.location.clone(),
             cancellation: cancellation.clone(),
             restart,
         };
@@ -59,7 +60,7 @@ impl JobManager {
     pub async fn send(&self, id: JobId, mut value: Value) -> Result<(), JobError> {
         loop {
             let resumable = self.entry(id, |entry| {
-                if !entry.accepts_input {
+                if !entry.spec.accepts_input {
                     return Err(JobError::InputUnsupported(id));
                 }
                 if !entry.resumable_end()
@@ -153,7 +154,7 @@ impl JobManager {
             };
             let entry = state.jobs.get(run.0).expect("a claimed job is held");
             let unbegun = entry.child().filter(|child| child.start != Start::Begun);
-            match (unbegun.map(|child| child.agent.clone()), entry.parent) {
+            match (unbegun.map(|child| child.agent.clone()), entry.spec.parent) {
                 (Some(Some(child)), _) => drop(state.agents.hand_back(&child, &state.jobs)),
                 (Some(None), parent) => self.abandon(state, run, parent),
                 (None, _) => {}
@@ -230,7 +231,7 @@ impl JobManager {
                 let running = Resumption::Running(value);
                 return Ok(Plan::new(Vec::new(), move |_, _| running));
             }
-            let reason = if entry.cancel_requested() {
+            let reason = if entry.cancelling() {
                 InputUnavailableReason::CancellationRequested
             } else if let Some(resume) = manager.resume_of(state, id, entry) {
                 let running = vec![(entry.agent.clone(), running(id))];
@@ -250,10 +251,10 @@ impl JobManager {
     }
 
     /// Start a journaled restart's handler on a fresh mailbox, under the token
-    /// it was built with if nothing ran the job yet: the running transition
-    /// starts a new output generation, so old saved results cannot masquerade
-    /// as the new invocation's output. A relaunched call finds the input that
-    /// restarted it waiting in its mailbox.
+    /// it was built with: the running transition starts a new output
+    /// generation, so old saved results cannot masquerade as the new
+    /// invocation's output. A relaunched call finds the input that restarted it
+    /// waiting in its mailbox.
     fn restart(
         &self,
         state: &mut CoreState,
@@ -264,11 +265,12 @@ impl JobManager {
         let (input, receiver) = mpsc::channel(JOB_INPUT_CAPACITY);
         let started = state.jobs.modify(id, |entry, _| {
             let handles =
-                (entry.live.handles).get_or_insert_with(|| JobHandles::new(cancellation).0);
+                (entry.live.handles).get_or_insert_with(|| JobHandles::new(cancellation.clone()).0);
             handles.input = input.clone();
-            (handles.cancellation.clone(), Run(id, entry.invocation))
+            handles.cancellation = cancellation.clone();
+            Run(id, entry.invocation)
         });
-        let Some((cancellation, run)) = started else {
+        let Some(run) = started else {
             return;
         };
         let manager = self.clone();
@@ -322,7 +324,7 @@ impl Jobs {
         if entry.end().is_some() {
             return Err(JobError::AlreadyTerminal(id));
         }
-        let Some(name) = &entry.name else {
+        let Some(name) = &entry.spec.name else {
             return Ok(());
         };
         match self.named(&entry.agent, name) {
@@ -365,11 +367,14 @@ mod tests {
         let jobs = &runtime.jobs;
         let worker: JobName = "worker".parse().unwrap();
         let launch = async |owner: &AgentId| {
-            jobs.create(JobSpec {
-                role: JobRole::Agent,
-                name: Some(worker.clone()),
-                ..JobSpec::test(owner.clone(), "agent")
-            })
+            jobs.create(
+                owner,
+                JobSpec {
+                    role: JobRole::Agent,
+                    name: Some(worker.clone()),
+                    ..crate::tests::job_spec("agent")
+                },
+            )
             .await
             .unwrap()
             .into_test_id()
@@ -400,7 +405,7 @@ mod tests {
             Box::pin(async move { Ok(ToolOutput::new(value).into()) })
         });
         let (lease, _) = jobs
-            .test_agent(JobSpec::test(agent.clone(), "agent"), handler)
+            .test_agent(agent, crate::tests::job_spec("agent"), handler)
             .await;
         lease
     }
@@ -412,15 +417,15 @@ mod tests {
     #[tokio::test]
     async fn send_reports_lifecycle_state_or_missing_resume_without_replacing_output() {
         let (_root, jobs, agent) = super::super::tests::runtime().await;
-        for state in [JobState::Queued, JobState::AwaitingApproval] {
+        for state in [JobState::Queued, JobState::Pending] {
             let spec = JobSpec {
                 accepts_input: true,
-                ..JobSpec::test(agent.clone(), "pending")
+                ..crate::tests::job_spec("pending")
             };
-            let id = if state == JobState::AwaitingApproval {
-                jobs.test_approving(spec).await.into_test_id()
+            let id = if state == JobState::Pending {
+                jobs.test_pending(&agent, spec).await.into_test_id()
             } else {
-                jobs.test_create(spec).await
+                jobs.test_create(&agent, spec).await
             };
             let error = jobs
                 .send(id, serde_json::json!("not accepted"))
@@ -436,9 +441,9 @@ mod tests {
         let spec = JobSpec {
             accepts_input: true,
             role: JobRole::Agent,
-            ..JobSpec::test(agent.clone(), "agent")
+            ..crate::tests::job_spec("agent")
         };
-        let lease = jobs.test_running(spec).await;
+        let lease = jobs.test_running(&agent, spec).await;
         let completed = ToolOutput::new(serde_json::json!({"retained": true}));
         jobs.test_complete(lease.id(), completed).await;
         let before = jobs.snapshot(lease.id()).await.unwrap();
@@ -449,40 +454,41 @@ mod tests {
         assert_eq!(jobs.snapshot(lease.id()).await.unwrap(), before);
     }
 
-    /// An interrupted retained child resumes on send unless it was cancelled,
-    /// which releases waiters and prevents resumption.
+    /// An interrupted retained child resumes on send, cancelled or not, but not
+    /// while its cancellation is still to end it.
     #[tokio::test]
-    async fn interrupted_retained_child_resumes_on_send_unless_cancelled() {
+    async fn interrupted_retained_child_resumes_on_send_once_its_cancellation_ends() {
         let (_root, jobs, agent) = super::super::tests::runtime().await;
         for cancel in [false, true] {
             let lease = retained(&jobs, &agent).await;
-            jobs.finish(lease.id(), ToolError::interrupted().into())
+            let id = lease.id();
+            jobs.finish(id, ToolError::interrupted().into())
                 .await
                 .unwrap();
             if cancel {
-                let (cancelled, _) = crate::tests::expire(
-                    jobs.wait(lease.id(), true),
-                    async { jobs.cancel(lease.id()).await.unwrap() },
-                    crate::job::cancellation::CANCELLATION_GRACE,
-                )
-                .await;
-                assert_eq!(cancelled.unwrap().state, JobState::Cancelled);
-            }
-            let sent = jobs.send(lease.id(), serde_json::json!("retry")).await;
-            if cancel {
+                let child = jobs.child_agent(id).await.unwrap();
+                let hold = |held| {
+                    let child = child.clone();
+                    move |state: &mut CoreState| {
+                        super::super::tests::hold_finish(state, &child, held)
+                    }
+                };
+                jobs.store().live(hold(true)).await;
+                jobs.cancel(id).await.unwrap();
                 assert_matches!(
-                    sent,
+                    jobs.send(id, serde_json::json!("retry")).await,
                     Err(JobError::InputUnavailable {
-                        reason: InputUnavailableReason::State(JobState::Cancelled),
+                        reason: InputUnavailableReason::CancellationRequested,
                         ..
                     })
                 );
-            } else {
-                sent.unwrap();
-                let result = settled(&jobs, lease.id()).await;
-                assert_eq!(result.state, JobState::Completed);
-                assert_eq!(result.output, Some(serde_json::json!("retry")));
+                jobs.store().live(hold(false)).await;
+                assert_eq!(settled(&jobs, id).await.state, JobState::Cancelled);
             }
+            jobs.send(id, serde_json::json!("retry")).await.unwrap();
+            let result = settled(&jobs, id).await;
+            assert_eq!(result.state, JobState::Completed);
+            assert_eq!(result.output, Some(serde_json::json!("retry")));
         }
     }
 

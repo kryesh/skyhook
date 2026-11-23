@@ -1,11 +1,11 @@
 //! SSE body streaming and byte framing, independent of HTTP retry policy.
 use super::{http_error, timeout_error};
-use crate::provider::{ProviderError, ProviderErrorKind::Protocol};
 use futures_util::{
     StreamExt,
     stream::{self, BoxStream},
 };
 use reqwest::Response;
+use skyhook_display::provider::{ProviderError, ProviderErrorKind::Protocol};
 use std::{collections::VecDeque, time::Duration};
 
 const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
@@ -186,11 +186,12 @@ mod tests {
     use super::super::tests::stalled_response;
     use super::super::{client, post_sse};
     use super::*;
-    use crate::provider::{ProviderErrorKind, http::Timeouts};
+    use crate::provider::http::Timeouts;
     use crate::tests::bounded;
     use crate::tests::{Plan, Server};
     use futures_util::StreamExt;
     use reqwest::header::HeaderMap;
+    use skyhook_display::provider::ProviderErrorKind;
 
     #[test]
     fn all_boundaries_multiline_utf8_crlf_bom_and_eof() {

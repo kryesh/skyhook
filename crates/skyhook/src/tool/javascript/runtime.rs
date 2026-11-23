@@ -7,10 +7,10 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use super::{
-    bridge::{Config, Finished, HostRequest, HostResponse, Presented, Returned},
+    bridge::{Absent, Config, Finished, HostRequest, HostResponse, Presented, Returned},
     engine::MemoryLimits,
     errors::{JsError, javascript_error},
-    isolate::{self, Host, Settlement},
+    isolate::{self, Host},
     source::{FILENAME, MAX_SOURCE_BYTES, SubmittedSource},
 };
 
@@ -20,7 +20,7 @@ use crate::tool::catalog::InvocationKind;
 use crate::tool::catalog::ToolResultPolicy;
 use crate::{
     job::{
-        Issuing, JOB_VIEW_SCHEMAS, JobManager,
+        Issuing, JobManager,
         output::{CompletedCapture, HostOutput, fill_absent, presented_fields},
     },
     tool::{
@@ -28,6 +28,7 @@ use crate::{
         executor::{ToolExecutor, failure_response},
     },
 };
+use skyhook_display::job::JOB_VIEW_SCHEMAS;
 use skyhook_media::ImageRef;
 use skyhook_tools::diagnostic::PartialContext;
 use skyhook_tools::{
@@ -39,11 +40,13 @@ use skyhook_worker::job::JobId;
 
 type Console = Arc<std::sync::Mutex<OutputWriter>>;
 
-/// The console capture, which buffers lines until the script waits or it closes.
-struct ScriptConsole(Console);
+/// The console capture: lines are kept as the script logs them and written out each
+/// time it waits or the console closes, so a loop that logs costs no write per line.
+pub(super) struct ScriptConsole(Console);
 
-impl isolate::Console for ScriptConsole {
-    fn log(&mut self, line: &str) -> Result<(), String> {
+impl ScriptConsole {
+    /// Keeps a line, or says why the console cannot take it.
+    pub(super) fn log(&mut self, line: &str) -> Result<(), String> {
         let mut console = self.0.lock().expect("console lock poisoned");
         // Buffered: a full chunk is written out at once, the rest when the script waits.
         let written = writeln!(console, "{line}");
@@ -53,7 +56,8 @@ impl isolate::Console for ScriptConsole {
         })
     }
 
-    fn flush(&mut self) {
+    /// A failure is the console's own to report at its next line or its close.
+    pub(super) fn flush(&mut self) {
         let _ = self.0.lock().expect("console lock poisoned").flush();
     }
 }
@@ -146,7 +150,7 @@ async fn evaluate_inner(
     let source = SubmittedSource::new(&source);
     let config = Config {
         builders: super::bridge::script_calls(&surface),
-        terminal: (crate::job::JobState::ALL.into_iter())
+        terminal: (skyhook_display::job::JobState::ALL.into_iter())
             .filter(|state| state.is_terminal())
             .collect(),
         filename: FILENAME,
@@ -197,13 +201,12 @@ async fn request(
     executor: ToolExecutor,
     context: ToolContext,
     images: Arc<Mutex<Vec<ImageRef>>>,
-) -> Settlement {
-    let request: HostRequest = match serde_json::from_str(&request) {
-        Ok(request) => request,
-        Err(error) => return Settlement::Failed(error.to_string()),
-    };
-    let response = match request {
-        HostRequest::Call { name, arguments } => {
+) -> String {
+    let response = match serde_json::from_str(&request) {
+        Err(error) => HostResponse::Failed {
+            error: error.to_string(),
+        },
+        Ok(HostRequest::Call { name, arguments }) => {
             let parent = Some(context.job());
             // Failures before and after the job exists are ordinary
             // tool responses rather than JS exceptions.
@@ -245,7 +248,7 @@ async fn request(
             };
             script_view(output, result.as_deref())
         }
-        HostRequest::Receive => {
+        Ok(HostRequest::Receive) => {
             drop(issuing);
             let result = match executor.jobs().is_background(context.job()).await {
                 Ok(true) => context.receive().await.map_err(|error| error.to_string()),
@@ -258,34 +261,35 @@ async fn request(
                 Ok(value) => HostResponse::Ok {
                     value,
                     presented: Presented::new(),
+                    absent: Absent::new(),
                 },
                 Err(error) => HostResponse::Failed { error },
             }
         }
     };
-    match serde_json::to_string(&response) {
-        Ok(response) => Settlement::Response(response),
-        Err(error) => Settlement::Failed(error.to_string()),
-    }
+    serde_json::to_string(&response).expect("a host response has only string keys")
 }
 
 /// A response as scripts see it: its own fields presented as its schema declares,
 /// the rest as its output presents them, and each member its schemas declare but
-/// it lacks as `null`. `result` is the schema its result follows, when known.
+/// it lacks as `null`, or as the value they declare its absence stands for.
+/// `result` is the schema its result follows, when known.
 fn script_view(output: ToolOutput, result: Option<&Value>) -> HostResponse {
     let view = &JOB_VIEW_SCHEMAS.view;
     let (mut value, mut presented) = (output.value, output.presented);
     presented.extend(presented_fields(&value, &FieldPointer::root(), view));
-    if let (Some(schema), Some(result)) = (result, value.get_mut("result")) {
-        fill_absent(result, schema);
-    }
-    fill_absent(&mut value, view);
+    let mut absent = match (result, value.get_mut("result")) {
+        (Some(schema), Some(result)) => fill_absent(result, &FieldPointer::result(), schema),
+        _ => Absent::new(),
+    };
+    absent.extend(fill_absent(&mut value, &FieldPointer::root(), view));
     let presented = presented
         .fields()
         .map(|(field, shown)| (field.clone(), shown));
     HostResponse::Ok {
         value,
         presented: presented.collect(),
+        absent,
     }
 }
 
@@ -323,7 +327,6 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::job::JobState;
     use crate::tests::{assert_loaded, bounded, image_runtime, script};
     use crate::tool::ToolRegistryBuilder;
     use crate::tool::catalog::ToolOptions;
@@ -332,6 +335,7 @@ mod tests {
         Echo, LIMITS, echo_runtime, evaluate, evaluate_wrapper, evaluate_wrapper_envelope, plain,
         test_runtime,
     };
+    use skyhook_display::job::JobState;
     use skyhook_tools::diagnostic::Cause;
     use skyhook_worker::op::IoKind;
 
@@ -364,17 +368,22 @@ mod tests {
         let gate = Arc::new(tokio::sync::Barrier::new(2));
         let mut builder = ToolRegistryBuilder::default();
         builder
-            .register::<Echo, String, _, _>("echo", "echo", ToolOptions::default(), {
-                let calls = calls.clone();
-                move |_context, input| {
-                    let gate = gate.clone();
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    async move {
-                        gate.wait().await;
-                        Ok(input.value)
+            .register::<Echo>(
+                "echo",
+                "echo",
+                ToolOptions::default().result::<String>(),
+                crate::tests::serving({
+                    let calls = calls.clone();
+                    move |_context, input: Echo| {
+                        let gate = gate.clone();
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            gate.wait().await;
+                            Ok(input.value)
+                        }
                     }
-                }
-            })
+                }),
+            )
             .unwrap();
         let (_scope, executor, context) = test_runtime(builder).await;
         // Two equivalent builders must execute independently; reusing one must not execute again.
@@ -402,16 +411,16 @@ mod tests {
         }
         let mut builder = ToolRegistryBuilder::default();
         builder
-            .register::<Echo, Streams, _, _>(
+            .register::<Echo>(
                 "streams",
                 "streams",
-                ToolOptions::default(),
-                |_, input| async move {
+                ToolOptions::default().result::<Streams>(),
+                crate::tests::serving(|_, input: Echo| async move {
                     Ok(Streams {
                         stdout: input.value,
                         note: String::new(),
                     })
-                },
+                }),
             )
             .unwrap();
         let (_scope, executor, context) = test_runtime(builder).await;
@@ -449,18 +458,24 @@ return {full, extracted};";
         }
         let mut builder = ToolRegistryBuilder::default();
         builder
-            .register::<NestedScript, Value, _, _>(
+            .register::<NestedScript>(
                 "script",
                 "script",
-                ToolOptions::default().script_unavailable(),
-                |_context, input| async move { Ok(json!({"source": input.source})) },
+                ToolOptions::default()
+                    .script_unavailable()
+                    .result::<Value>(),
+                crate::tests::serving(|_context, input: NestedScript| async move {
+                    Ok(json!({"source": input.source}))
+                }),
             )
             .unwrap()
-            .register::<Echo, String, _, _>(
+            .register::<Echo>(
                 "deny",
                 "test denial",
-                ToolOptions::default(),
-                |_, _| async { Err(crate::tool::ToolError::denied("user reason")) },
+                ToolOptions::default().result::<String>(),
+                crate::tests::serving::<Echo, String, _>(|_, _| async {
+                    Err(crate::tool::ToolError::denied("user reason"))
+                }),
             )
             .unwrap();
         let (_scope, executor, context) = test_runtime(builder).await;
@@ -847,20 +862,21 @@ return {
         assert_eq!(result["received"], json!({"id":99,"state":"completed"}));
     }
 
-    /// `unwrap()` returns a completed view's result, where an absent `state`
-    /// means completed, and throws with the view for any other state.
+    /// `unwrap()` returns a completed view's result, its state absent or not, and
+    /// throws with the view for any other state.
     #[test]
     fn unwrap_returns_completed_results_and_throws_otherwise() {
         let result = evaluate_wrapper(
             r#"
 const results = [];
-for (const value of [
-  {result:{value:42}}, {}, {id:8, state:"completed", result:null},
-  {id:9, state:"failed", error:"boom", result:{partial:true}, meta:{code:"permission_denied"}},
-  {state:"failed", error:"unadmitted"},
-  {id:10, state:"running"},
+const settled = {"/state": "completed"};
+for (const [value, absent] of [
+  [{result:{value:42}}, settled], [{}, settled], [{id:8, state:"completed", result:null}],
+  [{id:9, state:"failed", error:"boom", result:{partial:true}, meta:{code:"permission_denied"}}],
+  [{state:"failed", error:"unadmitted"}],
+  [{id:10, state:"running"}],
 ]) {
-  __skyhookHostCall = () => JSON.stringify({outcome:"ok", value, presented:{}});
+  __skyhookHostCall = () => JSON.stringify({outcome:"ok", value, presented:{}, absent});
   const response = await tool.echo({value:null});
   try { results.push({value:response.unwrap()}); }
   catch (error) {
@@ -1172,6 +1188,9 @@ return {waits: tool.echo({value: "waits"}), nested: (async () => ({releases: too
 
     /// Scripts read a field a response's schemas declare but it lacks as `null`,
     /// alike in a direct and an inspected result, while the model's view stays sparse.
+    /// An absent `state` reads as `completed` however a script reaches the view, and
+    /// absent text, lists, counts and flags as empty, zero and false, yet each stays out
+    /// of the view's keys, copies and JSON; a present one reads as itself.
     #[tokio::test]
     async fn scripts_read_declared_absent_fields_as_null() {
         let runtime = TestRuntime::new().await;
@@ -1186,24 +1205,78 @@ return {waits: tool.echo({value: "waits"}), nested: (async () => ({releases: too
             .unwrap();
         let entries = &listed.output.value["result"]["entries"];
         assert_eq!(entries.get("symlinks"), None, "{entries}");
+        assert_eq!(listed.output.value.get("state"), None);
+        let quiet = script(&executor, &runtime.agent, "return 1;".into(), false).await;
+        assert_eq!(quiet.output.value["result"].get("console"), None);
+        let listing = executor
+            .run_model(&runtime.agent, "jobs", json!({"all":true}))
+            .await
+            .unwrap();
+        assert_eq!(listing.output.value["result"].get("older"), None);
         let source = format!(
             r#"
 const direct = await tool.read({{path:"listed"}});
 const inspected = await tool.jobs({{job:{}}});
-return {{direct, inspected, missing:direct.result.entries.symlinks === null}};
+const failed = await tool.read({{path:"missing"}});
+const {{state}} = direct;
+let pooled;
+for await (const {{value}} of new WorkPool(1).run([() => tool.read({{path:"listed"}})])) pooled = value.state;
+const {{console}} = (await tool.jobs({{job:{}}})).result;
+const listing = (await tool.jobs({{all:true}})).result;
+return {{
+  direct, inspected,
+  read:[direct.result.entries.symlinks, console, listing.older],
+  states:[direct.state, direct["state"], state, pooled, inspected.state, failed.state],
+  members:[Object.hasOwn(direct, "state"), Object.keys(direct).includes("state"), "state" in {{...direct}}],
+  encoded:JSON.parse(JSON.stringify(direct)),
+}};
 "#,
-            listed.job
+            listed.job, quiet.job
         );
         let output = script(&executor, &runtime.agent, source, false)
             .await
             .output;
         let value = &output.value["result"]["value"];
-        assert_eq!(value["missing"], true);
-        let groups = json!({"files":[], "directories":[], "symlinks":null, "other":null});
+        assert_eq!(value["read"], json!([[], "", 0]));
+        let states = [
+            "completed",
+            "completed",
+            "completed",
+            "completed",
+            "completed",
+            "failed",
+        ];
+        assert_eq!(value["states"], json!(states));
+        assert_eq!(value["members"], json!([true, false, false]));
+        assert_eq!(value["direct"].get("state"), None);
+        assert_eq!(value["encoded"], value["direct"]);
+        let groups = json!({"files":[], "directories":[]});
         assert_eq!(value["direct"]["result"]["entries"], groups);
         assert_eq!(value["direct"].get("id"), Some(&Value::Null));
         assert_eq!(value["inspected"]["result"]["entries"], groups);
         assert_eq!(value["inspected"].get("error"), Some(&Value::Null));
+        let mut builder = ToolRegistryBuilder::default();
+        let question = json!({"header":"choice", "prompt":"Which?",
+            "options":[{"label":"a", "description":"the first"}]});
+        let asked = crate::tests::serving(move |_, _: Echo| {
+            let question = serde_json::from_value(question.clone());
+            async move { Ok::<skyhook_display::agent::Question, _>(question.unwrap()) }
+        });
+        let options = ToolOptions::default().result::<skyhook_display::agent::Question>();
+        builder
+            .register("question", "question", options, asked)
+            .unwrap();
+        let (_scope, flagged, context) = test_runtime(builder).await;
+        let direct = flagged
+            .run_model(context.agent(), "question", json!({"value":""}))
+            .await
+            .unwrap();
+        assert_eq!(direct.output.value["result"].get("multiple"), None);
+        let source =
+            "const {multiple, options:[{recommended}]} = (await tool.question({value:''})).result;
+return [multiple, recommended];";
+        let flags = evaluate(source, flagged, context).await.unwrap();
+        assert_eq!(flags.value["value"], json!([false, false]));
         // An inspected result fills from its own invocation's schema, here a JobView
         // rather than the listing the `jobs` tool declares, and only when shown whole.
         let inspection = executor
@@ -1228,6 +1301,38 @@ return {{direct, inspected, missing:direct.result.entries.symlinks === null}};
         );
         let truncated = shown(json!({"truncated":[{"field":"/result/entries"}]}));
         assert!(inspected_schema(&runtime.jobs, &truncated).await.is_none());
+    }
+
+    /// A member that stands for an absence is returned once it holds another value,
+    /// assigned or changed in place, and left out while it holds that value, untouched
+    /// or set back to it.
+    #[tokio::test]
+    async fn a_returned_absence_is_kept_once_it_holds_another_value() {
+        let runtime = TestRuntime::new().await;
+        tokio::fs::create_dir(runtime.root.path().join("listed"))
+            .await
+            .unwrap();
+        let (executor, _slot) =
+            crate::tests::tool_executor(runtime.jobs.clone(), runtime.root.path());
+        let source = r#"
+const read = () => tool.read({path:"listed"});
+const [assigned, pushed, untouched, reset] = await Promise.all([read(), read(), read(), read()]);
+assigned.state = "assigned";
+pushed.result.entries.symlinks.push("pushed");
+reset.state = "failed";
+reset.state = "completed";
+reset.result.entries.symlinks = [];
+return {assigned, pushed, untouched, reset};
+"#;
+        let output = script(&executor, &runtime.agent, source.into(), false).await;
+        let value = &output.output.value["result"]["value"];
+        let symlinks = |view: &str| value[view]["result"]["entries"].get("symlinks").cloned();
+        let state = |view: &str| value[view].get("state").cloned();
+        assert_eq!(state("assigned"), Some(json!("assigned")), "{value}");
+        assert_eq!(symlinks("pushed"), Some(json!(["pushed"])), "{value}");
+        for view in ["untouched", "reset"] {
+            assert_eq!((state(view), symlinks(view)), (None, None), "{value}");
+        }
     }
 
     /// A script holds a saved job's whole result, but returning its view presents
@@ -1257,16 +1362,16 @@ return view;",
     /// a cancelled one, which has no output, acknowledges it.
     #[tokio::test]
     async fn a_script_acknowledges_what_its_calls_report_with_its_finish() {
-        use crate::session::SessionEvent::{JobClaimed, JobCreated};
+        use skyhook_display::session::SessionEvent::{JobClaimed, JobCreated};
         let (runtime, executor, _slot) = image_runtime().await;
-        let created = |records: &[Arc<crate::session::EventRecord>], name| -> Vec<_> {
+        let created = |records: &[Arc<skyhook_display::session::EventRecord>], name| -> Vec<_> {
             let jobs = records.iter().filter_map(|record| match &record.event {
-                JobCreated { job, tool, .. } if tool == name => Some(*job),
+                JobCreated { job, spec, .. } if spec.tool == name => Some(*job),
                 _ => None,
             });
             jobs.collect()
         };
-        let claimed = |records: &[Arc<crate::session::EventRecord>], read| {
+        let claimed = |records: &[Arc<skyhook_display::session::EventRecord>], read| {
             (records.iter()).any(|record| matches!(record.event, JobClaimed { job } if job == read))
         };
         let source = "return (await tool.read({path: 'image.png'})).state;";
@@ -1289,7 +1394,7 @@ return view;",
             let (executor, agent) = (executor.clone(), runtime.agent.clone());
             async move { executor.run_host(&agent, "script", arguments).await }
         });
-        let started = move |records: &[Arc<crate::session::EventRecord>]| {
+        let started = move |records: &[Arc<skyhook_display::session::EventRecord>]| {
             let reads = created(records, "read");
             (reads.len() == 2).then(|| (created(records, "script")[0], reads[0]))
         };
@@ -1331,7 +1436,7 @@ return view;",
                 .is_empty()
         );
         let jobs = runtime.jobs.list(&runtime.agent).await.unwrap();
-        let source = jobs.into_iter().find(|job| job.tool == "read");
+        let source = jobs.into_iter().find(|job| job.spec.tool == "read");
         let source = source.expect("owning read result survives script failure");
         assert_eq!(source.state, JobState::Completed);
         assert_loaded(

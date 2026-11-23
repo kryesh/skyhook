@@ -1,11 +1,11 @@
 //! A route's last leg as the machine that starts it, root or an origin's shim,
 //! receives it.
-use super::error::RemoteError;
-use crate::target::{
-    ConfiguredPasswords, Connection, Password, Route, SshAuth, SshOption, SshOptions,
-    TargetDefinition, WinrmOptions,
+use super::error::Unreached;
+use crate::target::{ConfiguredPasswords, Route, TargetDefinition};
+use skyhook_config::target::TargetName;
+use skyhook_config::target::{
+    Connection, Password, Remote, SshAuth, SshOption, SshOptions, WinrmOptions,
 };
-use skyhook_tools::target::TargetName;
 use skyhook_worker::origin::{
     Leg,
     error::SshError,
@@ -18,18 +18,21 @@ use skyhook_worker::secret::Credential;
 /// a WinRM connect is.
 const CONNECT_TIMEOUT: &str = "30";
 
-/// `route`'s jumps and destination, in the transport the destination takes, each
-/// password the credential `passwords` holds for it.
-pub(super) fn leg(route: &Route, passwords: &ConfiguredPasswords) -> Result<Leg, RemoteError> {
+/// `route`'s jumps and destination, `remote`, in the transport the destination takes,
+/// each password the credential `passwords` holds for it.
+pub(super) fn leg(
+    route: &Route,
+    remote: &Remote,
+    passwords: &ConfiguredPasswords,
+) -> Result<Leg, Unreached> {
     let destination = &route.destination;
-    let credential = |target: &TargetName, password: &Password| {
-        Ok(passwords.credential(target, password)?.clone())
-    };
-    Ok(match &destination.connection {
-        Connection::Ssh(ssh) => Leg::Ssh(ssh_route(route, ssh, credential)?),
+    let credential =
+        |target: &TargetName, password: &Password| Ok(passwords.credential(target, password)?);
+    Ok(match &remote.connection {
+        Connection::Ssh(ssh) => Leg::Ssh(ssh_route(route, &remote.host, ssh, credential)?),
         Connection::Winrm(winrm) => {
             let password = credential(&destination.name, winrm.auth.password())?;
-            Leg::Winrm(winrm_route(destination, winrm, password))
+            Leg::Winrm(winrm_route(destination, &remote.host, winrm, password))
         }
     })
 }
@@ -39,12 +42,12 @@ pub(super) fn leg(route: &Route, passwords: &ConfiguredPasswords) -> Result<Leg,
 /// admits a route with at most one.
 fn ssh_route(
     route: &Route,
+    host: &str,
     destination: &SshOptions,
-    credential: impl Fn(&TargetName, &Password) -> Result<Credential, RemoteError>,
-) -> Result<SshRoute, RemoteError> {
+    credential: impl Fn(&TargetName, &Password) -> Result<Credential, Unreached>,
+) -> Result<SshRoute, Unreached> {
     let jumps = (route.jumps.iter()).map(|jump| (&jump.name, &*jump.host, &jump.ssh));
-    let target = &route.destination;
-    let hops = jumps.chain([(&target.name, &*target.host, destination)]);
+    let hops = jumps.chain([(&route.destination.name, host, destination)]);
     let (mut before, mut secret, mut after) = (Vec::new(), None, Vec::new());
     for (name, host, ssh) in hops {
         let hop = hop(name, host, ssh)?;
@@ -108,13 +111,14 @@ fn hop(name: &TargetName, host: &str, ssh: &SshOptions) -> Result<Hop, SshError>
 /// The WinRM listener `target` names, as the machine connecting to it receives it.
 fn winrm_route(
     target: &TargetDefinition,
+    host: &str,
     winrm: &WinrmOptions,
     password: Credential,
 ) -> WinrmRoute {
     WinrmRoute {
         target: target.name.to_string(),
         endpoint: Endpoint {
-            host: target.host.clone(),
+            host: host.to_owned(),
             port: winrm.port,
         },
         auth: winrm.auth.clone().with_password(password),
@@ -125,20 +129,17 @@ fn winrm_route(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::target::{ConfiguredTargets, TargetRegistry};
-    use skyhook_tools::error::AdmissionError;
-    use skyhook_worker::diagnostic::Operation;
+    use crate::target::{ConfiguredTargets, TargetRegistry, tests::ssh_mut};
 
     /// The hop whose definition holds the route's one secret types it; the hops
     /// before and after it keep their order. A session's configured target types
-    /// the password the configuration gives it, and connects only while the
-    /// configuration defines the target as the session holds it.
+    /// the password the configuration gives it.
     #[test]
     fn the_secret_hop_is_placed_by_construction() {
         let definition = crate::target::tests::definition;
         let mut db = definition("db", "/work", Some("jump"));
         let password = Credential::Literal("pw".into());
-        db.ssh_mut().auth = SshAuth::Password {
+        ssh_mut(&mut db).auth = SshAuth::Password {
             password: Password::Given(password.clone()),
         };
         let others = [
@@ -149,14 +150,12 @@ mod tests {
             ConfiguredTargets::of(others.iter().chain([db]).cloned().collect())
         };
         let targets = configured(&db).definitions();
-        let session = TargetRegistry::from_definitions(targets.clone()).unwrap();
-        let passwords = configured(&db).passwords(&session);
+        let passwords = ConfiguredPasswords::default();
+        passwords.read(&configured(&db));
         let routed = |targets: Vec<TargetDefinition>, passwords: &ConfiguredPasswords| {
             let registry = TargetRegistry::from_definitions(targets).unwrap();
-            leg(
-                &registry.route(&"inner".parse().unwrap()).unwrap(),
-                passwords,
-            )
+            let route = registry.route(&"inner".parse().unwrap()).unwrap();
+            leg(&route, route.destination.remote().unwrap(), passwords)
         };
         let leg = |targets: Vec<TargetDefinition>| {
             let Ok(Leg::Ssh(route)) = routed(targets, &passwords) else {
@@ -178,20 +177,11 @@ mod tests {
             (names(&before), hop.target.as_str(), names(&after));
         assert_eq!(placed, (vec!["jump".into()], "db", vec!["inner".into()]));
         assert_eq!(credential, password);
-        // The configuration's password for another host is not this session's.
-        db.host = "moved.example.com".into();
-        let moved = configured(&db).passwords(&session);
-        let unconfigured = routed(targets.clone(), &moved).unwrap_err();
-        let fault = &unconfigured.fault;
-        assert!(matches!(
-            fault,
-            crate::remote::RemoteFault::PasswordUnconfigured(_)
-        ));
-        // The connection failed; no argument of the call was invalid.
-        let failed = AdmissionError::from(unconfigured).diagnostic().context;
-        assert_eq!(failed.operation, Operation::Connect);
+        // Passwords not read give none.
+        let unconfigured = routed(targets.clone(), &ConfiguredPasswords::default()).unwrap_err();
+        assert!(matches!(unconfigured, Unreached::Password(_)));
         let mut plain = targets.to_vec();
-        plain[2].ssh_mut().auth = SshAuth::Agent;
+        ssh_mut(&mut plain[2]).auth = SshAuth::Agent;
         assert!(matches!(leg(plain), SshRoute::Plain(hops) if hops.len() == 3));
     }
 
@@ -201,7 +191,7 @@ mod tests {
     fn host_key_checking_never_asks() {
         let checking = |value: Option<&str>| {
             let mut db = crate::target::tests::definition("db", "/work", None);
-            let options = &mut db.ssh_mut().options;
+            let options = &mut ssh_mut(&mut db).options;
             options.insert(
                 "ServerAliveInterval".parse().unwrap(),
                 "15".parse().unwrap(),
@@ -212,8 +202,8 @@ mod tests {
                     value.parse().unwrap(),
                 );
             }
-            let ssh = db.ssh_mut().clone();
-            let hop = hop(&db.name, &db.host, &ssh).unwrap();
+            let ssh = ssh_mut(&mut db).clone();
+            let hop = hop(&db.name, &db.remote().unwrap().host, &ssh).unwrap();
             // The option beside it and the connect's time limit.
             assert_eq!(hop.options.len(), 2);
             hop.host_keys
@@ -234,11 +224,13 @@ mod tests {
         let mut db = crate::target::tests::definition("db", "/work", None);
         let option = |key: &str, value: &str| (key.parse().unwrap(), value.parse().unwrap());
         let options = |db: &TargetDefinition| {
-            let ssh = db.connection.ssh().unwrap();
-            hop(&db.name, &db.host, ssh).unwrap().options
+            let remote = db.remote().unwrap();
+            hop(&db.name, &remote.host, remote.connection.ssh().unwrap())
+                .unwrap()
+                .options
         };
         assert_eq!(options(&db), [option("ConnectTimeout", "30")]);
-        db.ssh_mut()
+        ssh_mut(&mut db)
             .options
             .extend([option("connecttimeout", "none")]);
         assert_eq!(options(&db), [option("connecttimeout", "none")]);
@@ -248,10 +240,10 @@ mod tests {
     #[test]
     fn host_key_updates_never_ask() {
         let mut db = crate::target::tests::definition("db", "/work", None);
-        let options = &mut db.ssh_mut().options;
+        let options = &mut ssh_mut(&mut db).options;
         options.insert("UpdateHostKeys".parse().unwrap(), "Ask".parse().unwrap());
-        let ssh = db.ssh_mut().clone();
-        let hop = hop(&db.name, &db.host, &ssh).unwrap();
+        let ssh = ssh_mut(&mut db).clone();
+        let hop = hop(&db.name, &db.remote().unwrap().host, &ssh).unwrap();
         let asks =
             (hop.options.iter()).any(|(_, value)| value.as_str().eq_ignore_ascii_case("ask"));
         assert!(!asks, "{:?}", hop.options);

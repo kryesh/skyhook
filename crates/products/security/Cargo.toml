@@ -1,0 +1,36 @@
+[package]
+name = "skyhook-security"
+description = "The flaw-first security research product built on Skyhook"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+skyhook.workspace = true
+skyhook-base.workspace = true
+skyhook-display.workspace = true
+skyhook-media.workspace = true
+skyhook-tools.workspace = true
+skyhook-worker.workspace = true
+chrono = { workspace = true, features = ["clock"] }
+http.workspace = true
+ignore.workspace = true
+indexmap.workspace = true
+libsql.workspace = true
+pulldown-cmark.workspace = true
+regex.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_with.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+skyhook-config.workspace = true
+skyhook-root.workspace = true
+tempfile.workspace = true

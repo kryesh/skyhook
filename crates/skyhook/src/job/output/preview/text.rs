@@ -2,7 +2,7 @@
 use serde_json::Value;
 
 use super::{HEAD_SHARE, TEXT_BYTES, TEXT_LINES, pool::Text};
-use crate::job::output::OutputTruncation;
+use skyhook_display::job::output::OutputTruncation;
 use skyhook_tools::output::FieldPointer;
 
 /// The prefix of `text` kept within `bytes` (and `lines`, preferring whole lines

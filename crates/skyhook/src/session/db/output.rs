@@ -1,14 +1,15 @@
 //! Job output rows per generation. Capture chunks record the newlines before them,
-//! so line seeks are indexed lookups. A capture past the saved-field limit is a file,
-//! which its rows name.
+//! so line seeks are indexed lookups, and name their bytes, which are stored once. A
+//! capture past the saved-field limit is a file, which its rows name.
 
-use std::{io::Write as _, path::PathBuf};
+use std::{collections::BTreeSet, io::Write as _, path::PathBuf};
 
 use super::{
     Db, DbError, DbResult, Reads, SharedDb, SqlText, corrupt, decode::parsed, enum_column,
     optional_enum_column, params, rejected, u64_of as integer,
 };
-use crate::target::Revisions;
+use skyhook_config::target::Revisions;
+use skyhook_media::BlobDigest;
 use skyhook_tools::output::{CaptureFile, CaptureKind};
 use skyhook_tools::output::{FieldPointer, Presented, json::Detection};
 use skyhook_worker::fs::spill::SpillFile;
@@ -59,6 +60,7 @@ pub(crate) struct TargetFile {
 pub(crate) use skyhook_worker::op::Extent as CaptureExtent;
 
 /// Insert `data` as chunk rows of `capture` from `extent`, returning the extent after.
+/// Each row names its piece by digest, and a piece already stored is not stored again.
 fn write_chunks(
     db: &Db,
     capture: i64,
@@ -66,12 +68,18 @@ fn write_chunks(
     data: &[u8],
 ) -> DbResult<CaptureExtent> {
     for piece in data.chunks(CHUNK_BYTES) {
+        let body = BlobDigest::of(piece);
         db.execute(
             SqlText::Once(
-                "INSERT INTO job_capture_chunk (capture, byte_offset, first_line, data) \
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO job_capture_body (sha256, data) VALUES (?1, ?2) \
+                 ON CONFLICT (sha256) DO NOTHING",
             ),
-            params![capture, extent.bytes, extent.newlines, piece],
+            params![body, piece],
+        )?;
+        db.execute(
+            "INSERT INTO job_capture_chunk (capture, byte_offset, first_line, sha256) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![capture, extent.bytes, extent.newlines, body],
         )?;
         extent = extent.after(piece);
     }
@@ -204,12 +212,12 @@ pub(in crate::session) fn remove_staged(db: &Db) -> DbResult<()> {
     .map(drop)
 }
 
-/// One run's saved product: its result JSON, if the run produced one, and the
-/// pointers of the captures it references.
-pub(crate) struct SavedOutput {
-    pub result: Option<String>,
+/// One run's terminal product. `result` is `None` when the run produced none; a
+/// literal null result is `Some(Value::Null)`.
+pub(crate) struct Product {
+    pub result: Option<serde_json::Value>,
+    /// Every capture the producer finished was admitted into the result.
     pub captures_complete: bool,
-    pub fields: Vec<FieldPointer>,
 }
 
 /// The schema checks pointer spelling on insert; a row that fails here is corrupt.
@@ -256,8 +264,9 @@ fn window(db: &Db, capture: i64, offset: u64, length: usize) -> DbResult<(Captur
 fn extent(db: &Db, capture: i64) -> DbResult<CaptureExtent> {
     Ok(db
         .query_row(
-            "SELECT byte_offset, first_line, data FROM job_capture_chunk \
-             WHERE capture = ?1 ORDER BY byte_offset DESC LIMIT 1",
+            "SELECT k.byte_offset, k.first_line, b.data FROM job_capture_chunk k \
+               JOIN job_capture_body b ON b.sha256 = k.sha256 \
+             WHERE k.capture = ?1 ORDER BY k.byte_offset DESC LIMIT 1",
             params![capture],
             |row| {
                 let (bytes, newlines) = (integer(row.get(0)?), integer(row.get(1)?));
@@ -350,7 +359,9 @@ impl SharedDb {
         (file, path): (&mut std::fs::File, &TargetPath),
     ) -> std::io::Result<()> {
         let rows = self.lock().query(
-            "SELECT data FROM job_capture_chunk WHERE capture = ?1 ORDER BY byte_offset",
+            "SELECT b.data FROM job_capture_chunk k \
+               JOIN job_capture_body b ON b.sha256 = k.sha256 \
+             WHERE k.capture = ?1 ORDER BY k.byte_offset",
             params![capture],
             |row| Ok(row.get::<Vec<u8>>(0)?),
         );
@@ -414,8 +425,9 @@ impl SharedDb {
 
 /// One run's saved rows, read in one snapshot.
 pub(crate) struct SavedRows {
-    /// The run's product, once it finished.
-    pub output: Option<SavedOutput>,
+    /// The run's product, once it finished, with the pointers of the captures it
+    /// references.
+    pub product: Option<(Product, BTreeSet<FieldPointer>)>,
     /// Its captures, ordered by pointer, without those staged for a finish that has
     /// not committed.
     pub captures: Vec<CaptureRow>,
@@ -572,7 +584,7 @@ fn insert_spill(db: &Db, capture: i64, path: &TargetPath, extent: CaptureExtent)
 pub(super) fn saved_output(
     db: &Db,
     (job, generation): (u64, i64),
-) -> DbResult<Option<SavedOutput>> {
+) -> DbResult<Option<(Product, BTreeSet<FieldPointer>)>> {
     let Some((result, captures_complete)) = db.query_row(
         "SELECT result, captures_complete FROM job_output WHERE job = ?1 AND generation = ?2",
         params![job, generation],
@@ -587,11 +599,15 @@ pub(super) fn saved_output(
         params![job, generation],
         |row| pointer(row, 0),
     )?;
-    Ok(Some(SavedOutput {
+    let result = result
+        .as_deref()
+        .map(super::decode::parse_json)
+        .transpose()?;
+    let product = Product {
         result,
         captures_complete,
-        fields,
-    }))
+    };
+    Ok(Some((product, fields.into_iter().collect())))
 }
 
 fn presented(db: &Db, (job, generation): (u64, i64)) -> DbResult<Presented> {
@@ -610,11 +626,12 @@ pub(crate) type Chunk = (u64, Vec<u8>);
 /// The consecutive chunks overlapping the `length` bytes from `offset`.
 fn chunks(db: &Db, capture: i64, offset: u64, length: usize) -> DbResult<Vec<Chunk>> {
     db.query(
-        "SELECT byte_offset, data FROM job_capture_chunk WHERE capture = ?1 \
-           AND byte_offset >= (SELECT coalesce(max(byte_offset), 0) FROM job_capture_chunk \
+        "SELECT k.byte_offset, b.data FROM job_capture_chunk k \
+           JOIN job_capture_body b ON b.sha256 = k.sha256 WHERE k.capture = ?1 \
+           AND k.byte_offset >= (SELECT coalesce(max(byte_offset), 0) FROM job_capture_chunk \
              WHERE capture = ?1 AND byte_offset <= ?2) \
-           AND byte_offset < ?2 + ?3 \
-         ORDER BY byte_offset",
+           AND k.byte_offset < ?2 + ?3 \
+         ORDER BY k.byte_offset",
         params![capture, offset, length as u64],
         |row| Ok((integer(row.get(0)?), row.get::<Vec<u8>>(1)?)),
     )
@@ -626,7 +643,7 @@ impl Reads {
         let key = run.key();
         self.read(|db| {
             Ok(SavedRows {
-                output: saved_output(db, key)?,
+                product: saved_output(db, key)?,
                 captures: captures(db, key)?,
                 presented: presented(db, key)?,
             })
@@ -675,21 +692,24 @@ impl Reads {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::AgentId;
-    use crate::job::JobRole;
     use crate::{
-        job::{JobEnd, JobTransition},
         session::{
-            Command, CoreState, Plan, SessionError, SessionEvent, SessionStore,
+            Command, CoreState, Plan, SessionError, SessionStore,
             tests::{job_created, reopen},
         },
         tests::TestRuntime,
+    };
+    use skyhook_display::identity::AgentId;
+    use skyhook_display::job::JobRole;
+    use skyhook_display::{
+        job::{JobEnd, JobTransition},
+        session::SessionEvent,
     };
     use skyhook_worker::job::JobId;
     use std::assert_matches;
 
     fn run(job: JobId, generation: u32) -> crate::job::Run {
-        crate::job::Run(job, crate::job::Invocation::nth(generation))
+        crate::job::Run(job, skyhook_display::job::Invocation::nth(generation))
     }
 
     /// Journal the finish of run `generation` of `job`, saving `result` with
@@ -751,10 +771,10 @@ mod tests {
                 .test_reads()
                 .saved(run(first, generation))
                 .unwrap()
-                .output;
-            output.map(|output| {
-                assert_eq!(output.result.as_deref(), Some("{}"));
-                output.fields
+                .product;
+            output.map(|(product, fields)| {
+                assert_eq!(product.result, Some(serde_json::json!({})));
+                fields.into_iter().collect::<Vec<_>>()
             })
         };
         let refused = async |store: SessionStore, generation, capture| {
@@ -853,11 +873,64 @@ mod tests {
             .test_reads()
             .saved(run(job, 0))
             .unwrap()
-            .output
+            .product
             .unwrap();
-        assert_eq!(saved.fields, std::slice::from_ref(&field));
+        assert!(saved.1.into_iter().eq([field]));
         assert_eq!(count("job_capture_staged"), Some(0));
         reopened.close().await.unwrap();
+    }
+
+    /// A chunk's bytes are stored once however many captures hold them, and kept
+    /// while any capture's rows name them: through one capture's rows moving to a
+    /// file, until the other capture is removed.
+    #[tokio::test]
+    async fn bytes_two_captures_hold_are_stored_once_while_either_holds_them() {
+        let TestRuntime {
+            root, store, agent, ..
+        } = TestRuntime::new().await;
+        let job = JobId::new(1).unwrap();
+        store
+            .append(agent.clone(), job_created(job, JobRole::Agent))
+            .await
+            .unwrap();
+        let (db, reads) = (store.outputs(), store.test_reads());
+        let body: Vec<u8> = (0..CHUNK_BYTES + 100).map(|at| (at % 251) as u8).collect();
+        let [kept, moved] = ["kept", "moved"].map(|name| {
+            let field = FieldPointer::result().property(name);
+            let capture = db.create_capture(run(job, 0), &field, CaptureKind::Text);
+            let capture = capture.unwrap().unwrap();
+            let extent = db.append_capture(capture, CaptureExtent::default(), &body);
+            (capture, extent.unwrap())
+        });
+        let whole = |capture| {
+            let window = reads.capture_window(capture, 0, body.len()).unwrap().1;
+            let Stored::Rows(chunks) = window else {
+                panic!("capture {capture} is in a file");
+            };
+            chunks
+                .into_iter()
+                .flat_map(|(_, data)| data)
+                .collect::<Vec<_>>()
+        };
+        let bodies = || {
+            let count = |db: &Db| {
+                let sql = "SELECT count(*) FROM job_capture_body";
+                db.query_row(sql, Vec::new(), |row| Ok(row.get::<i64>(0)?))
+            };
+            reads.read(count).unwrap()
+        };
+        assert_eq!(whole(kept.0), body);
+        assert_eq!(whole(moved.0), body);
+        assert_eq!(bodies(), Some(2));
+
+        let path = root.path().join("moved");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let target = TargetPath::new(path.to_str().unwrap());
+        (db.spill_capture(moved.0, moved.1, (&mut file, &target))).unwrap();
+        assert_eq!(whole(kept.0), body);
+        assert_eq!(bodies(), Some(2));
+        db.delete_capture(kept.0).unwrap();
+        assert_eq!(bodies(), Some(0));
     }
 
     /// Closing revokes every clone's writes, including SQL queries that insert rows.
@@ -905,7 +978,9 @@ mod tests {
         let stale = store.append(agent.clone(), restart.clone()).await;
         assert_matches!(
             stale,
-            Err(SessionError::Refused(crate::session::SessionPhase::Closed))
+            Err(SessionError::Refused(
+                skyhook_display::session::SessionPhase::Closed
+            ))
         );
         reopened.append(agent.clone(), restart).await.unwrap();
         let current = reopened.outputs();
@@ -922,9 +997,9 @@ mod tests {
         let reserved = old.create_capture(run, &extra, CaptureKind::Text);
         assert!(reserved.is_err(), "a closed handle inserted a capture");
         // A retained reader sees the new owner's committed output.
-        let saved = retained.saved(run).unwrap().output.unwrap();
-        assert_eq!(saved.result.as_deref(), Some("{}"));
-        assert_eq!(saved.fields.as_slice(), std::slice::from_ref(&field));
+        let (product, fields) = retained.saved(run).unwrap().product.unwrap();
+        assert_eq!(product.result, Some(serde_json::json!({})));
+        assert!(fields.into_iter().eq([field]));
         reopened.close().await.unwrap();
     }
 }

@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use skyhook_base::decode::{Context, Decode, Node, Value as DecodedValue};
 
 use super::BodyPath;
-use crate::provider::ProviderError;
+use skyhook_display::provider::ProviderError;
 
 /// Where a value the request needs is written: one or more distinct locations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,7 +134,7 @@ mod tests {
     /// as itself.
     #[test]
     fn locations_read_and_write_one_location_or_a_list() {
-        let read = |text: &str| crate::yaml::parse::<NonEmpty<BodyPath>>(text);
+        let read = |text: &str| skyhook_config::yaml::parse::<NonEmpty<BodyPath>>(text);
         assert_eq!(read("a.b").unwrap(), NonEmpty::one(path("a.b")));
         let both = read("[a, b.c]").unwrap();
         assert_eq!(
@@ -142,7 +142,10 @@ mod tests {
             Locations::one(path("a")).with(path("b.c"))
         );
         for (locations, text) in [(NonEmpty::one(path("a")), "a"), (both, "- a\n- b.c")] {
-            assert_eq!(crate::yaml::to_string(&locations).unwrap().trim(), text);
+            assert_eq!(
+                skyhook_config::yaml::to_string(&locations).unwrap().trim(),
+                text
+            );
         }
         for refused in ["[]", "[a, a]", "a b", "null"] {
             assert!(read(refused).is_err(), "{refused}");

@@ -17,6 +17,8 @@ pub(in crate::origin::ssh) fn user_agent() -> Option<String> {
     inherited()
 }
 
+/// The program a private agent runs, found on the search path.
+const AGENT_PROGRAM: &str = "ssh-agent";
 /// How long the managed ssh-agent may take to accept connections.
 const AGENT_START_TIMEOUT: Duration = Duration::from_secs(5);
 /// ssh-agent announces nothing when its socket is ready, so startup polls it.
@@ -53,15 +55,43 @@ struct Agent {
     environment: ProcessEnvironment,
 }
 
+#[derive(Debug)]
+enum Unstarted {
+    /// Its program is not there to run.
+    Absent(std::io::Error),
+    Failed(TransportError),
+}
+
+impl From<std::io::Error> for Unstarted {
+    fn from(error: std::io::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl From<SshError> for Unstarted {
+    fn from(error: SshError) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl From<Unstarted> for TransportError {
+    fn from(unstarted: Unstarted) -> Self {
+        match unstarted {
+            Unstarted::Absent(error) => Self::start(error),
+            Unstarted::Failed(error) => error,
+        }
+    }
+}
+
 impl Agent {
-    async fn start() -> Result<Self, TransportError> {
+    async fn start(program: &str) -> Result<Self, Unstarted> {
         let (directory, socket) = socket_directory("skyhook-agent-", "agent.sock")?;
         let environment = ProcessEnvironment::from([(
             AUTH_SOCK.into(),
             // The forwarded environment is a UTF-8 protocol.
             (socket.to_str().ok_or(SshError::UnrepresentablePath)?).to_owned(),
         )]);
-        let mut child = Command::new("ssh-agent")
+        let mut child = Command::new(program)
             .arg("-D")
             .arg("-a")
             .arg(&socket)
@@ -70,7 +100,10 @@ impl Agent {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(TransportError::start)?;
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => Unstarted::Absent(error),
+                _ => Unstarted::Failed(TransportError::start(error)),
+            })?;
         let ready = async {
             loop {
                 if tokio::net::UnixStream::connect(&socket).await.is_ok() {
@@ -97,24 +130,29 @@ impl Agent {
 
 impl Authentication {
     /// The agent environment local processes receive: none when this process
-    /// inherited an agent, which they inherit too, otherwise the private agent's.
+    /// inherited an agent, which they inherit too, otherwise the private agent's, and
+    /// none where its program is not there to run. That absence is asked again each
+    /// time, so an agent installed meanwhile is offered from then on.
     pub async fn agent_environment(&self) -> Result<ProcessEnvironment, TransportError> {
         if user_agent().is_some() {
             return Ok(ProcessEnvironment::new());
         }
-        self.private_environment().await
+        match self.private_environment().await {
+            Err(Unstarted::Absent(_)) => Ok(ProcessEnvironment::new()),
+            offered => Ok(offered?),
+        }
     }
 
     /// The environment naming the private agent, started if need be.
-    async fn private_environment(&self) -> Result<ProcessEnvironment, TransportError> {
+    async fn private_environment(&self) -> Result<ProcessEnvironment, Unstarted> {
         let mut state = self.agent.lock().await;
         if matches!(*state, AgentState::ShutDown) {
-            return Err(TransportError::Cancelled);
+            return Err(Unstarted::Failed(TransportError::Cancelled));
         }
         if let Some(environment) = state.running() {
             return Ok(environment.clone());
         }
-        let agent = Agent::start().await?;
+        let agent = Agent::start(AGENT_PROGRAM).await?;
         let environment = agent.environment.clone();
         *state = AgentState::Running(Box::new(agent));
         Ok(environment)
@@ -134,7 +172,7 @@ impl Authentication {
             hop.forward_agent || matches!(auth, HopAuth::Key(_) | HopAuth::EncryptedKey(_))
         });
         if needed {
-            return self.private_environment().await;
+            return Ok(self.private_environment().await?);
         }
         Ok((self.agent.lock().await.running().cloned()).unwrap_or_default())
     }
@@ -199,7 +237,20 @@ mod tests {
         let authentication = Authentication::default();
         authentication.shutdown().await;
         let refused = authentication.private_environment().await;
-        assert_matches!(refused, Err(TransportError::Cancelled));
+        assert_matches!(refused, Err(Unstarted::Failed(TransportError::Cancelled)));
+    }
+
+    /// An agent whose program is not there to run is absent, which a route that
+    /// needs it still fails to start with.
+    #[tokio::test]
+    async fn an_agent_without_its_program_is_absent() {
+        let missing = tempfile::tempdir().unwrap();
+        let program = missing.path().join("ssh-agent");
+        let absent = Agent::start(program.to_str().unwrap()).await;
+        let Err(unstarted @ Unstarted::Absent(_)) = absent else {
+            panic!("expected an absent agent");
+        };
+        assert_matches!(TransportError::from(unstarted), TransportError::Start(_));
     }
 
     #[test]

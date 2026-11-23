@@ -1,7 +1,7 @@
 # Execution targets
 
-Include `"targets"` in a [mode](permissions.md#modes)'s `capabilities` (or a batch job's
-`--capabilities` allowlist) to grant the target capability. It is not enabled by default.
+Include `"targets"` in a [mode](permissions.md#modes)'s `capabilities` to grant the target
+capability. It is not enabled by default.
 Without it, agents cannot use target-management tools or select another target, including from
 JavaScript.
 
@@ -49,9 +49,9 @@ targets:
         options: { ProxyCommand: "sudo -n -u deploy ssh -W %h:%p gateway.internal" }
 ```
 
-The built-in `root` is the session host—the machine running the main Skyhook process. It is not
-configured as a target and always identifies that machine, including when an agent's current
-target is remote. Named targets give their transport and its settings under `transport`: `ssh`, or
+The built-in `root` is the machine the session is rooted on: the one running Skyhook, unless a
+server hosts the session and roots it elsewhere. It is not configured as a target and always
+identifies that machine, including when an agent's current target is remote. Named targets give their transport and its settings under `transport`: `ssh`, or
 `winrm` (see [WinRM targets](#winrm-targets)); an SSH target with no settings is written
 `transport: {ssh: {}}`. A target's
 `os` declares its operating system, `"linux"` or `"windows"`, by default `"linux"` for `ssh` and
@@ -76,11 +76,90 @@ shell cannot run them fails with that shell's own error.
   target between them: every target can be an origin, and each origin starts SSH connections of
   its own.
 - A configured `origin` or `via` names another configured target, from any configuration file
-  merged into the effective configuration; one naming no configured target is refused when the
-  configuration loads, with the names it could take instead.
+  merged into the effective configuration, or on a [server](server.md) one of its
+  [machines](#machines); one naming neither is refused when the configuration loads, with the
+  names it could take instead, or where it is written on a server.
 
 Both may be set: `origin: "build"` with `via: "gateway"` makes `build` run SSH through `gateway`,
 where `gateway` also has `origin: "build"`.
+
+### Machines
+
+In a session a [server](server.md) hosts, every machine whose [daemon](daemon.md) links it to
+the server and that the session's account may use is a target, named as the machine, of type
+`daemon`, with nothing to configure, unless whoever administers it hides it or its daemon is out
+of date, of another version than the server's. Its tools run on the
+machine as the daemon's user, in the workspace the machine sets on the server, the user's home
+directory unless it sets one. A
+tethered command line's terminal is never a target.
+
+```yaml
+targets:
+  lab-db:
+    host: "db.lab.internal"
+    origin: "lab-gateway"
+    transport:
+      ssh:
+        key: "~/.ssh/lab"
+```
+
+- A target names a machine as its `origin` like any other target: the worker there starts its
+  connection, and key paths, password sources and agents are that machine's. A machine is no
+  SSH target, so a `via` naming one is refused, as one naming a WinRM target is.
+- A target defined anywhere of a machine's name, in a layer, the file of the machine the session
+  is rooted on, or by `target_add`, takes the name in its place. An account's own machine of a
+  name comes before a system machine of that name.
+- The machine the session is rooted on is `root`, and is not listed again; in that session a
+  target whose `origin` is that machine's name starts from the root while no target of the
+  session has the name, one it adds included. Where an account's own
+  machine has the name of the system machine a session is rooted on, the name is the own
+  machine's: it is listed, and an `origin` of that name means it.
+- The machines are read as the session opens and as it is resumed: a machine granted
+  meanwhile is a target from the next opening, and a renamed one is the target of its new name
+  from then on.
+- A call on a machine whose daemon is offline fails at once, as does one on a target whose
+  `origin` it is, and so does one on a machine whose daemon has become out of date since the
+  session opened; the session's own root still waits for its daemon. A machine the account may
+  no longer use ends the calls that run on it.
+- Connecting needs the same target approval as any other route; the approval shows the machine
+  as a daemon.
+
+## Targets of the machine a session is rooted on
+
+A session that a server roots on another machine, a daemon's or a tethered terminal's, also gets
+the `targets` of that machine's own configuration file: the file the tethered terminal was
+started with, or the `config.yaml` of the daemon user's [configuration
+directory](../configuration/overview.md). Only the file's `targets` are read; its other settings
+are neither applied nor checked. Those targets:
+
+- connect from that machine, like any target with no `origin`, and may use every credential
+  form, which is read there;
+- replace a server-configured target of the same name whole, as a later configuration layer
+  does;
+- may route through the server's targets and its machines.
+
+A target of a server's system layer stays part of a session only while every target it is
+routed through, as `origin` or `via`, is the system's too, a system machine among them. A
+redefinition in an account's own layer or in the file of the machine the session is rooted on,
+or an account's own machine of the name, leaves it out of the session; one a session adds with
+`target_add` leaves it out from then on. The server's guide [describes the
+rule](server.md#targets-routed-through-an-accounts-own).
+
+A target that cannot be used, because a target its route passes through is missing, is
+another than its layer allows, or no longer fits the route, such as a jump redefined as a WinRM
+target, is not part of the session, nor is any target routed through it:
+it is not listed, and naming it fails as naming an unknown target does. The session says
+nothing of it; on a server, [the configuration API](server.md#configuration) marks such an
+entry.
+
+The machine reads the file once, as the daemon starts or the terminal tethers, and hands every
+session the targets it decoded then; an edit takes effect once the daemon is restarted or the
+terminal tethers again. A missing file gives no targets. A file that is not valid YAML,
+defines a target that does not hold by itself, or defines targets whose routes fail between
+them, such as a cycle or a WinRM target used as a jump, stops the daemon or the terminal with
+each refusal, the file and the place in it first. A route that reaches a target the file does
+not define is judged per session, as a server layer's is: a target whose route does not hold
+beside the server's targets is left out of the session, as is any target routed through it.
 
 Registering targets never connects to them; registrations are session-wide.
 
@@ -133,17 +212,26 @@ The source is read on the target's origin, the machine that starts its SSH conne
 environment variable is that machine's, and a command runs, or a file is read, there, exactly as
 key paths are interpreted there. It is read again for every connection and never kept.
 
-A password is never included in tool results. A resumed session reads a configured target's
-password from the configuration again, and warns of a target the configuration no longer defines
-as the session started with it, whose connections fail until it does. A target added with
-`target_add` is saved in the session log with its password as given, so a literal one is stored
-there in plain text; prefer another form.
+What a password's form says by itself is checked where the target is defined: a blank
+literal, a variable name that is no name, or an empty command is refused there. Whether a file
+path is absolute is the origin's to judge, by its own rules, as it reads it: a path it does
+not take, relative or another system's, fails the target's first connection before anything is
+read, wherever the target was defined, as in ``target `prod` password file must be an absolute
+path or start with ~/``.
+
+A password is never included in tool results. A resumed session takes its configured targets as
+the configuration gives them then, with their passwords, judged as a new session's are: a target
+the configuration redefined is taken as it is now, one it no longer defines is no part of the
+session, and one it now leaves out is left out as a new session's is. Targets the
+session added with `target_add` stay, unless a route passes through one that is gone. A target
+added with `target_add` is saved in the session log with its password as given, so a literal one
+is stored there in plain text; prefer another form.
 
 A connection's password is given once, to OpenSSH on the origin, which never asks about a host
 key, so it reaches no server but the target's. A rejected password fails the connection with
 OpenSSH's own reason, and any later prompt fails it, reporting the prompt that was answered. A
 password that cannot be read fails the connection with an error naming the
-target and the source's problem, never the password. On a Windows origin with OpenSSH for
+target alone, never the password or its source. On a Windows origin with OpenSSH for
 Windows 8.1, a password or passphrase with non-ASCII characters may not be typed reliably.
 
 Tools run as the same user as Skyhook, so they can read a password file or run a password
@@ -248,7 +336,9 @@ Each origin authenticates with the SSH agent it already has: on root, the one Sk
 Only an origin without one gets a private agent that Skyhook starts there when a connection needs
 it, and keys from `key` targets are loaded into that private agent as they are used. An inherited
 or forwarded agent is never modified: a key is offered directly and not added to it. On root,
-`exec` receives the private agent's `SSH_AUTH_SOCK` only when Skyhook inherited none. Private
+`exec` receives the private agent's `SSH_AUTH_SOCK` only when Skyhook inherited none; where
+`ssh-agent` is not installed, commands run with no agent, and `ssh-add` there has none to load
+into. Private
 agent state is discarded when its origin's session or connection ends and is not restored when
 resuming a session.
 
@@ -282,14 +372,14 @@ connection with OpenSSH's reason, such as `Host key verification failed.`:
 
 ## Using targets
 
-Use `targets` to list each target's host, type, `os`, `via`, `origin` and how it authenticates
-without connecting.
+Use `targets` to list each target's type, `os` and workspace, and for an SSH or WinRM target its
+host, `via`, `origin` and how it authenticates, without connecting.
 Registering a target does not change the agent's location.
 
 Target-aware tools, including `agent`, use these rules:
 
 - Omitting `target` uses the calling agent's target and current workspace.
-- Setting `target: "root"` uses the session host and its configured session workspace.
+- Setting `target: "root"` uses the session's root and its configured session workspace.
 - Setting another named target uses its configured workspace, except that explicitly selecting the
   calling agent's current named target retains that agent's workspace override.
 
@@ -303,14 +393,14 @@ overrides resolve against that base.
 
 Diagnostics identify the operation and its subject, with the execution target when applicable.
 A working-directory override is separate from the target's configured workspace: an absolute
-`cwd` must exist on the selected machine, not on the session host. A connection, session-storage,
+`cwd` must exist on the selected machine, not on the root. A connection, session-storage,
 or saved-output inspection failure is not necessarily a failure of the command on the remote
 machine.
 
 Prefer these named targets to manually running `ssh`. A tool that needs a route requests
 approval before any probe, authentication, or shim deployment. The request shows every target
-the connection passes through, origins and jumps first, each with its host and the user it logs
-in as. A
+the connection passes through, origins and jumps first, each SSH or WinRM target with its host
+and the user it logs in as, and each machine as a daemon. A
 [route grant](permissions.md#approval-policy) applies across tools and workspaces, so
 reconnecting an unchanged route needs no new approval. Changing a target or any hop in its route
 invalidates every grant naming it: an operation still waiting for approval or a connection asks
@@ -325,3 +415,17 @@ connection to each target, shared by every call there.
 JavaScript orchestration and the session log stay on the host; nested tool calls use the
 selected target and workspace. For remote execution internals and shim builds, see
 [remote transport and shims](../development/remote-transport-and-shims.md).
+
+## Troubleshooting
+
+- ``target `X` offers only SSH agent keys, but no agent is available where its SSH connection
+  starts``: the target sets neither `ssh.key` nor `ssh.password`, and its origin has no
+  [agent](#agents). Set `ssh.key` or `ssh.password`, or provide an agent in `SSH_AUTH_SOCK`
+  where the connection starts.
+- ``target `X` forwards an SSH agent, but no agent is available where its SSH connection
+  starts``: the target sets `forward_agent`, and its origin has no agent to forward. Provide one
+  in `SSH_AUTH_SOCK` where the connection starts.
+- ``target `X`: its credential could not be read``: the password of `X`, the target connected
+  to or a hop on its route, could not be read where its connection starts. Check that
+  [credential](../configuration/authentication.md#credentials) there: its variable is set, its
+  command succeeds and prints the password, or its file meets the file rules.

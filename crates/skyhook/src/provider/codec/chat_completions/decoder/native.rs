@@ -1,7 +1,6 @@
 //! Parse native SSE envelopes into the one Chat choice this codec follows.
 use super::super::{NATIVE, wire};
 use crate::provider::{
-    ProviderError,
     codec::{
         common::lenient_u64,
         errors::{self, ErrorSignals},
@@ -10,6 +9,7 @@ use crate::provider::{
     http::transport::SseEvent,
 };
 use serde_json::Value;
+use skyhook_display::provider::ProviderError;
 
 /// The OpenAI spelling, with the Messages one some servers pass through.
 const USAGE: Spelling = Spelling {
@@ -76,8 +76,8 @@ pub(super) fn decode(
 #[cfg(test)]
 mod tests {
     use super::super::tests::*;
-    use crate::provider::protocol::{Outcome, ResponseEvent};
     use serde_json::{Value, json};
+    use skyhook_display::provider::protocol::{Outcome, ResponseEvent};
 
     /// Decodes `packet` before content, after content, and after a normal
     /// finish without producing output or failing the stream.
@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn native_in_band_errors_are_classified_with_server_text() {
-        use crate::provider::ProviderErrorKind;
+        use skyhook_display::provider::ProviderErrorKind;
         let error = json!({"code":"context_length_exceeded","message":"prompt too long"});
         let mut named = event(error.clone());
         named.event = Some("error".into());

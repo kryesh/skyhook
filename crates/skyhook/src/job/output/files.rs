@@ -115,18 +115,18 @@ pub(super) async fn page(
     reach: Option<&dyn Reach>,
     ran: &ExecutionLocation,
     file: TargetFile,
-    selection: Selection,
+    query: args::Query,
     terminal: bool,
     cancellation: &crate::job::CancellationToken,
 ) -> Result<LinePage, ToolError> {
-    let field = selection.field.clone();
+    let field = query.field.clone();
     let reach = reach.ok_or_else(|| unavailable(&field))?;
     let reaching = tokio::select! {
         file = reach.reach(ran, file) => file,
         () = cancellation.cancelled() => return Err(ToolError::cancelled()),
     };
     let file = reaching.map_err(lost(&field))?;
-    file.page(selection, terminal, cancellation).await
+    file.page(query, terminal, cancellation).await
 }
 
 impl HeldFile {
@@ -175,14 +175,14 @@ impl HeldFile {
     /// or the page's caller is gone.
     async fn page(
         &self,
-        selection: Selection,
+        query: args::Query,
         terminal: bool,
         cancellation: &crate::job::CancellationToken,
     ) -> Result<LinePage, ToolError> {
-        let field = selection.field.clone();
+        let field = query.field.clone();
         let stopped = cancellation.child_token();
         let _abandoned = stopped.clone().drop_guard();
-        let from = op::ReadFrom::Line(reader::first_line(&selection) as u64);
+        let from = op::ReadFrom::Line(reader::first_line(query.page()) as u64);
         let bytes = tokio::select! {
             bytes = self.open(from) => bytes.map_err(lost(&field))?,
             () = stopped.cancelled() => return Err(ToolError::cancelled()),
@@ -198,7 +198,7 @@ impl HeldFile {
         // that may block.
         let paged = tokio::task::spawn_blocking(move || {
             let bytes = tokio_util::io::SyncIoBridge::new_with_handle(bytes, runtime);
-            reader::file_page(bytes, lines, &selection, terminal, &stopped)
+            reader::file_page(bytes, lines, &query, terminal, &stopped)
         });
         let paged = paged.await.map_err(ToolError::failed)?;
         check_cancelled(cancellation)?;

@@ -2,16 +2,16 @@
 //! and opaque reasoning provenance.
 use std::{collections::BTreeMap, fmt};
 
-use crate::provider::{
-    ProviderError, ProviderErrorKind,
-    codec::{CodecName, StateRole},
+use crate::provider::codec::StateRole;
+use serde_json::{Map, Value, json};
+use skyhook_base::enums::NamedEnum;
+use skyhook_display::provider::{
+    CodecName, ProviderError, ProviderErrorKind,
     protocol::{
         AssistantItem, Binding, BlockRef, Completion, CutReason, ItemKind, Message, ModelRequest,
         Position, Provenance, Replay, ReplayFormat, ResponseEvent, Scope, State, UserContent,
     },
 };
-use serde_json::{Map, Value, json};
-use skyhook_base::enums::NamedEnum;
 use skyhook_media::{AttachmentRef, BlobDigest, Image, ImageRef, LoadError, Prepared, TextRef};
 
 /// Tool-argument text as a JSON object: empty or null is `{}`, and a
@@ -454,7 +454,7 @@ pub(crate) fn replay(
 pub(crate) mod tests {
     use super::*;
     use crate::provider::http::images::FittedImages;
-    use crate::provider::protocol::{
+    use skyhook_display::provider::protocol::{
         AssistantItem, Completion, LiveBlock, LiveResponse, Message, ModelRequest, Step,
         ToolResult, Usage,
     };
@@ -502,18 +502,54 @@ pub(crate) mod tests {
     }
 
     /// Reduce events as the runtime does; a missing or non-final `End` is a decoder bug.
+    /// Viewers read the response as a session holds it, one after every event and
+    /// others after every second and third, and at each read each holds what the
+    /// session does. A fourth reads after every event but loses every fourth read from
+    /// the second, as a stream out of step would: refusing the next it is sent, which
+    /// no longer fits, it observes again and holds what the session does.
     pub(crate) fn reduce(events: impl IntoIterator<Item = ResponseEvent>) -> Reduced {
+        use crate::session::observation::{seeded, since};
+        use skyhook_display::identity::{AgentId, SessionId};
+        use skyhook_display::session::{ObservationSnapshot, Views};
+        let request = skyhook_display::session::RecordSeq::new(1).request();
+        let key = (AgentId::root(SessionId::from_bytes([1; 16])), request);
+        let (mut held, replaced) = (Views::default(), Default::default());
+        let mut viewers: [(ObservationSnapshot, crate::session::Sent); 4] = Default::default();
         let mut live = LiveResponse::default();
-        let mut ended = None;
-        for event in events {
+        let (mut usage, mut ended, mut behind) = (Usage::default(), None, false);
+        for (step, event) in (1..).zip(events) {
             assert!(ended.is_none(), "event after End: {event:?}");
+            skyhook_display::session::stream(&mut held.responses, key.clone(), event.clone());
+            let end = matches!(event, ResponseEvent::End(_));
+            for (stride, (viewer, sent)) in (1..).zip(&mut viewers) {
+                let lossy = stride == 4;
+                if lossy || step % stride == 0 || end {
+                    let lost = lossy && step % 4 == 2 && !end;
+                    let change = since(&held, &replaced, &key, sent);
+                    if lossy && change.is_some() {
+                        behind = lost;
+                    }
+                    if let Some(change) = change.filter(|_| !lost)
+                        && viewer.streamed(key.0.clone(), key.1, change).is_err()
+                    {
+                        assert_eq!(stride, 4, "read every {stride} refused");
+                        viewer.views.responses = held.responses.clone();
+                        *sent = seeded(&held, &replaced);
+                    }
+                    let viewed = viewer.views.responses.get(&key);
+                    if !(lossy && behind) {
+                        assert_eq!(viewed, held.responses.get(&key), "read every {stride}");
+                    }
+                }
+            }
+            if let ResponseEvent::Usage(reported) = event {
+                usage = reported;
+            }
             // Keep what streamed, not the authoritative view the end supplies.
             let streamed = live.blocks().to_vec();
             match std::mem::take(&mut live).push(event) {
                 Step::Open(open) => live = open,
-                Step::Ended {
-                    completion, usage, ..
-                } => {
+                Step::Ended { completion, .. } => {
                     ended = Some(Reduced {
                         blocks: streamed,
                         usage,
@@ -714,8 +750,8 @@ pub(crate) mod tests {
     /// inputs relevant to the behavior under test.
     pub(crate) fn request(model: &str) -> ModelRequest {
         ModelRequest {
-            context: crate::provider::protocol::entries(vec![user("hello")]),
-            ..ModelRequest::test(model)
+            context: crate::tests::entries(vec![user("hello")]),
+            ..crate::tests::model_request(model)
         }
     }
 
@@ -723,7 +759,7 @@ pub(crate) mod tests {
     async fn direct_provider_wire_parity_requires_a_loaded_blob() {
         let (image, text) = (image(), notes());
         let mut request = request("model");
-        request.context = crate::provider::protocol::entries(vec![tool_result(
+        request.context = crate::tests::entries(vec![tool_result(
             "call",
             "read",
             json!({}),

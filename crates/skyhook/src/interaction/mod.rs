@@ -1,95 +1,77 @@
-//! Approvals and questions go to the sole owner of the interface.
+//! What a session asks whoever attends it: approvals and questions, each a prompt that
+//! takes one answer.
 pub mod policy;
 
-use crate::identity::AgentId;
-use crate::{
-    agent::{Question, QuestionError, QuestionFuture, QuestionHandler, QuestionReply},
-    tool::policy::AuthorizationRequest,
-};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use crate::agent::{QuestionError, QuestionFuture, QuestionHandler};
+use skyhook_display::agent::{Question, QuestionReply};
+use skyhook_display::identity::AgentId;
+use skyhook_display::interaction::{ApprovalReply, Asked, Dismissed, PromptAnswer, PromptId};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use tokio::sync::{mpsc, oneshot};
 
-pub enum PromptKind {
-    Approval {
-        request: AuthorizationRequest,
-        reply: Reply<ApprovalReply>,
-    },
-    /// An agent's questions, each a choice among its suggestions or a written
-    /// answer. A background batch cannot be dismissed, only answered or cancelled.
-    Questions {
-        questions: Vec<Question>,
-        agent: AgentId,
-        background: bool,
-        reply: Reply<QuestionReply>,
-    },
-    /// The user renaming the session, starting from the title they set, if any.
-    Rename {
-        current: String,
-        reply: Reply<String>,
-    },
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApprovalReply {
-    Allow,
-    Deny,
-    Grant,
-}
+type Reply<T> = oneshot::Sender<Result<T, Dismissed>>;
 
-/// A category-specific, consuming reply capability.
-pub type Reply<T> = oneshot::Sender<Result<T, Dismissed>>;
-
-/// Why a prompt went unanswered, as whoever asked is told.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum Dismissed {
-    #[error("rename cancelled")]
-    Rename,
-    #[error("questions cancelled")]
-    Questions,
-    /// A new user prompt replaced the questions.
-    #[error("questions cancelled by a new user prompt")]
-    Superseded,
-    /// The prompt was dropped without an answer.
-    #[error("interaction cancelled")]
-    Dropped,
-    #[error("interface closed")]
-    Closed,
-}
-
+/// One thing a session asks, until it is answered or dropped. Dropping it tells
+/// whoever asked that it was [dropped](Dismissed::Dropped).
+#[derive(Debug)]
 pub struct Prompt {
-    pub id: u64,
-    pub kind: PromptKind,
+    pub id: PromptId,
+    pub asked: Arc<Asked>,
+    reply: PromptReply,
 }
+
+#[derive(Debug)]
+enum PromptReply {
+    Approval(Reply<ApprovalReply>),
+    Questions(Reply<QuestionReply>),
+}
+
+#[derive(Debug)]
+pub enum Unanswered {
+    /// The prompt asks for another kind of answer: it is handed back, still asked.
+    Misfit(Prompt),
+    Withdrawn,
+}
+
 impl Prompt {
-    /// Shown at once, ahead of ordinary prompts: what the user just asked for
-    /// themselves (a rename).
-    pub fn preempts(&self) -> bool {
-        matches!(&self.kind, PromptKind::Rename { .. })
+    /// Give whoever asked `answer`, which consumes the prompt: it takes one answer.
+    pub fn answer(self, answer: PromptAnswer) -> Result<(), Unanswered> {
+        let sent = match (self.reply, answer) {
+            (PromptReply::Approval(reply), PromptAnswer::Approval(answer)) => {
+                reply.send(Ok(answer)).is_ok()
+            }
+            (PromptReply::Questions(reply), PromptAnswer::Questions(answer)) => {
+                reply.send(Ok(answer)).is_ok()
+            }
+            (PromptReply::Approval(reply), PromptAnswer::Dismiss(why)) => {
+                reply.send(Err(why)).is_ok()
+            }
+            (PromptReply::Questions(reply), PromptAnswer::Dismiss(why)) => {
+                reply.send(Err(why)).is_ok()
+            }
+            (reply, PromptAnswer::Approval(_) | PromptAnswer::Questions(_)) => {
+                return Err(Unanswered::Misfit(Self { reply, ..self }));
+            }
+        };
+        sent.then_some(()).ok_or(Unanswered::Withdrawn)
     }
 
-    pub fn is_closed(&self) -> bool {
-        match &self.kind {
-            PromptKind::Approval { reply, .. } => reply.is_closed(),
-            PromptKind::Questions { reply, .. } => reply.is_closed(),
-            PromptKind::Rename { reply, .. } => reply.is_closed(),
-        }
-    }
-
-    /// Cancellation needs no answer payload, but still consumes the one-shot reply.
-    pub fn reject(self, why: Dismissed) {
-        match self.kind {
-            PromptKind::Approval { reply, .. } => drop(reply.send(Err(why))),
-            PromptKind::Questions { reply, .. } => drop(reply.send(Err(why))),
-            PromptKind::Rename { reply, .. } => drop(reply.send(Err(why))),
+    /// Ready once whoever asked no longer waits for an answer.
+    pub fn poll_withdrawn(&mut self, context: &mut Context<'_>) -> Poll<()> {
+        match &mut self.reply {
+            PromptReply::Approval(reply) => reply.poll_closed(context),
+            PromptReply::Questions(reply) => reply.poll_closed(context),
         }
     }
 }
+
 #[derive(Clone)]
 pub struct UiInteraction {
     tx: mpsc::UnboundedSender<Prompt>,
-    counter: Arc<AtomicU64>,
+    /// The id the next prompt takes, held while that prompt is sent, so prompts
+    /// arrive in the order of their ids.
+    next: Arc<Mutex<u64>>,
 }
 impl UiInteraction {
     pub fn new() -> (Self, mpsc::UnboundedReceiver<Prompt>) {
@@ -97,46 +79,30 @@ impl UiInteraction {
         (
             Self {
                 tx,
-                counter: Arc::new(AtomicU64::new(1)),
+                next: Arc::new(Mutex::new(1)),
             },
             rx,
         )
     }
-    /// A prompt and its answer, for whoever shows the prompt to deliver.
-    fn pending<T, F: FnOnce(Reply<T>) -> PromptKind>(
-        &self,
-        pack: F,
-    ) -> (
-        Prompt,
-        impl Future<Output = Result<T, Dismissed>> + use<T, F>,
-    ) {
-        let (reply, answer) = oneshot::channel();
-        let prompt = Prompt {
-            id: self.counter.fetch_add(1, Ordering::Relaxed),
-            kind: pack(reply),
-        };
-        let answer = async move { answer.await.map_err(|_| Dismissed::Dropped)? };
-        (prompt, answer)
-    }
-    pub(crate) async fn request<T>(
-        &self,
-        pack: impl FnOnce(Reply<T>) -> PromptKind,
-    ) -> Result<T, Dismissed> {
-        let (prompt, answer) = self.pending(pack);
-        self.tx.send(prompt).map_err(|_| Dismissed::Closed)?;
-        answer.await
-    }
 
-    /// A prompt for the session's new title, starting from `current`. The
-    /// interface asking shows it itself, before handling any further input.
-    pub fn rename(
+    async fn request<T>(
         &self,
-        current: String,
-    ) -> (
-        Prompt,
-        impl Future<Output = Result<String, Dismissed>> + use<>,
-    ) {
-        self.pending(|reply| PromptKind::Rename { current, reply })
+        asked: Asked,
+        reply: fn(Reply<T>) -> PromptReply,
+    ) -> Result<T, Dismissed> {
+        let (answer, answered) = oneshot::channel();
+        let sent = {
+            let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+            let prompt = Prompt {
+                id: PromptId(*next),
+                asked: Arc::new(asked),
+                reply: reply(answer),
+            };
+            *next += 1;
+            self.tx.send(prompt)
+        };
+        sent.map_err(|_| Dismissed::Closed)?;
+        answered.await.map_err(|_| Dismissed::Dropped)?
     }
 }
 
@@ -144,14 +110,14 @@ impl QuestionHandler for UiInteraction {
     fn ask(&self, agent: AgentId, questions: Vec<Question>, background: bool) -> QuestionFuture {
         let this = self.clone();
         Box::pin(async move {
-            this.request(|reply| PromptKind::Questions {
+            let asked = Asked::Questions {
                 questions,
                 agent,
                 background,
-                reply,
-            })
-            .await
-            .map_err(|why| QuestionError::Failed(why.to_string()))
+            };
+            this.request(asked, PromptReply::Questions)
+                .await
+                .map_err(|why| QuestionError::Failed(why.to_string()))
         })
     }
 }
@@ -162,31 +128,27 @@ mod tests {
     #[tokio::test]
     async fn interactions_report_every_cancellation() {
         let (handler, mut rx) = UiInteraction::new();
-        let session = crate::identity::SessionId::from_bytes([1; 16]);
-        let agent = crate::identity::AgentId::root(session);
-        let ask = || {
-            let question = Question {
-                header: "header".parse().unwrap(),
-                prompt: "prompt".parse().unwrap(),
-                options: Vec::new(),
-                multiple: false,
-            };
-            handler.ask(agent.clone(), vec![question], false)
-        };
+        let session = skyhook_display::identity::SessionId::from_bytes([1; 16]);
+        let agent = skyhook_display::identity::AgentId::root(session);
+        let ask = || handler.ask(agent.clone(), vec![crate::tests::question("header")], false);
         let task = tokio::spawn(ask());
-        rx.recv().await.unwrap().reject(Dismissed::Questions);
+        let dismiss = PromptAnswer::Dismiss(Dismissed::Questions);
+        assert!(rx.recv().await.unwrap().answer(dismiss).is_ok());
         let error = task.await.unwrap().unwrap_err().to_string();
         assert!(error.contains("questions cancelled"));
         let task = tokio::spawn(ask());
         drop(rx.recv().await.unwrap());
         let error = task.await.unwrap().unwrap_err().to_string();
         assert!(error.contains("interaction cancelled"));
-        // An abandoned caller closes its prompt.
+        // An abandoned caller withdraws its prompt.
         let task = tokio::spawn(ask());
-        let prompt = rx.recv().await.unwrap();
+        let mut prompt = rx.recv().await.unwrap();
         task.abort();
         let _ = task.await;
-        assert!(prompt.is_closed());
+        crate::tests::bounded(std::future::poll_fn(|context| {
+            prompt.poll_withdrawn(context)
+        }))
+        .await;
         drop(rx);
         let error = ask().await.unwrap_err().to_string();
         assert!(error.contains("interface closed"));

@@ -16,6 +16,7 @@ use crate::op::{
 };
 
 impl crate::op::Operation for Search {
+    type On = crate::local::Local;
     type Event = SearchEvent;
     /// The files the search could not cover, sorted by path.
     type End = Vec<Skipped>;
@@ -35,6 +36,7 @@ impl crate::op::Operation for Search {
 }
 
 impl crate::op::Operation for Glob {
+    type On = crate::local::Local;
     /// Matched files' paths, in order.
     type Event = Vec<String>;
     type End = ();

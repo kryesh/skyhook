@@ -6,16 +6,18 @@ mod tools;
 
 use super::{NATIVE, ReasoningFormat, wire};
 use crate::provider::{
-    ProviderError,
     codec::{
         common::{Finish, Settle, Settlement, StopReason},
         errors::ErrorSignals,
         usage::{Counters, InputAccounting},
     },
     http::transport::SseEvent,
-    protocol::{Completion, ResponseEvent, Scope},
 };
 use serde_json::{Map, Value};
+use skyhook_display::provider::{
+    ProviderError,
+    protocol::{Completion, ResponseEvent, Scope},
+};
 use skyhook_media::BlobDigest;
 use std::collections::BTreeMap;
 
@@ -196,13 +198,13 @@ impl Settle for Decoder {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::provider::ProviderErrorKind;
     use crate::provider::codec::{
         self,
         common::tests::{Reduced, drain, scope},
     };
-    use crate::provider::protocol::{AssistantItem, CutReason, Outcome, ToolCall, Usage};
     use serde_json::{Value, json};
+    use skyhook_display::provider::ProviderErrorKind;
+    use skyhook_display::provider::protocol::{AssistantItem, CutReason, Outcome, ToolCall, Usage};
 
     pub(super) use crate::provider::http::transport::tests::{event, sse};
 
@@ -298,7 +300,7 @@ pub(super) mod tests {
             .map(|item| match item {
                 AssistantItem::Text { .. } => Content::Text(item.text_content().unwrap()),
                 AssistantItem::Reasoning { .. } => {
-                    Content::Reasoning(item.reasoning_text().unwrap())
+                    Content::Reasoning(crate::tests::reasoning_text(item).unwrap())
                 }
                 AssistantItem::ToolCall { call, .. } => Content::Tool(call.clone()),
             })

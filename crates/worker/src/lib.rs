@@ -1,16 +1,24 @@
 //! The code that runs wherever Skyhook's tools execute: the operations tools run, the
 //! protocol a host drives them over, and the SSH and WinRM origin that reaches further hops.
+//! What runs is native-only; the facts it reports build for a browser too.
 
 pub mod diagnostic;
+#[cfg(not(target_family = "wasm"))]
 pub mod fs;
 pub mod job;
+#[cfg(not(target_family = "wasm"))]
 pub mod local;
 pub mod op;
+#[cfg(not(target_family = "wasm"))]
 pub mod origin;
+#[cfg(not(target_family = "wasm"))]
 pub mod process;
+#[cfg(not(target_family = "wasm"))]
 pub mod protocol;
+#[cfg(not(target_family = "wasm"))]
 pub mod secret;
 pub mod target;
+#[cfg(not(target_family = "wasm"))]
 pub mod tls;
 
 #[cfg(test)]

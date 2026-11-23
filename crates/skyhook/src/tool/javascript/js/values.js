@@ -10,24 +10,39 @@ const DEPTH = 100;
 const REPORTED = 10;
 const presentations = new WeakMap();
 const memberPresentations = new WeakMap();
+const standing = new WeakMap();
+const members = (of, parent) => of.get(parent) ?? of.set(parent, new Map()).get(parent);
+
+// The container holding the member `pointer` names, and its key.
+function locate(value, pointer) {
+  let parent, key, child = value;
+  for (key of pointer.split("/").slice(1).map(key => key.replace(/~1/g, "/").replace(/~0/g, "~"))) {
+    parent = child;
+    child = child[key];
+  }
+  return {parent, key, child};
+}
 
 // Responses arrive with their declared presentations, which follow the
-// containers and members they name into returned values.
-export function annotate(value, presented) {
+// containers and members they name into returned values, and the values their
+// absent members stand for, which read as members but convert as absences while
+// they still hold such a value.
+export function annotate(value, presented, absent = {}) {
+  for (const [pointer, stands] of Object.entries(absent)) {
+    const {parent, key} = locate(value, pointer);
+    Object.defineProperty(parent, key, {value: stands, writable: true, configurable: true});
+    members(standing, parent).set(key, stands);
+  }
   for (const [pointer, presentation] of Object.entries(presented)) {
-    let parent, key, child = value;
-    for (key of pointer.split("/").slice(1).map(key => key.replace(/~1/g, "/").replace(/~0/g, "~"))) {
-      parent = child;
-      child = child[key];
-    }
+    const {parent, key, child} = locate(value, pointer);
     if (child !== null && typeof child === "object") presentations.set(child, presentation);
-    if (parent) {
-      let members = memberPresentations.get(parent);
-      if (!members) memberPresentations.set(parent, members = new Map());
-      members.set(key, presentation);
-    }
+    if (parent) members(memberPresentations, parent).set(key, presentation);
   }
 }
+
+// Whether a converted member holds what its absence stands for, a scalar or an empty
+// list, as a result that leaves it out does.
+const absence = (value, stands) => Array.isArray(stands) ? Array.isArray(value) && !value.length : value === stands;
 
 function kind(value) {
   if (value === undefined) return "undefined";
@@ -148,13 +163,15 @@ function convert(root, subject, returning, presented, pointer = "") {
     const source = list ?? object ?? value;
     const inside = {up: frame, key, value, depth, list: array || list !== undefined};
     if (presented && presentations.has(value)) presented[pointerOf(frame, key)] = presentations.get(value);
-    const members = presented && memberPresentations.get(value);
+    const shown = presented && memberPresentations.get(value);
+    const stand = standing.get(value);
     const place = (converted, key) => {
+      if (stand?.has(`${key}`) && absence(converted, stand.get(`${key}`))) return undefined;
       if (converted === undefined) {
         if (!inside.list) return undefined;
         return returning ? null : fail("undefined", pathOf(inside, key));
       }
-      if (members?.has(`${key}`)) presented[pointerOf(inside, key)] = members.get(`${key}`);
+      if (shown?.has(`${key}`)) presented[pointerOf(inside, key)] = shown.get(`${key}`);
       return converted;
     };
     const child = key => {
@@ -180,7 +197,10 @@ function convert(root, subject, returning, presented, pointer = "") {
     }
     const keys = [], children = [];
     const error = !plain && value instanceof Error;
-    for (const name of error ? errorKeys(value) : Object.keys(source)) {
+    // A member that stands for an absence is no enumerable one, whatever it now holds.
+    const names = error ? errorKeys(value) : stand ? Object.getOwnPropertyNames(source)
+      .filter(name => stand.has(name) || Object.prototype.propertyIsEnumerable.call(source, name)) : Object.keys(source);
+    for (const name of names) {
       if (error && !(name in value)) continue;
       if (!name.isWellFormed()) {
         fail("an unpaired surrogate in a key", pathOf(frame, key));

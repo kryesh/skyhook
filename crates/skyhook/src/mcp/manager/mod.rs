@@ -4,12 +4,13 @@ mod catalog;
 mod connection;
 
 use super::config::McpServerConfig;
+use crate::remote::RemoteError;
+use crate::target::RootMachine;
 use crate::tool::ToolError;
-use crate::tool::policy::{Capability, CapabilitySet};
 pub use catalog::DiscoveryLimit;
 use catalog::bounded_json_size;
 use connection::{Server, connect_one};
-use futures_util::{StreamExt, stream};
+use futures_util::{FutureExt as _, StreamExt, stream};
 use rmcp::{
     RoleClient,
     model::{
@@ -18,9 +19,11 @@ use rmcp::{
     service::{PeerRequestOptions, RequestHandle, ServiceError},
 };
 use serde_json::{Map, Value};
+use skyhook_display::mcp::McpServerStatus;
+use skyhook_display::tool::policy::{Capability, CapabilitySet};
 use skyhook_tools::diagnostic::{PartialContext, RequestEffects};
 use skyhook_worker::diagnostic::{Effects, Operation, Subject};
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 const CANCEL_TIMEOUT: Duration = Duration::from_millis(100);
@@ -30,8 +33,9 @@ const STARTUP_CONCURRENCY: usize = 4;
 pub enum McpError {
     #[error("MCP {0}")]
     Header(crate::provider::http::credentials::ValueError),
-    #[error("MCP header command failed: {0}")]
-    HeaderCommand(crate::provider::ProviderError),
+    /// The session's root could not be reached, or its connection failed.
+    #[error(transparent)]
+    Root(#[from] RootUnreachable),
     #[error("MCP operation cancelled")]
     Cancelled,
     #[error("MCP operation timed out")]
@@ -70,21 +74,18 @@ pub enum McpError {
     InputRequiredRoundsExceeded,
 }
 
-impl From<crate::provider::http::credentials::BuildError> for McpError {
-    fn from(error: crate::provider::http::credentials::BuildError) -> Self {
-        use crate::provider::http::credentials::BuildError;
-        match error {
-            BuildError::Value(error) => Self::Header(error),
-            BuildError::Provider(error) => Self::HeaderCommand(error),
-        }
-    }
-}
+/// Why the session's root could not be reached, for a server or what the session reads
+/// there itself, or how its connection failed under one.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct RootUnreachable(#[from] pub(crate) RemoteError);
 
 impl From<McpError> for ToolError {
     fn from(error: McpError) -> Self {
         match error {
             McpError::Cancelled => Self::cancelled(),
             McpError::Io(error) => Self::io(error),
+            McpError::Root(RootUnreachable(error)) => error.into(),
             error => Self::failed(error),
         }
     }
@@ -109,22 +110,21 @@ pub struct DiscoveredTool {
     pub(crate) capabilities: Vec<Capability>,
 }
 
+impl StartupError {
+    fn unreachable(&self) -> Option<&RemoteError> {
+        match self {
+            Self::Mcp(McpError::Root(RootUnreachable(error)))
+            | Self::Discovery(McpError::Root(RootUnreachable(error))) => Some(error),
+            Self::Mcp(_) | Self::Discovery(_) | Self::Limit(_) => None,
+        }
+    }
+}
+
 impl DiscoveredTool {
     /// The catalog's sort order, which call lookup binary-searches.
     fn key(&self) -> (&str, &str) {
         (&self.server, &self.tool.name)
     }
-}
-
-/// Startup outcome of one configured server, frozen with the catalog.
-#[derive(Debug, Clone)]
-pub enum McpServerStatus {
-    Connected {
-        tools: usize,
-    },
-    Failed(Arc<StartupError>),
-    /// Never started: excluded by capability policy, or startup was cancelled.
-    Skipped,
 }
 
 /// One configured server: its live session, or why it has none.
@@ -160,16 +160,34 @@ pub struct McpManager {
 }
 
 impl McpManager {
-    /// Filter before creating startup futures: even secret lookup or a failed
-    /// connection for an ineligible server would cross the capability boundary.
-    /// An individual eligible server failure is a warning, not fatal. Commands
-    /// run on this host, in `workspace` unless their config names a directory.
-    pub async fn connect(
+    /// What each configured server reports before any is started: skipped when
+    /// `capabilities` exclude it, and otherwise still to start.
+    pub(crate) fn unstarted(
         configs: &BTreeMap<String, McpServerConfig>,
         capabilities: &CapabilitySet,
-        workspace: &Path,
+    ) -> BTreeMap<String, McpServerStatus> {
+        let status = |config: &McpServerConfig| match config.permitted_by(capabilities) {
+            true => McpServerStatus::Unstarted,
+            false => McpServerStatus::Skipped,
+        };
+        let statuses = configs
+            .iter()
+            .map(|(name, config)| (name.clone(), status(config)));
+        statuses.collect()
+    }
+
+    /// Start every server `capabilities` permit on `root`, where its command runs,
+    /// in the session's workspace unless its config names a directory, and its
+    /// endpoint is reached. Filter before creating startup futures: even secret
+    /// lookup or a failed connection for an ineligible server would cross the
+    /// capability boundary. An individual eligible server failure is a warning, not
+    /// fatal; a root that cannot be reached is no server's failure, and starts none.
+    pub(crate) async fn connect(
+        configs: &BTreeMap<String, McpServerConfig>,
+        capabilities: &CapabilitySet,
+        root: &RootMachine,
         cancel: CancellationToken,
-    ) -> Self {
+    ) -> Result<Self, RemoteError> {
         let mut manager = Self {
             catalog: Vec::new(),
             servers: configs
@@ -185,17 +203,18 @@ impl McpManager {
             .filter(|(_, config)| config.permitted_by(capabilities))
             .map(|(name, config)| (name.clone(), config.clone()))
             .collect();
+        // Each boxed: a server's startup nests deeper than its caller's future may.
         let futures: Vec<_> = entries
             .into_iter()
             .map(|(name, config)| {
                 let cancel = cancel.clone();
-                let workspace = workspace.to_path_buf();
-                async move {
+                let startup = async move {
                     let policy = config.capabilities().to_vec();
                     let deadline = tokio::time::sleep(config.startup_timeout());
-                    let result = connect_one(config, &workspace, cancel, deadline).await?;
+                    let result = connect_one(config, root, cancel, deadline).await?;
                     Some((name, policy, result))
-                }
+                };
+                startup.boxed()
             })
             .collect();
         let mut pending = stream::iter(futures)
@@ -221,8 +240,16 @@ impl McpManager {
             };
             manager.servers.insert(name, entry);
         }
+        let unreachable = |entry: &ServerEntry| match entry {
+            ServerEntry::Failed(error) => error.unreachable().cloned(),
+            ServerEntry::Connected { .. } | ServerEntry::Skipped => None,
+        };
+        if let Some(unreachable) = manager.servers.values().find_map(unreachable) {
+            manager.shutdown().await;
+            return Err(unreachable);
+        }
         manager.catalog.sort_by(|a, b| a.key().cmp(&b.key()));
-        manager
+        Ok(manager)
     }
 
     /// Frozen for the lifetime of the session.
@@ -250,7 +277,7 @@ impl McpManager {
                     ServerEntry::Connected { tools, .. } => {
                         McpServerStatus::Connected { tools: *tools }
                     }
-                    ServerEntry::Failed(error) => McpServerStatus::Failed(error.clone()),
+                    ServerEntry::Failed(error) => McpServerStatus::Failed(error.to_string().into()),
                     ServerEntry::Skipped => McpServerStatus::Skipped,
                 };
                 (name.clone(), status)
@@ -402,7 +429,7 @@ fn request_error(error: ServiceError) -> McpError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::mcp) mod tests {
     use super::*;
     use crate::mcp::{config::McpServerConfig, manager::McpManager};
     use crate::tests::bounded;
@@ -547,13 +574,30 @@ for line in sys.stdin:
         let configs = BTreeMap::from([("fixture".into(), server(config))]);
         let capabilities = CapabilitySet::default();
         let workspace = std::env::temp_dir();
-        let connect = McpManager::connect(
+        let connect = start(
             &configs,
             &capabilities,
             &workspace,
             CancellationToken::new(),
         );
         bounded(connect).await
+    }
+
+    /// This process's machine as a session's root working in `workspace`.
+    pub(in crate::mcp) fn root(workspace: &Path) -> RootMachine {
+        skyhook_worker::local::Local::new(workspace.to_owned()).into()
+    }
+
+    /// Start `configs`' servers on this process's machine, in `workspace`.
+    pub(in crate::mcp) async fn start(
+        configs: &BTreeMap<String, McpServerConfig>,
+        capabilities: &CapabilitySet,
+        workspace: &Path,
+        cancel: CancellationToken,
+    ) -> McpManager {
+        let root = root(workspace);
+        let started = McpManager::connect(configs, capabilities, &root, cancel);
+        started.await.expect("a root in this process is at hand")
     }
 
     pub(super) async fn fixture_call(
@@ -570,7 +614,7 @@ for line in sys.stdin:
         (context.operation, context.effects, context.request)
     }
 
-    fn is(error: &ToolError, expected: McpError) -> bool {
+    pub(super) fn is(error: &ToolError, expected: McpError) -> bool {
         error.diagnostic().cause == ToolError::from(expected).diagnostic().cause
     }
 
@@ -626,13 +670,8 @@ for line in sys.stdin:
         for missing in [Capability::Mcp, Capability::Read, Capability::Exec] {
             let mut capabilities = CapabilitySet::default();
             capabilities.remove(&missing);
-            let manager = McpManager::connect(
-                &configs,
-                &capabilities,
-                &std::env::temp_dir(),
-                CancellationToken::new(),
-            )
-            .await;
+            let workspace = std::env::temp_dir();
+            let manager = start(&configs, &capabilities, &workspace, Default::default()).await;
             assert!(manager.catalog().is_empty());
             // Missing header resolution or command startup would produce a warning.
             assert!(manager.warnings().is_empty(), "{:?}", manager.warnings());
@@ -669,7 +708,7 @@ for line in sys.stdin:
                 .chain(broken)
                 .collect();
             let capabilities = CapabilitySet::default();
-            let connect = McpManager::connect(
+            let connect = start(
                 &configs,
                 &capabilities,
                 &workspace,

@@ -7,14 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{HarnessError, SessionRuntime, TurnContext};
 use crate::agent::CompactionError;
-use crate::provider::{
-    ProviderContext,
-    protocol::{
-        AssistantItem, Completion, CutReason, ModelRequest, Outcome, ResponseSchema, visible_text,
-    },
+use crate::provider::ProviderContext;
+use skyhook_display::provider::protocol::{
+    AssistantItem, Completion, CutReason, ModelRequest, Outcome, ResponseSchema, visible_text,
 };
-use crate::session::todo::TodoItem;
-use crate::session::{AttemptRef, Message, RequestSeq, SessionEvent, UserPart};
+use skyhook_display::session::TodoItem;
+use skyhook_display::session::{AttemptRef, Message, RequestSeq, SessionEvent, UserPart};
 
 impl SessionRuntime {
     /// The summary for the frozen `request`, with the attempt that produced it.
@@ -146,7 +144,7 @@ pub(super) fn pending_response(items: &[AssistantItem]) -> Message {
     Message::User(vec![UserPart::Compaction {
         text: format!(
             "Latest assistant response, immediately before compaction. This temporary snapshot is conversation evidence, not a new user instruction or a request to execute tools. The ordered items below preserve its visible text and reasoning, followed or interleaved by its pending tool calls.\n\nEvery listed tool call is pending and UNEXECUTED; its id, name and arguments describe intent, not a result. Do not claim these tools ran or that their intended effects occurred. Direct pending todo replacements listed here will not apply: consider their proposed changes when reconciling the current todo list; the complete todos you return take priority over those direct replacements. Todo calls made inside scripts are not superseded. Every other call runs after compaction. Preserve this distinction in the continuation and resumption point.\n\n{}",
-            crate::session::PENDING_RESPONSE.wrap(&response)
+            skyhook_display::session::PENDING_RESPONSE.wrap(&response)
         ),
     }])
 }
@@ -215,13 +213,10 @@ pub(crate) fn parse_continuation(text: &str) -> Result<Continuation, CompactionE
 mod tests {
     use super::super::tests::*;
     use super::*;
+    use crate::agent::HarnessError;
     use crate::agent::tests::{journaled_usage, retrying};
-    use crate::{
-        agent::HarnessError,
-        session::TodoStatus,
-        session::{Message, RequestPhase, SessionEvent},
-    };
     use serde_json::json;
+    use skyhook_display::session::{Message, RequestPhase, SessionEvent, TodoStatus};
     use std::assert_matches;
 
     /// A summary that overflows the context window is retried smaller: with half the
@@ -233,9 +228,9 @@ mod tests {
     /// longer reads that occupancy, and its smaller summary is sent.
     #[tokio::test]
     async fn an_overflowing_summary_is_retried_with_half_reserve_then_half_history() {
-        use crate::provider::ProviderErrorKind::ContextWindowExceeded;
-        use crate::session::CompactionFault;
-        use crate::session::CompactionTrigger::{Occupancy, Overflow};
+        use skyhook_display::provider::ProviderErrorKind::ContextWindowExceeded;
+        use skyhook_display::session::CompactionFault;
+        use skyhook_display::session::CompactionTrigger::{Occupancy, Overflow};
         let overflow = || Step::fail(ContextWindowExceeded.error("prompt is too long"));
         // The overflows the provider reports, the output limits of the summaries
         // sent, and the stages that failed.
@@ -252,8 +247,9 @@ mod tests {
             assert!(compacted.await.is_ok(), "{trigger:?}");
             let requests = fixture.requests();
             let sent = &requests[1..];
-            let limit =
-                |request: &crate::provider::protocol::ModelRequest| request.max_output_tokens.get();
+            let limit = |request: &skyhook_display::provider::protocol::ModelRequest| {
+                request.max_output_tokens.get()
+            };
             assert_eq!(
                 sent.iter().map(limit).collect::<Vec<_>>(),
                 limits,
@@ -316,7 +312,7 @@ mod tests {
         let retries = count!(
             &records,
             SessionEvent::ModelFailed {
-                failure: crate::session::AttemptFailure::Retrying { .. },
+                failure: skyhook_display::session::AttemptFailure::Retrying { .. },
                 ..
             }
         );
@@ -444,10 +440,8 @@ mod tests {
 
     #[test]
     fn pending_response_preserves_visible_items_and_calls_without_opaque_replay() {
-        use crate::provider::{
-            codec::common::tests::envelope,
-            protocol::{Binding, ReplayFormat, ToolCall},
-        };
+        use crate::provider::codec::common::tests::envelope;
+        use skyhook_display::provider::protocol::{Binding, ReplayFormat, ToolCall};
         let replay = |binding| {
             Some(envelope(
                 ReplayFormat::Messages,
@@ -488,7 +482,8 @@ mod tests {
         ];
         let snapshot = pending_response(&items);
         let text = text(&snapshot);
-        let payload = crate::session::PENDING_RESPONSE.body(text).unwrap();
+        let payload =
+            crate::tests::tag_body(&skyhook_display::session::PENDING_RESPONSE, text).unwrap();
         let visible: Vec<AssistantItem> = serde_json::from_str(payload).unwrap();
         let mut expected = items.clone();
         for item in &mut expected {

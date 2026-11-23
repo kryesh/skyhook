@@ -8,15 +8,14 @@ mod registration;
 mod schema;
 mod surface;
 
-pub(crate) use docs::{DOCUMENTED, definitions, job_view_type};
+pub(crate) use docs::{definitions, job_view_type};
 pub use envelope::{BACKGROUND, split_envelope};
 pub use envelope::{ExecutionEnvelope, JobLaunch, TARGET};
 pub use options::ToolOptions;
-pub(crate) use options::{Flight, FlownInvocation};
 pub use registration::ToolRegistryBuilder;
 pub use schema::{MAX_TOOL_NAME_BYTES, is_tool_name_char, is_valid_tool_name};
 pub use surface::AgentLevel;
-pub use surface::{ToolDefinition, ToolRegistry, ToolSpec, ToolSurface};
+pub use surface::{ToolRegistry, ToolSpec, ToolSurface};
 
 use std::{future::Future, sync::Arc};
 
@@ -26,12 +25,14 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::job::{Completion, JobRole, output::PresentedOutput};
+use crate::job::{Completion, output::PresentedOutput};
 use crate::remote::{Landed, PreparedConnection};
-use crate::tool::policy::{Capability, CapabilitySet, PermissionUse, ResourceId};
+use crate::tool::target_tools::{FlightSite, TargetCall};
 use crate::tool::{ToolContext, ToolError, ToolOutput};
+use skyhook_display::job::JobRole;
+use skyhook_display::tool::policy::{Capability, CapabilitySet, PermissionUse, ResourceId};
 use skyhook_tools::diagnostic::FailureSite;
-use skyhook_tools::target::ExecutionLocation;
+use skyhook_tools::target::{ExecutionLocation, TargetedPath};
 
 use skyhook_tools::error::AdmissionError;
 
@@ -44,8 +45,8 @@ pub enum ToolResultPolicy {
     Nothing,
 }
 
-/// Where a tool runs: on the host, or where its caller works, or where its `target`
-/// selects.
+/// Where a tool runs: in the session's own process, on no machine, or on the machine
+/// where its caller works, or on the one its `target` selects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolPlacement {
     #[default]
@@ -156,43 +157,94 @@ impl Invocation {
     }
 }
 
-type ArgumentAdmission = Arc<dyn Fn(&Arguments) -> Result<Admitted, AdmissionError> + Send + Sync>;
+type ArgumentAdmission =
+    Arc<dyn Fn(&Arguments, &ExecutionLocation) -> Result<Admitted, AdmissionError> + Send + Sync>;
 
-/// A call's handler input, admitted once before authorization. Its paths are
-/// resolved in place, then it becomes the invocation.
-pub(crate) type Admitted = Box<dyn AdmittedInput>;
+/// A call admitted before authorization: what it runs, and what its input decides
+/// beside that, once.
+pub struct Admitted {
+    pub(crate) work: Work,
+    /// Derived from the input; they replace static permissions of the same capability.
+    pub(crate) permissions: Vec<PermissionUse>,
+    /// Where the input places a host tool's job, selected before the job exists, so
+    /// even a background handle reports it.
+    pub(crate) job: Option<JobLocation>,
+    /// The file whose bytes the call reads, on whichever target holds it: the executor
+    /// authorizes and loads it with the call.
+    pub(crate) source: Option<TargetedPath>,
+    /// The schema the call's stored result follows, chosen from its input: it describes
+    /// the result to detection, presentation and scripts, but tool descriptions leave
+    /// it out, documenting only a declared output schema.
+    pub(crate) result_schema: Option<Value>,
+}
 
-pub(crate) trait AdmittedInput: Send {
-    /// Filesystem inputs/outputs the admitted input names.
-    fn paths(&mut self) -> Vec<PathArgument<'_>>;
-    /// Permissions derived from the admitted input.
-    fn permissions(
-        &self,
-        location: &ExecutionLocation,
-    ) -> Result<Vec<PermissionUse>, AdmissionError>;
-    /// Where the admitted input places its job, if not where the tool runs.
-    fn job_location(&self) -> Option<JobLocation>;
-    /// The schema the call's result follows when its tool chooses one per call.
-    fn result_schema(&self) -> Option<Value>;
-    /// The source file whose bytes the call reads, on whichever target holds it.
-    fn source(&self) -> Option<&skyhook_tools::target::TargetedPath>;
-    /// Start the call's operation on `connection` in the flight that resolves its
-    /// paths there, where they landed: none starts when its tool has no flight or it
-    /// names no path. A flown call's invocation runs that operation, as it performs or
-    /// resumed once held there.
-    fn fly(
-        &mut self,
-        connection: &PreparedConnection,
-        location: &ExecutionLocation,
-        spills: skyhook_tools::spec::Spills,
-    ) -> Option<BoxFuture<'static, Result<Landed, AdmissionError>>>;
-    fn invoke(self: Box<Self>) -> Invocation;
+impl Admitted {
+    pub fn host(invocation: Invocation) -> Self {
+        Self {
+            work: Work::Host(invocation),
+            permissions: Vec::new(),
+            job: None,
+            source: None,
+            result_schema: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_result_schema(self, schema: Value) -> Self {
+        Self {
+            result_schema: Some(schema),
+            ..self
+        }
+    }
+}
+
+/// What an admitted call runs: a host tool's invocation, which names no path, or a
+/// target tool's call, whose paths resolve in place where it runs.
+pub(crate) enum Work {
+    Host(Invocation),
+    Target(Box<dyn TargetCall>),
+}
+
+impl Work {
+    pub(crate) fn paths(&mut self) -> Vec<PathArgument<'_>> {
+        match self {
+            Self::Host(_) => Vec::new(),
+            Self::Target(call) => call.paths(),
+        }
+    }
+
+    /// Start the call's operation on `connection`, at `site`, in the flight that
+    /// resolves its paths there, where they landed: none starts for a call naming no
+    /// path. A flown call's invocation runs that operation, as it performs or resumed
+    /// once held there.
+    pub(crate) fn fly<'a>(
+        &'a mut self,
+        connection: &'a PreparedConnection,
+        site: FlightSite,
+    ) -> Option<BoxFuture<'a, Result<Landed, AdmissionError>>> {
+        match self {
+            Self::Host(_) => None,
+            Self::Target(call) => call.fly(connection, site),
+        }
+    }
+
+    /// Whether the call's operation started in such a flight, built for its site.
+    pub(crate) fn flew(&self) -> bool {
+        matches!(self, Self::Target(call) if call.flew())
+    }
+
+    pub(crate) fn invoke(self) -> Invocation {
+        match self {
+            Self::Host(invocation) => invocation,
+            Self::Target(call) => call.invoke(),
+        }
+    }
 }
 
 /// Where a host tool's input places its job, as the caller would select it: a
 /// target, and a workspace absolute or relative to the target's.
 pub struct JobLocation {
-    pub target: Option<skyhook_tools::target::TargetRef>,
+    pub target: Option<skyhook_config::target::TargetRef>,
     pub workspace: Option<skyhook_worker::op::TargetPath>,
 }
 
@@ -233,9 +285,13 @@ impl RegisteredTool {
             .map(|schema| schema.generate(capabilities))
     }
 
-    /// Admit handler input before allocating a job or requesting approval.
-    pub(crate) fn admit(&self, arguments: &Arguments) -> Result<Admitted, AdmissionError> {
-        (self.admit)(arguments)
+    /// Admit a call at `location` before allocating a job or requesting approval.
+    pub(crate) fn admit(
+        &self,
+        arguments: &Arguments,
+        location: &ExecutionLocation,
+    ) -> Result<Admitted, AdmissionError> {
+        (self.admit)(arguments, location)
     }
 
     pub fn capabilities(&self) -> Vec<Capability> {

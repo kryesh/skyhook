@@ -2,8 +2,9 @@
 # With no saved selection, default_model (as "provider/model") is used, else the
 # first model of the first provider declared below.
 # default_model: "openai/openai"
-# Set to true to skip interactive approval for every tool call.
-approve_all: false
+# The approval mode a session starts in: "ask" before each tool call that needs approval,
+# or "allow" every call unasked. Ctrl+X V switches it while the session runs.
+# default_approvals: "ask"
 # The mode a new session starts in: the built-in general, or one declared below.
 # default_mode: "general"
 

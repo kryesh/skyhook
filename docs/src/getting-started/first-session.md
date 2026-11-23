@@ -72,8 +72,8 @@ See [dump](../reference/cli.md#dump) for compatible options. After a session,
 (see [stats](../reference/cli.md#stats)).
 
 Actions with effects outside the workspace require approval. See
-[permissions and capabilities](../guide/permissions.md) before using `--approve-all`; it bypasses
-tool approvals, not capability gates.
+[permissions and capabilities](../guide/permissions.md) before switching a session to `allow`
+with `Ctrl+X V`; it bypasses tool approvals, not capability gates.
 
 Next, learn the [terminal interface](../guide/terminal-interface.md),
 [session and context behavior](../guide/sessions-and-context.md), or

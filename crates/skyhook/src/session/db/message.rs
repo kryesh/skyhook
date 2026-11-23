@@ -3,20 +3,18 @@
 use std::collections::HashMap;
 
 use super::{decode::*, encode::*, *};
-use crate::{
+use skyhook_display::{
     job::{AgentMessage, AgentProgress},
     provider::protocol::{
         AssistantItem, ItemId, ItemKind, Position, Provenance, Replay, TextBlock, ToolCall,
         ToolResult,
     },
-    session::TodoItem,
     session::{
         HostCursor, HostEvent, JobEvent, JobEventKind, Message, MessageRole, RuntimeState,
-        SessionEvent, StateJob, StateJobKind, UserPart, UserPartKind,
+        SessionEvent, StateJob, StateJobKind, TodoItem, UserPart, UserPartKind,
     },
 };
-use skyhook_media::{AttachmentRef, BlobDigest, BlobRef, ImageFormat, ImageRef, TextRef};
-use skyhook_tools::target::ExecutionLocation;
+use skyhook_media::{AttachmentRef, BlobDigest, BlobRef, ImageRef, TextRef};
 
 impl Encoder {
     /// Insert a message committed by `agent`; a tool result binds to that agent's
@@ -330,43 +328,24 @@ fn todo(row: &Row) -> DbResult<TodoItem> {
     })
 }
 
-/// part, kind, text, blob (digest, length), image format, file name
-type UserPartRow = (
-    i64,
-    UserPartKind,
-    Option<String>,
-    Option<(Vec<u8>, u64)>,
-    Option<ImageFormat>,
-    Option<String>,
-);
-/// position, provider id, text
-type Block = (i64, String, String);
 /// A state job row before its children are attached: position, parent position, job.
 type StateJobRow = (u64, Option<u64>, StateJob);
 
 /// Every message's rows, reassembled on demand.
 pub(super) struct Messages {
     roles: HashMap<i64, MessageRole>,
-    parts: HashMap<i64, Vec<UserPartRow>>,
-    /// date, location and host section, per state message
-    states: HashMap<
-        i64,
-        (
-            chrono::DateTime<chrono::Utc>,
-            ExecutionLocation,
-            Option<skyhook_base::newtype::Prose>,
-        ),
-    >,
+    parts: HashMap<i64, Vec<UserPart>>,
+    /// Each state message with no jobs or todos yet.
+    states: HashMap<i64, RuntimeState>,
     state_jobs: HashMap<i64, Vec<StateJobRow>>,
     state_todos: HashMap<i64, Vec<TodoItem>>,
-    job_events: HashMap<i64, Vec<JobEvent>>,
-    items: HashMap<i64, Vec<(i64, i64, String, ItemKind)>>,
+    /// item, position, id, kind
+    items: HashMap<i64, Vec<(i64, Position, ItemId, ItemKind)>>,
     replays: HashMap<i64, Replay>,
-    blocks: HashMap<i64, Vec<Block>>,
-    /// call id, name, arguments
-    calls: HashMap<i64, (String, String, String)>,
-    /// call id, name, result, is_error
-    results: HashMap<i64, (String, String, String, bool)>,
+    blocks: HashMap<i64, Vec<TextBlock>>,
+    calls: HashMap<i64, ToolCall>,
+    /// Each tool result with no images yet.
+    results: HashMap<i64, ToolResult>,
     images: HashMap<i64, Vec<ImageRef>>,
 }
 
@@ -423,9 +402,9 @@ fn state_job(row: &Row) -> DbResult<StateJobRow> {
         StateJob {
             job: job(row.get(3)?)?,
             kind,
-            name: row.get::<Option<String>>(5)?.map(parsed).transpose()?,
+            name: parsed_at(row, 5)?,
             state: enum_column(row, 6)?,
-            target: row.get::<Option<String>>(7)?.map(parsed).transpose()?,
+            target: parsed_at(row, 7)?,
             workspace: row.get::<String>(8)?.into(),
             age_seconds: row.get(9)?,
             children: Vec::new(),
@@ -437,11 +416,8 @@ fn job_event(row: &Row) -> DbResult<JobEvent> {
     Ok(match enum_column(row, 1)? {
         JobEventKind::Message => JobEvent::Message(AgentMessage {
             id: job(row.get(2)?)?,
-            name: row.get::<Option<String>>(3)?.map(parsed).transpose()?,
-            message: row
-                .get::<Option<i64>>(4)?
-                .map(|entry| sequence(entry).message())
-                .ok_or_else(|| corrupt("child message has no source"))?,
+            name: parsed_at(row, 3)?,
+            message: message_at(row, 4)?.ok_or_else(|| corrupt("child message has no source"))?,
             text: row
                 .get::<Option<String>>(5)?
                 .ok_or_else(|| corrupt("child message has no text"))?,
@@ -552,6 +528,15 @@ fn scoped(sql: &'static str, owner: Option<Owner>) -> &'static str {
 
 impl Messages {
     pub(super) fn load(db: &Db, scope: Scope) -> DbResult<Self> {
+        let mut job_events = grouped(
+            db,
+            scope.query(
+                "SELECT e.part, e.kind, e.job, e.name, e.source, e.text, e.view, e.cursor \
+                 FROM user_part_job_event e {scope} ORDER BY e.part, e.position",
+                Owner::Part,
+            )?,
+            job_event,
+        )?;
         let messages = Self {
             roles: keyed(
                 db,
@@ -567,18 +552,30 @@ impl Messages {
                     Owner::Message("p.message"),
                 )?,
                 |row| {
-                    let blob = match row.get::<Option<Vec<u8>>>(4)? {
-                        Some(digest) => Some((digest, row.get(5)?)),
-                        None => None,
+                    let text = || {
+                        let text = row.get::<Option<String>>(3)?;
+                        text.ok_or_else(|| corrupt("text part has no text"))
                     };
-                    Ok((
-                        row.get(1)?,
-                        enum_column(row, 2)?,
-                        row.get(3)?,
-                        blob,
-                        optional_enum_column(row, 6)?,
-                        row.get(7)?,
-                    ))
+                    Ok(match enum_column(row, 2)? {
+                        UserPartKind::Text => UserPart::Text { text: text()? },
+                        UserPartKind::ParentInput => UserPart::ParentInput { text: text()? },
+                        UserPartKind::Compaction => UserPart::Compaction { text: text()? },
+                        UserPartKind::JobEvents => UserPart::JobEvents {
+                            events: take(&mut job_events, row.get(1)?),
+                        },
+                        UserPartKind::Attachment => {
+                            let digest = (row.get::<Option<Vec<u8>>>(4)?)
+                                .ok_or_else(|| corrupt("attachment has no blob"))?;
+                            let (blob, file) = (blob(digest, row.get(5)?)?, row.get(7)?);
+                            let attachment = match optional_enum_column(row, 6)? {
+                                Some(format) => {
+                                    AttachmentRef::Image(ImageRef { file, format, blob })
+                                }
+                                None => AttachmentRef::Text(TextRef { file, blob }),
+                            };
+                            UserPart::Attachment { attachment }
+                        }
+                    })
                 },
             )?,
             states: keyed(
@@ -589,10 +586,14 @@ impl Messages {
                     Owner::Message("s.message"),
                 )?,
                 |row| {
-                    let time = chrono::DateTime::from_timestamp_millis(row.get(1)?)
-                        .ok_or_else(|| corrupt("state time is out of range"))?;
-                    let host = row.get::<Option<String>>(4)?.map(parsed).transpose()?;
-                    Ok((time, location(row.get(2)?, row.get(3)?)?, host))
+                    Ok(RuntimeState {
+                        time: chrono::DateTime::from_timestamp_millis(row.get(1)?)
+                            .ok_or_else(|| corrupt("state time is out of range"))?,
+                        jobs: Vec::new(),
+                        todos: Vec::new(),
+                        location: location(row.get(2)?, row.get(3)?)?,
+                        host: parsed_at(row, 4)?,
+                    })
                 },
             )?,
             state_jobs: grouped(
@@ -615,15 +616,6 @@ impl Messages {
                 )?,
                 todo,
             )?,
-            job_events: grouped(
-                db,
-                scope.query(
-                    "SELECT e.part, e.kind, e.job, e.name, e.source, e.text, e.view, e.cursor \
-                     FROM user_part_job_event e {scope} ORDER BY e.part, e.position",
-                    Owner::Part,
-                )?,
-                job_event,
-            )?,
             items: grouped(
                 db,
                 scope.query(
@@ -631,7 +623,10 @@ impl Messages {
                      {scope} ORDER BY message, position",
                     Owner::Message("message"),
                 )?,
-                |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?, enum_column(row, 4)?)),
+                |row| {
+                    let (item, kind) = (row.get(1)?, enum_column(row, 4)?);
+                    Ok((item, position(row.get(2)?)?, parsed(row.get(3)?)?, kind))
+                },
             )?,
             replays: keyed(
                 db,
@@ -659,7 +654,13 @@ impl Messages {
                      {scope} ORDER BY item, position",
                     Owner::Item,
                 )?,
-                |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok(TextBlock {
+                        id: parsed(row.get(2)?)?,
+                        position: position(row.get(1)?)?,
+                        text: row.get(3)?,
+                    })
+                },
             )?,
             calls: keyed(
                 db,
@@ -667,7 +668,11 @@ impl Messages {
                     "SELECT item, call_id, name, arguments FROM tool_call {scope}",
                     Owner::Item,
                 )?,
-                |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    let arguments = parse_json(&row.get::<String>(3)?)?;
+                    ToolCall::new(row.get::<String>(1)?, row.get::<String>(2)?, arguments)
+                        .map_err(|error| corrupt(error.to_string()))
+                },
             )?,
             results: keyed(
                 db,
@@ -676,7 +681,15 @@ impl Messages {
                      JOIN tool_call c ON c.item = r.call {scope}",
                     Owner::Message("r.message"),
                 )?,
-                |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| {
+                    Ok(ToolResult {
+                        call_id: row.get(1)?,
+                        name: row.get(2)?,
+                        result: parse_json(&row.get::<String>(3)?)?,
+                        images: Vec::new(),
+                        is_error: row.get(4)?,
+                    })
+                },
             )?,
             images: grouped(
                 db,
@@ -715,118 +728,54 @@ impl Messages {
             .get(&id)
             .ok_or_else(|| corrupt("referenced message is missing"))?;
         Ok(match role {
-            MessageRole::User => {
-                let mut content = Vec::new();
-                for (part, kind, text, blob, format, file) in
-                    self.parts.get(&id).into_iter().flatten()
-                {
-                    let text = || text.clone().ok_or_else(|| corrupt("text part has no text"));
-                    content.push(match kind {
-                        UserPartKind::Text => UserPart::Text { text: text()? },
-                        UserPartKind::ParentInput => UserPart::ParentInput { text: text()? },
-                        UserPartKind::Compaction => UserPart::Compaction { text: text()? },
-                        UserPartKind::JobEvents => UserPart::JobEvents {
-                            events: self.job_events.get(part).cloned().unwrap_or_default(),
-                        },
-                        UserPartKind::Attachment => {
-                            let (digest, bytes) = blob
-                                .clone()
-                                .ok_or_else(|| corrupt("attachment has no blob"))?;
-                            let (blob, file) = (self::blob(digest, bytes)?, file.clone());
-                            let attachment = match format {
-                                Some(format) => AttachmentRef::Image(ImageRef {
-                                    file,
-                                    format: *format,
-                                    blob,
-                                }),
-                                None => AttachmentRef::Text(TextRef { file, blob }),
-                            };
-                            UserPart::Attachment { attachment }
-                        }
-                    });
-                }
-                Message::User(content)
-            }
+            MessageRole::User => Message::User(self.parts.get(&id).cloned().unwrap_or_default()),
             MessageRole::State => {
-                let (time, location, host) = self
-                    .states
-                    .get(&id)
-                    .cloned()
-                    .ok_or_else(|| corrupt("state message has no state"))?;
+                let state =
+                    (self.states.get(&id)).ok_or_else(|| corrupt("state message has no state"))?;
                 let mut rows = self.state_jobs.get(&id).into_iter().flatten().peekable();
                 let jobs = state_tree(&mut rows, None);
                 if rows.next().is_some() {
                     return Err(corrupt("state jobs are not in pre-order"));
                 }
                 Message::State(RuntimeState {
-                    time,
                     jobs,
                     todos: self.state_todos.get(&id).cloned().unwrap_or_default(),
-                    location,
-                    host,
+                    ..state.clone()
                 })
             }
             MessageRole::Assistant => {
                 let mut items = Vec::new();
-                for (item, item_position, provider_id, kind) in
-                    self.items.get(&id).into_iter().flatten()
-                {
-                    let id: ItemId = parsed(provider_id.clone())?;
-                    let position = position(*item_position)?;
-                    let blocks = || {
-                        self.blocks
-                            .get(item)
-                            .into_iter()
-                            .flatten()
-                            .map(|(block_position, block_id, text)| {
-                                Ok(TextBlock {
-                                    id: parsed(block_id.clone())?,
-                                    position: self::position(*block_position)?,
-                                    text: text.clone(),
-                                })
-                            })
-                            .collect::<DbResult<Vec<_>>>()
-                    };
+                for (item, position, id, kind) in self.items.get(&id).into_iter().flatten() {
+                    let (id, position) = (id.clone(), *position);
+                    let blocks = || self.blocks.get(item).cloned().unwrap_or_default();
                     items.push(match (kind, self.calls.get(item)) {
                         (ItemKind::Text, None) => AssistantItem::Text {
                             id,
                             position,
-                            blocks: blocks()?,
+                            blocks: blocks(),
                         },
                         (ItemKind::Reasoning, None) => AssistantItem::Reasoning {
                             id,
                             position,
-                            blocks: blocks()?,
+                            blocks: blocks(),
                             replay: self.replays.get(item).cloned(),
                         },
-                        (ItemKind::ToolCall, Some((call_id, name, arguments))) => {
-                            AssistantItem::ToolCall {
-                                id,
-                                position,
-                                call: ToolCall::new(
-                                    call_id.clone(),
-                                    name.clone(),
-                                    parse_json(arguments)?,
-                                )
-                                .map_err(|error| corrupt(error.to_string()))?,
-                            }
-                        }
+                        (ItemKind::ToolCall, Some(call)) => AssistantItem::ToolCall {
+                            id,
+                            position,
+                            call: call.clone(),
+                        },
                         _ => return Err(corrupt("assistant item does not match its rows")),
                     });
                 }
                 Message::Assistant(items)
             }
             MessageRole::Tool => {
-                let (call_id, name, result, is_error) = self
-                    .results
-                    .get(&id)
-                    .ok_or_else(|| corrupt("tool message has no result"))?;
+                let result =
+                    (self.results.get(&id)).ok_or_else(|| corrupt("tool message has no result"))?;
                 Message::Tool(ToolResult {
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    result: parse_json(result)?,
                     images: self.images.get(&id).cloned().unwrap_or_default(),
-                    is_error: *is_error,
+                    ..result.clone()
                 })
             }
         })

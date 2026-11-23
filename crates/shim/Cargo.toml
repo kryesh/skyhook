@@ -16,7 +16,7 @@ doc = false
 
 [dependencies]
 skyhook-worker.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "rt-multi-thread"] }
 
 # Windows keeps its system allocator.
 [target.'cfg(not(windows))'.dependencies]

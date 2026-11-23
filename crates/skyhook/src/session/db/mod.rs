@@ -6,8 +6,9 @@ use libsql::{Row, Value};
 
 use crate::{
     db::{Db, DbError, DbResult, Dictionaries, Place, Seeding, Sql, SqlText, params},
-    session::{BlobError, MessageSeq, RecordSeq, RequestSeq},
+    session::{BlobError, Schema},
 };
+use skyhook_display::session::{MessageSeq, RecordSeq, RequestSeq};
 use skyhook_media::BlobDigest;
 
 mod agent_state;
@@ -37,19 +38,17 @@ pub(in crate::session) use job::agent_job;
 pub(super) use job::{creations, job_rows, write_status};
 pub(super) use message::Scope;
 pub(crate) use output::{
-    CaptureBytes, CaptureExtent, CaptureRow, OutputRows, SavedRows, StagedBytes, StagedCapture,
-    Stored, TargetFile,
+    CaptureBytes, CaptureExtent, CaptureRow, OutputRows, Product, SavedRows, StagedBytes,
+    StagedCapture, Stored, TargetFile,
 };
 pub(super) use output::{keep, remove_staged};
-pub(super) use pages::{
-    agent_summaries, child_jobs, failed_after, newest_jobs, root_jobs, transcript,
-};
+pub(super) use pages::{agent_summaries, child_jobs, newest_jobs, root_jobs, transcript};
 pub(crate) use reads::Reads;
 pub(super) use requests::requests;
 pub(crate) use resident::AgentRecords;
 pub(super) use resident::{Opening, agent, opening};
-pub use summary::{SessionSummary, SessionTitle};
-pub(super) use summary::{counters, host, root_prompt, summary, title};
+
+pub(super) use summary::{blocked, counters, host, root_prompt, summary, title};
 pub(super) use wal::Log;
 
 /// Store `bytes` under `digest`, their digest, once.
@@ -103,39 +102,52 @@ macro_rules! sql_text {
     )*};
 }
 sql_text!(
-    skyhook_tools::target::TargetRef,
+    skyhook_config::target::TargetRef,
     skyhook_base::newtype::Prose,
-    crate::config::mode::ModeName,
-    crate::job::JobName,
+    skyhook_display::config::mode::ModeName,
+    skyhook_display::job::JobName,
     skyhook_tools::output::FieldPointer,
-    crate::provider::model::ProviderName,
-    crate::provider::model::ModelName,
-    crate::provider::protocol::WireModel,
-    crate::provider::protocol::ItemId,
-    crate::provider::protocol::BlockId,
-    crate::provider::protocol::Scope
+    skyhook_display::provider::model::ProviderName,
+    skyhook_display::provider::model::ModelName,
+    skyhook_display::provider::protocol::WireModel,
+    skyhook_display::provider::protocol::ItemId,
+    skyhook_display::provider::protocol::BlockId,
+    skyhook_display::provider::protocol::Scope
 );
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) enum OpenMode {
-    Open,
-    ReadOnly,
+    Open(Schema),
+    ReadOnly(Schema),
     /// Read-only, to a database its store opened: the store's writer checked it.
     Reader,
 }
 
-/// The journal's schema, serialized. The identity its header carries, which its DDL
-/// sets, is the one every session database must have.
+/// The journal's schema, serialized. Its header's application id is every session
+/// database's, and its user version the journal's format.
 pub(super) const IMAGE: &[u8] = ::schema::image!();
+
+/// The format of the journal this build writes: its schema image's user version.
+pub(super) fn journal_format() -> u32 {
+    let version = Identity::of_image(IMAGE).version;
+    u32::try_from(version).expect("the journal's user version is a positive i32")
+}
 
 /// A database's identity: its application id and user version.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Identity {
+pub(super) struct Identity {
     application: i64,
     version: i64,
 }
 
 impl Identity {
+    pub(super) fn session(version: u32) -> Self {
+        Self {
+            application: Self::of_image(IMAGE).application,
+            version: i64::from(version as i32),
+        }
+    }
+
     /// The identity a serialized database's header holds.
     fn of_image(image: &[u8]) -> Self {
         let field = |offset: usize| {
@@ -163,50 +175,74 @@ impl Identity {
         })
     }
 
-    /// Whether this build reads it, the journal image's.
-    fn supported(self) -> DbResult<()> {
-        match self == Self::of_image(IMAGE) {
+    /// Whether this is `expected`: a session database of the schema it was opened with.
+    fn is(self, expected: Self) -> DbResult<()> {
+        match self == expected {
             true => Ok(()),
             false => Err(DbError::Unsupported(self.version)),
         }
     }
 }
 
-/// A new session database at `place`, copied from `image`, the journal's schema image
-/// or one layered on it, once its identity is checked. Its dictionaries are filled in
-/// the transaction `tables` fills a product's in.
+/// A new session database at `place` of `identity`, copied from the journal's schema
+/// image. Its dictionaries are filled in the transaction `tables` fills a product's in.
 pub(super) fn create(
     place: Place<'_>,
-    image: &'static [u8],
+    identity: Identity,
     tables: impl FnOnce(&Db) -> DbResult<()>,
 ) -> DbResult<Db> {
-    Identity::of_image(image).supported()?;
-    let db = Db::create(place, image, |db| {
+    let db = Db::create(place, IMAGE, |db| {
+        db.batch(&format!("PRAGMA user_version = {}", identity.version))?;
         initialize(db, Seeding::Fill)?;
         tables(db)
     })?;
-    db.configure_writer()?;
+    configure_writer(&db)?;
     Ok(db)
 }
 
-/// Open the journal at `path`, checking its identity and, unless `mode` is a
-/// [`Reader`](OpenMode::Reader), its dictionaries.
+/// Each connection's page cache, 32 MiB (a negative size counts KiB). A research statement
+/// revisits a few thousand pages many times over; SQLite's default 2 MiB thrashes once those
+/// tables pass a few MiB, and each miss is a read from the file.
+const PAGE_CACHE: &str = "PRAGMA cache_size = -32768;";
+
+fn configure_writer(db: &Db) -> DbResult<()> {
+    db.configure_writer()?;
+    db.batch(PAGE_CACHE)
+}
+
+/// A reader also reads through a memory map. SQLite empties a connection's own cache, and maps
+/// the file again, whenever the database changed since its last read; what survives is the
+/// kernel's page cache, which a mapped read gets back for a page fault where an unmapped one
+/// pays a read call and a copy. The size asked is clamped to the largest map this build of
+/// SQLite allows, about 2 GiB: only that much of a larger database is mapped, and the rest is
+/// read from the file. Hazard: an I/O error reading a mapped page, or the file truncated or
+/// rewritten in place by anything but SQLite, raises SIGBUS, which ends the process, where an
+/// unmapped read fails only the read.
+fn configure_reader(db: &Db) -> DbResult<()> {
+    db.batch(concat!(
+        "PRAGMA foreign_keys = ON; PRAGMA query_only = 1; ",
+        "PRAGMA mmap_size = 9223372036854775807;"
+    ))?;
+    db.batch(PAGE_CACHE)
+}
+
+/// Open the journal at `path`, checking, unless `mode` is a [`Reader`](OpenMode::Reader),
+/// that it is a session of the schema `mode` names and holds its dictionaries.
 pub(super) fn open(path: &Path, mode: OpenMode) -> DbResult<Db> {
     use crate::db::OpenMode as Shared;
     let shared = match mode {
-        OpenMode::Open => Shared::Open,
-        OpenMode::ReadOnly | OpenMode::Reader => Shared::ReadOnly,
+        OpenMode::Open(_) => Shared::Open,
+        OpenMode::ReadOnly(_) | OpenMode::Reader => Shared::ReadOnly,
     };
     let db = Db::connect(path, shared)?;
-    Identity::of(&db)?.supported()?;
-    if mode != OpenMode::Reader {
+    if let OpenMode::Open(schema) | OpenMode::ReadOnly(schema) = mode {
+        Identity::of(&db)?.is(schema.identity())?;
         initialize(&db, Seeding::Check)?;
+        schema.check(&db)?;
     }
     match mode {
-        OpenMode::ReadOnly | OpenMode::Reader => {
-            db.batch("PRAGMA foreign_keys = ON; PRAGMA query_only = 1;")?
-        }
-        OpenMode::Open => db.configure_writer()?,
+        OpenMode::ReadOnly(_) | OpenMode::Reader => configure_reader(&db)?,
+        OpenMode::Open(_) => configure_writer(&db)?,
     }
     Ok(db)
 }
@@ -331,17 +367,16 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Db, DbError, Encoder, IMAGE, OpenMode, Place, create, decode_records, open, params,
+        Db, DbError, Encoder, OpenMode, Place, Schema, create, decode_records, open, params,
     };
-    use crate::identity::{AgentId, SessionId};
-    use crate::{
+    use crate::session::tests::{attempt, child_started, profile, requested, start_events};
+    use skyhook_display::identity::{AgentId, SessionId};
+    use skyhook_display::{
         job::JobTransition,
         provider::protocol::{AssistantItem, ToolCall, ToolResult},
-        session::TurnFailure,
         session::{
-            EntryKind, EventRecord, Message, ModelContext, ModelPurpose, RecordSeq, SessionEvent,
+            EntryKind, EventRecord, Message, ModelPurpose, RecordSeq, SessionEvent, TurnFailure,
             UserPart,
-            tests::{attempt, child_started, profile, requested, start_events},
         },
     };
     use skyhook_media::{AttachmentRef, BlobRef, ImageFormat, ImageRef};
@@ -354,14 +389,14 @@ mod tests {
         pub(super) records: Vec<Arc<EventRecord>>,
         session: SessionId,
         /// The folds whose rows each commit writes, as the core's do.
-        requests: crate::session::ResidentLedger,
+        requests: skyhook_display::session::ResidentLedger,
         agents: crate::session::agent_state::AgentStates,
     }
 
     impl Fixture {
         pub(super) fn new() -> Self {
             Self {
-                db: create(Place::Memory, IMAGE, |_| Ok(())).unwrap(),
+                db: create(Place::Memory, Schema::JOURNAL.identity(), |_| Ok(())).unwrap(),
                 encoder: Encoder::default(),
                 records: Vec::new(),
                 session: SessionId::from_bytes([3; 16]),
@@ -390,13 +425,22 @@ mod tests {
             &mut self,
             events: Vec<(AgentId, SessionEvent)>,
         ) -> Result<Vec<RecordSeq>, super::DbError> {
+            self.commit_defining(events, &[])
+        }
+
+        /// [`commit`](Self::commit) `events` with the definitions of `defined` they pin.
+        pub(super) fn commit_defining(
+            &mut self,
+            events: Vec<(AgentId, SessionEvent)>,
+            defined: &[crate::target::TargetDefinition],
+        ) -> Result<Vec<RecordSeq>, super::DbError> {
             let first = self.records.len() as u64 + 1;
             let records: Vec<_> = events
                 .into_iter()
                 .enumerate()
                 .map(|(offset, (agent, event))| {
                     Arc::new(EventRecord {
-                        sequence: (first + offset as u64).into(),
+                        sequence: RecordSeq::new(first + offset as u64),
                         timestamp_millis: 1_700_000_000_000 + offset as i64,
                         agent,
                         event,
@@ -408,7 +452,7 @@ mod tests {
             let result = db.transaction(|| {
                 encoder.start(db, &records)?;
                 for record in &records {
-                    encoder.record(db, record)?;
+                    encoder.record(db, record, defined)?;
                     agents.apply(record, &mut requests);
                 }
                 encoder.write_rows(db, &agents.take_unwritten(), &requests)
@@ -596,8 +640,7 @@ mod tests {
         fixture.assert_round_trip();
     }
 
-    /// A session created from the journal's image holds what its DDL creates, and only
-    /// an image of the journal's identity creates one.
+    /// A session created from the journal's image holds what its DDL creates.
     #[test]
     fn the_schema_image_holds_what_its_ddl_creates() {
         let root = tempfile::tempdir().unwrap();
@@ -637,17 +680,14 @@ mod tests {
         let path = root.path().join("session.db");
         // Created as SQLite creates one, whatever more the umask would allow.
         let umask = unsafe { libc::umask(0o002) };
-        let durable = create(Place::File(&path), IMAGE, |_| Ok(())).unwrap();
+        let durable = create(Place::File(&path), Schema::JOURNAL.identity(), |_| Ok(())).unwrap();
         unsafe { libc::umask(umask) };
         let permissions = std::fs::metadata(&path).unwrap().permissions();
         let mode = std::os::unix::fs::PermissionsExt::mode(&permissions) & 0o777;
         assert_eq!(mode, 0o644, "{mode:o}");
-        let memory = create(Place::Memory, IMAGE, |_| Ok(())).unwrap();
+        let memory = create(Place::Memory, Schema::JOURNAL.identity(), |_| Ok(())).unwrap();
         assert!(contents(&ddl) == contents(&durable));
         assert!(contents(&ddl) == contents(&memory));
-        // An image of another identity creates nothing.
-        let foreign = create(Place::Memory, &[0; 100], |_| Ok(()));
-        assert!(matches!(foreign, Err(DbError::Unsupported(0))));
     }
 
     #[test]
@@ -669,11 +709,14 @@ mod tests {
         ] {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("session.db");
-            create(Place::File(&path), IMAGE, |_| Ok(()))
+            create(Place::File(&path), Schema::JOURNAL.identity(), |_| Ok(()))
                 .unwrap()
                 .batch(tamper)
                 .unwrap();
-            for mode in [OpenMode::Open, OpenMode::ReadOnly] {
+            for mode in [
+                OpenMode::Open(Schema::JOURNAL),
+                OpenMode::ReadOnly(Schema::JOURNAL),
+            ] {
                 let opened = open(&path, mode);
                 assert!(matches!(opened, Err(DbError::Dictionary(name)) if name == table));
             }
@@ -732,19 +775,20 @@ mod tests {
         // An interrupted turn with no title.
         let mut fixture = Fixture::new();
         let root = fixture.start("/w");
-        let context = ModelContext::test(ModelPurpose::Agent, profile());
+        let context = crate::tests::model_context(ModelPurpose::Agent, profile());
         let context = fixture.one(root.clone(), SessionEvent::ModelContext { context });
         let request = fixture.one(root.clone(), requested(context)).request();
         fixture.one(root, attempt(request, 1));
         let summary = || super::summary::summary(&fixture.db).unwrap();
         let before = summary();
-        assert_eq!(before.stopped, Some(TurnFailure::Interrupted));
+        let interrupted = skyhook_display::session::RootTurn::Stopped(TurnFailure::Interrupted);
+        assert_eq!(before.turn, interrupted);
         for (kind, rows) in cases {
             let (decoded, after) = fixture.filed(100, kind, rows, || (fixture.decode(), summary()));
             assert_matches!(decoded, Err(DbError::Corrupt(_)), "{rows:?}");
             assert_eq!(after.title, before.title, "{rows:?}");
             if kind != EntryKind::AgentFailed {
-                assert_eq!(after.stopped, before.stopped, "{rows:?}");
+                assert_eq!(after.turn, before.turn, "{rows:?}");
             }
         }
         fixture.assert_round_trip();

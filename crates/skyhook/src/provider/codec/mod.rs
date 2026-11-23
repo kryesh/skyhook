@@ -8,19 +8,19 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use skyhook_base::enums::NamedEnum;
 
-use crate::provider::model::Effort;
-use crate::provider::{
-    ProviderError,
-    ProviderErrorKind::InvalidRequest,
-    http::{
-        Headers,
-        transport::{Rejection, SseEvent},
-    },
-    protocol::{ContextId, ModelRequest, ResponseEvent, ResponseSchema, Scope},
+use crate::provider::http::{
+    Headers,
+    transport::{Rejection, SseEvent},
 };
 use crate::tool::catalog::is_valid_tool_name;
 use common::PreparedImages;
 use errors::ErrorSignals;
+use skyhook_display::provider::{CodecName, model::Effort};
+use skyhook_display::provider::{
+    ProviderError,
+    ProviderErrorKind::InvalidRequest,
+    protocol::{ContextId, ModelRequest, ResponseEvent, ResponseSchema, Scope},
+};
 
 pub mod chat_completions;
 pub(crate) mod common;
@@ -38,35 +38,16 @@ pub use placement::{BodyPath, CacheKey, CacheTtl};
 pub(crate) use placement::{Cache, CacheControl, Identity, header, overlaps, path};
 pub use responses::{CyberAccessProgram, ReasoningSummary};
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum CodecName {
-    ChatCompletions,
-    Responses,
-    Messages,
-}
-
-impl CodecName {
-    /// The path the family serves under an API root.
-    pub(crate) fn path_suffix(self) -> &'static str {
-        match self {
-            Self::ChatCompletions => "chat/completions",
-            Self::Responses => "responses",
-            Self::Messages => "messages",
+/// The `reasoning` profile values `codec` accepts.
+pub(crate) fn effort_levels(codec: CodecName) -> EffortLevels {
+    use Effort::*;
+    match codec {
+        CodecName::ChatCompletions | CodecName::Responses => {
+            EffortLevels(&[None, Minimal, Low, Medium, High, Xhigh, Max])
         }
-    }
-
-    /// The `reasoning` profile values the family accepts.
-    pub(crate) fn effort_levels(self) -> EffortLevels {
-        use Effort::*;
-        match self {
-            Self::ChatCompletions | Self::Responses => {
-                EffortLevels(&[None, Minimal, Low, Medium, High, Xhigh, Max])
-            }
-            // `off` and `adaptive` select a thinking mode; the rest are
-            // `output_config.effort` levels under adaptive thinking.
-            Self::Messages => EffortLevels(&[Off, Adaptive, Low, Medium, High, Xhigh, Max]),
-        }
+        // `off` and `adaptive` select a thinking mode; the rest are
+        // `output_config.effort` levels under adaptive thinking.
+        CodecName::Messages => EffortLevels(&[Off, Adaptive, Low, Medium, High, Xhigh, Max]),
     }
 }
 
@@ -399,9 +380,9 @@ mod tests {
     /// listed field is written by some dialect.
     #[test]
     fn listed_fields_cover_every_body_path_an_encoder_writes() {
-        use crate::provider::protocol::{ResponseSchema, SystemSegment};
-        use crate::tool::catalog::ToolDefinition;
         use serde_json::{Map, json};
+        use skyhook_display::provider::protocol::{ResponseSchema, SystemSegment};
+        use skyhook_display::tool::ToolDefinition;
         /// The paths under `prefix` that are neither listed nor lead to one.
         fn unlisted(prefix: &str, object: &Map<String, Value>, listed: &[&str]) -> Vec<String> {
             let mut found = Vec::new();

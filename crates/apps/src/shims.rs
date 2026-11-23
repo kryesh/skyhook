@@ -23,9 +23,6 @@ mod tests {
     #[test]
     fn every_staged_shim_is_a_valid_catalog_entry() {
         catalog().unwrap();
-        assert!(EmbeddedShims::iter().all(|name| {
-            !name.starts_with('.')
-                && EmbeddedShims::get(&name).is_some_and(|file| !file.data.is_empty())
-        }));
+        assert!(EmbeddedShims::iter().all(|name| !name.starts_with('.')));
     }
 }

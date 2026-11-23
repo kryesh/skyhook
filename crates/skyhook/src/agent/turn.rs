@@ -4,19 +4,20 @@ use super::{
     AgentContext, Boundary, CreatedCall, HarnessError, SessionRuntime, TurnContext, compact,
     recovery,
 };
-use crate::provider::ProviderError;
-use crate::provider::protocol::Step as LiveStep;
-use crate::provider::protocol::{CutReason, LiveResponse, Outcome, ToolCall, Usage, visible_text};
-use crate::provider::{
-    ProviderContext, ProviderErrorKind,
-    protocol::{AssistantItem, Completion, ModelRequest, ResponseEvent},
-};
-use crate::session::RuntimeState;
-use crate::session::{
-    Command, CoreState, Failure, Message, RecordSeq, RuntimeEvent, SessionEvent, Settlement,
-};
+use crate::provider::ProviderContext;
+use crate::session::{Command, CoreState};
 use chrono::{SubsecRound, Utc};
 use futures_util::StreamExt as _;
+use skyhook_display::provider::ProviderError;
+use skyhook_display::provider::protocol::{CutReason, Outcome, ToolCall, Usage, visible_text};
+use skyhook_display::provider::{
+    ProviderErrorKind,
+    protocol::{AssistantItem, Completion, ModelRequest, ResponseEvent},
+};
+use skyhook_display::session::RuntimeState;
+use skyhook_display::session::{
+    Failure, Message, RecordSeq, RuntimeEvent, SessionEvent, Settlement,
+};
 
 impl SessionRuntime {
     pub(super) async fn run_turn(
@@ -31,14 +32,13 @@ impl SessionRuntime {
         let mut context_failures = 0u8;
         let mut overflowed = false;
         'requests: loop {
-            self.flush_events(agent, cancellation).await?;
             // A held turn whose wait ended without `continue` ends here, its
             // results committed.
             if !self.agents(|agents| agents.busy(agent)) {
                 return Err(HarnessError::Interrupted.into());
             }
             if self
-                .consume_queued_inputs(&mut turn, agent_context)
+                .consume_queued(&mut turn, agent_context)
                 .await
                 .map_err(recovery::TurnError::refused)?
             {
@@ -48,12 +48,13 @@ impl SessionRuntime {
             let viewer = turn.diagnostic_viewer();
             (self.deliver_events(agent, viewer, &[], Boundary::Request(cancellation))).await?;
             agent_context.refresh(&self.store, agent).await?;
-            agent_context.admits_images()?;
+            let profile = &agent_context.model.profile;
+            self.profile_for(profile, None, agent_context.holds_images())?;
             let profile = agent_context.model.profile.profile.clone();
             let tail = self.state_tail(agent_context.sends_state(), &turn).await?;
             // An overflow is the latest word on the context's size.
             let trigger = if overflowed {
-                Some(crate::session::CompactionTrigger::Overflow)
+                Some(skyhook_display::session::CompactionTrigger::Overflow)
             } else {
                 agent_context.compaction_due()
             };
@@ -71,7 +72,8 @@ impl SessionRuntime {
             // the latest one in history already holds, whatever its time, is not repeated.
             let tail = match tail {
                 Some(Message::State(state))
-                    if profile.state_mode == crate::provider::model::StateMode::Persist =>
+                    if profile.state_mode
+                        == skyhook_display::provider::model::StateMode::Persist =>
                 {
                     let last = agent_context.projected.last_state();
                     if !last.is_some_and(|last| last.same_as(&state)) {
@@ -144,7 +146,7 @@ impl SessionRuntime {
                     .into_items()
                     .into_iter()
                     .filter(|item| {
-                        !matches!(item, crate::provider::protocol::AssistantItem::Text { blocks, .. }
+                        !matches!(item, skyhook_display::provider::protocol::AssistantItem::Text { blocks, .. }
                             if blocks.iter().all(|block| block.text.is_empty()))
                     })
                     .collect(),
@@ -153,8 +155,10 @@ impl SessionRuntime {
             // for a given request. A content-free message would make every later
             // request unencodable; the attempt retried every one but an output cut.
             // Either fails the turn with no message committed.
-            let completed = match crate::session::CompletedOutcome::try_from(outcome) {
-                Err(crate::session::Refused) => Err(HarnessError::Refused(refusal_detail(&text))),
+            let completed = match skyhook_display::session::CompletedOutcome::try_from(outcome) {
+                Err(skyhook_display::session::Refused) => {
+                    Err(HarnessError::Refused(refusal_detail(&text)))
+                }
                 Ok(_) if assistant.is_content_free() => Err(HarnessError::OutputLimit),
                 Ok(completed) => Ok(completed),
             };
@@ -248,14 +252,7 @@ impl SessionRuntime {
                 let capabilities = &turn.settings.capabilities;
                 let created =
                     (self.create_calls(agent, owner_job, &calls, origin, location, capabilities))
-                        .await;
-                // A call that ended without a job ends it for a `wait` beside it.
-                if created
-                    .iter()
-                    .any(|call| matches!(call, CreatedCall::Settled(_)))
-                {
-                    self.jobs.settled_jobless(agent, origin);
-                }
+                        .await?;
                 // Each result commits as its call finishes, so a crash keeps every
                 // completed result; history merges them back into call order.
                 let movable = created.iter().filter_map(CreatedCall::movable).collect();
@@ -295,9 +292,9 @@ impl SessionRuntime {
                     let viewer = turn.diagnostic_viewer();
                     let delivered =
                         (self.deliver_events(agent, viewer, &[], Boundary::Jobs)).await?;
-                    Ok::<_, super::queue::Refusal>(
+                    Ok::<_, HarnessError>(
                         delivered.is_some()
-                            || (self.consume_queued_inputs(&mut turn, agent_context)).await?,
+                            || (self.consume_queued(&mut turn, agent_context)).await?,
                     )
                 };
                 match joined.await {
@@ -339,7 +336,7 @@ impl SessionRuntime {
             return Ok(None);
         }
         let mut state = self.runtime_state(turn).await?;
-        (state.todos).retain(|item| item.status != crate::session::TodoStatus::Completed);
+        (state.todos).retain(|item| item.status != skyhook_display::session::TodoStatus::Completed);
         Ok(Some(Message::State(state)))
     }
 
@@ -355,19 +352,19 @@ impl SessionRuntime {
         turn: &TurnContext<'_>,
         provider: &mut dyn ProviderContext,
         request: &ModelRequest,
-        sequence: crate::session::RequestSeq,
+        sequence: skyhook_display::session::RequestSeq,
         attempts: &mut u64,
         mut observe: impl FnMut(&ResponseEvent),
     ) -> Result<
         Result<
-            (crate::session::AttemptRef, Completion, Usage),
+            (skyhook_display::session::AttemptRef, Completion, Usage),
             (ProviderError, recovery::FailureRecord),
         >,
         HarnessError,
     > {
         let mut transient = 0u64;
         loop {
-            let attempt = crate::session::AttemptRef {
+            let attempt = skyhook_display::session::AttemptRef {
                 request: sequence,
                 attempt: attempts.saturating_add(1),
             };
@@ -396,17 +393,17 @@ impl SessionRuntime {
     async fn consume_stream(
         &self,
         turn: &TurnContext<'_>,
-        attempt: crate::session::AttemptRef,
+        attempt: skyhook_display::session::AttemptRef,
         mut stream: crate::provider::ResponseStream,
         mut observe: impl FnMut(&ResponseEvent),
     ) -> Result<Streamed, HarnessError> {
-        let mut live = LiveResponse::default();
+        let mut usage = Usage::default();
         loop {
             // An interrupt that lands before a poll wins even over a ready stream.
             let event = tokio::select! {
                 biased;
                 () = turn.cancellation.cancelled() => {
-                    self.record_attempt(turn.agent, attempt, live.usage(), recovery::AttemptEnd::Interrupted).await?;
+                    self.record_attempt(turn.agent, attempt, usage, recovery::AttemptEnd::Interrupted).await?;
                     return Err(HarnessError::Interrupted);
                 },
                 event = stream.next() => event,
@@ -414,26 +411,23 @@ impl SessionRuntime {
             let checked = |event: ResponseEvent| event.checked().map_err(ProviderError::from);
             let event = match event.map(|event| event.and_then(checked)) {
                 Some(Ok(event)) => event,
-                Some(Err(error)) => return Ok(Err((error, live.usage()))),
+                Some(Err(error)) => return Ok(Err((error, usage))),
                 None => {
                     let error =
                         ProviderErrorKind::Protocol.error("stream ended without completion");
-                    return Ok(Err((error, live.usage())));
+                    return Ok(Err((error, usage)));
                 }
             };
             observe(&event);
-            match live.push(event) {
-                LiveStep::Open(open) => live = open,
-                LiveStep::Ended {
-                    completion, usage, ..
-                } if empty(&completion) => {
+            match event {
+                ResponseEvent::Delta { .. } => {}
+                ResponseEvent::Usage(reported) => usage = reported,
+                ResponseEvent::End(completion) if empty(&completion) => {
                     let error = ProviderErrorKind::EmptyResponse
                         .error("provider returned no assistant content");
                     return Ok(Err((error, usage)));
                 }
-                LiveStep::Ended {
-                    completion, usage, ..
-                } => return Ok(Ok((completion, usage))),
+                ResponseEvent::End(completion) => return Ok(Ok((completion, usage))),
             }
         }
     }
@@ -476,14 +470,15 @@ impl SessionRuntime {
         &self,
         turn: &TurnContext<'_>,
     ) -> Result<RuntimeState, HarnessError> {
+        let root = &self.router.root_files();
         // Only a session with the host's tables, its own, has a host section.
-        let host = match (&self.harness.host_state, self.store.extension()) {
-            (Some(state), Some(extension)) => tokio::select! {
+        let host = match self.store.extension() {
+            Some(tables) => tokio::select! {
                 biased;
                 () = turn.cancellation.cancelled() => return Err(HarnessError::Interrupted),
-                host = state.state(extension, turn.agent) => host,
+                host = self.harness.extension.state(super::HostSession { tables, root }, turn.agent) => host,
             },
-            _ => None,
+            None => None,
         };
         let todos = self.store.inspect_todos(turn.agent);
         // The journal keeps milliseconds, so a replayed state is the one sent.
@@ -506,7 +501,8 @@ impl SessionRuntime {
 mod tests {
     use super::*;
     use crate::agent::tests::*;
-    use crate::session::AttemptFailure;
+    use crate::tests::new_id;
+    use skyhook_display::session::AttemptFailure;
     use std::assert_matches;
 
     /// A decoded response that ends in a refusal, as a content filter produces.
@@ -663,13 +659,17 @@ mod tests {
         assert_eq!(requests[0], requests[1]);
         let outcomes =
             events!(&records, SessionEvent::ResponseCompleted { outcome, .. } => *outcome);
-        assert_eq!(outcomes, [crate::session::CompletedOutcome::Answer; 2]);
+        assert_eq!(
+            outcomes,
+            [skyhook_display::session::CompletedOutcome::Answer; 2]
+        );
         shutdown_session(session).await;
     }
 
     // End-to-end automatic compaction uses completed provider usage.
 
-    use crate::session::{ModelPurpose, tests::request_purpose};
+    use crate::session::tests::request_purpose;
+    use skyhook_display::session::ModelPurpose;
 
     fn with_usage(mut events: Vec<ResponseEvent>, snapshots: &[Usage]) -> Vec<ResponseEvent> {
         let end = events.pop().expect("response has a terminal event");
@@ -803,7 +803,7 @@ mod tests {
         let [first, summarized, after] = requested.as_slice() else {
             panic!("unexpected requests: {requested:?}")
         };
-        use crate::provider::protocol::HistoryLifetime::{Detached, Extends};
+        use skyhook_display::provider::protocol::HistoryLifetime::{Detached, Extends};
         assert_eq!((summarized.0, summarized.2), (Compaction, Detached));
         let [.., directive, Message::State(_)] = summarized.1 else {
             panic!("unexpected summary tail: {:?}", summarized.1)
@@ -852,7 +852,7 @@ mod tests {
     /// reads, replacements from its scripts and every other call run after compaction.
     #[tokio::test]
     async fn compaction_supersedes_only_direct_pending_todo_replacements() {
-        use crate::session::TodoStatus;
+        use skyhook_display::session::TodoStatus;
 
         let direct = vec![todo("Direct replacement", TodoStatus::Completed)];
         let scripted = vec![todo("Script replacement", TodoStatus::Pending)];
@@ -943,7 +943,7 @@ mod tests {
         ];
         let provider = scripted_provider(&requests, steps);
         let harness = test_harness(root.path(), &sessions, provider).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         seed_history(&session, 6_000).await;
         assert_matches!(
             session.prompt("Run the tools.").await,
@@ -1060,7 +1060,7 @@ mod tests {
         let prompt = spawn_prompt(&session, "task");
         provider.held(0).await;
         // A host call's child holds the streaming root.
-        let (executor, owner) = (session.runtime.executor.clone(), session.root.clone());
+        let (executor, owner) = (session.runtime.executor().clone(), session.root.clone());
         let arguments = json!({"prompt": "child task"});
         let host =
             tokio::spawn(async move { executor.execute(owner, "agent", arguments, None).await });
@@ -1145,7 +1145,7 @@ mod tests {
                     .map(|r| r.phase.clone())
             });
             assert!(
-                matches!(phase, Some(crate::session::RequestPhase::Interrupted { attempt, .. })
+                matches!(phase, Some(skyhook_display::session::RequestPhase::Interrupted { attempt, .. })
                     if attempt == started.then_some(1)),
                 "{tree} {started}: {phase:?}"
             );
@@ -1188,12 +1188,14 @@ mod tests {
     /// superseded before the response it produced.
     #[tokio::test]
     async fn state_mode_persists_supersedes_or_omits_runtime_state() {
-        use crate::provider::{
+        use skyhook_display::provider::{
             model::StateMode,
             protocol::{Entry, StateLifetime::*},
         };
         let lifetimes = |request: &ModelRequest| -> Vec<_> {
-            request.states().map(|state| state.lifetime).collect()
+            crate::tests::states(request)
+                .map(|state| state.lifetime)
+                .collect()
         };
         let modes = [
             (StateMode::None, [&[][..], &[], &[]]),
@@ -1223,10 +1225,8 @@ mod tests {
             let provider = scripted_provider(&requests, [plan, inspect, answer("done")]);
             let mut profile = crate::tests::profile("test", false);
             profile.state_mode = mode;
-            let harness = serving(root.path(), provider, [("test", profile)])
-                .build()
-                .await
-                .unwrap();
+            let harness = Harness::new(serving(root.path(), provider, [("test", profile)]));
+            let harness = harness.await.unwrap();
             let session = ephemeral_session(&harness).await;
             assert_eq!(session.prompt("Run the tool.").await.unwrap(), "done");
             let captured = requests.lock().unwrap().clone();
@@ -1290,7 +1290,7 @@ mod tests {
         session.runtime.jobs.cancel(job).await.unwrap();
         provider.request(2).await;
         let arguments = json!({"source": "return 1", "bg": true});
-        let executor = &session.runtime.executor;
+        let executor = session.runtime.executor();
         let script = executor.execute(session.root.clone(), "script", arguments, None);
         let script = script.await.unwrap().job;
         bounded(session.runtime.jobs.wait_settled(script))
@@ -1308,10 +1308,20 @@ mod tests {
     /// leaves the outcome for delivery once the session reopens; one that
     /// commits is not reported again. A `jobs` read is acknowledged with its own
     /// finish: cut off from its result, reopening delivers the read once, in its
-    /// outcome, and never the outcome it read again.
+    /// outcome, and never the outcome it read again. A call denied before it
+    /// starts reports its job's end as its result too.
     #[tokio::test]
     async fn a_result_acknowledges_the_outcome_it_reports_as_it_commits() {
-        for (reads, commits) in [(false, true), (false, false), (true, false)] {
+        use crate::tool::policy::PolicyDecision;
+        use skyhook_display::job::JobState::{Completed, Failed};
+        let cases = [
+            (false, true, Completed),
+            (false, false, Completed),
+            (true, false, Completed),
+            (false, true, Failed),
+            (false, false, Failed),
+        ];
+        for (reads, commits, ends) in cases {
             let root = tempfile::tempdir().unwrap();
             let sessions = root.path().join("sessions");
             let requests = Requests::default();
@@ -1327,13 +1337,18 @@ mod tests {
                 Step::new(answer("done")),
             ];
             let provider = Script::new(steps, &requests);
-            let harness = test_harness(root.path(), &sessions, provider.clone()).await;
-            let session = harness.new_session().await.unwrap();
+            let mut config = test_config(root.path(), &sessions, provider.clone(), false);
+            if ends == Failed {
+                config.policy =
+                    crate::tests::RecordingPolicy::deciding(|_| PolicyDecision::refused());
+            }
+            let harness = Harness::new(config).await.unwrap();
+            let session = harness.new_session(new_id()).await.unwrap();
             let prompt = spawn_prompt(&session, "run");
             provider.request(0).await;
             if reads {
                 let arguments = json!({"source": "return 1", "bg": true});
-                let executor = &session.runtime.executor;
+                let executor = session.runtime.executor();
                 let script = executor.execute(session.root.clone(), "script", arguments, None);
                 let script = script.await.unwrap().job;
                 bounded(session.runtime.jobs.wait_settled(script))
@@ -1354,8 +1369,9 @@ mod tests {
             resumed.running().await.unwrap();
             let receipt = resumed.runtime.jobs.pending_delivery(&resumed.root);
             let receipt = receipt.await.unwrap();
-            let pending = (receipt.envelopes().iter()).map(|job| (job.tool.as_str(), job.state));
-            let expected = (!commits).then_some((tool, crate::job::JobState::Completed));
+            let pending =
+                (receipt.envelopes().iter()).map(|job| (job.spec.tool.as_str(), job.state));
+            let expected = (!commits).then_some((tool, ends));
             assert_eq!(pending.collect::<Vec<_>>(), Vec::from_iter(expected));
             drop(receipt);
             shutdown_session(resumed).await;
@@ -1375,7 +1391,7 @@ mod tests {
         let requests = Requests::default();
         let provider = scripted_provider(&requests, [final_answer, summary, answer("next")]);
         let harness = test_harness(root.path(), &root.path().join("sessions"), provider).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         seed_history(&session, 6_000).await;
         let answered: fn(&SessionEvent) -> bool = |event| {
             matches!(
@@ -1422,7 +1438,7 @@ mod tests {
         assert_eq!(found, expected);
         let checkpoint = events!(&records, SessionEvent::Compaction { checkpoint } => checkpoint);
         let occupancy = threshold_usage().occupancy().unwrap();
-        let trigger = crate::session::CompactionTrigger::Occupancy(occupancy);
+        let trigger = skyhook_display::session::CompactionTrigger::Occupancy(occupancy);
         assert_eq!(checkpoint[0].trigger, trigger);
         {
             let captured = requests.lock().unwrap();
@@ -1442,7 +1458,7 @@ mod tests {
         let responses = vec![with_usage(shell_response(), &[valid, invalid])];
         let (root, requests, session) = scripted_session(responses).await;
         let error = session.prompt("Finish.").await.unwrap_err();
-        let protocol = crate::provider::ProviderErrorKind::Protocol;
+        let protocol = skyhook_display::provider::ProviderErrorKind::Protocol;
         assert!(
             matches!(&error, HarnessError::Provider(error) if error.kind() == protocol),
             "{error:?}"

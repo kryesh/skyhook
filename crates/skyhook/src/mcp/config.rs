@@ -1,16 +1,14 @@
 use crate::provider::http::credentials::ConfiguredHeaders;
-use crate::tool::policy::{Capability, CapabilitySet};
 use serde::{Serialize, Serializer};
 use skyhook_base::{
     bounded::TimeoutSecs,
     decode::{Context, Decode, Node, Segment},
     string_newtype,
 };
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use skyhook_display::mcp::McpDefault;
+use skyhook_display::tool::policy::{Capability, CapabilitySet};
+use skyhook_worker::op::TargetPath;
+use std::{collections::BTreeMap, time::Duration};
 
 /// A configured server, admitted as written: without startup or secret lookup.
 /// It serializes in the flat shape and URL spelling it was written in.
@@ -20,6 +18,10 @@ pub struct McpServerConfig {
     connection: McpConnection,
     #[decode(flatten)]
     settings: Settings,
+    /// Whether a new session gets the server unless its opening leaves it out. Only a
+    /// host's own layers turn a server off: a configuration file has no such key.
+    #[decode(skip)]
+    pub default: McpDefault,
 }
 
 /// What every transport takes.
@@ -72,31 +74,27 @@ string_newtype! {
 }
 
 /// Strings are used exactly as written; only executable shape is checked. A relative
-/// `cwd` resolves against the directory of the file that writes it.
+/// `cwd` resolves against the directory of the file that writes it, and one no file
+/// writes against the session's workspace on its root, where a command without one
+/// runs.
 #[derive(Clone, Debug, Serialize, Decode)]
 #[decode(check = "CommandSpec::resolved")]
 pub(super) struct CommandSpec {
     pub(super) start_command: Argv,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) cwd: Option<PathBuf>,
+    pub(super) cwd: Option<TargetPath>,
     #[serde(default)]
     pub(super) env: BTreeMap<String, String>,
 }
 
 impl CommandSpec {
-    /// The configured directory, else the session workspace.
-    pub(super) fn directory<'a>(&'a self, workspace: &'a Path) -> &'a Path {
-        self.cwd.as_deref().unwrap_or(workspace)
-    }
-
     fn resolved(&mut self, node: &Node, cx: &mut Context) {
         let (Some(cwd), Some(base)) = (&mut self.cwd, node.at.directory()) else {
             return;
         };
-        if cwd.is_relative() {
-            let joined = base.join(&*cwd);
-            match joined.to_str() {
-                Some(_) => *cwd = joined,
+        if cwd.native().is_relative() {
+            match base.join(cwd.native()).to_str() {
+                Some(joined) => *cwd = joined.into(),
                 None => cx.error_within(
                     node,
                     vec![Segment::Key("cwd".into())],
@@ -143,8 +141,8 @@ impl Argv {
 
 impl Serialize for McpServerConfig {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut fields = crate::yaml::object(&self.connection);
-        fields.extend(crate::yaml::object(&self.settings));
+        let mut fields = crate::config::object(&self.connection);
+        fields.extend(crate::config::object(&self.settings));
         fields.serialize(serializer)
     }
 }
@@ -155,6 +153,17 @@ impl McpServerConfig {
     }
     pub fn capabilities(&self) -> &[Capability] {
         &self.settings.capabilities
+    }
+    /// Whether the root may start a process for the server: its command, or the one it
+    /// runs while its endpoint is unreachable.
+    pub fn starts_process(&self) -> bool {
+        match &self.connection {
+            McpConnection::Stdio(_) => true,
+            McpConnection::StreamableHttp {
+                start_if_unreachable,
+                ..
+            } => start_if_unreachable.is_some(),
+        }
     }
     /// Whether an agent holding `capabilities` may use this server: MCP itself
     /// and every capability the server lists.
@@ -187,11 +196,11 @@ mod tests {
             "transport: 'streamable_http'\nurl: 'HTTPS://Example.COM:443/a%2Fb?q=x#fragment'\nheaders: {}\ncapabilities: []\nstartup_timeout_secs: 30\ncall_timeout_secs: 120",
             "transport: 'streamable_http'\nurl: 'http://[::1]:1234/mcp'\nheaders: { authorization: { env: 'MISSING_MCP_TEST_TOKEN' }, x-command: { command: 'printf v' } }\nstart_command: ['/nonexistent/mcp-command', '--flag']\ncwd: 'relative/path'\nenv: { KEY: 'value' }\ncapabilities: ['read', 'exec']\nstartup_timeout_secs: 2\ncall_timeout_secs: 9",
         ] {
-            let config: McpServerConfig = crate::yaml::parse(text).unwrap();
-            let written = crate::yaml::from_str(text).unwrap();
+            let config: McpServerConfig = skyhook_config::yaml::parse(text).unwrap();
+            let written = skyhook_config::yaml::from_str(text).unwrap();
             assert_eq!(serde_json::to_value(&config).unwrap(), written);
         }
-        let config: McpServerConfig = crate::yaml::parse(
+        let config: McpServerConfig = skyhook_config::yaml::parse(
             "transport: streamable_http\nurl: http://h/mcp\nheaders: {Authorization: x}",
         )
         .unwrap();

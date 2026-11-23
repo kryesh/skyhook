@@ -39,7 +39,7 @@ impl App {
     pub(in crate::tui::app) fn open_files(&mut self, at: Option<usize>) {
         self.open("Attach workspace file", MenuKind::Files(vec![], at));
         let id = self.menu.as_ref().unwrap().id;
-        let root = self.launch.workspace().to_owned();
+        let root = self.workspace.to_path_buf();
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
             let items = workspace_files(&root);
@@ -47,7 +47,7 @@ impl App {
         });
     }
     pub(super) fn attach_file(&mut self, path: &std::path::Path, at: Option<usize>) {
-        let root = self.launch.workspace().to_owned();
+        let root = self.workspace.to_path_buf();
         let path = root.join(path);
         let tx = self.tx.clone();
         let draft = self.draft_ticket.clone();
@@ -71,7 +71,7 @@ mod tests {
     async fn file_menu_preserves_non_unicode_paths_and_attaches_images() {
         use std::os::unix::ffi::OsStringExt;
         let (_root, mut app) = draft_fixture().await;
-        let workspace = app.launch.workspace().to_owned();
+        let workspace = app.workspace.to_path_buf();
         let relative = PathBuf::from(std::ffi::OsString::from_vec(b"file-\xff.txt".to_vec()));
         std::fs::write(workspace.join(&relative), "file contents").unwrap();
         let bytes = png();
@@ -103,7 +103,7 @@ mod tests {
     #[tokio::test]
     async fn file_menu_leaves_out_ignored_hidden_and_build_files_outside_git() {
         let (_root, app) = draft_fixture().await;
-        let workspace = app.launch.workspace();
+        let workspace = app.workspace.clone();
         for (path, text) in [
             (".skyhook/state.json", "{}"),
             (".gitignore", "build/\n"),
@@ -116,7 +116,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
-        let files = workspace_files(workspace);
+        let files = workspace_files(&workspace);
         let files: Vec<_> = files.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(files, ["src/lib.rs"]);
     }
@@ -124,7 +124,7 @@ mod tests {
     #[tokio::test]
     async fn typed_at_sign_is_kept_unless_a_file_replaces_it() {
         let (_root, mut app) = draft_fixture().await;
-        std::fs::write(app.launch.workspace().join("notes.txt"), "notes").unwrap();
+        std::fs::write(app.workspace.join("notes.txt"), "notes").unwrap();
         let mut rx = capture_work(&mut app);
         app.editor.set("mail user".into());
         key(&mut app, KeyCode::Char('@'), M::SHIFT);

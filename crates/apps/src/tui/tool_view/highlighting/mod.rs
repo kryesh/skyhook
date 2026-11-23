@@ -454,7 +454,8 @@ mod tests {
     #[test]
     fn oversized_and_unknown_source_falls_back_without_losing_text() {
         let mut cache = HighlightCache::default();
-        for original in ["x".repeat(MAX_LINE + 1), "x\n".repeat(MAX_SECTION / 2 + 1)] {
+        let section = format!("{}\n", "x".repeat(MAX_LINE)).repeat(MAX_SECTION / MAX_LINE + 1);
+        for original in ["x".repeat(MAX_LINE + 1), section.clone()] {
             let document = code(&original, "js", Role::Plain);
             assert!(!cache.prepare(std::iter::once(&document)));
             assert!(cache.entries.is_empty());
@@ -470,7 +471,7 @@ mod tests {
             ("unknown".into(), "future-syntax"),
             ("".into(), "js"),
             ("x".repeat(MAX_LINE + 1), "js"),
-            ("x\n".repeat(MAX_SECTION / 2 + 1), "js"),
+            (section, "js"),
         ] {
             document.code(&source, language, 0, Default::default(), Role::Plain);
         }

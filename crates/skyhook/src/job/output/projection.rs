@@ -4,21 +4,17 @@
 use super::*;
 use jsonschema::{JsonType, JsonTypeSet};
 use skyhook_tools::output::{FieldPresentation, PREVIEW};
-use skyhook_tools::schema::navigate::{Node, Resolver, accepts, declared_types};
-
-/// Typed presentation assembled before the JobView is serialized.
-pub(super) struct Projected {
-    pub(super) result: Option<Value>,
-    pub(super) shape: Option<Value>,
-    pub(super) truncated: Vec<OutputTruncation>,
-}
+use skyhook_tools::schema::{
+    ABSENT,
+    navigate::{Node, Resolver, accepts, declared_types},
+};
 
 /// Preview the saved result within the budget, showing its complete fields and
-/// presented diagnostics whole.
+/// presented diagnostics whole; none when the run saved no result.
 pub(super) fn project(
     saved: &Saved,
     cancellation: &super::super::CancellationToken,
-) -> Result<Projected, ToolError> {
+) -> Result<Option<preview::Preview>, ToolError> {
     let product = saved
         .product
         .as_ref()
@@ -26,24 +22,25 @@ pub(super) fn project(
     let document = product.document();
     let root = FieldPointer::result();
     let presented = &saved.presented;
-    let (result, shape, truncated) = match &product.result {
-        None => (None, None, Vec::new()),
-        Some(_) if presented.complete().contains(&root) => {
-            let mut document = hydrate(saved, document)?;
-            (Some(document["result"].take()), None, Vec::new())
-        }
+    Ok(match &product.result {
+        None => None,
+        Some(_) if presented.complete().contains(&root) => Some(preview::Preview {
+            value: hydrate(saved, document)?["result"].take(),
+            shape: None,
+            truncated: Vec::new(),
+        }),
         Some(_) => {
             let reading = stream::Reading::Sampled { presented };
             let mut input = stream::json_text(saved, &root, &document["result"], reading)?;
             let clipped = input.take_clipped();
-            let preview = preview::preview(input, &root, presented, &clipped, cancellation)?;
-            (Some(preview.value), preview.shape, preview.truncated)
+            Some(preview::preview(
+                input,
+                &root,
+                presented,
+                &clipped,
+                cancellation,
+            )?)
         }
-    };
-    Ok(Projected {
-        result,
-        shape,
-        truncated,
     })
 }
 
@@ -77,29 +74,51 @@ pub(crate) fn json_text_fields(
     .collect()
 }
 
-/// Insert `null` for each member the schema declares but `value` lacks, where the
-/// schema provably applies: a union branch counts only as the one that matches.
-pub(crate) fn fill_absent(value: &mut Value, schema: &Value) {
-    fn visit<'a>(value: &mut Value, schemas: &[Node<'a>], root: &'a Value) {
+/// Insert `null` for each member the schema declares but `value` at `field` lacks, where
+/// the schema provably applies: a union branch counts only as the one that matches. A
+/// member whose schema declares the value its absence stands for stays absent; that
+/// value is returned under the member's pointer instead.
+pub(crate) fn fill_absent(
+    value: &mut Value,
+    field: &FieldPointer,
+    schema: &Value,
+) -> BTreeMap<FieldPointer, Value> {
+    fn visit<'a>(
+        value: &mut Value,
+        field: &FieldPointer,
+        schemas: &[Node<'a>],
+        root: &'a Value,
+        standing: &mut BTreeMap<FieldPointer, Value>,
+    ) {
         let applicable = ApplicableSchemas::new(schemas, root, value, Branches::Unique);
         match value {
             Value::Object(map) => {
                 for key in applicable.declared() {
-                    map.entry(key.clone()).or_insert(Value::Null);
+                    if map.contains_key(key) {
+                        continue;
+                    }
+                    match applicable.absent(key) {
+                        Some(stands) => drop(standing.insert(field.property(key), stands.clone())),
+                        None => drop(map.insert(key.clone(), Value::Null)),
+                    }
                 }
                 for (key, child) in map {
-                    visit(child, &applicable.property(key), root);
+                    let schemas = applicable.property(key);
+                    visit(child, &field.property(key), &schemas, root, standing);
                 }
             }
             Value::Array(items) => {
                 for (index, child) in items.iter_mut().enumerate() {
-                    visit(child, &applicable.item(index), root);
+                    let schemas = applicable.item(index);
+                    visit(child, &field.index(index), &schemas, root, standing);
                 }
             }
             _ => {}
         }
     }
-    visit(value, &[Node::root(schema)], schema);
+    let mut standing = BTreeMap::new();
+    visit(value, field, &[Node::root(schema)], schema, &mut standing);
+    standing
 }
 
 fn schema_fields<T>(
@@ -192,6 +211,11 @@ impl<'a> ApplicableSchemas<'a> {
                 .ok()
         });
         declared.min_by_key(|presentation| *presentation != FieldPresentation::Complete)
+    }
+
+    /// The value the member `key` stands for when absent, as its schemas declare it.
+    fn absent(&self, key: &str) -> Option<&'a Value> {
+        (self.property(key).into_iter()).find_map(|node| node.schema.get(ABSENT))
     }
 
     fn declares_json(&self) -> bool {
@@ -583,19 +607,31 @@ mod tests {
         }
     }
 
+    /// A member whose schema declares what its absence stands for is left absent and
+    /// reported with that value, here in the branch that applies and nested in it.
     #[test]
     fn absent_members_fill_only_where_one_branch_provably_applies() {
         let tagged = serde_json::json!({"oneOf": [
             {"type":"object", "required":["kind"], "properties":{
-                "kind":{"const":"a"}, "x":{}, "nested":{"type":"object", "properties":{"y":{}}},
+                "kind":{"const":"a"}, "x":{}, "done":{ABSENT:true},
+                "nested":{"type":"object", "properties":{"y":{}, "count":{ABSENT:0}}},
             }},
-            {"type":"object", "required":["kind"], "properties":{"kind":{"const":"b"}, "z":{}}},
+            {"type":"object", "required":["kind"], "properties":{"kind":{"const":"b"}, "z":{ABSENT:1}}},
         ]});
         let mut value = serde_json::json!({"kind":"a", "nested":{}});
-        fill_absent(&mut value, &tagged);
+        let fill = |value: &mut Value, schema| fill_absent(value, &FieldPointer::root(), schema);
+        let standing = fill(&mut value, &tagged);
         assert_eq!(
             value,
             serde_json::json!({"kind":"a", "nested":{"y":null}, "x":null})
+        );
+        let pointer = |pointer: &str| pointer.parse::<FieldPointer>().unwrap();
+        assert_eq!(
+            standing,
+            BTreeMap::from([
+                (pointer("/done"), Value::Bool(true)),
+                (pointer("/nested/count"), serde_json::json!(0)),
+            ])
         );
         // Either branch accepts the value, so neither is known to apply.
         let untagged = serde_json::json!({"anyOf": [
@@ -603,7 +639,7 @@ mod tests {
             {"type":"object", "properties":{"next":{}}},
         ]});
         let mut value = serde_json::json!({"lines":1});
-        fill_absent(&mut value, &untagged);
+        fill(&mut value, &untagged);
         assert_eq!(value, serde_json::json!({"lines":1}));
         // JSON Schema accepts 3.0 as the constant 3, so neither branch is unique.
         let numeric = serde_json::json!({"anyOf": [
@@ -611,7 +647,7 @@ mod tests {
             {"properties":{"b":{}}},
         ]});
         let mut value = serde_json::json!({"n":3.0});
-        fill_absent(&mut value, &numeric);
+        fill(&mut value, &numeric);
         assert_eq!(value, serde_json::json!({"n":3.0}));
         // A branch discriminated through its own composition is told apart too.
         let composed = serde_json::json!({"anyOf": [
@@ -619,7 +655,7 @@ mod tests {
             {"allOf": [{"properties":{"kind":{"const":"b"}}, "required":["kind"]}], "properties":{"y":{}}},
         ]});
         let mut value = serde_json::json!({"kind":"a"});
-        fill_absent(&mut value, &composed);
+        fill(&mut value, &composed);
         assert_eq!(value, serde_json::json!({"kind":"a", "x":null}));
     }
 }

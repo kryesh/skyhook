@@ -1,5 +1,5 @@
-use super::events::Work;
 use super::extensions::Shown;
+use super::line::Ask;
 use super::queue::Paused;
 use super::{App, HistoryBrowse, Pane};
 use crate::tui::commands::{self, Command, Context};
@@ -9,7 +9,11 @@ use crate::tui::model::Tab;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
 #[cfg(test)]
 use ratatui::layout::Rect;
-use skyhook::config::mode::ModeName;
+use skyhook::config::{ConfigError, SelectionError};
+use skyhook_base::decode::Expected;
+use skyhook_display::Catalog;
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::provider::model::ModelRef;
 
 /// What takes the keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +21,43 @@ pub enum InputTarget {
     Menu,
     Prompt,
     Pane(Pane),
+}
+
+/// The model and the mode the command line names, each one its catalog offers.
+pub struct StartOn {
+    model: Option<ModelRef>,
+    mode: Option<ModeName>,
+}
+
+impl StartOn {
+    /// The `model` and the `mode` the command line names: either one `catalog` does not
+    /// offer stops start-up, as an unconfigured one does where the configuration is read,
+    /// before any session is opened or any input runs.
+    pub fn offered(
+        catalog: &Catalog,
+        model: Option<ModelRef>,
+        mode: Option<&ModeName>,
+    ) -> Result<Self, ConfigError> {
+        if let Some(name) = &model
+            && !catalog.models.contains_key(name)
+        {
+            return Err(ConfigError::Model {
+                name: name.clone(),
+                error: SelectionError::UnknownModel,
+                configured: Expected(catalog.models.keys().cloned().collect()),
+            });
+        }
+        if let Some(name) = mode
+            && !catalog.modes.contains_key(name)
+        {
+            return Err(ConfigError::Mode {
+                name: name.clone(),
+                declared: Expected(catalog.modes.keys().cloned().collect()),
+            });
+        }
+        let mode = mode.cloned();
+        Ok(Self { model, mode })
+    }
 }
 
 /// Tab and Shift+Tab step through a pane's rows as Down and Up do.
@@ -41,7 +82,8 @@ impl App {
 
     /// Step the mode the next message is sent in, through the configured order.
     fn cycle_mode(&mut self, reverse: bool) {
-        let modes = self.modes();
+        let catalog = self.catalog();
+        let modes = &catalog.modes;
         let current = modes.get_index_of(&self.mode).unwrap_or(0);
         let step = if reverse {
             modes.len().saturating_sub(1)
@@ -55,17 +97,23 @@ impl App {
         self.dirty = true;
     }
 
-    /// Send in `mode` from the next message, if the modes on offer have it. A fixed
-    /// root keeps the mode it was opened in.
+    /// Send in `mode` from the next message, if the modes on offer have it.
     pub fn select_mode(&mut self, mode: &ModeName) -> bool {
-        if self.launch.identity().root_mode == skyhook::product::RootMode::Fixed {
-            return *mode == self.mode;
-        }
-        let offered = !self.is_view_only() && self.modes().contains_key(mode);
+        let offered = self.catalog().modes.contains_key(mode);
         if offered {
             self.mode.clone_from(mode);
         }
         offered
+    }
+
+    /// Start on the model and in the mode the command line names.
+    pub fn start_on(&mut self, StartOn { model, mode }: StartOn) {
+        if let Some(model) = model {
+            self.model = model;
+        }
+        if let Some(mode) = mode {
+            self.mode = mode;
+        }
     }
 }
 
@@ -73,15 +121,14 @@ impl App {
     /// Where keys go: an open menu or prompt takes every key, else the focused pane as
     /// the surface shown lets it take them.
     pub fn input_target(&self) -> InputTarget {
-        let typing = !self.is_view_only();
         if self.menu.is_some() {
             return InputTarget::Menu;
         }
-        if typing && self.prompt_shown() {
+        if self.prompt_shown() {
             return InputTarget::Prompt;
         }
         InputTarget::Pane(match self.focus {
-            Pane::Scope if typing && self.scope_editable() => Pane::Scope,
+            Pane::Scope if self.scope_editable() => Pane::Scope,
             Pane::Scope | Pane::Composer if self.composer_shown() => Pane::Composer,
             Pane::Scope | Pane::Composer => Pane::Content,
             pane => pane,
@@ -165,7 +212,8 @@ impl App {
                 let reverse = key.code == KeyCode::BackTab || key.modifiers.contains(M::SHIFT);
                 if reverse
                     && self.scope_editable()
-                    && self.launch.identity().root_mode == skyhook::product::RootMode::Fixed
+                    && self.drafts.catalog().catalog.profile.root_mode
+                        == skyhook_display::product::RootMode::Fixed
                 {
                     self.cycle_scope_focus();
                 } else {
@@ -335,10 +383,10 @@ impl App {
         }
     }
 
-    /// Whether the draft's composer is on screen: not while a child's conversation, a
-    /// view-only session or a page is shown.
+    /// Whether the draft's composer is on screen: not while a child's conversation or a
+    /// page is shown.
     pub(crate) fn composer_shown(&self) -> bool {
-        self.selected.path().is_empty() && !self.is_view_only() && !self.page_frame()
+        self.selected.path().is_empty() && !self.page_frame()
     }
 
     /// Copy the composer's selection while it is focused, else the transcript's,
@@ -379,19 +427,11 @@ impl App {
         ));
         self.clipboard = Some(text);
     }
+    /// Take back what this app waits to start, and stop the session's work behind
+    /// what was sent before.
     pub(super) fn interrupt(&mut self) {
-        self.pause_queue(Paused::Stopped);
-        let Some(session) = self.session().cloned() else {
-            return;
-        };
-        // Recorded from the resolved count, so a press that stopped nothing leaves
-        // no journal entry claiming otherwise. The row follows the interrupt round
-        // trip, so input submitted within it can be journaled first.
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let count = session.interrupt().await;
-            let _ = tx.send(Work::Interrupted { count });
-        });
+        let taken = self.withdraw_start();
+        self.ask(Ask::Interrupt(taken));
     }
     /// Whether Up/Down recall prompts rather than move within the draft.
     fn browses_history(&mut self) -> bool {
@@ -434,7 +474,7 @@ mod tests {
     use crate::tui::app::PASTE_COLLAPSE_LINES;
     use crate::tui::app::Phase;
     use crate::tui::app::SCROLL_STEP;
-    use crate::tui::app::lifecycle::PendingStart;
+    use crate::tui::app::lifecycle::{Creation, PendingStart};
     use crossterm::event::Event;
     use crossterm::event::MouseEventKind;
 
@@ -444,7 +484,7 @@ mod tests {
     /// activity; and `/details` reopens what a hidden tab collapsed.
     #[tokio::test]
     async fn tabs_keep_reading_state_independently() {
-        let (_root, mut app) = fixture().await;
+        let (_root, mut app) = approving_fixture().await;
         run_script(&mut app, "return await tool.exec({command:['true']});").await;
         let key = model::EntryKey::Job(job_named(&app, "exec"));
         let job_row = |app: &App| app.entries().iter().position(|entry| *entry.key() == key);
@@ -485,6 +525,32 @@ mod tests {
         assert_eq!(top, Some(key));
         let root = model::Focus::Job(job_named(&app, "script"));
         assert_eq!(app.focus_of_view(), model::Edge::At(root));
+    }
+
+    /// A model or mode named at start-up that the catalog does not offer stops it with
+    /// what an unconfigured one is refused with, whatever the other names; offered ones
+    /// are taken.
+    #[tokio::test]
+    async fn an_unoffered_start_up_choice_stops_start_up() {
+        use super::StartOn;
+        let (_root, mut app) = draft_fixture().await;
+        let (model, mode) = (app.model.clone(), app.mode.clone());
+        let typo: ModeName = "read-onyl".parse().unwrap();
+        let refused = StartOn::offered(&app.catalog(), Some(model.clone()), Some(&typo));
+        assert_eq!(
+            refused.err().unwrap().to_string(),
+            "invalid mode `read-onyl`: mode is not configured, expected one of `general`"
+        );
+        let gone: ModelRef = "test/gone".parse().unwrap();
+        let refused = StartOn::offered(&app.catalog(), Some(gone), Some(&mode));
+        let refused = refused.err().unwrap().to_string();
+        assert!(
+            refused.starts_with("invalid model `test/gone`"),
+            "{refused}"
+        );
+        let offered = StartOn::offered(&app.catalog(), Some(model.clone()), Some(&mode));
+        app.start_on(offered.unwrap());
+        assert_eq!((&app.model, &app.mode), (&model, &mode));
     }
 
     /// A draft taller than its box scrolls under the wheel without moving its cursor,
@@ -553,7 +619,7 @@ mod tests {
         let (path, model, mode) = ("pending.js".into(), app.model.clone(), app.mode.clone());
         app.phase = Phase::Draft {
             root: app.selected.clone(),
-            start: Some(PendingStart::Script { path, model, mode }),
+            creation: Creation::For(PendingStart::Script { path, model, mode }),
         };
         let (first, second) = ("first\n".repeat(13), "second\n".repeat(14));
         app.editor.insert("before after");
@@ -641,13 +707,13 @@ mod tests {
     #[tokio::test]
     async fn tab_steps_modes_in_the_composer_and_rows_in_the_focused_pane() {
         let (_root, mut app) = draft_fixture().await;
-        app.reconfigure(&format!(
+        let modes = format!(
             "{CONFIG}modes:\n  general:\n    capabilities: [read, agents]\n  look:\n    capabilities: []\n  none:\n    capabilities: []"
-        ))
-        .await;
+        );
         // A session offers the modes it was opened with.
-        let (session, mut model) = played(&app.launch).await;
-        attach(&mut app, session).await;
+        let policy = std::sync::Arc::new(skyhook::tool::policy::AllowAll);
+        let (mut model, kept) = play(&mut app, &modes, Some(policy), std::sync::Arc::new(())).await;
+        begun(&mut app, &kept).await;
         let (children, _turns) = spawn_children(&mut app, &mut model, 1).await;
         let child = children[0].clone();
         for index in 0..12 {

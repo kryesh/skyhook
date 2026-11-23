@@ -3,6 +3,8 @@
 
 use std::{fmt, path::Path, sync::Arc};
 
+use indexmap::IndexMap;
+
 /// Where a value is written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
@@ -10,6 +12,7 @@ pub struct Source {
     pub file: Option<Arc<Path>>,
     pub line: u64,
     pub column: u64,
+    pub layer: super::Layer,
 }
 
 impl Source {
@@ -18,6 +21,7 @@ impl Source {
         file: None,
         line: 1,
         column: 1,
+        layer: super::Layer::User,
     };
 
     /// The directory a relative path written here resolves against.
@@ -60,13 +64,12 @@ pub enum Number {
     Float(f64),
 }
 
-/// A mapping's entries in the order they were written.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Map(Vec<Entry>);
+/// A mapping's entries by key, in the order they were written.
+#[derive(Clone, Debug, Default)]
+pub struct Map(IndexMap<String, Entry>);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
-    pub key: String,
     /// Where the key is written.
     pub at: Source,
     pub value: Node,
@@ -78,19 +81,15 @@ impl Map {
     }
 
     pub fn entry(&self, key: &str) -> Option<&Entry> {
-        self.0.iter().find(|entry| entry.key == key)
+        self.0.get(key)
     }
 
     pub fn contains(&self, key: &str) -> bool {
-        self.entry(key).is_some()
+        self.0.contains_key(key)
     }
 
-    pub fn iter(&self) -> std::slice::Iter<'_, Entry> {
+    pub fn iter(&self) -> indexmap::map::Iter<'_, String, Entry> {
         self.0.iter()
-    }
-
-    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Entry> {
-        self.0.iter_mut()
     }
 
     pub fn len(&self) -> usize {
@@ -101,23 +100,26 @@ impl Map {
         self.0.is_empty()
     }
 
-    /// Add `entry`, or replace the entry of its key where that one was written.
-    pub fn insert(&mut self, entry: Entry) {
-        match self.0.iter_mut().find(|held| held.key == entry.key) {
-            Some(held) => *held = entry,
-            None => self.0.push(entry),
-        }
+    /// Add `entry` at `key`, or replace the entry of `key` where that one was written.
+    pub fn insert(&mut self, key: String, entry: Entry) {
+        self.0.insert(key, entry);
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Node> {
-        let entry = self.0.iter_mut().find(|entry| entry.key == key);
-        entry.map(|entry| &mut entry.value)
+        self.0.get_mut(key).map(|entry| &mut entry.value)
+    }
+}
+
+/// Two mappings are equal when they write the same entries in the same order.
+impl PartialEq for Map {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_slice() == other.0.as_slice()
     }
 }
 
 impl IntoIterator for Map {
-    type Item = Entry;
-    type IntoIter = std::vec::IntoIter<Entry>;
+    type Item = (String, Entry);
+    type IntoIter = indexmap::map::IntoIter<String, Entry>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
@@ -149,6 +151,21 @@ impl Node {
             Value::Str(_) => "a string",
             Value::Seq(_) => "a list",
             Value::Map(_) => "a mapping",
+        }
+    }
+
+    /// Apply `place` to where this value, each value within it and each key is written.
+    pub fn place(&mut self, place: &mut impl FnMut(&mut Source)) {
+        place(&mut self.at);
+        match &mut self.value {
+            Value::Seq(items) => items.iter_mut().for_each(|item| item.place(place)),
+            Value::Map(map) => {
+                for (_, entry) in map.0.iter_mut() {
+                    place(&mut entry.at);
+                    entry.value.place(place);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Str(_) => {}
         }
     }
 

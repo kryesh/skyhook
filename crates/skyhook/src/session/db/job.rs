@@ -12,9 +12,10 @@ use std::{collections::HashMap, sync::Arc};
 
 use serde_json::Value;
 
-use crate::identity::{AgentId, SessionId};
-use crate::{
-    job::{AgentProgress, ChildStatus, Invocation, JobStatus, RunTiming},
+use crate::job::{ChildStatus, JobStatus};
+use skyhook_display::identity::{AgentId, SessionId};
+use skyhook_display::{
+    job::{AgentProgress, Invocation, JobSpec, RunTiming},
     session::{EntryKind, EventRecord, ModelCallOrigin, RecordSeq, SessionEvent},
 };
 use skyhook_media::BlobDigest;
@@ -132,17 +133,14 @@ pub(in crate::session) fn job_rows(
          WHERE s.job IN (SELECT value FROM json_each(?1)) ORDER BY s.job",
         params![ids],
         |row| {
-            let state: crate::job::JobState = enum_column(row, 4)?;
+            let state: skyhook_display::job::JobState = enum_column(row, 4)?;
             let finish = row.get::<Option<i64>>(2)?.map(sequence);
             let timing = match (row.get::<Option<i64>>(9)?, row.get::<Option<i64>>(10)?) {
                 (None, _) => RunTiming::Unstarted,
                 (Some(since), None) => RunTiming::Since(since),
                 (Some(since), Some(until)) => RunTiming::Took { since, until },
             };
-            let answer = row
-                .get::<Option<i64>>(11)?
-                .map(|entry| sequence(entry).message());
-            let answer = answer.zip(optional_enum_column(row, 12)?);
+            let answer = message_at(row, 11)?.zip(optional_enum_column(row, 12)?);
             let replies = take(&mut replies, row.get(0)?);
             let child = match (row.get::<Option<i64>>(13)?, row.get::<Option<i64>>(14)?) {
                 (Some(turns), Some(tool_calls)) => Some(ChildStatus {
@@ -214,19 +212,19 @@ impl Encoder {
     pub(super) fn job(&mut self, db: &Db, entry: Entry, event: &SessionEvent) -> DbResult<()> {
         let seq = entry.seq;
         match event {
-            SessionEvent::JobCreated {
-                job,
-                parent,
-                origin,
-                tool,
-                role,
-                name,
-                arguments,
-                output_schema,
-                accepts_input,
-                background,
-                location,
-            } => {
+            SessionEvent::JobCreated { job, spec } => {
+                let JobSpec {
+                    parent,
+                    origin,
+                    tool,
+                    role,
+                    name,
+                    arguments,
+                    output_schema,
+                    accepts_input,
+                    background,
+                    location,
+                } = &**spec;
                 let call = origin
                     .as_ref()
                     .map(|origin| {
@@ -442,13 +440,12 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
             }),
             _ => return Err(corrupt("job origin call is not committed")),
         };
-        Ok(SessionEvent::JobCreated {
-            job: job(row.get(1)?)?,
-            parent: row.get::<Option<i64>>(2)?.map(job).transpose()?,
+        let spec = JobSpec {
+            parent: job_at(row, 2)?,
             origin,
             tool: row.get(6)?,
             role: enum_column(row, 8)?,
-            name: row.get::<Option<String>>(7)?.map(parsed).transpose()?,
+            name: parsed_at(row, 7)?,
             arguments: parse_json(&row.get::<String>(14)?)?,
             output_schema: row
                 .get::<Option<Vec<u8>>>(9)?
@@ -457,6 +454,11 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
             accepts_input: row.get(10)?,
             background: row.get(11)?,
             location: location(row.get(12)?, row.get(13)?)?,
+        };
+        let job = job(row.get(1)?)?;
+        Ok(SessionEvent::JobCreated {
+            job,
+            spec: Arc::new(spec),
         })
     })?;
     let transitions = "SELECT entry, job, state FROM job_transition {scope}";
@@ -500,12 +502,6 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
         "d.entry",
         |row| {
             let job = job(row.get(2)?)?;
-            let message = |at: i32| {
-                Ok::<_, DbError>(
-                    row.get::<Option<i64>>(at)?
-                        .map(|entry| sequence(entry).message()),
-                )
-            };
             Ok(match enum_column(row, 1)? {
                 EntryKind::JobClaimed => SessionEvent::JobClaimed { job },
                 EntryKind::JobReleased => SessionEvent::JobReleased { job },
@@ -513,8 +509,9 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
                 EntryKind::JobInjected => SessionEvent::JobInjected { job },
                 EntryKind::JobMessageDelivered => SessionEvent::JobMessageDelivered {
                     job,
-                    source: message(4)?.ok_or_else(|| corrupt("message delivery has no source"))?,
-                    notification: message(3)?,
+                    source: message_at(row, 4)?
+                        .ok_or_else(|| corrupt("message delivery has no source"))?,
+                    notification: message_at(row, 3)?,
                 },
                 kind => return Err(corrupt(format!("{kind} entry has a delivery row"))),
             })
@@ -527,16 +524,20 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::job::JobRole;
     use crate::{
-        job::{Invocation, JobEnd, JobTransition, Run},
-        provider::protocol::{AssistantItem, ToolCall},
+        job::Run,
         session::{
-            Command, CoreState, Message, ModelContext, ModelPurpose, Plan, SessionError,
+            Command, CoreState, Plan, SessionError,
             db::OutputRows,
             tests::{attempt, job_created, profile, requested},
         },
         tests::TestRuntime,
+    };
+    use skyhook_display::job::JobRole;
+    use skyhook_display::{
+        job::{Invocation, JobEnd, JobTransition},
+        provider::protocol::{AssistantItem, ToolCall},
+        session::{Message, ModelPurpose},
     };
     use skyhook_tools::output::Presented;
 
@@ -547,7 +548,7 @@ mod tests {
     async fn an_agent_jobs_brief_and_latest_run_are_read_from_the_journal() {
         let TestRuntime { store, agent, .. } = TestRuntime::new().await;
         let append = async |event| store.append(agent.clone(), event).await.unwrap().sequence;
-        let context = ModelContext::test(ModelPurpose::Agent, profile());
+        let context = crate::tests::model_context(ModelPurpose::Agent, profile());
         let context = append(SessionEvent::ModelContext { context }).await;
         let request = append(requested(context)).await.request();
         append(attempt(request, 1)).await;
@@ -557,20 +558,18 @@ mod tests {
         let message = append(SessionEvent::MessageCommitted { message }).await;
         let [called, scripted, script] = [1, 2, 3].map(|id| JobId::new(id).unwrap());
         let mut created = job_created(called, JobRole::Agent);
-        if let SessionEvent::JobCreated {
-            origin, arguments, ..
-        } = &mut created
-        {
-            *origin = Some(ModelCallOrigin {
+        if let SessionEvent::JobCreated { spec, .. } = &mut created {
+            let spec = Arc::make_mut(spec);
+            spec.origin = Some(ModelCallOrigin {
                 message: message.message(),
                 call_id: "call".into(),
             });
-            *arguments = launch;
+            spec.arguments = launch;
         }
         append(created).await;
         let mut created = job_created(scripted, JobRole::Agent);
-        if let SessionEvent::JobCreated { arguments, .. } = &mut created {
-            *arguments = json!({"prompt": "script request"});
+        if let SessionEvent::JobCreated { spec, .. } = &mut created {
+            Arc::make_mut(spec).arguments = json!({"prompt": "script request"});
         }
         append(created).await;
         append(job_created(script, JobRole::Script)).await;

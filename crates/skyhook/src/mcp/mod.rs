@@ -5,8 +5,9 @@
 
 pub(crate) mod adapter;
 pub mod config;
+mod http;
 pub(crate) mod manager;
 mod transport;
 
 pub use config::McpServerConfig;
-pub use manager::{DiscoveryLimit, McpError, McpServerStatus, StartupError};
+pub use manager::{DiscoveryLimit, McpError, RootUnreachable, StartupError};

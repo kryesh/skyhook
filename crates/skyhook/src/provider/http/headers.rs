@@ -17,8 +17,9 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use tokio::sync::OnceCell;
 
 use super::credentials::{ValueError, ValueField, ValueProblem};
-use crate::provider::{ProviderError, ProviderErrorKind};
 use skyhook_base::string_newtype;
+use skyhook_display::provider::model::ProviderName;
+use skyhook_display::provider::{ProviderError, ProviderErrorKind};
 use skyhook_worker::secret::Credential;
 
 /// Credentials a service issues for each request, such as Codex's stored OAuth
@@ -346,6 +347,8 @@ pub(crate) fn prefixed(prefix: Option<&str>, value: &HeaderValue) -> HeaderValue
 /// generation its request carried unless a newer one replaced it.
 #[derive(Clone)]
 pub(crate) struct ProducedValue {
+    /// The entry whose value it is, which a failure to produce it names.
+    provider: ProviderName,
     source: Credential,
     prefix: Option<&'static str>,
     field: ValueField,
@@ -370,8 +373,9 @@ impl fmt::Debug for ProducedValue {
 }
 
 impl ProducedValue {
-    pub(crate) fn new(source: Credential, field: ValueField) -> Self {
+    pub(crate) fn new(provider: ProviderName, source: Credential, field: ValueField) -> Self {
         Self {
+            provider,
             source,
             prefix: None,
             field,
@@ -390,10 +394,7 @@ impl ProducedValue {
     /// The current generation's value, producing it once per generation.
     async fn lease(&self) -> Result<(HeaderValue, Lease), ProviderError> {
         let generation = Arc::clone(&self.current.lock().unwrap_or_else(PoisonError::into_inner));
-        let raw = generation
-            .raw
-            .get_or_try_init(|| produce(&self.source, &self.field))
-            .await?;
+        let raw = generation.raw.get_or_try_init(|| self.produce()).await?;
         let value = prefixed(self.prefix, raw);
         let lease = Lease {
             current: Arc::clone(&self.current),
@@ -401,31 +402,34 @@ impl ProducedValue {
         };
         Ok((value, lease))
     }
+
+    /// The value, as a sensitive header value. A failure names the provider, as the
+    /// credential's own sentence names no source.
+    async fn produce(&self) -> Result<HeaderValue, ProviderError> {
+        let failure = |problem| {
+            let error = ValueError {
+                field: self.field.clone(),
+                problem,
+            };
+            let message = format!("provider `{}`: {error}", self.provider);
+            ProviderErrorKind::Authentication.error(message)
+        };
+        let text = self
+            .source
+            .resolve()
+            .await
+            .map_err(|error| failure(error.into()))?;
+        let mut header =
+            header_value(text.trim()).ok_or_else(|| failure(ValueProblem::InvalidHeaderValue))?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
 }
 
 /// The generation one request carried.
 struct Lease {
     current: Current,
     generation: Arc<Generation>,
-}
-
-/// The value, as a sensitive header value.
-async fn produce(source: &Credential, field: &ValueField) -> Result<HeaderValue, ProviderError> {
-    let failure = |problem| {
-        let error = ValueError {
-            field: field.clone(),
-            problem,
-        };
-        ProviderErrorKind::Authentication.error(error.to_string())
-    };
-    let text = source
-        .resolve()
-        .await
-        .map_err(|error| failure(error.into()))?;
-    let mut header = header_value(text.trim())
-        .ok_or_else(|| failure(ValueProblem::InvalidHeaderValue(source.redacted())))?;
-    header.set_sensitive(true);
-    Ok(header)
 }
 
 /// `text` as a header value, unless it is blank or no header could carry it.
@@ -441,6 +445,10 @@ mod tests {
     use reqwest::header::AUTHORIZATION;
     use std::{path::Path, time::Duration};
 
+    fn provider() -> ProviderName {
+        "test".parse().unwrap()
+    }
+
     fn header() -> ValueField {
         ValueField::Header(HeaderName::from_static("x-test"))
     }
@@ -455,7 +463,7 @@ mod tests {
 
     fn command(text: String, field: ValueField) -> ProducedValue {
         let command = skyhook_worker::process::CommandLine::Shell(text);
-        ProducedValue::new(Credential::Command(command), field)
+        ProducedValue::new(provider(), Credential::Command(command), field)
     }
 
     impl ProducedValue {
@@ -567,36 +575,25 @@ mod tests {
 
     #[tokio::test]
     async fn command_failures_are_sanitized_uncached_and_stdin_is_closed() {
+        const UNREAD: &str = "provider `test`: its credential could not be read";
         let cases = [
             (
                 ValueField::ApiKey,
                 "printf private-stdout; printf private-stderr >&2; exit 7",
-                "api_key from command: exited unsuccessfully",
+                UNREAD,
             ),
-            (
-                ValueField::ApiKey,
-                "printf '\\377'",
-                "api_key from command: output was not valid UTF-8",
-            ),
-            (
-                ValueField::ApiKey,
-                "printf ' \\t\\r\\n '",
-                "api_key from command: output was empty",
-            ),
+            (ValueField::ApiKey, "printf '\\377'", UNREAD),
+            (ValueField::ApiKey, "printf ' \\t\\r\\n '", UNREAD),
             (
                 ValueField::ApiKey,
                 "printf 'private-stdout\\ninvalid-header'",
-                "api_key: command output is not a valid header value",
+                "provider `test`: its credential is not a valid header value",
             ),
-            (
-                ValueField::ApiKey,
-                "head -c 65537 /dev/zero",
-                "api_key from command: output exceeded 65536 bytes",
-            ),
+            (ValueField::ApiKey, "head -c 65537 /dev/zero", UNREAD),
             (
                 header(),
                 "if read value; then printf stdin-open; else exit 1; fi",
-                "headers.x-test from command: exited unsuccessfully",
+                UNREAD,
             ),
         ];
         for (field, bad, expected) in cases {

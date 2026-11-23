@@ -7,8 +7,8 @@ use serde_json::{Map, Value};
 
 use std::collections::BTreeMap;
 
-use crate::job::JobState;
 use crate::tool::catalog::{ScriptBinding, ToolSurface};
+use skyhook_display::job::JobState;
 use skyhook_tools::output::{FieldPointer, FieldPresentation};
 
 #[derive(Serialize)]
@@ -34,12 +34,23 @@ pub(super) enum HostRequest {
 /// `/result/value`.
 pub(super) type Presented = BTreeMap<FieldPointer, FieldPresentation>;
 
-/// Only a receive fails: tool failures travel in `Ok.value` as public JobViews.
+/// Members a value omits whose schemas declare the value each stands for.
+pub(super) type Absent = BTreeMap<FieldPointer, Value>;
+
+/// Tool failures travel in `Ok.value` as public JobViews; only a receive, or a
+/// request that does not parse, fails.
 #[derive(Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum HostResponse {
-    Ok { value: Value, presented: Presented },
-    Failed { error: String },
+    Ok {
+        value: Value,
+        presented: Presented,
+        #[serde(skip_serializing_if = "Absent::is_empty")]
+        absent: Absent,
+    },
+    Failed {
+        error: String,
+    },
 }
 
 /// The script's outcome: what it returned, null when it threw, and why it failed

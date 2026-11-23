@@ -12,8 +12,7 @@ use std::io;
 
 pub(crate) use console::Console;
 pub use group::ProcessGroup;
-pub(crate) use shell::Shell;
-pub use shell::{CommandLine, InvalidCommand, powershell_script};
+pub use shell::{CommandLine, InvalidCommand, Shell, powershell_script};
 
 /// Spawn `command`. On Windows no other spawn in this process runs meanwhile, so the
 /// handles one makes inheritable reach only its own child.

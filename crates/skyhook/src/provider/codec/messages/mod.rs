@@ -5,7 +5,8 @@ mod encoder;
 mod errors;
 mod native;
 
-use crate::provider::codec::{CodecName, common::Native};
+use crate::provider::codec::common::Native;
+use skyhook_display::provider::CodecName;
 
 pub(crate) use decoder::Decoder;
 pub(crate) use dialect::{BETA_HEADER, Dialect, SystemState, ThinkingBinding};

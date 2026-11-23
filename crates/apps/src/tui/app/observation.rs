@@ -1,52 +1,50 @@
 use super::events::Work;
 use super::{App, Phase};
 use crate::tui::model;
-use crate::tui::model::{Projection, Tab};
-use skyhook::agent::HarnessError;
-use skyhook::agent::SessionHandle;
-use skyhook::identity::AgentId;
-use skyhook::session::Observation;
-use skyhook::session::RecordSeq;
-use skyhook::session::{ObservationSnapshot, ObservedEvent};
-use tokio::sync::broadcast;
+use crate::tui::model::{Projection, Tab, Ticket};
+use skyhook::display::{Observation, Sessions, Updates, Viewer};
+use skyhook_display::identity::AgentId;
+use skyhook_display::provider::model::ModelRef;
+use skyhook_display::session::{ObservationSnapshot, ObservedEvent, RuntimeEvent, SessionPhase};
+use skyhook_display::{Begin, Missed, Opening, Outline, Outlined, Refusal, Update, ViewerFacts};
 
-/// The attached handle remains authoritative even after its update stream closes.
+/// The attached viewer remains authoritative even after its update stream closes.
 pub(super) struct ActiveObservation {
-    pub(super) session: SessionHandle,
-    pub(super) extension: std::sync::Arc<dyn skyhook::product::SessionExtension>,
+    pub(super) viewer: Viewer,
     link: Link,
 }
 
 /// How the app receives the session's updates.
 enum Link {
-    Live(broadcast::Receiver<ObservedEvent>),
-    /// Updates were lost. The session was observed again at `revision`, and what the
-    /// app shows of it is being read, after a read that `failed` if one did; until
-    /// that lands, the updates after it are `held` as they arrive, so none is lost
-    /// again meanwhile. Root failures after `since`, the last record a landed read
-    /// checked, are still unchecked: a read superseded or failed leaves them so.
-    Reading {
+    Live(Box<Updates>),
+    /// Updates were lost, and the session is being observed again, as `attempt`,
+    /// after a read that `failed` if one did: nothing arrives until what it read
+    /// does.
+    Observing {
+        attempt: Ticket,
         failed: bool,
-        revision: u64,
-        since: RecordSeq,
-        updates: broadcast::Receiver<ObservedEvent>,
-        held: Vec<ObservedEvent>,
     },
-    /// Reading it failed: the next tick reads again, from the same unchecked `since`.
-    Failed {
-        since: RecordSeq,
-    },
-    /// The session sends no more.
+    /// Observing or reading it failed: the next tick observes again.
+    Failed,
+    /// The session sends no more: it closed under the app, which shows what it showed.
     Closed,
 }
 
-/// A snapshot and the receiver obtained from the same subscription boundary, with
-/// what the app shows of the session read after it. Neither half can be installed
-/// separately by the event loop.
+impl Link {
+    fn updates(&mut self) -> Option<&mut Updates> {
+        match self {
+            Self::Live(updates) => Some(updates.as_mut()),
+            Self::Observing { .. } | Self::Failed | Self::Closed => None,
+        }
+    }
+}
+
+/// A snapshot and the stream of what follows it, with what the app shows of the
+/// session read after it. Neither half can be installed separately by the event loop.
 pub struct PreparedObservation {
     pub(super) active: ActiveObservation,
     /// The scope its extension says it runs under, shown frozen when the app opens it.
-    pub(crate) scope: Option<skyhook::product::form::ScopeForm>,
+    pub(crate) scope: Option<skyhook_display::product::form::ScopeForm>,
     /// What its windows read and keep.
     pub(super) budget: model::Budget,
     pub(super) shown: Shown,
@@ -58,26 +56,33 @@ pub struct Shown {
     pub(super) projection: Box<Projection>,
     /// The viewed agent's tab, its first page loaded around the view's top.
     pub(super) window: Option<Box<model::Window>>,
-    /// Whether the root journaled a failed turn after the record the app last read.
-    pub(super) root_failed: bool,
 }
 impl PreparedObservation {
-    /// Observe `session` and read what the app shows of it first, off the event
-    /// loop: every agent's summary, and its root's conversation.
-    pub async fn load(
-        session: SessionHandle,
-        extension: std::sync::Arc<dyn skyhook::product::SessionExtension>,
-        budget: model::Budget,
-    ) -> Result<Self, HarnessError> {
-        let root = session.root_agent().clone();
+    /// Open a session of `sessions` as `opening` asks and begin it, its root on
+    /// `model` if one is named, then observe it, off the event loop; a session that
+    /// cannot be begun or observed is left as it is, whoever else views it.
+    pub async fn open(
+        sessions: &Sessions,
+        opening: Opening,
+        model: Option<ModelRef>,
+    ) -> Result<Self, Refusal> {
+        let viewer = sessions.open(opening).await?;
+        let scope = viewer.call(Begin { model }).await?;
+        let mut observation = Self::load(viewer, model::Budget::DEFAULT).await?;
+        observation.scope = scope;
+        Ok(observation)
+    }
+
+    /// Observe `viewer`'s session and read what the app shows of it first, off the
+    /// event loop: every agent's summary, and its root's conversation.
+    pub async fn load(viewer: Viewer, budget: model::Budget) -> Result<Self, Refusal> {
+        let root = viewer.facts().root.clone();
         let view = (root, Tab::Conversation, model::Edge::End);
-        let Observation { snapshot, updates } = session.store().observe();
-        let shown = Shown::read(&session, snapshot, Some(view), None, budget).await?;
-        let link = Link::Live(updates);
+        let Observation { snapshot, updates } = viewer.observe().await?;
+        let shown = Shown::read(&viewer, snapshot, Some(view), budget).await?;
         let active = ActiveObservation {
-            session,
-            extension,
-            link,
+            viewer,
+            link: Link::Live(Box::new(updates)),
         };
         Ok(Self {
             active,
@@ -87,217 +92,255 @@ impl PreparedObservation {
         })
     }
 
-    pub fn session(&self) -> &SessionHandle {
-        &self.active.session
+    pub fn viewer(&self) -> &Viewer {
+        &self.active.viewer
     }
 }
 
 impl Shown {
-    /// What the app shows of `session` after `snapshot`, viewing `agent`'s `tab`
-    /// around `focus` if a view is shown, and whether the root failed a turn after
-    /// `read`.
+    /// What the app shows of `viewer`'s session after `snapshot`, viewing `agent`'s
+    /// `tab` around `focus` if a view is shown.
     async fn read(
-        session: &SessionHandle,
+        viewer: &Viewer,
         snapshot: ObservationSnapshot,
         view: Option<(AgentId, Tab, model::Edge)>,
-        read: Option<RecordSeq>,
         budget: model::Budget,
-    ) -> Result<Self, HarnessError> {
-        let agents = session.store().agents().await?;
-        let owners = agents
-            .agents
-            .iter()
-            .filter_map(|agent| agent.outline.owner_job);
-        let owners = session.jobs().views(owners.collect()).await?;
-        let projection = Projection::new(agents, owners, &snapshot, session.host());
+    ) -> Result<Self, Refusal> {
+        let facts = viewer.facts();
         let mut window = None;
+        let (mut directions, mut loads) = (Vec::new(), Vec::new());
         if let Some((agent, tab, focus)) = view {
             let id = super::pages::window_id();
             let mut shown = model::Window::new(agent, tab, id, focus, budget);
             for (direction, want) in shown.plan(&[], focus..=focus) {
-                let loaded = super::pages::load(session, &shown.agent, want, budget).await?;
-                shown.loaded(direction, loaded);
+                directions.push(direction);
+                loads.push(viewer.call(super::pages::load(&shown.agent, want, budget)));
             }
             window = Some(Box::new(shown));
         }
-        let root_failed = match read {
-            Some(read) => {
-                session
-                    .store()
-                    .failed_after(session.root_agent(), read)
-                    .await?
+        // Neither reads the other, so they cross together.
+        let (outlined, loaded) = futures_util::join!(
+            viewer.call(Outline),
+            futures_util::future::try_join_all(loads)
+        );
+        let Outlined { agents, owners } = outlined?;
+        let host = &facts.catalog.profile.host;
+        let mut projection = Projection::new(agents, owners, &snapshot, host);
+        if let Some(shown) = &mut window {
+            for (direction, page) in std::iter::zip(directions, loaded?) {
+                projection.read(shown.loaded(direction, page));
             }
-            None => false,
-        };
+        }
         Ok(Self {
             snapshot: Box::new(snapshot),
             projection: Box::new(projection),
             window,
-            root_failed,
         })
     }
 }
 
+/// What a resubscription read: what the app shows after the session's snapshot, the
+/// stream of what follows it, and what that stream yielded while the rest was read.
+pub type Reobserved = Result<Box<(Shown, Updates, Vec<Update>)>, Unread>;
+
+pub enum Unread {
+    /// The viewer views no more, for the reason its stream would have ended with:
+    /// every read of it is refused alike.
+    Ended(Missed),
+    /// This read failed: the next tick observes again.
+    Failed(Refusal),
+}
+
+impl Unread {
+    /// What `refusal` of a read of `viewer` means: the viewer views no more once its
+    /// session closed or its connection ended, and otherwise the read alone failed.
+    fn of(refusal: Refusal, viewer: &Viewer) -> Self {
+        match refusal {
+            Refusal::Closed(closure) => Self::Ended(Missed::Closed(closure)),
+            _ if !viewer.connected() => Self::Ended(Missed::Disconnected),
+            refusal => Self::Failed(refusal),
+        }
+    }
+}
+
 impl App {
-    pub fn session(&self) -> Option<&SessionHandle> {
+    pub fn viewer(&self) -> Option<&Viewer> {
         match &self.phase {
-            Phase::Open { observation, .. } => Some(&observation.session),
+            Phase::Open { observation, .. } => Some(&observation.viewer),
             Phase::Draft { .. } => None,
         }
     }
 
-    /// The draft this session grew out of, whose notices it now owns.
-    pub(super) fn attached_draft(&self) -> Option<&AgentId> {
-        match &self.phase {
-            Phase::Open { attached_draft, .. } => attached_draft.as_ref(),
-            Phase::Draft { .. } => None,
-        }
+    /// What the session said of itself when it was opened.
+    pub fn facts(&self) -> Option<&ViewerFacts> {
+        self.viewer().map(Viewer::facts)
     }
 
-    fn receiver_mut(&mut self) -> Option<&mut broadcast::Receiver<ObservedEvent>> {
-        let Phase::Open { observation, .. } = &mut self.phase else {
-            return None;
-        };
-        match &mut observation.link {
-            Link::Live(receiver)
-            | Link::Reading {
-                updates: receiver, ..
-            } => Some(receiver),
-            Link::Failed { .. } | Link::Closed => None,
-        }
-    }
-
-    /// Where updates wait while what the app shows is read again, if it is.
-    pub(super) fn held(&mut self) -> Option<&mut Vec<ObservedEvent>> {
+    fn updates_mut(&mut self) -> Option<&mut Updates> {
         match &mut self.phase {
-            Phase::Open {
-                observation:
-                    ActiveObservation {
-                        link: Link::Reading { held, .. },
-                        ..
-                    },
-                ..
-            } => Some(held),
-            _ => None,
+            Phase::Open { observation, .. } => observation.link.updates(),
+            Phase::Draft { .. } => None,
         }
     }
 
-    pub async fn recv_observation(&mut self) -> Result<ObservedEvent, broadcast::error::RecvError> {
-        match self.receiver_mut() {
-            Some(receiver) => receiver.recv().await,
+    /// Have the session's stream present the conversation in view, or none, and fold
+    /// what streamed for it while it was not presented.
+    pub(crate) fn watch_presented(&mut self) {
+        let presented = self.presents().then_some(&self.selected);
+        let Phase::Open { observation, .. } = &mut self.phase else {
+            return;
+        };
+        let Some(updates) = observation.link.updates() else {
+            return;
+        };
+        let streamed = updates.watch(presented);
+        if streamed.is_empty() {
+            return;
+        }
+        for streamed in streamed {
+            self.streamed(streamed);
+        }
+        self.invalidate_content();
+        self.dirty = true;
+    }
+
+    pub async fn recv_observation(&mut self) -> Result<Update, Missed> {
+        self.watch_presented();
+        match self.updates_mut() {
+            Some(updates) => updates.recv().await,
             None => std::future::pending().await,
         }
     }
 
-    pub fn try_recv_observation(
-        &mut self,
-    ) -> Result<ObservedEvent, broadcast::error::TryRecvError> {
-        self.receiver_mut()
-            .map_or(Err(broadcast::error::TryRecvError::Closed), |receiver| {
-                receiver.try_recv()
-            })
+    pub fn try_recv_observation(&mut self) -> Result<Option<Update>, Missed> {
+        self.updates_mut().map_or(Ok(None), Updates::try_recv)
     }
 
-    pub fn close_observation(&mut self) {
+    /// The session's stream yields no more: observe the session again if updates
+    /// were lost. What closed under a session this app is not stopping says why.
+    pub fn missed(&mut self, missed: Missed) {
+        match missed {
+            Missed::Lagged => self.resubscribe(),
+            Missed::Closed(closure) => {
+                self.close_observation();
+                if !self.stopping() {
+                    self.local_notice(closure.to_string());
+                }
+            }
+            Missed::Disconnected => self.close_observation(),
+        }
+    }
+
+    fn close_observation(&mut self) {
         if let Phase::Open { observation, .. } = &mut self.phase {
             observation.link = Link::Closed;
         }
+        self.claim_root(super::lifecycle::Claim::Free);
+        self.take_prompts(|prompt| prompt.asked().is_some());
+        // What it left going reads as its reopen reads it, as though its stream had told
+        // of its closing.
+        let event = RuntimeEvent::Phase(SessionPhase::Closed);
+        let revision = self.snapshot.revision + 1;
+        let records = self.observe(Update::Event(ObservedEvent { revision, event }));
+        self.observed(records);
+    }
+
+    /// Whether the session closed under this app.
+    pub(super) fn closed(&self) -> bool {
+        let Phase::Open { observation, .. } = &self.phase else {
+            return false;
+        };
+        matches!(observation.link, Link::Closed)
     }
 
     /// Observe the session again, once its last read failed.
     pub(super) fn retry_observation(&mut self) {
         if let Phase::Open { observation, .. } = &self.phase
-            && matches!(observation.link, Link::Failed { .. })
+            && matches!(observation.link, Link::Failed)
         {
             self.resubscribe();
         }
     }
 
-    /// Observe the session again once updates were lost. The new subscription is taken
-    /// at once, so its updates drain as they arrive and are held, while what the app
-    /// shows of it, its agents and the viewed pages, is read off the event loop.
+    /// Observe the session again once updates were lost, off the event loop, and read
+    /// what the app shows of it after that snapshot, its agents and the viewed pages,
+    /// keeping what the new stream yields meanwhile, so none is lost again: all of it
+    /// lands at once.
     pub fn resubscribe(&mut self) {
         let Phase::Open { observation, .. } = &mut self.phase else {
             return;
         };
-        let failed = matches!(observation.link, Link::Failed { .. });
-        // The live snapshot below is provisional: what a superseded or failed read did
-        // not check stays unchecked.
-        let since = match observation.link {
-            Link::Reading { since, .. } | Link::Failed { since } => since,
-            Link::Live(_) | Link::Closed => self.snapshot.applied,
-        };
-        let Observation { snapshot, updates } = observation.session.store().observe();
-        let revision = snapshot.revision;
-        observation.link = Link::Reading {
+        let failed = matches!(observation.link, Link::Failed);
+        let attempt = Ticket::default();
+        observation.link = Link::Observing {
+            attempt: attempt.clone(),
             failed,
-            revision,
-            since,
-            updates,
-            held: Vec::new(),
         };
-        let (session, tx, budget) = (observation.session.clone(), self.tx.clone(), self.budget);
+        let (viewer, tx, budget) = (observation.viewer.clone(), self.tx.clone(), self.budget);
         // A session out of view reads no view again; one in view reads it around its top.
         let view = (self.window.as_ref())
             .map(|window| (window.agent.clone(), window.tab, self.focus_of_view()));
-        // The live slice is the new subscription's from now on, so what streams while the
-        // view is read shows; the view's history waits for the read.
-        self.snapshot = snapshot.clone();
-        self.forget_unread_responses();
-        self.content_dirty = true;
-        self.dirty = true;
         tokio::spawn(async move {
-            let result = Shown::read(&session, snapshot, view, Some(since), budget).await;
-            let result = result.map(Box::new);
-            let _ = tx.send(Work::Observed { revision, result });
+            let read = async {
+                let Observation {
+                    snapshot,
+                    mut updates,
+                } = viewer.observe().await?;
+                let mut read = std::pin::pin!(Shown::read(&viewer, snapshot, view, budget));
+                let mut streamed = Vec::new();
+                let shown = loop {
+                    tokio::select! {
+                        shown = &mut read => break shown?,
+                        // A stream that ends says why again once the app follows it.
+                        Ok(update) = updates.recv() => streamed.push(update),
+                    }
+                };
+                Ok(Box::new((shown, updates, streamed)))
+            };
+            let result = read.await.map_err(|refusal| Unread::of(refusal, &viewer));
+            let _ = tx.send(Work::Observed { attempt, result });
         });
     }
 
-    /// Install what the resubscription at `read` read, if this session still waits for
-    /// it, then fold the updates held meanwhile.
-    pub(super) fn observed_again(&mut self, read: u64, result: Result<Box<Shown>, HarnessError>) {
+    /// Install what the resubscription `attempt` read, if this session still waits for
+    /// it, then fold what streamed meanwhile.
+    pub(super) fn observed_again(&mut self, attempt: &Ticket, result: Reobserved) {
         let Phase::Open { observation, .. } = &mut self.phase else {
             return;
         };
-        let Link::Reading {
+        let Link::Observing {
+            attempt: awaited,
             failed,
-            revision,
-            since,
-            ..
-        } = observation.link
+        } = &observation.link
         else {
             return;
         };
-        // What a superseded resubscription read, or failed to, is older than the
-        // updates held.
-        if read != revision {
+        // What a superseded attempt read, or failed to, is not what the app waits for.
+        if !attempt.matches(awaited) {
             return;
         }
-        let shown = match result {
-            Ok(shown) => shown,
-            Err(error) => {
-                observation.link = Link::Failed { since };
-                // A failure repeated as it is read again is reported once.
+        let (shown, updates, streamed) = match result {
+            Ok(read) => *read,
+            Err(Unread::Ended(missed)) => return self.missed(missed),
+            Err(Unread::Failed(error)) => {
+                // A failure repeated as it is observed again is reported once.
+                let failed = *failed;
+                observation.link = Link::Failed;
                 if !failed {
                     self.local_notice(error.to_string());
                 }
                 return;
             }
         };
-        let Link::Reading { updates, held, .. } =
-            std::mem::replace(&mut observation.link, Link::Closed)
-        else {
-            unreachable!("matched above")
-        };
-        observation.link = Link::Live(updates);
+        observation.link = Link::Live(Box::new(updates));
         let Shown {
             snapshot,
             projection,
             window,
-            root_failed,
-        } = *shown;
+        } = shown;
         self.snapshot = *snapshot;
         self.projection = *projection;
+        self.sync_prompts();
         // A view read for what is still shown replaces it. One shown since, or kept
         // through the loss, missed updates: it is read again.
         let same = |read: &model::Window, shown: &model::Window| {
@@ -318,14 +361,13 @@ impl App {
             }
             (_, None) => None,
         };
-        self.root_failed |= root_failed;
         // Notices of output written while lagging are lost with the updates.
         self.outputs.changed_all();
         self.refresh();
         self.load_title();
         let mut records = false;
-        for event in held {
-            records |= self.observe(event);
+        for update in streamed {
+            records |= self.observe(update);
         }
         self.observed(records);
     }
@@ -336,26 +378,17 @@ mod tests {
     use super::super::played::*;
     use super::super::tests::*;
     use super::*;
-    use crate::tui::app::queue::Paused;
-    use crate::tui::app::queue::RowState;
-    use skyhook::session::RuntimeEvent;
-    use skyhook::session::SessionEvent;
+    use skyhook_display::Attendance::Attended;
+    use skyhook_display::session::RuntimeEvent;
+    use skyhook_display::session::SessionEvent;
     use std::assert_matches;
 
-    fn replace_receiver(app: &mut App, receiver: broadcast::Receiver<ObservedEvent>) {
-        let Phase::Open { observation, .. } = &mut app.phase else {
-            panic!("fixture has a session");
+    /// Whether `app` waits for what a resubscription reads.
+    fn observing(app: &App) -> bool {
+        let Phase::Open { observation, .. } = &app.phase else {
+            return false;
         };
-        observation.link = Link::Live(receiver);
-    }
-
-    /// Resubscribe as a lagged receiver does, and install what the work it sends reads.
-    async fn resubscribe(app: &mut App) {
-        let mut work = capture_work(app);
-        app.resubscribe();
-        let observed = crate::tests::bounded(work.recv()).await.unwrap();
-        assert!(matches!(observed, Work::Observed { result: Ok(_), .. }));
-        app.work(observed);
+        matches!(observation.link, Link::Observing { .. })
     }
 
     /// Whether the app's conversation shows the status `text`.
@@ -367,156 +400,219 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closed_receiver_retains_session_and_resubscribe_installs_snapshot_with_updates() {
+    async fn a_closed_stream_retains_session_and_resubscribe_installs_snapshot_with_updates() {
         let (_root, mut app) = fixture().await;
-        let session = app.session().unwrap().clone();
-        let root = session.root_agent().clone();
-        let (sender, receiver) = broadcast::channel(1);
-        replace_receiver(&mut app, receiver);
-        drop(sender);
-        let closed = app.recv_observation().await;
-        assert_matches!(closed, Err(broadcast::error::RecvError::Closed));
-        app.close_observation();
-        assert_eq!(app.session_id(), Some(session.id()));
+        let viewer = app.viewer().unwrap().clone();
+        let root = viewer.facts().root.clone();
+        app.missed(Missed::Disconnected);
+        assert_eq!(app.session_id(), Some(viewer.facts().id));
         assert!(futures_util::poll!(std::pin::pin!(app.recv_observation())).is_pending());
-        session
-            .record_status(root.clone(), "while closed".into())
+        record_status(&viewer, root.clone(), "while closed".into())
             .await
             .unwrap();
-        resubscribe(&mut app).await;
+        resubscribed(&mut app).await;
         assert!(has_status(&mut app, "while closed"));
-        session
-            .record_status(root.clone(), "after subscription".into())
+        record_status(&viewer, root.clone(), "after subscription".into())
             .await
             .unwrap();
-        let event = crate::tests::bounded(app.recv_observation()).await.unwrap();
-        assert_matches!(&event.event, RuntimeEvent::Record(record)
-            if matches!(&record.event, SessionEvent::Status { message } if message == "after subscription"));
-        // Lag likewise replaces both the snapshot and the receiver.
-        let (sender, receiver) = broadcast::channel(1);
-        sender.send(event.clone()).unwrap();
-        sender.send(event).unwrap();
-        replace_receiver(&mut app, receiver);
-        let lagged = app.recv_observation().await;
-        assert_matches!(lagged, Err(broadcast::error::RecvError::Lagged(_)));
-        resubscribe(&mut app).await;
+        let update = crate::tests::bounded(app.recv_observation()).await.unwrap();
+        assert_matches!(&update, Update::Event(event)
+            if matches!(&event.event, RuntimeEvent::Record(record)
+                if matches!(&record.event, SessionEvent::Status { message } if message == "after subscription")));
+        // Observed again in place of folding it, as after a lag, the app shows it too.
+        resubscribed(&mut app).await;
         assert!(has_status(&mut app, "after subscription"));
-        let empty = app.try_recv_observation();
-        assert_matches!(empty, Err(broadcast::error::TryRecvError::Empty));
-        // What arrives while the app reads its view again waits for that read.
-        let mut work = capture_work(&mut app);
-        app.resubscribe();
-        let reading = session.record_status(root, "while reading".into());
-        reading.await.unwrap();
-        let held = crate::tests::bounded(app.recv_observation()).await.unwrap();
-        assert!(!app.observe(held));
-        app.work(crate::tests::bounded(work.recv()).await.unwrap());
-        assert!(has_status(&mut app, "while reading"));
-        session.shutdown().await.unwrap();
+        assert_matches!(app.try_recv_observation(), Ok(None));
+        shutdown(&viewer).await;
     }
 
-    /// A read a later resubscription superseded leaves that one reading, even failed.
+    /// A session that closes under the app, here as another viewer stops it, says why
+    /// once in its conversation, and the app reads no more of it.
+    #[tokio::test]
+    async fn a_view_closed_under_the_app_says_why_once() {
+        let (_root, mut app) = draft_fixture().await;
+        let holder = app.create().await;
+        let guest = app.resume(holder.facts().id).await;
+        attach(&mut app, guest).await;
+        shutdown(&holder).await;
+        let missed = crate::tests::bounded(async {
+            loop {
+                match app.recv_observation().await {
+                    Ok(update) => drop(app.observe(update)),
+                    Err(missed) => break missed,
+                }
+            }
+        });
+        let missed = missed.await;
+        app.missed(missed);
+        assert!(futures_util::poll!(std::pin::pin!(app.recv_observation())).is_pending());
+        app.content_dirty = true;
+        app.rebuild_content();
+        let told = format!("Status · {}", skyhook_display::Closure::Stopped);
+        let entries = app.entries().iter();
+        assert_eq!(entries.filter(|entry| entry.text() == told).count(), 1);
+    }
+
+    /// A view that closed before the app observed it again ends as its stream would
+    /// have: the app says why once and observes it no more.
+    #[tokio::test]
+    async fn a_view_closed_before_it_is_observed_again_is_not_observed_again() {
+        let (_root, mut app) = fixture().await;
+        shut_down(&app).await;
+        resubscribed(&mut app).await;
+        app.tick();
+        assert!(!observing(&app));
+        let told = skyhook_display::Closure::Stopped.to_string();
+        assert_eq!(unsaved(&app, app.root_agent()), [told]);
+    }
+
+    /// A viewer that joins a session and fails to begin it leaves it, whether it joins in
+    /// the session's process or across a connection: the turn under way goes on to its
+    /// answer, and the session's other viewer is told nothing.
+    #[tokio::test]
+    async fn a_viewer_that_fails_to_begin_a_session_leaves_it_running() {
+        for across in [false, true] {
+            let (_root, mut app, mut model, session) = played_fixture().await;
+            let sessions = match across {
+                false => app.sessions.clone(),
+                true => served(&app.sessions, std::future::pending()).await,
+            };
+            let asked = ask(app.viewer().unwrap(), "question");
+            let turn = model.turn().await;
+            let opening = Opening::resume(session.id(), Attended);
+            let unknown = "test/unknown".parse().unwrap();
+            let joined = PreparedObservation::open(&sessions, opening, Some(unknown));
+            let refused = crate::tests::bounded(joined).await.err().unwrap();
+            assert_matches!(refused, skyhook_display::Refusal::UnknownModel(_));
+            turn.answer("answer");
+            assert_eq!(
+                crate::tests::bounded(asked).await.unwrap().unwrap(),
+                "answer"
+            );
+            observe_record(&mut app, answered).await;
+            session.shutdown().await.unwrap();
+        }
+    }
+
+    /// A read a later resubscription superseded leaves that one waiting, even failed.
     #[tokio::test]
     async fn a_superseded_failed_read_leaves_the_current_one_reading() {
         let (_root, mut app) = fixture().await;
-        let session = app.session().unwrap().clone();
-        let root = session.root_agent().clone();
+        let viewer = app.viewer().unwrap().clone();
+        let root = viewer.facts().root.clone();
         let mut work = capture_work(&mut app);
         app.resubscribe();
-        let Work::Observed { revision, .. } = crate::tests::bounded(work.recv()).await.unwrap()
-        else {
+        let Work::Observed { attempt, .. } = recv(&mut work).await else {
             panic!("a resubscription reads its view");
         };
-        session.record_status(root, "between".into()).await.unwrap();
-        let held = crate::tests::bounded(app.recv_observation()).await.unwrap();
-        app.observe(held);
-        app.resubscribe();
-        let result = Err(HarnessError::Interrupted);
-        app.work(Work::Observed { revision, result });
-        assert!(app.held().is_some());
-        app.work(crate::tests::bounded(work.recv()).await.unwrap());
-        assert!(app.held().is_none() && has_status(&mut app, "between"));
-    }
-
-    /// A root failure the lag hid stays to be checked when the read that would have
-    /// found it is superseded: the queue still pauses, holding a later submission.
-    #[tokio::test]
-    async fn a_superseded_read_leaves_the_root_failure_it_missed_to_the_next() {
-        use skyhook::provider::ProviderErrorKind;
-        let (_root, mut app, mut model, session) = played_fixture().await;
-        let asked = ask(&session, "question");
-        model
-            .turn()
+        record_status(&viewer, root, "between".into())
             .await
-            .fail(ProviderErrorKind::InvalidRequest.error("scripted"));
-        let _ = crate::tests::bounded(asked).await;
-        let mut work = capture_work(&mut app);
+            .unwrap();
         app.resubscribe();
-        // An update after the first subscription makes the second a newer one.
-        let root = session.root_agent().clone();
-        session.record_status(root, "between".into()).await.unwrap();
-        let held = crate::tests::bounded(app.recv_observation()).await.unwrap();
-        app.observe(held);
-        app.resubscribe();
-        for _ in 0..2 {
-            app.work(crate::tests::bounded(work.recv()).await.unwrap());
-        }
-        assert!(app.held().is_none(), "the latest read lands");
-        assert_eq!(app.paused, Some(Paused::Stopped));
-        app.submit("second".into());
-        let row = app.queue.iter().find(|row| row.submission.text == "second");
-        assert!(matches!(row.unwrap().state, RowState::Waiting));
-        session.shutdown().await.unwrap();
+        let result = Err(Unread::Failed(Refusal::Interrupted));
+        app.work(Work::Observed { attempt, result });
+        assert!(observing(&app));
+        app.work(recv(&mut work).await);
+        assert!(!observing(&app) && has_status(&mut app, "between"));
     }
 
-    /// While the view is read again, a reply to a request the lagged slice never saw
-    /// shows as it streams.
+    /// A lagged app, once its one read lands, shows what an app that never lagged
+    /// shows, what streamed and committed while it read included.
     #[tokio::test]
-    async fn a_reply_streams_while_the_view_is_read_again() {
-        use skyhook::provider::protocol::ItemKind;
-        let (_root, mut app, mut model, session) = played_fixture().await;
-        let _work = capture_work(&mut app);
-        app.resubscribe();
-        let _asked = ask(&session, "question");
+    async fn a_lagged_app_shows_what_an_unlagged_one_does_once_its_read_lands() {
+        use skyhook_display::provider::protocol::{AssistantItem, ItemKind};
+        let (_root, mut lagged, mut model, _session) = played_fixture().await;
+        let viewer = lagged.viewer().unwrap().clone();
+        let (_steady_root, mut steady) = viewing(&viewer, Tab::Conversation).await;
+        let asked = ask(&viewer, "question");
         let turn = model.turn().await;
-        turn.delta("text", ItemKind::Text, "streams meanwhile");
-        observe_until(&mut app, |app| {
-            (app.entries().iter()).any(|entry| entry.text().contains("streams meanwhile"))
+        turn.delta("text", ItemKind::Text, "before");
+        observe_until(&mut lagged, |app| streamed(&app.snapshot, "before")).await;
+        let mut work = capture_work(&mut lagged);
+        lagged.missed(Missed::Lagged);
+        // The provider's next steps reach the session while the lagged app reads again.
+        turn.delta("text", ItemKind::Text, " during");
+        turn.end(vec![AssistantItem::text("text", 0, "before during")]);
+        crate::tests::bounded(async {
+            while observing(&lagged) {
+                let work = recv(&mut work).await;
+                lagged.work(work);
+            }
         })
         .await;
-        assert!(app.held().is_some());
+        crate::tests::bounded(asked).await.unwrap().unwrap();
+        let newest = journal(&viewer).await.last().map(|record| record.sequence);
+        for app in [&mut lagged, &mut steady] {
+            observe_until(app, |app| Some(app.snapshot.applied) >= newest).await;
+        }
+        assert_eq!(draw(&mut lagged), draw(&mut steady));
     }
 
-    /// Another agent's changed response is read once its conversation is presented, and
-    /// one that retires unread leaves nothing to read.
+    /// A response that streams for an agent out of view is not read until its
+    /// conversation is presented, by the frame that first shows it.
     #[tokio::test]
-    async fn a_response_is_read_once_its_conversation_is_presented() {
-        use skyhook::provider::protocol::ItemKind;
-        let (_root, mut app, mut model, _session) = played_fixture().await;
-        let (children, mut turns) = spawn_children(&mut app, &mut model, 2).await;
-        // The children's turns arrive in whichever order they were requested.
-        let context = skyhook::provider::protocol::ContextId::from(&children[0]);
-        if turns[0].context != context {
-            turns.swap(0, 1);
-        }
-        let mut turns = turns.into_iter();
-        let (shown, retired) = (turns.next().unwrap(), turns.next().unwrap());
-        let unread = |app: &App, child: &AgentId| {
-            (app.unread_responses.iter()).any(|(agent, _)| agent == child)
+    async fn a_response_out_of_view_is_read_by_the_frame_that_presents_it() {
+        use skyhook_display::provider::protocol::ItemKind;
+        let (_root, mut app, mut model, session) = played_fixture().await;
+        let (children, turns) = spawn_children(&mut app, &mut model, 1).await;
+        let child = &children[0];
+        let streamed = |response: &skyhook_display::session::ObservedResponse| {
+            let mut blocks = response.blocks().iter();
+            blocks.any(|block| block.text == "child text")
         };
-        let read = |app: &App, text: &str| {
-            (app.snapshot.views.responses.iter()).any(|((agent, _), response)| {
-                agent == &children[0] && response.blocks().iter().any(|b| b.text.contains(text))
-            })
-        };
-        shown.delta("text", ItemKind::Text, "child text");
-        observe_until(&mut app, |app| unread(app, &children[0])).await;
-        app.select(children[0].clone());
+        // Another viewer, which watches the child, says when the session holds its text.
+        let Observation {
+            mut snapshot,
+            updates: mut watching,
+        } = app.viewer().unwrap().observe().await.unwrap();
+        watching.watch(Some(child));
+        turns[0].delta("text", ItemKind::Text, "child text");
+        crate::tests::bounded(async {
+            while !snapshot.views.responses.values().any(streamed) {
+                match watching.recv().await.unwrap() {
+                    Update::Response(read) => snapshot
+                        .streamed(read.agent, read.request, read.change)
+                        .unwrap(),
+                    Update::Event(event) => drop(snapshot.apply(event)),
+                }
+            }
+        })
+        .await;
+        // The app has taken in what the session told of it once it folds what follows.
+        let root = session.root_agent().clone();
+        session.record_status(root, "after".into()).await.unwrap();
+        let after = |event: &SessionEvent| matches!(event, SessionEvent::Status { message } if message == "after");
+        observe_record(&mut app, after).await;
+        let read = |app: &App| app.snapshot.views.responses.values().any(streamed);
+        assert!(!read(&app));
+        app.select(child.clone());
         draw(&mut app);
-        assert!(read(&app, "child text") && !unread(&app, &children[0]));
-        retired.delta("text", ItemKind::Text, "never shown");
-        observe_until(&mut app, |app| unread(app, &children[1])).await;
-        retired.answer("never shown");
-        observe_until(&mut app, |app| !unread(app, &children[1])).await;
+        assert!(read(&app));
+    }
+
+    /// A read refused while its viewer's connection stands is read again at the next
+    /// tick, whatever the reason; once the connection ended, its server having departed,
+    /// a refused read ends the observation instead, as nothing more is answered on it.
+    #[tokio::test]
+    async fn a_refused_read_ends_the_observation_once_its_connection_ended() {
+        let (_root, app) = fixture().await;
+        let (depart, departure) = tokio::sync::oneshot::channel();
+        let across = served(&app.sessions, async { departure.await.unwrap() }).await;
+        let session = app.facts().unwrap().id;
+        let viewer = crate::tests::bounded(across.open(Opening::resume(session, Attended))).await;
+        let viewer = viewer.unwrap();
+        let unread = |viewer: &Viewer| Unread::of(Refusal::StoreFailed, viewer);
+        assert!(matches!(
+            unread(&viewer),
+            Unread::Failed(Refusal::StoreFailed)
+        ));
+        depart.send(Refusal::SignedOut).unwrap();
+        let refused = crate::tests::bounded(viewer.call(skyhook_display::Title)).await;
+        assert_eq!(refused, Err(Refusal::SignedOut));
+        assert!(matches!(
+            unread(&viewer),
+            Unread::Ended(Missed::Disconnected)
+        ));
+        shut_down(&app).await;
     }
 }

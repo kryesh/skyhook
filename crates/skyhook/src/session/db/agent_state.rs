@@ -10,12 +10,13 @@ use super::{
     optional_enum_column, params,
     requests::{failure_at, reported_at},
 };
-use crate::identity::AgentId;
-use crate::{
+use crate::session::agent_state::{AgentState, Decided, Last, LastKind, Marked, Rows};
+use skyhook_display::identity::AgentId;
+use skyhook_display::{
     provider::protocol::UsageTotals,
     session::{
         HostCursor, ResidentLedger,
-        agent_state::{AgentState, Decided, Last, LastKind, Marked, Outcome, OutcomeKind, Rows},
+        agent_state::{Outcome, OutcomeKind},
     },
 };
 

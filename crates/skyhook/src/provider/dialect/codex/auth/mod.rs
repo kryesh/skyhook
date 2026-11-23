@@ -6,12 +6,13 @@
 mod oauth;
 mod store;
 
+pub use oauth::{Authorization, Loopback};
 pub use store::{AccountId, InvalidAccount, InvalidToken, Token};
 
-#[cfg(test)]
-use crate::provider::dialect::{ConfigHome, LoginReason, LoginRequired};
-use crate::provider::{ProviderError, ProviderErrorKind::Authentication, dialect::LoginCommand};
+use crate::provider::dialect::{LoginCommand, LoginStore};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use skyhook_display::provider::model::ProviderName;
+use skyhook_display::provider::{ProviderError, ProviderErrorKind::Authentication};
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -121,11 +122,12 @@ pub struct AuthManager {
     inner: Arc<Inner>,
 }
 struct Inner {
-    files: store::Files,
-    /// The login this manager keeps: its entry, where that is defined (its
-    /// credentials live beside it), and the host command that signs it in.
+    logins: Arc<dyn LoginStore>,
+    /// The login this manager keeps: its entry, where that is defined (its login is
+    /// kept as that says), and the host command that signs it in.
     command: LoginCommand,
-    client: reqwest::Client,
+    /// Built at the first request to the issuer: most holders only read the login.
+    client: tokio::sync::OnceCell<reqwest::Client>,
     issuer: Issuer,
 }
 
@@ -134,29 +136,40 @@ impl AuthManager {
         command: LoginCommand,
         issuer: Issuer,
     ) -> Result<Self, ProviderError> {
-        let files = store::Files::new(command.home.credentials()?, &command.provider)?;
-        let client = skyhook_worker::tls::client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|_| Authentication.error("Cannot initialize Codex OAuth HTTP client"))?;
+        let logins = command.home.logins()?;
         Ok(Self {
             inner: Arc::new(Inner {
-                files,
+                logins,
                 command,
-                client,
+                client: tokio::sync::OnceCell::new(),
                 issuer,
             }),
         })
     }
 
-    /// Reloads under an OS lock on every call, so refresh-token rotation is
-    /// coordinated between clones AND separate Skyhook processes. The File lock
-    /// remains owned across the network await and is released on cancellation.
-    /// Credentials another issuer granted are never used or sent.
+    pub(in crate::provider::dialect) fn provider(&self) -> &ProviderName {
+        &self.inner.command.provider
+    }
+
+    async fn client(&self) -> Result<&reqwest::Client, ProviderError> {
+        let build = || async {
+            skyhook_worker::tls::client_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT)
+                .build()
+                .map_err(|_| Authentication.error("Cannot initialize Codex OAuth HTTP client"))
+        };
+        self.inner.client.get_or_try_init(build).await
+    }
+
+    /// Reloads under the login's turn on every call, so refresh-token rotation is
+    /// coordinated between clones and every other holder of the store, separate
+    /// Skyhook processes among them. The turn remains held across the network await
+    /// and is released on cancellation. Credentials another issuer granted are never
+    /// used or sent.
     pub async fn credentials(&self) -> Result<Credentials, ProviderError> {
-        let (lock, stored) = self.usable(self.read().await?)?;
+        let (turn, stored) = self.usable(self.read().await?)?;
         if stored.expires_at > now()?.saturating_add(REFRESH_SKEW) {
             return Ok(Credentials {
                 access_token: stored.access_token,
@@ -173,17 +186,9 @@ impl AuthManager {
             access_token: stored.access_token.clone(),
             account_id: stored.account_id.clone(),
         };
-        self.save(lock, stored).await?;
+        self.save(turn, stored).await?;
         Ok(credentials)
     }
-}
-
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T, ProviderError> + Send + 'static,
-) -> Result<T, ProviderError> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|_| Authentication.error("Codex credential storage task failed"))?
 }
 
 fn random_string() -> Result<String, ProviderError> {
@@ -193,72 +198,73 @@ fn random_string() -> Result<String, ProviderError> {
     Ok(URL_SAFE_NO_PAD.encode(*bytes))
 }
 
-/// The login the test provider `name` defined in `root` asks for; its
-/// credentials are kept in `root`'s `credentials` directory.
 #[cfg(test)]
-pub(super) fn login_required(
-    root: &std::path::Path,
-    name: &str,
-    reason: LoginReason,
-) -> LoginRequired {
-    LoginRequired {
-        command: login_command(root, name),
-        reason,
+pub(super) mod tests {
+    use super::oauth::tests::{mock, token_body};
+    use super::store::tests::stored;
+    use super::*;
+    use crate::provider::dialect::{ConfigHome, LoginRequired};
+    use skyhook_display::provider::login::LoginReason;
+
+    /// The login the test provider `name` defined in `root` asks for; its
+    /// credentials are kept in `root`'s `credentials` directory.
+    pub(in crate::provider::dialect::codex) fn login_required(
+        root: &std::path::Path,
+        name: &str,
+        reason: LoginReason,
+    ) -> LoginRequired {
+        LoginRequired {
+            command: login_command(root, name),
+            reason,
+        }
     }
-}
 
-/// The test host's login for the provider `name` defined in `root`.
-#[cfg(test)]
-fn login_command(root: &std::path::Path, name: &str) -> LoginCommand {
-    LoginCommand {
-        program: "skyhook".parse().unwrap(),
-        provider: name.parse().unwrap(),
-        home: ConfigHome::File(root.join("config.yaml")),
+    /// The test host's login for the provider `name` defined in `root`.
+    fn login_command(root: &std::path::Path, name: &str) -> LoginCommand {
+        LoginCommand {
+            program: "skyhook".parse().unwrap(),
+            provider: name.parse().unwrap(),
+            home: ConfigHome::File(root.join("config.yaml")),
+        }
     }
-}
 
-/// A manager for the provider `name` defined in `root`, at `issuer`.
-#[cfg(test)]
-pub(super) fn manager_for(root: &std::path::Path, name: &str, issuer: &Issuer) -> AuthManager {
-    AuthManager::new(login_command(root, name), issuer.clone()).unwrap()
-}
+    /// A manager for the provider `name` defined in `root`, at `issuer`.
+    pub(in crate::provider::dialect::codex) fn manager_for(
+        root: &std::path::Path,
+        name: &str,
+        issuer: &Issuer,
+    ) -> AuthManager {
+        AuthManager::new(login_command(root, name), issuer.clone()).unwrap()
+    }
 
-/// A manager for the provider `test` defined in `root`, at `issuer`.
-#[cfg(test)]
-pub(super) fn manager_at(root: &std::path::Path, issuer: &Issuer) -> AuthManager {
-    manager_for(root, "test", issuer)
-}
+    /// A manager for the provider `test` defined in `root`, at `issuer`.
+    pub(in crate::provider::dialect::codex) fn manager_at(
+        root: &std::path::Path,
+        issuer: &Issuer,
+    ) -> AuthManager {
+        manager_for(root, "test", issuer)
+    }
 
-#[cfg(test)]
-pub(super) use oauth::tests::mock as oauth_mock;
+    pub(in crate::provider::dialect::codex) use super::oauth::tests::mock as oauth_mock;
 
-/// A manager holding unexpired credentials from a loopback issuer, for the
-/// codex provider's tests.
-#[cfg(test)]
-pub(super) fn test_manager(directory: std::path::PathBuf) -> AuthManager {
-    let issuer = Issuer::parse("http://127.0.0.1:1").unwrap();
-    let manager = manager_at(&directory, &issuer);
-    let _lock = store::lock_store(&manager.inner.files).unwrap();
-    store::write_store(
-        &manager.inner.files,
-        &store::Stored {
+    /// A manager holding unexpired credentials from a loopback issuer, for the
+    /// codex provider's tests.
+    pub(in crate::provider::dialect::codex) async fn test_manager(
+        directory: std::path::PathBuf,
+    ) -> AuthManager {
+        let issuer = Issuer::parse("http://127.0.0.1:1").unwrap();
+        let manager = manager_at(&directory, &issuer);
+        let (turn, _) = manager.load().await.unwrap();
+        let stored = super::store::Stored {
             issuer,
             access_token: Token::try_from("test-access-token".to_owned()).unwrap(),
             refresh_token: Token::try_from("test-refresh-token".to_owned()).unwrap(),
             account_id: "test-account-id".parse().unwrap(),
             expires_at: now().unwrap() + 3600,
-        },
-    )
-    .unwrap();
-    manager
-}
-
-#[cfg(test)]
-mod tests {
-    use super::oauth::tests::{mock, token_body};
-    use super::store::tests::stored;
-    use super::*;
-    use crate::provider::dialect::AuthStatus;
+        };
+        manager.save(turn, stored).await.unwrap();
+        manager
+    }
 
     /// Refresh joins its path beneath the issuer's prefix.
     #[tokio::test]
@@ -297,7 +303,7 @@ mod tests {
             assert_eq!(error, required.clone().into());
             assert_eq!(
                 manager.status().await.unwrap(),
-                AuthStatus::LoginRequired(required.clone())
+                skyhook_display::Kept::Required(LoginReason::OtherIssuer)
             );
         }
         assert!(server.finish().await.is_empty());
@@ -307,7 +313,7 @@ mod tests {
     /// response. Its kind tells the runtime whether a retry can succeed.
     #[tokio::test]
     async fn refresh_failures_keep_credentials_and_carry_their_kind() {
-        use crate::provider::ProviderErrorKind::*;
+        use skyhook_display::provider::ProviderErrorKind::*;
         let temp = tempfile::tempdir().unwrap();
         let secret = serde_json::json!({"error":"old-refresh TOP-SECRET"});
         let replies = [400, 429, 503].map(|status| (status, secret.clone()));

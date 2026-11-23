@@ -49,7 +49,6 @@ impl FetchProgress {
                     DownloadStep::Inspect => Operation::Inspect,
                     DownloadStep::Stage => Operation::CreateCapture,
                     DownloadStep::Receive => Operation::Receive,
-                    DownloadStep::Write => Operation::WriteCapture,
                     DownloadStep::Sync => Operation::SyncFile,
                 };
                 let subject = Subject::Path(path);

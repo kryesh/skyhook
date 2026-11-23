@@ -1,43 +1,24 @@
 use super::extensions::Shown;
 use super::input::InputTarget;
 use super::observation::PreparedObservation;
-use super::queue::{Delivered, Paused, QueuedInputId};
+use super::queue::Paused;
 use super::{App, PASTE_COLLAPSE_LINES, Pane, SCROLL_STEP, Stage, TOAST_TTL, menus, observation};
 use crate::tui::commands::Command;
 use crate::tui::editor::TextField;
 use crate::tui::format;
 use crate::tui::model;
-use crate::tui::model::{LoadedOutput, OutputAttempt, OutputFailure, Tab, Ticket};
+use crate::tui::model::{LoadedOutput, OutputAttempt, Tab, Ticket};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers as M, MouseButton, MouseEventKind,
 };
 #[cfg(test)]
 use ratatui::layout::Rect;
-use skyhook::agent::SessionHandle;
 use skyhook::attachment::AttachmentError;
-use skyhook::identity::{AgentId, SessionId};
-use skyhook::job::PresentedOutput;
-use skyhook::launch::LaunchError;
-use skyhook::session::SessionTitle;
+use skyhook_display::identity::{AgentId, SessionId};
+use skyhook_display::session::SessionTitle;
+use skyhook_display::{AgentGrants, Loaded, Output, PageRead, Refusal};
 use skyhook_media::Attachment;
 use skyhook_worker::job::JobId;
-
-pub(super) async fn load_output(session: &SessionHandle, job: JobId) -> LoadedOutput {
-    session
-        .inspect_output_with_captures(job)
-        .await
-        .map(PresentedOutput::into_inspection)
-        .map_err(OutputFailure::from)
-}
-
-/// Where an unsaved notice was raised: before the session existed, it could not be
-/// saved; in the session, it was not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Owner {
-    Draft,
-    /// The session could not journal it, or no longer runs.
-    Session(SessionId),
-}
 
 /// Whether a continuation owns the root's UI operation or leaves it untouched.
 pub enum Operation {
@@ -49,21 +30,36 @@ pub enum Work {
     ExtensionView {
         view: usize,
         /// What the page was read for.
-        open: skyhook::product::page::Disclosed,
-        result: super::extensions::Loaded,
+        open: skyhook_display::product::page::Disclosed,
+        result: Result<PageRead, Refusal>,
     },
-    QueueCommitted {
-        id: QueuedInputId,
-        generation: u64,
-        revision: u64,
-        delivered: Delivered,
+    /// The session took the oldest batch on its way.
+    QueueSent(skyhook_display::Enqueued),
+    /// The session took none of the oldest batch on its way.
+    QueueRefused {
+        refusal: Refusal,
     },
+    /// What the session gave back of a row asked back for `then`, if anything.
+    QueueWithdrawn {
+        row: Option<skyhook_display::Queued>,
+        then: super::queue::Then,
+    },
+    /// The session took on the script this app offered it.
+    Scripted(skyhook_display::Scripted),
+    /// How the session says this app's script `job` ended.
+    ScriptEnded {
+        job: JobId,
+        ended: skyhook_display::job::Ended,
+    },
+    /// The root's operation this app owned ended, or was never taken on.
     Done {
         result: Result<(), crate::OperationError>,
     },
+    /// A continuation was taken, or refused; what it restarted runs from the revision
+    /// it carries, if any.
     Continued {
         operation: Operation,
-        result: Result<(), crate::OperationError>,
+        result: Result<Option<u64>, crate::OperationError>,
     },
     Output {
         attempt: OutputAttempt,
@@ -77,27 +73,29 @@ pub enum Work {
         result: Result<Attachment, AttachmentError>,
     },
     Started {
-        result: Result<Box<PreparedObservation>, LaunchError>,
+        result: Result<Box<PreparedObservation>, Refusal>,
     },
-    /// The session observed again after its updates were lost.
-    /// What the resubscription at `revision` read.
+    /// The drafts' catalog, asked again.
+    Drafted(Box<Result<skyhook_display::DraftCatalog, Refusal>>),
+    /// What the resubscription `attempt` read once the session's updates were lost.
     Observed {
-        revision: u64,
-        result: Result<Box<observation::Shown>, skyhook::agent::HarnessError>,
+        attempt: Ticket,
+        result: observation::Reobserved,
     },
     /// A page of the viewed history, read for the window `window` on `direction`.
     Page {
         window: u64,
         direction: model::Direction,
-        result: Result<Box<model::Loaded>, skyhook::agent::HarnessError>,
+        result: Result<Box<Loaded>, Refusal>,
     },
     /// Interface feedback from a task the app spawned.
     Toast(String),
-    /// A save of the preferences finished; a failed one says why.
-    PrefsSaved(Result<(), String>),
-    /// A notice shown but not journaled, for `agent` of the `owner` it was raised in.
+    /// A notice for the session's root from a task the app spawned.
+    Notice(String),
+    /// A notice for `agent` that `session` did not journal, or could not as it no
+    /// longer runs.
     Unsaved {
-        owner: Owner,
+        session: SessionId,
         agent: AgentId,
         message: String,
     },
@@ -105,10 +103,15 @@ pub enum Work {
         count: usize,
     },
     /// The session activated on the model chosen for its gone root's.
-    Activated(Result<(), skyhook::agent::HarnessError>),
+    Activated(Result<(), Refusal>),
+    /// What the session holds of the agent the sidebar asked about.
+    Grants {
+        key: super::session::GrantsKey,
+        grants: AgentGrants,
+    },
     Title {
         ticket: Ticket,
-        title: Result<Option<SessionTitle>, skyhook::session::SessionError>,
+        title: Result<Option<SessionTitle>, Refusal>,
     },
     Stopped,
     HighlightsReady,
@@ -128,7 +131,7 @@ pub(super) enum Gesture {
     /// Held on the scrollbar: the view follows the pointer down the track.
     Thumb,
     /// Pressed on a page's toggle, which a release on the same toggle applies.
-    PressedPage(skyhook::product::page::Toggle),
+    PressedPage(skyhook_display::product::page::Toggle),
 }
 
 #[derive(Clone)]
@@ -155,7 +158,7 @@ pub enum Hit {
     /// The transcript's scrollbar track.
     Scrollbar,
     /// What a row of an extension's page opens or closes.
-    Page(skyhook::product::page::Toggle),
+    Page(skyhook_display::product::page::Toggle),
 }
 impl App {
     pub fn work(&mut self, work: Work) {
@@ -165,22 +168,20 @@ impl App {
                 result: Ok(prepared),
             } => self.session_started(*prepared),
             Work::Started { result: Err(error) } => self.start_failed(error),
-            Work::Observed { revision, result } => self.observed_again(revision, result),
+            Work::Drafted(result) => self.drafted(*result),
+            Work::Observed { attempt, result } => self.observed_again(&attempt, result),
             Work::Page {
                 window,
                 direction,
                 result,
             } => self.page_loaded(window, direction, result),
-            Work::QueueCommitted {
-                id,
-                generation,
-                revision,
-                delivered,
-            } => self.queue_committed(id, generation, revision, delivered),
+            Work::QueueSent(enqueued) => self.queue_sent(enqueued),
+            Work::QueueRefused { refusal } => self.queue_refused(&refusal),
+            Work::QueueWithdrawn { row, then } => self.queue_withdrawn(row, then),
             Work::Interrupted { count } => {
                 if count > 0 {
                     // Journal the status only for an interruption that happened.
-                    self.root_notifier().send("Interrupted");
+                    self.root_notice("Interrupted");
                 } else {
                     // UI-only: nothing was stopped, so nothing is recorded.
                     self.toast("Nothing to interrupt");
@@ -189,29 +190,34 @@ impl App {
             Work::Activated(Ok(())) => {
                 self.resume_stopped_queue();
             }
+            Work::Grants { key, grants } => self.grants_read(key, grants),
             Work::Activated(Err(error)) => {
-                let error = crate::tui::format::harness_error(&error);
+                let error = crate::tui::format::refusal(&error);
                 self.notice(format!("Could not switch the session's model: {error}"));
             }
-            Work::Done { result }
-            | Work::Continued {
-                operation: Operation::Owned,
-                result,
+            Work::Scripted(scripted) => self.script_started(scripted),
+            Work::ScriptEnded { job, ended } => self.script_ended(job, ended),
+            Work::Done { result } => self.root_operation_ended(result),
+            Work::Continued {
+                operation,
+                result: Ok(revision),
             } => {
-                self.own_root(false);
-                if let Err(error) = result {
-                    self.report(&error);
-                    self.pause_queue(Paused::Stopped);
+                // Busy until the snapshot shows what was taken running.
+                if let Some(revision) = revision {
+                    self.activity_revision = self.activity_revision.max(revision);
+                }
+                if let Operation::Owned = operation {
+                    self.claim_root(super::lifecycle::Claim::Free);
                 }
             }
             Work::Continued {
+                operation: Operation::Owned,
+                result: Err(error),
+            } => self.root_operation_ended(Err(error)),
+            Work::Continued {
                 operation: Operation::Joined,
-                result,
-            } => {
-                if let Err(error) = result {
-                    self.report(&error);
-                }
-            }
+                result: Err(error),
+            } => self.report(&error),
             Work::Output { attempt, result } => {
                 if let Some(job) = self.outputs.complete(attempt, *result) {
                     self.content_cache.invalidate_job(job);
@@ -245,24 +251,16 @@ impl App {
                 }
             }
             Work::Toast(message) => self.toast(message),
-            Work::PrefsSaved(Err(message)) => self.toast(message),
-            Work::PrefsSaved(Ok(())) => {}
+            Work::Notice(message) => self.root_notice(message),
             Work::Unsaved {
-                owner,
+                session,
                 agent,
                 message,
-            } => match owner {
-                // The draft's notices move to the session that grew out of it.
-                Owner::Draft
-                    if agent == *self.root_agent() || self.attached_draft() == Some(&agent) =>
-                {
-                    self.push_local(self.root_agent().clone(), message);
-                }
-                Owner::Session(session) if self.session_id() == Some(session) => {
+            } => {
+                if self.session_id() == Some(session) {
                     self.push_local(agent, message);
                 }
-                Owner::Draft | Owner::Session(_) => {}
-            },
+            }
             Work::Title { ticket, title } if ticket.matches(&self.title_ticket) => {
                 match title {
                     Ok(title) => self.title = title,
@@ -280,15 +278,22 @@ impl App {
         }
         self.dirty = true;
     }
+    pub(super) fn root_operation_ended(&mut self, result: Result<(), crate::OperationError>) {
+        self.claim_root(super::lifecycle::Claim::Free);
+        if let Err(error) = result {
+            self.report(&error);
+            self.pause(Paused::Stopped);
+        }
+    }
     /// Report an operation's failure, except a failed journal: the session it
     /// stopped shows that.
-    fn report(&self, error: &crate::OperationError) {
+    fn report(&mut self, error: &crate::OperationError) {
         let notice = match error {
             _ if error.journal_failed() => return,
-            crate::OperationError::Harness(error) => crate::tui::format::harness_error(error),
+            crate::OperationError::Refused(refusal) => crate::tui::format::refusal(refusal),
             error => error.to_string(),
         };
-        self.root_notifier().send(notice);
+        self.root_notice(notice);
     }
     pub fn tick(&mut self) {
         self.tick_count = self.tick_count.wrapping_add(1);
@@ -306,7 +311,6 @@ impl App {
             self.toast = None;
             self.dirty = true;
         }
-        self.take_prompts(|prompt| prompt.is_closed());
         self.retry_observation();
         self.deliver_queue();
         self.dirty |= self.render.animating || self.extension_due();
@@ -314,25 +318,22 @@ impl App {
         self.dirty |= self.projection.retire_completed_grace();
     }
     pub(super) fn fetch_output(&mut self, job: JobId) {
-        let Some(session) = self.session().cloned() else {
+        if self.viewer().is_none() {
             return;
-        };
+        }
         let Some(attempt) = self.outputs.begin(job) else {
             return;
         };
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let result = load_output(&session, job).await;
-            let _ = tx.send(Work::Output {
-                attempt,
-                result: Box::new(result),
-            });
+        self.call(Output { job }, |result| {
+            let result = Box::new(result);
+            Some(Work::Output { attempt, result })
         });
     }
     pub fn event(&mut self, event: Event) {
         if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Release) {
             return;
         }
+        self.refresh_menu();
         if matches!(&event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved && self.hover == Some((mouse.column, mouse.row)))
         {
             return;
@@ -659,17 +660,13 @@ mod tests {
         let (_root, mut app, mut model, session) = played_fixture().await;
         let (children, _turns) = spawn_children(&mut app, &mut model, 1).await;
         let child = children[0].clone();
-        bounded(session.shutdown()).await.unwrap();
-        session.close().await.unwrap();
+        shut_down(&app).await;
 
-        let viewed = app
-            .create(skyhook::product::Opening::Resume(session.id()))
-            .await
-            .unwrap()
-            .session;
-        let prepared = prepared(viewed.clone()).await;
+        let viewer = app.resume(session.id()).await;
+        let viewed = viewer.clone();
+        let prepared = prepared(viewer).await;
         let (tx, mut work) = mpsc::unbounded_channel();
-        app = app.sibling(Some(prepared), app.launch.clone(), app.ui.clone(), tx);
+        app = app.sibling(Some(prepared), app.sessions.clone(), tx);
         app.select(child.clone());
         app.notice("about the child");
         bounded(async {
@@ -678,8 +675,7 @@ mod tests {
             }
         })
         .await;
-        bounded(viewed.shutdown()).await.unwrap();
-        viewed.close().await.unwrap();
+        shutdown(&viewed).await;
         assert_eq!(unsaved(&app, &child), ["about the child"]);
     }
 
@@ -731,13 +727,12 @@ mod tests {
 
     #[tokio::test]
     async fn stale_prompt_choice_hits_and_resizes_without_a_prompt_are_ignored() {
-        let (_root, mut app) = fixture().await;
-        let response = question(&mut app, "A question".into(), vec![]);
+        let (_root, mut app, asks) = asking_fixture().await;
+        let response = question(&mut app, &asks, "A question".into(), vec![]).await;
         let cell = Rect::new(0, 0, 1, 1);
         app.render.hits.push((cell, Hit::PromptChoice(0)));
-        drop(response);
-        app.tick();
-        assert!(app.prompts.is_empty());
+        response.abort();
+        observe_until(&mut app, |app| app.prompts.is_empty()).await;
         mouse(&mut app, cell, MouseEventKind::Down(MouseButton::Left));
         app.event(Event::Resize(80, 24));
         assert!(app.prompts.is_empty());
@@ -748,14 +743,14 @@ mod tests {
     /// resize: the selection follows its text, not its rows.
     #[tokio::test]
     async fn streamed_selection_survives_settling_and_resize() {
-        use skyhook::provider::protocol::{AssistantItem, ItemKind};
+        use skyhook_display::provider::protocol::{AssistantItem, ItemKind};
         let (_root, mut app, mut model, _session) = played_fixture().await;
         let (thought, text) = (
             "First thought\nSecond thought",
             "Alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima",
         );
         let full = format!("{text} mike");
-        let asked = ask(app.session().unwrap(), "question");
+        let asked = ask(app.viewer().unwrap(), "question");
         let turn = model.turn().await;
         let left = MouseButton::Left;
         let selection = |app: &App| app.selection.as_ref().map(|s| s.text().to_owned());
@@ -830,7 +825,7 @@ mod tests {
     /// characters were sent; a plain click copies nothing.
     #[tokio::test]
     async fn message_drag_selects_and_copies_only_the_requested_text_including_unicode() {
-        use skyhook::provider::protocol::AssistantItem;
+        use skyhook_display::provider::protocol::AssistantItem;
         let (_root, mut app, mut model, _session) = played_fixture().await;
         let (ascii, unicode) = ("bravo", "e\u{301}界🙂");
         let text = |first, second| format!("Alpha **{first}** omega\n\nAlpha **{second}** omega");

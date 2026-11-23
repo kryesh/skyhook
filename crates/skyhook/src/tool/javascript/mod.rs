@@ -73,8 +73,14 @@ mod tests {
         builder: ToolRegistryBuilder,
     ) -> (TestScope, ToolExecutor, ToolContext) {
         let runtime = TestRuntime::new().await;
-        let spec = crate::job::JobSpec::test(runtime.agent.clone(), "script");
-        let lease = runtime.jobs.create(spec).await.unwrap().test_run().await;
+        let spec = crate::tests::job_spec("script");
+        let lease = runtime
+            .jobs
+            .create(&runtime.agent, spec)
+            .await
+            .unwrap()
+            .test_run()
+            .await;
         let executor = runtime.executor(builder);
         let (context, worker) = runtime.tool_context(lease);
         (
@@ -92,7 +98,12 @@ mod tests {
         let mut builder = ToolRegistryBuilder::default();
         let echo = |_, input: Echo| async move { Ok(input.value) };
         builder
-            .register::<Echo, String, _, _>("echo", "echo", ToolOptions::default(), echo)
+            .register::<Echo>(
+                "echo",
+                "echo",
+                ToolOptions::default().result::<String>(),
+                crate::tests::serving(echo),
+            )
             .unwrap();
         test_runtime(builder).await
     }

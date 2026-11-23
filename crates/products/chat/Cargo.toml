@@ -1,0 +1,17 @@
+[package]
+name = "skyhook-chat"
+description = "Skyhook Chat: a product that needs no workspace, rooted in its host's scratch place"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+skyhook.workspace = true
+skyhook-base.workspace = true
+skyhook-display.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+skyhook-config.workspace = true

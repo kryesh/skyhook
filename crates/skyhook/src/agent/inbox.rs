@@ -1,67 +1,62 @@
-//! An agent's wake window: how long its inbox coalesces work before its loop
-//! takes it, and the counters that hold it open.
+//! An agent's wake window: how long what arrives for it from elsewhere coalesces
+//! before it takes that, and the count of the input it was sent.
 
 use std::time::Duration;
 
-use crate::identity::AgentId;
 use crate::session::{CoreState, Key, SessionStore, Wait};
+use skyhook_display::identity::AgentId;
 
-/// One bounded coalescing window per agent, shared by its inputs and wakes, so
-/// a burst releases as one batch. Its timer runs outside the core.
+/// One bounded coalescing window per agent for its wakes, the deliveries that
+/// arrive from elsewhere, so a burst of them is taken as one batch. Its timer runs
+/// outside the core. Input owes no window: what takes it takes what is pending.
 #[derive(Default)]
 pub(super) struct Window {
-    /// Counts every input and wake; ahead of `released` while a window is open.
+    /// Counts every wake; ahead of `released` while a window is open.
     pub(super) scheduled: u64,
     pub(super) released: u64,
-    /// Counts the inputs among them.
-    inputs: u64,
-    /// `inputs` as of the latest release.
-    pub(super) ready_inputs: u64,
-    /// `ready_inputs` as of the agent's latest request.
+    /// Counts the input sent to the agent.
+    pub(super) inputs: u64,
+    /// `inputs` as of the agent's latest request, so between-turn inbox commands
+    /// do not repeatedly wake it before the driver can take them.
     pub(super) observed_inputs: u64,
 }
 
 impl Window {
-    pub(super) fn schedule(&mut self, input: bool) {
+    pub(super) fn schedule(&mut self) {
         self.scheduled += 1;
-        self.inputs += u64::from(input);
     }
 
-    pub(super) fn release(&mut self) {
-        (self.released, self.ready_inputs) = (self.scheduled, self.inputs);
+    pub(super) fn input(&mut self) {
+        self.inputs += 1;
+    }
+
+    fn release(&mut self) {
+        self.released = self.scheduled;
     }
 
     pub(super) fn settled(&self) -> bool {
         self.released == self.scheduled
     }
-
-    /// Whether an input is scheduled since the latest release.
-    #[cfg(test)]
-    pub(super) fn holds_input(&self) -> bool {
-        self.inputs > self.ready_inputs
-    }
 }
 
-/// How a burst of an agent's inputs and wakes is held to release as one batch.
+/// How a burst of an agent's wakes is held to release as one batch.
 #[derive(Clone)]
 pub(super) enum Coalescing {
-    /// A batch releases `quiet` after the *most recent* event of a burst, so
-    /// events that trickle in (a child's progress reply, then its job completion a
-    /// few milliseconds later) become one wake instead of two. `cap` bounds a
-    /// window from the burst's first event: a steady stream of notifications would
-    /// otherwise reset the quiet timer forever, and both an idle agent's wake and
-    /// `flush_events` (which blocks a turn on the open window) must stay bounded
-    /// regardless of activity.
+    /// A batch releases `quiet` after the *most recent* wake of a burst, so
+    /// deliveries that trickle in (a child's progress reply, then its job completion
+    /// a few milliseconds later) become one wake instead of two. `cap` bounds a
+    /// window from the burst's first wake: a steady stream of notifications would
+    /// otherwise reset the quiet timer forever, and an idle or waiting agent's wake
+    /// must stay bounded regardless of activity.
     Timed { quiet: Duration, cap: Duration },
-    /// Under test: a burst with an input releases at once, and one of wakes for
-    /// each permit the test adds.
+    /// Under test: a burst releases for each permit the test adds.
     #[cfg(test)]
     Held(std::sync::Arc<tokio::sync::Semaphore>),
 }
 
 #[cfg(test)]
 impl Coalescing {
-    /// Releases every event as it arrives.
+    /// Releases every wake as it arrives.
     pub(super) const NONE: Self = Self::Timed {
         quiet: Duration::ZERO,
         cap: Duration::ZERO,
@@ -101,9 +96,9 @@ fn scheduled(agent: &AgentId, since: Option<u64>) -> Wait<Option<u64>> {
     })
 }
 
-/// Release each burst of `agent`'s inputs and wakes as `window` decides: the
-/// window is trailing, so activity restarts the quiet timer instead of being cut
-/// off into the next window. Ends with the agent.
+/// Release each burst of `agent`'s wakes as `window` decides: the window is
+/// trailing, so activity restarts the quiet timer instead of being cut off into
+/// the next window. Ends with the agent.
 pub(super) async fn coalesce(store: SessionStore, agent: AgentId, window: Coalescing) {
     while let Ok(Some(opened)) = store.until(scheduled(&agent, None)).await {
         if !window.wait_out(&store, &agent, opened).await {
@@ -132,13 +127,12 @@ impl Coalescing {
             #[cfg(test)]
             Self::Held(gate) => {
                 let (key, agent) = (Key::Agent(agent.clone()), agent.clone());
-                let input = Wait::on([key], move |state| match state.agents.get(&agent) {
-                    None => Some(false),
-                    Some(facts) => facts.window.holds_input().then_some(true),
+                let gone = Wait::on([key], move |state| {
+                    state.agents.get(&agent).is_none().then_some(false)
                 });
                 tokio::select! {
                     permit = gate.acquire() => permit.map(tokio::sync::SemaphorePermit::forget).is_ok(),
-                    input = store.until(input) => input.unwrap_or(false),
+                    gone = store.until(gone) => gone.unwrap_or(false),
                 }
             }
         }

@@ -70,6 +70,7 @@ pub fn detect(input: impl Read) -> io::Result<Detection> {
 
 /// The JSON value `text` holds under the detection rules, a sequence read as an
 /// array; none when it stays text.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn parse_text(text: &str) -> Option<Value> {
     match detect(text.as_bytes()).ok()? {
         Detection::Object | Detection::Array => serde_json::from_str(text).ok(),
@@ -102,7 +103,7 @@ fn detecting<R: Read>(
     failure: &RefCell<Option<io::Error>>,
 ) -> JsonStreamReader<Tracked<'_, R>> {
     let settings = ReaderSettings {
-        allow_multiple_top_level: true,
+        allow_multi_top_level_values: true,
         max_nesting_depth: Some(DEPTH),
         ..settings()
     };

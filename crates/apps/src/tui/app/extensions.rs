@@ -1,19 +1,18 @@
 use super::events::Work;
-use super::{App, Pane, Phase};
+use super::{App, Pane};
 use crate::tui::model::Tab;
 use crate::tui::render::PageView;
 #[cfg(test)]
 use ratatui::layout::Rect;
-use skyhook::identity::AgentId;
-use skyhook::product::SessionExtension;
-use skyhook::product::page::{Disclosed, Page, Toggle};
+use skyhook_display::identity::AgentId;
+use skyhook_display::product::page::{Disclosed, Page, Toggle};
+use skyhook_display::{PageRead, PageRev, Paged, Refusal};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::task::AbortOnDropHandle;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The built-in inspector keeps its own tab/scroll state while a host view is shown.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -24,17 +23,9 @@ pub enum Shown {
     Extension(usize),
 }
 
-/// A view's page as last read, or why it could not be.
-pub(crate) type Loaded = Result<Arc<Page>, ViewError>;
-
-/// Why a view could not be read.
-#[derive(Clone, Debug, thiserror::Error)]
-pub enum ViewError {
-    #[error(transparent)]
-    Failed(Arc<skyhook::product::Error>),
-    #[error("View refresh timed out")]
-    TimedOut,
-}
+/// A view's page as last read, with the revision the session sent it under, or why it
+/// could not be read.
+pub(crate) type Loaded = Result<(PageRev, Arc<Page>), Refusal>;
 
 /// One refresh at a time; the task ends with the app.
 #[derive(Default)]
@@ -51,15 +42,9 @@ pub(crate) struct Extensions {
 }
 
 impl App {
-    pub(super) fn extension(&self) -> Option<&Arc<dyn SessionExtension>> {
-        match &self.phase {
-            Phase::Open { observation, .. } => Some(&observation.extension),
-            Phase::Draft { .. } => None,
-        }
-    }
-
-    pub fn extension_views(&self) -> &[&'static str] {
-        self.extension().map_or(&[], |extension| extension.views())
+    /// The titles of the product's views of the session.
+    pub fn extension_views(&self) -> &[String] {
+        self.facts().map_or(&[], |facts| &facts.views)
     }
 
     /// Show extension view `view`, a page that shows no conversation: the root agent is
@@ -163,7 +148,7 @@ impl App {
                 .is_none_or(|next| Instant::now() >= next)
     }
 
-    /// Called before painting, but all host code runs in the owned asynchronous task.
+    /// Called before painting, but the page is read in the owned asynchronous task.
     pub fn refresh_extension(&mut self) {
         if !self.extension_due() {
             return;
@@ -171,37 +156,44 @@ impl App {
         let Shown::Extension(view) = self.panel else {
             return;
         };
-        let Phase::Open { observation, .. } = &self.phase else {
-            return;
-        };
-        let (extension, session) = (observation.extension.clone(), observation.session.clone());
         let open = self.extensions.open.get(&view).cloned().unwrap_or_default();
-        let tx = self.tx.clone();
-        let task = tokio::spawn(async move {
-            let refresh = extension.refresh(view, session, open.clone());
-            let result = match tokio::time::timeout(HOOK_TIMEOUT, refresh).await {
-                Ok(result) => result.map_err(|error| ViewError::Failed(Arc::new(error))),
-                Err(_) => Err(ViewError::TimedOut),
-            };
-            let _ = tx.send(Work::ExtensionView { view, open, result });
+        let known = match self.extensions.cache.get(&view) {
+            Some(Ok((rev, _))) => Some(*rev),
+            Some(Err(_)) | None => None,
+        };
+        let paged = Paged {
+            view,
+            open: open.clone(),
+            known,
+        };
+        let task = self.call(paged, move |result| {
+            Some(Work::ExtensionView { view, open, result })
         });
-        self.extensions.refresh = Some(AbortOnDropHandle::new(task));
+        self.extensions.refresh = task.map(AbortOnDropHandle::new);
     }
 
     /// A page read for `open`: one opened or closed since is read again at once.
-    pub(super) fn extension_loaded(&mut self, view: usize, open: Disclosed, result: Loaded) {
+    pub(super) fn extension_loaded(
+        &mut self,
+        view: usize,
+        open: Disclosed,
+        result: Result<PageRead, Refusal>,
+    ) {
         self.extensions.refresh = None;
         let current = self.extensions.open.get(&view).cloned().unwrap_or_default();
         self.extensions.next_refresh = (self.panel == Shown::Extension(view) && current == open)
             .then(|| Instant::now() + REFRESH_INTERVAL);
-        let unchanged = match (self.extensions.cache.get(&view), &result) {
-            (Some(Ok(cached)), Ok(page)) => Arc::ptr_eq(cached, page),
-            // A failure is told by what it says: the same one again keeps its layout.
-            (Some(Err(cached)), Err(error)) => cached.to_string() == error.to_string(),
-            _ => false,
+        let loaded = match result {
+            Ok(PageRead::Unchanged) => None,
+            Ok(PageRead::Changed { rev, page }) => Some(Ok((rev, page))),
+            // The same failure again keeps its layout.
+            Err(error) => match self.extensions.cache.get(&view) {
+                Some(Err(cached)) if *cached == error => None,
+                _ => Some(Err(error)),
+            },
         };
-        if !unchanged {
-            self.extensions.cache.insert(view, result);
+        if let Some(loaded) = loaded {
+            self.extensions.cache.insert(view, loaded);
             self.extensions.page.stale();
         }
         self.dirty = true;
@@ -226,9 +218,9 @@ impl Extensions {
 
 #[cfg(test)]
 mod tests {
-    use super::super::played::{observe_until, played_fixture, spawn_children};
+    use super::super::played::{observe_until, played_fixture_under, spawn_children};
     use super::super::tests::{
-        capture_work, click, draw, draw_sized, draw_sized_buffer, fixture, key, mouse, recv,
+        capture_work, click, draw, draw_sized, draw_sized_buffer, key, mouse, recv, shut_down,
     };
     use super::*;
     use crate::tests::bounded;
@@ -236,14 +228,14 @@ mod tests {
     use crate::tui::commands::Command;
     use crate::tui::editor::TextField;
     use crossterm::event::{KeyCode, KeyModifiers as M, MouseEventKind};
-    use skyhook::product::HookFuture;
-    use skyhook::product::page::{
-        Block, Cell, Column, Detail, Fact, Record, RecordKey, Section, SectionKey,
+    use skyhook::product::{HookFuture, SessionExtension};
+    use skyhook_display::product::page::{
+        Align, Block, Cell, Column, Detail, Fact, Record, RecordKey, Section, SectionKey,
     };
     use tokio::sync::Semaphore;
     use tokio::sync::mpsc;
 
-    const ITEMS: SectionKey = SectionKey("items");
+    const ITEMS: SectionKey = SectionKey::new("items");
 
     /// Two views. Each read reports what it was asked for and waits for a permit; a
     /// section holds `total` records, newest first, of which it supplies what is open.
@@ -268,10 +260,10 @@ mod tests {
                 let total = self.total.load(std::sync::atomic::Ordering::SeqCst);
                 let records = (0..total)
                     .rev()
-                    .take(open.limit(ITEMS).unwrap_or(0))
+                    .take(open.limit(&ITEMS).unwrap_or(0))
                     .map(|item| {
                         let key = RecordKey(item.to_string());
-                        let detail = open.detail(ITEMS, &key).map(|_| {
+                        let detail = open.detail(&ITEMS, &key).map(|_| {
                             vec![Detail {
                                 label: Some("about".to_owned()),
                                 cells: vec![Cell::from(format!("detail of {item}"))],
@@ -304,10 +296,12 @@ mod tests {
                         Column {
                             title: "id".to_owned(),
                             priority: 0,
+                            align: Align::Left,
                         },
                         Column {
                             title: "title".to_owned(),
                             priority: 0,
+                            align: Align::Left,
                         },
                     ],
                     records,
@@ -316,9 +310,12 @@ mod tests {
             })
         }
     }
-    fn install(
-        app: &mut App,
-    ) -> (
+    /// An app open on a played session that carries the mock extension, and what reads
+    /// of its page it is asked for.
+    async fn installed() -> (
+        tempfile::TempDir,
+        App,
+        super::super::played::Model,
         Arc<MockExtension>,
         mpsc::UnboundedReceiver<(usize, Disclosed)>,
     ) {
@@ -328,11 +325,10 @@ mod tests {
             reads,
             total: 60.into(),
         });
-        let Phase::Open { observation, .. } = &mut app.phase else {
-            panic!("opened fixture")
-        };
-        observation.extension = extension.clone();
-        (extension, received)
+        let policy = Arc::new(skyhook::tool::policy::AllowAll);
+        let fixture = played_fixture_under(Some(policy), extension.clone()).await;
+        let (root, app, model, _) = fixture;
+        (root, app, model, extension, received)
     }
     async fn refreshed(rx: &mut mpsc::UnboundedReceiver<Work>) -> Work {
         loop {
@@ -366,8 +362,7 @@ mod tests {
     /// click and cycle with the built-in tabs.
     #[tokio::test]
     async fn extension_views_load_off_render_and_cycle_with_builtin_tabs() {
-        let (_root, mut app) = fixture().await;
-        let (extension, mut reads) = install(&mut app);
+        let (_root, mut app, _model, extension, mut reads) = installed().await;
         let mut work = capture_work(&mut app);
         app.set_tab(Tab::Jobs);
         app.command(Command::NextTab);
@@ -413,7 +408,7 @@ mod tests {
         app.focus = Pane::Content;
         key(&mut app, KeyCode::Char('['), M::NONE);
         assert!(app.panel == Shown::Extension(1));
-        app.session().unwrap().shutdown().await.unwrap();
+        shut_down(&app).await;
     }
 
     /// A page view takes the frame below the tab strip: no sidebar or composer, focus
@@ -421,9 +416,8 @@ mod tests {
     /// agent is viewed again; the conversation keeps them.
     #[tokio::test]
     async fn page_views_take_the_frame_and_the_conversation_keeps_the_chrome() {
-        let (_root, mut app) = fixture().await;
+        let (_root, mut app, ..) = installed().await;
         app.editor.set("saved draft".into());
-        install(&mut app);
         app.prefs.saved.borrow_mut().sidebar = true;
         draw_sized(&mut app, 120, 30);
         let conversation = (app.render.content_rect, app.render.composer_rect);
@@ -446,7 +440,7 @@ mod tests {
         draw_sized(&mut app, 120, 30);
         assert_eq!(app.render.content_rect, conversation.0);
         assert!(app.render.composer_rect.height > 0);
-        app.session().unwrap().shutdown().await.unwrap();
+        shut_down(&app).await;
     }
 
     /// Clicking a section, Enter on a record and clicking "more" each change what the
@@ -454,8 +448,7 @@ mod tests {
     /// while a refresh adds records above it.
     #[tokio::test]
     async fn page_toggles_open_what_the_next_read_supplies_and_survive_new_records() {
-        let (_root, mut app) = fixture().await;
-        let (extension, mut reads) = install(&mut app);
+        let (_root, mut app, _model, extension, mut reads) = installed().await;
         let mut work = capture_work(&mut app);
         app.select_extension(0);
         load(&mut app, &extension, &mut work).await;
@@ -467,7 +460,7 @@ mod tests {
         assert!(app.extension_due(), "a toggle reads the page again at once");
         load(&mut app, &extension, &mut work).await;
         let (_, open) = bounded(reads.recv()).await.unwrap();
-        assert_eq!(open.limit(ITEMS), Some(Disclosed::PAGE));
+        assert_eq!(open.limit(&ITEMS), Some(Disclosed::PAGE));
 
         let record = Toggle::Record(ITEMS, RecordKey("59".to_owned()));
         app.extensions.selected.insert(0, Toggle::Section(ITEMS));
@@ -476,7 +469,7 @@ mod tests {
         key(&mut app, KeyCode::Enter, M::NONE);
         load(&mut app, &extension, &mut work).await;
         let (_, open) = bounded(reads.recv()).await.unwrap();
-        assert!(open.detail(ITEMS, &RecordKey("59".to_owned())).is_some());
+        assert!(open.detail(&ITEMS, &RecordKey("59".to_owned())).is_some());
         assert!(draw_sized(&mut app, 90, 30).contains("detail of 59"));
 
         app.scroll(isize::MAX / 2);
@@ -486,7 +479,7 @@ mod tests {
         click(&mut app, more);
         load(&mut app, &extension, &mut work).await;
         let (_, open) = bounded(reads.recv()).await.unwrap();
-        assert_eq!(open.limit(ITEMS), Some(2 * Disclosed::PAGE));
+        assert_eq!(open.limit(&ITEMS), Some(2 * Disclosed::PAGE));
 
         extension
             .total
@@ -505,15 +498,14 @@ mod tests {
             screen.contains("detail of 59"),
             "the open record stays open: {screen}"
         );
-        app.session().unwrap().shutdown().await.unwrap();
+        shut_down(&app).await;
     }
 
     /// An open record's detail rows close it on click, as an open entry's body does in
     /// the conversation, and the next read no longer asks for its detail.
     #[tokio::test]
     async fn clicking_an_open_records_detail_closes_it() {
-        let (_root, mut app) = fixture().await;
-        let (extension, mut reads) = install(&mut app);
+        let (_root, mut app, _model, extension, mut reads) = installed().await;
         let mut work = capture_work(&mut app);
         let record = Toggle::Record(ITEMS, RecordKey("59".to_owned()));
         let open = app.extensions.open.entry(0).or_default();
@@ -540,9 +532,9 @@ mod tests {
         click(&mut app, detail);
         load(&mut app, &extension, &mut work).await;
         let (_, open) = bounded(reads.recv()).await.unwrap();
-        assert!(open.detail(ITEMS, &RecordKey("59".to_owned())).is_none());
+        assert!(open.detail(&ITEMS, &RecordKey("59".to_owned())).is_none());
         assert!(!draw_sized(&mut app, 90, 30).contains("detail of 59"));
-        app.session().unwrap().shutdown().await.unwrap();
+        shut_down(&app).await;
     }
 
     /// A page that keeps the live agents has them in a column beside it on a wide
@@ -552,7 +544,7 @@ mod tests {
     /// column while the session works, so the page keeps its width when the children end.
     #[tokio::test]
     async fn page_agents_sit_beside_wide_pages_and_below_narrow_ones() {
-        let (_root, mut app, mut model, _session) = played_fixture().await;
+        let (_root, mut app, mut model, ..) = installed().await;
         let (children, turns) = spawn_children(&mut app, &mut model, 3).await;
         for (child, mode) in children.iter().zip(["component", "question", "validate"]) {
             let agent = (app.projection.agents.iter_mut())
@@ -560,7 +552,6 @@ mod tests {
                 .unwrap();
             agent.outline.mode = Some(mode.parse().unwrap());
         }
-        install(&mut app);
         app.select_extension(0);
         let screen = draw_sized(&mut app, 110, 40);
         let (tree, content) = (app.render.tree_rect, app.render.content_rect);
@@ -606,9 +597,8 @@ mod tests {
     /// highlights, and only while the column has the keys.
     #[tokio::test]
     async fn agents_chosen_on_a_page_open_their_conversation() {
-        let (_root, mut app, mut model, _session) = played_fixture().await;
+        let (_root, mut app, mut model, ..) = installed().await;
         let (children, _turns) = spawn_children(&mut app, &mut model, 2).await;
-        install(&mut app);
         app.open_agent(children[0].clone());
         app.select_extension(0);
         let highlighted = |app: &mut App| {
@@ -679,8 +669,7 @@ mod tests {
     #[tokio::test]
     async fn a_toggle_the_page_no_longer_shows_opens_nothing() {
         let record = Toggle::Record(ITEMS, RecordKey("1".to_owned()));
-        let (_root, mut app) = fixture().await;
-        install(&mut app);
+        let (_root, mut app, ..) = installed().await;
         app.select_extension(0);
         draw(&mut app);
         app.extensions.selected.insert(0, record);

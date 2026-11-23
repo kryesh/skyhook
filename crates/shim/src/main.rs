@@ -8,28 +8,31 @@ use std::{
 };
 
 use skyhook_worker::{
-    protocol::{SELF_CHECK, SERVE, serve::serve},
-    target::{Os, Platform, Settings, ShimName, UPLOAD_PREFIX},
+    protocol::{
+        Operations, SELF_CHECK, SERVE,
+        serve::{EXIT_GRACE, serve_standard_streams},
+    },
+    target::{Os, Platform, ShimName, UPLOAD_PREFIX},
 };
 
 #[cfg(not(windows))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// How long an exiting shim waits for its runtime's threads: its connection has
-/// already waited for its calls' blocking work, but a read of its standard input
-/// cannot be cancelled.
-const EXIT_GRACE: Duration = Duration::from_secs(1);
-
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let ran = tokio::runtime::Runtime::new()
-        .map_err(Into::into)
-        .and_then(|runtime| {
-            let ran = runtime.block_on(run(&args));
-            runtime.shutdown_timeout(EXIT_GRACE);
-            ran
-        });
+    // Sized as a daemon's stream process is, for one connection: its calls' file and
+    // process work runs on the blocking pool, and two workers keep one call's async work
+    // from holding up the others.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build();
+    let ran = runtime.map_err(Into::into).and_then(|runtime| {
+        let ran = runtime.block_on(run(&args));
+        runtime.shutdown_timeout(EXIT_GRACE);
+        ran
+    });
     match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -43,13 +46,13 @@ fn main() -> ExitCode {
 async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match args {
         [mode, root] if mode == SERVE => {
-            let settings = Settings {
-                authorization_root: root.clone(),
-            };
             // Beside the connection, never holding it up.
             std::thread::spawn(prune_installed);
-            let served = serve(tokio::io::stdin(), tokio::io::stdout(), settings).await;
-            Ok(served.map(drop)?)
+            Ok(
+                serve_standard_streams::<Operations>(root.clone(), std::convert::identity)
+                    .await
+                    .map(drop)?,
+            )
         }
         [mode, expected] if mode == SELF_CHECK => self_check(expected).await,
         _ => Err(format!("usage: {SERVE} AUTHORIZATION_ROOT | {SELF_CHECK} SHA256").into()),

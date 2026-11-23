@@ -6,9 +6,8 @@ use serde::Deserialize;
 
 use super::{BaseUrl, Dialect, DialectConfig, DialectError, Wire};
 use crate::provider::{
-    ProviderErrorKind,
     codec::{
-        CacheKey, Codec, CodecName, Identity, Locations, SchemaConstraint, StateRole, ToolNames,
+        CacheKey, Codec, Identity, Locations, SchemaConstraint, StateRole, ToolNames,
         UnsignedReasoning,
         chat_completions::{self, EmptyContent, ReasoningReplay, SystemRole},
         path,
@@ -16,6 +15,7 @@ use crate::provider::{
     },
     http::{Transport, headers::HeaderText},
 };
+use skyhook_display::provider::{CodecName, ProviderErrorKind};
 use skyhook_media::ImageLimits;
 
 /// What the service accepts of an image: 6000 px and 20 MiB.
@@ -142,12 +142,13 @@ mod tests {
 
     #[tokio::test]
     async fn key_and_identity_headers_ride_every_request() {
-        let config: Config = crate::yaml::parse("{organization: org_1, project: proj_1}").unwrap();
+        let config: Config =
+            skyhook_config::yaml::parse("{organization: org_1, project: proj_1}").unwrap();
         let head = head(&config, CodecName::Responses, "k").await;
         assert_eq!(head.header("authorization"), ["Bearer k"]);
         assert_eq!(head.header("openai-organization"), ["org_1"]);
         assert_eq!(head.header("openai-project"), ["proj_1"]);
-        assert!(crate::yaml::parse::<Config>("organization: \"bad\\nvalue\"").is_err());
+        assert!(skyhook_config::yaml::parse::<Config>("organization: \"bad\\nvalue\"").is_err());
     }
 
     #[test]
@@ -165,7 +166,8 @@ mod tests {
 
     #[test]
     fn spend_limits_are_billing_not_a_rate_limit() {
-        use crate::provider::{ProviderErrorKind, dialect::tests::rejected};
+        use crate::provider::dialect::tests::rejected;
+        use skyhook_display::provider::ProviderErrorKind;
         let kind = |code| {
             let body = serde_json::json!({"error":{"code":code}});
             rejected(&Config::default(), CodecName::Responses, 429, body, None)

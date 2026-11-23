@@ -4,12 +4,12 @@ use super::entries::Inputs;
 use super::{Entry, EntryKey, Surface, View};
 use crate::tui::commands::Command;
 use crate::tui::format::{Timing, model_label};
-use skyhook::config::RuntimeConfig;
-use skyhook::identity::AgentId;
-use skyhook::provider::protocol::ItemKind;
-use skyhook::provider::{ProviderError, ProviderErrorKind};
-use skyhook::session::Failure;
-use skyhook::session::{
+use skyhook_display::Catalog;
+use skyhook_display::identity::AgentId;
+use skyhook_display::provider::protocol::ItemKind;
+use skyhook_display::provider::{ProviderError, ProviderErrorKind};
+use skyhook_display::session::Failure;
+use skyhook_display::session::{
     FailureRun, ModelPurpose, ProfileSnapshot, RequestFailure, RequestPhase, RequestRecord,
     RequestSeq,
 };
@@ -142,17 +142,20 @@ fn listing(runs: &[Run]) -> String {
 }
 
 /// What its card's title leaves unsaid of where `record` was sent: its purpose and
-/// reasoning effort, then the API root and codec its model is configured with now,
-/// while it still is.
-fn sent(record: &RequestRecord, config: &RuntimeConfig) -> [String; 2] {
+/// reasoning effort, then the API root and codec its model is configured with in the
+/// session's catalog, where it is and its host discloses them.
+fn sent(record: &RequestRecord, catalog: &Catalog) -> [String; 2] {
     let ProfileSnapshot { name, profile } = &record.profile;
     let compaction = (record.purpose == ModelPurpose::Compaction).then(|| "compaction".to_owned());
     let reasoning = profile
         .reasoning
         .map(|effort| format!("reasoning {effort}"));
     let request: Vec<_> = compaction.into_iter().chain(reasoning).collect();
-    let endpoint = config.endpoint(name);
-    let endpoint = endpoint.map(|(root, codec)| format!("{root} · {codec}"));
+    let backend = catalog
+        .models
+        .get(name)
+        .and_then(|model| model.backend.as_ref());
+    let endpoint = backend.map(|backend| format!("{} · {}", backend.root, backend.codec));
     [request.join(" · "), endpoint.unwrap_or_default()]
 }
 
@@ -250,7 +253,7 @@ pub(super) fn retry_entry(
             report: report.clone(),
         }));
         // The hint follows any partial response, so it is not buried.
-        report.body(&sent(record, inputs.config), &runs, &partial)
+        report.body(&sent(record, inputs.catalog), &runs, &partial)
     };
     let mut entry = Entry::disclosed(key, title, open, surface, body);
     entry.timing = timing;

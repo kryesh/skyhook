@@ -1,21 +1,31 @@
 //! `config.yaml` as the applications layer it: the main configuration, checked against
 //! the host capabilities of the product it is loaded to run, if any.
 
-use super::LayeredConfig;
-use skyhook::config::Refused;
-use skyhook::launch::config::HostConfig;
-use skyhook::tool::policy::HostCapabilityDeclaration;
+use super::loader::{Absent, ConfigFile, Layered};
+use skyhook::config::{Config, Refused};
+use skyhook::target::Routes;
+use skyhook_display::tool::policy::HostCapabilityDeclaration;
 
-impl LayeredConfig for HostConfig {
-    /// The host capabilities the product to run declares; none where the file is read
-    /// for something no product's grants bear on.
-    type Context<'a> = Option<&'a [HostCapabilityDeclaration]>;
+const FILE: ConfigFile = ConfigFile {
+    name: skyhook_config::paths::CONFIG_FILE,
+    absent: Absent::Refused,
+};
 
-    const FILE_NAME: &'static str = "config.yaml";
-    const NAMED_ENTRIES: &'static [&'static str] = &["providers", "modes", "targets", "mcp"];
-
-    fn check(&self, declared: Self::Context<'_>, complete: bool) -> Vec<Refused> {
-        self.config.refusals(declared, complete)
+/// `config.yaml` as a [`Config`]. `declared` are the host capabilities the product to
+/// run declares; none where the file is read for something no product's grants bear on.
+pub(crate) fn host(
+    declared: Option<&[HostCapabilityDeclaration]>,
+) -> Layered<impl Fn(&Config, bool) -> Vec<Refused>> {
+    Layered {
+        file: FILE,
+        check: move |config: &Config, complete| {
+            let routes = if complete {
+                Routes::Complete
+            } else {
+                Routes::Layer
+            };
+            config.refusals(declared, routes)
+        },
     }
 }
 
@@ -25,30 +35,42 @@ mod tests {
     // Loader tests use injected candidate paths rather than mutating process environment.
 
     use super::*;
-    use crate::config::loader::{self, tests::write};
-    use crate::config::{LayerResolutionError, ResolvedConfig, resolve_layers};
+    use crate::config::loader::tests::{Fixture, write};
+    use crate::config::loader::{LayerResolutionError, ResolvedConfig};
     use serde_json::Value;
     use skyhook::config::Config;
-    use skyhook::provider::dialect::{AuthStatus, ConfigHome, LoginError};
-    use skyhook::target::SshAuth;
-    use skyhook::tool::policy::CapabilitySet;
+    use skyhook::provider::dialect::{CheckError, ConfigHome, LoginError};
+    use skyhook_config::target::SshAuth;
+    use skyhook_display::tool::policy::CapabilitySet;
     use std::path::{Path, PathBuf};
 
     async fn resolve_paths(
         workspace: &Path,
         explicit: Option<&Path>,
         candidates: Vec<PathBuf>,
-    ) -> Result<ResolvedConfig<HostConfig>, LayerResolutionError> {
-        loader::resolve_paths::<HostConfig>(workspace, explicit, candidates, None).await
+    ) -> Result<ResolvedConfig<Config>, LayerResolutionError> {
+        let host = host(None);
+        host.resolve_paths(workspace, explicit, candidates).await
+    }
+
+    /// `config.yaml` resolved from `f`'s candidates and workspace, for no product.
+    async fn resolve(f: &Fixture) -> Result<ResolvedConfig<Config>, LayerResolutionError> {
+        resolve_paths(&f.workspace, None, f.candidates()).await
+    }
+
+    /// `config.yaml` as `explicit` alone holds it.
+    async fn explicit(
+        workspace: &Path,
+        explicit: &Path,
+    ) -> Result<ResolvedConfig<Config>, LayerResolutionError> {
+        host(None).resolve(workspace, Some(explicit)).await
     }
 
     const PROVIDER: &str = "providers:\n  local:\n    dialect: compatible\n    base_url: https://example.com/v1\n    codec: chat_completions\n";
     const CONFIG: &str = "providers:\n  local:\n    dialect: compatible\n    base_url: https://example.com/v1\n    codec: chat_completions\n    models:\n      main:\n        model: test\n        max_context: 4096\n        max_output: 512\n";
 
-    type Fixture = loader::tests::Fixture<HostConfig>;
-
     fn normalized(config: &Config) -> Value {
-        skyhook::yaml::from_str(&config.to_yaml().unwrap()).unwrap()
+        skyhook_config::yaml::from_str(&config.to_yaml().unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -65,8 +87,8 @@ mod tests {
         tokio::fs::write(&path, text).await.unwrap();
         // A relative --config path must still produce absolute process directories.
         let relative = path.strip_prefix(&current).unwrap();
-        let resolved = resolve_layers::<HostConfig>(Path::new("."), Some(relative), None);
-        let config = resolved.await.unwrap().config.config;
+        let resolved = explicit(Path::new("."), relative);
+        let config = resolved.await.unwrap().config;
         let work = root.path().join("work");
         let cwd = |name: &str| serde_json::to_value(&config.mcp[name]).unwrap()["cwd"].clone();
         assert_eq!(cwd("relative"), serde_json::to_value(work).unwrap());
@@ -77,8 +99,7 @@ mod tests {
         assert!(matches!(login("missing"), Err(LoginError::Unknown(_))));
         assert!(matches!(login("keyed"), Err(LoginError::Unmanaged { .. })));
         // A selected file is named in the login a request asks for.
-        let AuthStatus::LoginRequired(required) = login("sub").unwrap().status().await.unwrap()
-        else {
+        let Err(CheckError::Required(required)) = login("sub").unwrap().check().await else {
             panic!("nothing was saved");
         };
         assert_eq!(required.command.home, ConfigHome::File(path.clone()));
@@ -88,7 +109,7 @@ mod tests {
     /// other refusal, and its diagnostic names the cause.
     #[tokio::test]
     async fn config_refusals_fall_back() {
-        let f = Fixture::new();
+        let f = Fixture::new(FILE);
         write(&f.home, CONFIG);
         for (bytes, cause) in [
             ("unrecognized: 1", "unknown field"),
@@ -102,8 +123,7 @@ mod tests {
             ),
         ] {
             write(&f.xdg, bytes);
-            let resolved = f
-                .resolve(None)
+            let resolved = resolve(&f)
                 .await
                 .unwrap_or_else(|error| panic!("{bytes:?}: {error}"));
             assert_eq!(resolved.report.sources, std::slice::from_ref(&f.home));
@@ -123,7 +143,7 @@ mod tests {
     /// the route it names waits on the workspace to define it.
     #[tokio::test]
     async fn a_candidate_with_an_unresolved_route_is_still_checked() {
-        let f = Fixture::new();
+        let f = Fixture::new(FILE);
         let target = |ssh| {
             format!(
                 "{CONFIG}targets:\n  box:\n    host: box\n    via: jump\n    transport: {{ssh: {ssh}}}\n"
@@ -132,7 +152,7 @@ mod tests {
         write(&f.xdg, target("{password: ''}"));
         write(&f.home, target("{}"));
         write(&f.local, targets(&[("jump", None)]));
-        let resolved = f.resolve(None).await.unwrap();
+        let resolved = resolve(&f).await.unwrap();
         assert_eq!(resolved.report.sources, [f.home.clone(), f.local.clone()]);
         let diagnostics = &resolved.report.diagnostics;
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
@@ -150,15 +170,14 @@ mod tests {
     /// product, a grant of one is not refused.
     #[tokio::test]
     async fn host_capabilities_are_checked_only_against_a_product() {
-        let f = Fixture::new();
+        let f = Fixture::new(FILE);
         write(
             &f.xdg,
             format!("{CONFIG}modes:\n  research:\n    capabilities: [read, host.research]\n"),
         );
         let resolve = async |declared: Option<Vec<HostCapabilityDeclaration>>| {
-            let candidates = vec![f.xdg.clone()];
-            loader::resolve_paths::<HostConfig>(&f.workspace, None, candidates, declared.as_deref())
-                .await
+            let (host, candidates) = (host(declared.as_deref()), vec![f.xdg.clone()]);
+            host.resolve_paths(&f.workspace, None, candidates).await
         };
         resolve(None).await.unwrap();
         let refused = resolve(Some(Vec::new())).await.unwrap_err().to_string();
@@ -170,10 +189,10 @@ mod tests {
 
     #[tokio::test]
     async fn failed_candidates_are_reported_if_no_usable_config_exists() {
-        let f = Fixture::new();
+        let f = Fixture::new(FILE);
         write(&f.xdg, "max_child_depth: not-a-number");
         write(&f.home, "[broken");
-        let error = f.resolve(None).await.unwrap_err();
+        let error = resolve(&f).await.unwrap_err();
         assert_matches!(error, LayerResolutionError::Resolution { .. });
         assert_eq!(error.report().diagnostics.len(), 2);
         let message = error.to_string();
@@ -183,7 +202,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_workspace_is_always_fatal_and_retains_fallback_diagnostics() {
-        let f = Fixture::new();
+        let f = Fixture::new(FILE);
         write(&f.home, CONFIG);
         let invalid: [&[u8]; 15] = [
             b"[invalid",
@@ -206,81 +225,72 @@ mod tests {
         ];
         for bytes in invalid {
             write(&f.local, bytes);
-            let error = f.resolve(None).await.unwrap_err();
+            let error = resolve(&f).await.unwrap_err();
             assert_eq!(error.report().diagnostics.len(), 1, "{bytes:?}");
             assert!(error.to_string().contains(f.local.to_str().unwrap()));
         }
         // An explicit file must be a nonempty mapping too.
         for document in ["", "null", "scalar", "{}"] {
             write(&f.local, document);
-            assert!(
-                resolve_layers::<HostConfig>(&f.workspace, Some(&f.local), None)
-                    .await
-                    .is_err()
-            );
+            assert!(explicit(&f.workspace, &f.local).await.is_err());
         }
         // An empty mapping overlay is a no-op.
-        assert!(f.resolve(None).await.is_ok());
+        assert!(resolve(&f).await.is_ok());
         // An empty user candidate configures nothing, so discovery moves on.
         write(&f.xdg, "{}");
-        let resolved = f.resolve(None).await.unwrap();
+        let resolved = resolve(&f).await.unwrap();
         assert_eq!(resolved.report.sources[0], f.home);
         std::fs::remove_file(&f.local).unwrap();
         std::fs::create_dir(&f.local).unwrap();
-        assert!(f.resolve(None).await.is_err());
+        assert!(resolve(&f).await.is_err());
     }
 
     #[tokio::test]
     async fn explicit_file_is_isolated_even_from_nonexistent_workspace() {
-        let f = Fixture::new();
+        let f = Fixture::new(FILE);
         write(&f.xdg, "[broken");
         write(&f.local, "[broken");
         write(&f.home, CONFIG);
-        let resolved =
-            resolve_layers::<HostConfig>(&f.workspace.join("does-not-exist"), Some(&f.home), None)
-                .await
-                .unwrap();
+        let absent = f.workspace.join("does-not-exist");
+        let resolved = explicit(&absent, &f.home).await.unwrap();
         assert_eq!(resolved.report.sources, std::slice::from_ref(&f.home));
         assert!(resolved.report.diagnostics.is_empty());
         assert_eq!(
-            normalized(&resolved.config.config)["providers"]["local"]["models"]
+            normalized(&resolved.config)["providers"]["local"]["models"]
                 .as_object()
                 .unwrap()
                 .len(),
             1
         );
         write(&f.home, "[broken");
-        let error = f.resolve(None).await.unwrap_err();
+        let error = resolve(&f).await.unwrap_err();
         assert!(error.to_string().contains(f.local.to_str().unwrap()));
         let error = resolve_paths(&f.workspace, Some(&f.home), Vec::new())
             .await
             .unwrap_err();
         assert_eq!(error.report().diagnostics.len(), 1);
         std::fs::remove_file(&f.home).unwrap();
-        assert!(
-            resolve_layers::<HostConfig>(&f.workspace, Some(&f.home), None)
-                .await
-                .is_err()
-        );
+        assert!(explicit(&f.workspace, &f.home).await.is_err());
     }
 
     #[tokio::test]
     async fn named_entries_replace_whole_and_keep_their_layer() {
-        let f = Fixture::new();
+        let f = Fixture::new(FILE);
         write(
             &f.xdg,
             format!(
                 "{CONFIG}    api_key: {{env: USER_KEY}}\n  retained:\n    dialect: codex\n    codec: responses\nmcp:\n  inherited:\n    transport: stdio\n    start_command: [old]\n    cwd: user-work\n  user-default:\n    transport: stdio\n    start_command: [old]\n  changed:\n    transport: stdio\n    start_command: [old, arg]\n    startup_timeout_secs: 77\n    env: {{A: a}}\ntargets:\n  changed:\n    host: old\n    transport:\n      ssh:\n        user: old-user\n        port: 2222\n        key: /old-key\n    workspace: /old\n    via: retained\n  retained:\n    host: other\n    transport: {{ssh: {{}}}}\nmodes:\n  changed:\n    capabilities: [read, exec]\n    instructions: old\n  retained:\n    capabilities: [read]\n"
             ),
         );
+        std::fs::create_dir(&f.home).unwrap(); // A successful XDG candidate prevents this read error.
         write(
             &f.local,
             "providers:\n  local:\n    dialect: compatible\n    codec: chat_completions\n    base_url: https://other.example/v1\n  added:\n    dialect: codex\n    codec: responses\nmcp:\n  changed:\n    transport: stdio\n    start_command: [new]\n    cwd: workspace-work\n  workspace-default:\n    transport: stdio\n    start_command: [new]\ntargets:\n  remote:\n    host: host\n    transport:\n      ssh:\n        key: origin-key\n    workspace: remote-work\n  changed:\n    host: new\n    transport: {ssh: {}}\ndefault_mode: retained\nmodes:\n  changed:\n    capabilities: []\n",
         );
-        let resolved = f.resolve(None).await.unwrap();
+        let resolved = resolve(&f).await.unwrap();
         assert_eq!(resolved.report.sources, [f.xdg.clone(), f.local.clone()]);
         assert!(resolved.report.diagnostics.is_empty());
-        let config = &resolved.config.config;
+        let config = &resolved.config;
         // A replaced entry keeps its place; one only the workspace names follows.
         let providers: Vec<_> = config.providers.keys().map(|name| name.as_str()).collect();
         assert_eq!(providers, ["local", "retained", "added"]);
@@ -304,7 +314,7 @@ mod tests {
         assert!(raw("user-default").get("cwd").is_none());
         assert!(raw("workspace-default").get("cwd").is_none());
         // Only MCP cwd follows its file; these keep their own meaning.
-        let remote = &config.targets.entries["remote"];
+        let remote = &config.targets.entries["remote"].target;
         assert_eq!(remote.workspace, "remote-work".into());
         let origin_key = SshAuth::Key {
             path: "origin-key".into(),
@@ -312,7 +322,7 @@ mod tests {
         };
         assert_eq!(remote.transport.ssh().unwrap().auth, origin_key);
         assert!(config.targets.entries.contains_key("retained"));
-        let changed = &config.targets.entries["changed"];
+        let changed = &config.targets.entries["changed"].target;
         assert_eq!(
             (&*changed.host, &changed.workspace, &changed.via),
             ("new", &".".into(), &None)
@@ -333,8 +343,8 @@ mod tests {
         let startup = |name: &str| config.mcp[name].startup_timeout();
         assert_eq!(startup("changed"), startup("inherited"));
         // Alone, an explicit file names a mode nothing declares, which sealing refuses.
-        let alone = resolve_layers::<HostConfig>(&f.workspace, Some(&f.local), None);
-        let alone = alone.await.unwrap().config.config;
+        let alone = explicit(&f.workspace, &f.local);
+        let alone = alone.await.unwrap().config;
         assert_eq!(
             alone.providers["added"].home,
             ConfigHome::File(f.local.clone())
@@ -350,13 +360,13 @@ mod tests {
             "modes:\n  changed:\n    instructions: new\n",
         ] {
             write(&f.local, partial);
-            assert!(f.resolve(None).await.is_err(), "{partial}");
+            assert!(resolve(&f).await.is_err(), "{partial}");
         }
     }
 
     #[tokio::test]
     async fn resolution_neither_requires_secrets_nor_runs_commands_and_dump_tracks_overrides() {
-        let f = Fixture::new();
+        let f = Fixture::new(FILE);
         let marker = f.workspace.join("command-ran");
         write(
             &f.xdg,
@@ -365,13 +375,13 @@ mod tests {
                 marker.display()
             ),
         );
-        let mut resolved = f.resolve(None).await.unwrap();
+        let mut resolved = resolve(&f).await.unwrap();
         assert!(resolved.report.diagnostics.is_empty());
-        let dump = resolved.config.config.to_yaml().unwrap();
+        let dump = resolved.config.to_yaml().unwrap();
         assert!(dump.contains("env: SKYHOOK_NONEXISTENT_TEST_RESOLUTION_KEY"));
-        resolved.config.config.max_child_depth = 9;
-        resolved.config.config.modes[0].capabilities = CapabilitySet::empty().try_into().unwrap();
-        let config = Config::from_yaml(&resolved.config.config.to_yaml().unwrap()).unwrap();
+        resolved.config.max_child_depth = 9;
+        resolved.config.modes[0].capabilities = CapabilitySet::empty().try_into().unwrap();
+        let config = Config::from_yaml(&resolved.config.to_yaml().unwrap()).unwrap();
         assert_eq!(config.max_child_depth, 9);
         assert!(config.modes[0].capabilities.set().is_empty());
         assert!(!marker.exists());
@@ -379,7 +389,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_order_survives_merging_dumping_and_runtime_admission() {
-        let f = Fixture::new();
+        let f = Fixture::new(FILE);
         let model = |name: &str, id: &str| {
             format!(
                 "      '{name}':\n        model: '{id}'\n        max_context: 4096\n        max_output: 512\n"
@@ -396,8 +406,8 @@ mod tests {
         ]
         .concat();
         write(&f.local, format!("{PROVIDER}    models:\n{models}"));
-        let resolved = f.resolve(None).await.unwrap();
-        let config = Config::from_yaml(&resolved.config.config.to_yaml().unwrap()).unwrap();
+        let resolved = resolve(&f).await.unwrap();
+        let config = Config::from_yaml(&resolved.config.to_yaml().unwrap()).unwrap();
         let runtime = config.into_runtime().unwrap();
         assert_eq!(
             runtime
@@ -427,15 +437,15 @@ mod tests {
     /// A route may span layers: the workspace supplies hops a user target names.
     #[tokio::test]
     async fn target_routes_resolve_across_layers() {
-        let f = Fixture::new();
+        let f = Fixture::new(FILE);
         write(&f.xdg, targets(&[("a", Some("b"))]));
         write(&f.local, targets(&[("b", Some("c")), ("c", None)]));
-        let resolved = f.resolve(None).await.unwrap();
+        let resolved = resolve(&f).await.unwrap();
         assert!(resolved.report.diagnostics.is_empty());
-        let targets = &resolved.config.config.targets.entries;
+        let targets = &resolved.config.targets.entries;
         let hops = targets
             .iter()
-            .map(|(name, target)| (&**name, target.via.as_deref()));
+            .map(|(name, target)| (&**name, target.target.via.as_deref()));
         let expected = [("a", Some("b")), ("b", Some("c")), ("c", None)];
         assert_eq!(hops.collect::<Vec<_>>(), expected);
     }
@@ -447,7 +457,7 @@ mod tests {
             targets(&[("a", Some("a"))]),
             targets(&[("a", Some("b")), ("b", Some("a"))]),
         ] {
-            let f = Fixture::new();
+            let f = Fixture::new(FILE);
             write(&f.xdg, config);
             write(&f.home, CONFIG);
             let error = resolve_paths(&f.workspace, Some(&f.xdg), Vec::new())
@@ -468,10 +478,10 @@ mod tests {
             targets(&[("a", Some("b"))]),
             targets(&[("a", Some("b")), ("b", None)]),
         ] {
-            let f = Fixture::new();
+            let f = Fixture::new(FILE);
             write(&f.xdg, user);
             write(&f.local, targets(&[("b", Some("a"))]));
-            let error = f.resolve(None).await.unwrap_err();
+            let error = resolve(&f).await.unwrap_err();
             let headline = format!(
                 "the config.yaml merged from {}, {} is invalid",
                 f.xdg.display(),

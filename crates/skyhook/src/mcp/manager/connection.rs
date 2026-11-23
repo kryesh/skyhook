@@ -4,8 +4,9 @@ use super::super::{
     transport::{self, Client, OwnedProcess},
 };
 use super::{McpError, StartupError, catalog::discover};
+use crate::target::RootMachine;
 use rmcp::{Peer, RoleClient, model::Tool};
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -19,9 +20,11 @@ struct Resources {
 
 impl Resources {
     async fn shutdown(mut self) {
-        // Kill/reap owned commands even if remote protocol cleanup stalls.
+        // Stop owned commands even if remote protocol cleanup stalls: their root
+        // has killed and reaped them once it answers, and one that never does has
+        // its command's call dropped.
         if let Some(process) = &mut self.process {
-            process.shutdown().await;
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, process.shutdown()).await;
         }
         if let Some(mut client) = self.client {
             let _ = client.close_with_timeout(CLOSE_TIMEOUT).await;
@@ -61,10 +64,10 @@ impl Server {
     }
 }
 
-/// Start one server, failing with a timeout once `deadline` completes.
+/// Start one server on `root`, failing with a timeout once `deadline` completes.
 pub(super) async fn connect_one(
     config: McpServerConfig,
-    workspace: &Path,
+    root: &RootMachine,
     cancel: CancellationToken,
     deadline: impl Future<Output = ()>,
 ) -> Option<Result<(Vec<Tool>, Server), StartupError>> {
@@ -76,7 +79,7 @@ pub(super) async fn connect_one(
         client: None,
     };
     let startup = async {
-        let client = transport::connect(&config, workspace, &mut resources.process).await?;
+        let client = transport::connect(&config, root, &mut resources.process).await?;
         let client = resources.client.insert(client);
         Ok::<_, StartupError>((client.peer().clone(), discover(client).await?))
     };
@@ -106,10 +109,11 @@ pub(super) async fn connect_one(
 #[cfg(test)]
 mod tests {
     use super::super::tests::assert_process_reaped;
-    use super::super::tests::{Fixture, connect, fixture_call, server, shutdown, wait_for_file};
-    use super::super::{STARTUP_CONCURRENCY, StartupError};
+    use super::super::tests::{
+        Fixture, connect, fixture_call, is, root, server, shutdown, start, wait_for_file,
+    };
+    use super::super::{McpManager, STARTUP_CONCURRENCY, ServerEntry, StartupError};
     use super::McpError;
-    use crate::mcp::manager::McpManager;
     use crate::tests::bounded;
     use serde_json::{Value, json};
     use std::{collections::BTreeMap, time::Duration};
@@ -199,19 +203,38 @@ server.serve_forever()
         with_env(config, "MCP_TEST_READY", fixture.path("ready"))
     }
 
+    /// The HTTP fixture's server, run by this process rather than by a session, and the
+    /// configuration that reaches it, which names no command.
+    async fn external_http(fixture: &Fixture) -> (tokio::process::Child, Value) {
+        let mut config = http_fixture_config(fixture, 0);
+        let argv: Vec<String> = serde_json::from_value(config["start_command"].clone()).unwrap();
+        let env: BTreeMap<String, String> = serde_json::from_value(config["env"].clone()).unwrap();
+        let child = tokio::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .envs(&env)
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_file(&fixture.directory.path().join("ready")).await;
+        let port = std::fs::read_to_string(fixture.path("ready")).unwrap();
+        config["url"] = json!(format!("http://127.0.0.1:{port}/mcp"));
+        for launch in ["start_command", "cwd", "env"] {
+            config.as_object_mut().unwrap().remove(launch);
+        }
+        (child, config)
+    }
+
     #[tokio::test]
     async fn startup_timeout_reaps_owned_stdio_child() {
         let fixture = Fixture::new();
         let config = server(hanging(&fixture));
         // The deadline expires once the child it must reap is running.
         let pid = fixture.directory.path().join("pid");
-        let workspace = std::env::temp_dir();
-        let connect = super::connect_one(
-            config,
-            &workspace,
-            CancellationToken::new(),
-            wait_for_file(&pid),
-        );
+        let root = root(&std::env::temp_dir());
+        let connect =
+            super::connect_one(config, &root, CancellationToken::new(), wait_for_file(&pid));
         let result = bounded(connect).await;
         assert!(matches!(
             result,
@@ -299,9 +322,9 @@ server.serve_forever()
         let config = with_env(config, "MCP_TEST_HTTP_HANG", "1".into());
         let configs = BTreeMap::from([("fixture".to_owned(), server(config))]);
         let cancel = CancellationToken::new();
-        let capabilities = crate::tool::policy::CapabilitySet::default();
+        let capabilities = skyhook_display::tool::policy::CapabilitySet::default();
         let workspace = std::env::temp_dir();
-        let connect = McpManager::connect(&configs, &capabilities, &workspace, cancel.clone());
+        let connect = start(&configs, &capabilities, &workspace, cancel.clone());
         let methods = || std::fs::read_to_string(fixture.path("http-counts")).unwrap_or_default();
         // Abandon startup once discovery hangs inside an established session.
         let cancel_when_hung = async {
@@ -321,23 +344,8 @@ server.serve_forever()
     #[tokio::test]
     async fn shutdown_does_not_terminate_an_externally_managed_http_server() {
         let fixture = Fixture::new();
-        let mut config = http_fixture_config(&fixture, 0);
-        let argv: Vec<String> = serde_json::from_value(config["start_command"].clone()).unwrap();
-        let env: BTreeMap<String, String> = serde_json::from_value(config["env"].clone()).unwrap();
-        let mut child = tokio::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .envs(&env)
-            .kill_on_drop(true)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        wait_for_file(&fixture.directory.path().join("ready")).await;
-        let port: u16 = std::fs::read_to_string(fixture.path("ready"))
-            .unwrap()
-            .parse()
-            .unwrap();
-        config["url"] = json!(format!("http://127.0.0.1:{port}/mcp"));
+        let (mut child, external) = external_http(&fixture).await;
+        let mut config = external.clone();
         // If a reachable endpoint incorrectly triggers a launch, it fails visibly.
         config["start_command"] = json!([fixture.path("must-not-be-executed")]);
         let manager = connect(config).await;
@@ -349,11 +357,7 @@ server.serve_forever()
             "manager does not own existing HTTP server"
         );
         // Establish a fresh session to verify that the external server still works.
-        config = http_fixture_config(&fixture, port);
-        for launch in ["start_command", "cwd", "env"] {
-            config.as_object_mut().unwrap().remove(launch);
-        }
-        let second = connect(config).await;
+        let second = connect(external).await;
         assert_eq!(second.catalog().len(), 2, "{:?}", second.warnings());
         shutdown(&second).await;
         child.kill().await.unwrap();
@@ -376,9 +380,9 @@ server.serve_forever()
             .map(|(name, config)| (name, server(config)))
             .collect();
         let cancel = CancellationToken::new();
-        let capabilities = crate::tool::policy::CapabilitySet::default();
+        let capabilities = skyhook_display::tool::policy::CapabilitySet::default();
         let workspace = std::env::temp_dir();
-        let connect = McpManager::connect(&configs, &capabilities, &workspace, cancel.clone());
+        let connect = start(&configs, &capabilities, &workspace, cancel.clone());
         let cancel_when_started = async {
             for fixture in &started {
                 wait_for_file(&fixture.directory.path().join("pid")).await;
@@ -430,5 +434,72 @@ server.serve_forever()
         assert!(unrelated.try_wait().unwrap().is_none());
         unrelated.kill().await.unwrap();
         unrelated.wait().await.unwrap();
+    }
+
+    /// On a root its host connects, a server's command runs and its endpoint is
+    /// reached where the root is served: a stdio server and an HTTP server each
+    /// answer a call over the root's connection. Once that connection is lost its
+    /// root has stopped both commands: the stdio server's next call finds its transport
+    /// closed and the HTTP server's is refused, while an HTTP server whose command the
+    /// session did not run answers over the root's next connection.
+    #[tokio::test]
+    async fn servers_run_on_a_connected_root_and_end_with_its_connection() {
+        let (stdio, http, outside) = (Fixture::new(), Fixture::new(), Fixture::new());
+        let (mut outside, external) = external_http(&outside).await;
+        let served = tempfile::tempdir().unwrap();
+        let connector = crate::remote::ServingConnector::serving(served.path());
+        let (catalog, passwords, session) = Default::default();
+        let runtime = crate::tests::TestRuntime::new().await;
+        let (remote, root) = crate::remote::RemoteManager::connected(
+            catalog,
+            passwords,
+            session,
+            connector.clone(),
+            None,
+            runtime.jobs.clone(),
+        );
+        let root = crate::target::RootMachine::Connected(root);
+        let port = crate::tests::RefusedPort::new();
+        let started = http_fixture_config(&http, port.address().port());
+        let configs = [
+            ("stdio", stdio.config()),
+            ("http", started),
+            ("external", external),
+        ]
+        .map(|(name, config)| (name.to_owned(), server(config)));
+        let (configs, capabilities) = (BTreeMap::from(configs), Default::default());
+        let started = McpManager::connect(&configs, &capabilities, &root, Default::default());
+        let manager = bounded(started).await.unwrap();
+        assert!(manager.warnings().is_empty(), "{:?}", manager.warnings());
+        let call = |server| manager.call(server, "echo", Default::default(), Default::default());
+        for server in ["stdio", "http", "external"] {
+            bounded(call(server)).await.unwrap();
+        }
+        let ran = connector.served();
+        for operation in ["Service", "Exchange"] {
+            assert!(ran.iter().any(|ran| ran == operation), "{ran:?}");
+        }
+
+        let pids = [stdio.pid(), http.pid()];
+        connector.cut();
+        for pid in pids {
+            assert_process_reaped(pid).await;
+        }
+        let ServerEntry::Connected { server, .. } = &manager.servers["stdio"] else {
+            panic!("the stdio server is connected")
+        };
+        bounded(async {
+            while !server.peer.is_transport_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let closed = bounded(call("stdio")).await.unwrap_err();
+        assert!(is(&closed, McpError::TransportClosed), "{closed:?}");
+        bounded(call("http")).await.unwrap_err();
+        bounded(call("external")).await.unwrap();
+        shutdown(&manager).await;
+        remote.shutdown().await;
+        outside.kill().await.unwrap();
     }
 }

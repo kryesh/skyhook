@@ -33,7 +33,7 @@ impl ToolExecutor {
             crate::job::CancellationToken::new(),
             self.diagnostic_viewer(),
             crate::job::output::OutputOptions::Model {
-                kind: crate::job::ViewKind::Response,
+                kind: skyhook_display::job::ViewKind::Response,
                 reader: None,
                 fit: crate::job::output::Fit::Preview,
                 reach: None,
@@ -69,8 +69,20 @@ impl ToolExecutor {
         purpose: CollectionPurpose,
         reader: Option<JobId>,
     ) -> Reported {
+        let jobs = &self.shared.jobs;
         let (job, policy, produced) = match started {
             StartedExecution::Foreground(job, policy, produced) => (job, policy, produced),
+            StartedExecution::Failed(job, error) => {
+                let acknowledges = match jobs.wait_foreground(job, reader).await {
+                    Ok((_, presented)) => presented,
+                    Err(error) => return Err(job_error(error)).into(),
+                };
+                return Reported {
+                    outcome: Err(error),
+                    acknowledges,
+                    policy: ToolResultPolicy::Value,
+                };
+            }
             StartedExecution::Background(launched) => {
                 let value = launched
                     .metadata_view(self.diagnostic_viewer())
@@ -84,7 +96,6 @@ impl ToolExecutor {
                 .into();
             }
         };
-        let jobs = &self.shared.jobs;
         let (envelope, delivery) = match jobs.wait_foreground(job, reader).await {
             Ok(waited) => waited,
             Err(error) => return Err(job_error(error)).into(),
@@ -96,7 +107,8 @@ impl ToolExecutor {
             };
             return Ok(released(job, view)).into();
         }
-        let result = match jobs.saved_result(&envelope, Some(&produced)).await {
+        let produced = produced.as_ref().map(|produced| produced as _);
+        let result = match jobs.saved_result(&envelope, produced).await {
             Ok(result) => result,
             Err(error) => return Err(job_error(error)).into(),
         };
@@ -111,7 +123,7 @@ impl ToolExecutor {
     fn finished_result(
         &self,
         job: JobId,
-        envelope: crate::job::JobEnvelope,
+        envelope: skyhook_display::job::JobEnvelope,
         result: Option<ToolOutput>,
         purpose: CollectionPurpose,
         policy: ToolResultPolicy,
@@ -167,13 +179,19 @@ impl ToolExecutor {
 
 /// The model's call that let go of its unfinished job: moved by its turn, or released
 /// because a child asked.
-pub(super) fn released_call(job: JobId, envelope: &crate::job::JobEnvelope) -> ExecutionResult {
-    let release = (envelope.moved).map_or(crate::job::Release::Asked, crate::job::Release::Moved);
+pub(super) fn released_call(
+    job: JobId,
+    envelope: &skyhook_display::job::JobEnvelope,
+) -> ExecutionResult {
+    let release = (envelope.moved).map_or(
+        skyhook_display::job::Release::Asked,
+        skyhook_display::job::Release::Moved,
+    );
     released(job, envelope.released_view(release))
 }
 
 /// The result of a foreground call that let go of its unfinished job.
-fn released(job: JobId, view: crate::job::JobView) -> ExecutionResult {
+fn released(job: JobId, view: skyhook_display::job::JobView) -> ExecutionResult {
     ExecutionResult {
         job,
         background: true,
@@ -208,18 +226,26 @@ impl From<Result<ExecutionResult, ToolError>> for Reported {
 /// notification, which reading it here would consume.
 pub(crate) enum StartedExecution {
     /// A job run in the foreground, by an invocation with this result policy, which
-    /// reads the files its output is kept in on the target it ran on.
-    Foreground(JobId, ToolResultPolicy, crate::job::output::TargetFiles),
-    Background(Box<crate::job::JobEnvelope>),
+    /// reads the files its output is kept in on the target it ran on, when it ran
+    /// on one.
+    Foreground(
+        JobId,
+        ToolResultPolicy,
+        Option<crate::job::output::TargetFiles>,
+    ),
+    Background(Box<skyhook_display::job::JobEnvelope>),
+    /// A start that ended its job with this failure, which its call reports as
+    /// that job's end.
+    Failed(JobId, ToolError),
 }
 
 impl StartedExecution {
     /// The result policy of a foreground job's invocation; a background launch
-    /// answers with its job as launched.
+    /// answers with its job as launched, and a failed start with its failure.
     pub(super) fn policy(&self) -> ToolResultPolicy {
         match self {
             Self::Foreground(_, policy, _) => *policy,
-            Self::Background(_) => ToolResultPolicy::Value,
+            Self::Background(_) | Self::Failed(..) => ToolResultPolicy::Value,
         }
     }
 }
@@ -243,15 +269,16 @@ pub(crate) fn failure_response(
     let (value, images) = output.map_or((None, Vec::new()), |output| {
         (Some(output.value), output.images)
     });
-    let view = crate::job::JobView::failure(message, value, diagnostic.is_denial());
+    let view = skyhook_display::job::JobView::failure(message, value, diagnostic.is_denial());
     ToolOutput::new(view.into_value()).with_images(images)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{job::JobSpec, tool::ToolRegistryBuilder};
+    use crate::tool::ToolRegistryBuilder;
     use serde_json::json;
+    use skyhook_display::job::JobSpec;
 
     async fn complete(runtime: &crate::tests::TestRuntime, job: JobId, value: serde_json::Value) {
         let outcome = crate::job::JobOutcome::Completed(ToolOutput::new(value).into());
@@ -275,11 +302,11 @@ mod tests {
         let partial = json!({"partial": null});
         let mut builder = ToolRegistryBuilder::default();
         builder
-            .register::<Args, Payload, _, _>(
+            .register::<Args>(
                 "payload",
                 "test payload",
-                crate::tool::catalog::ToolOptions::default(),
-                |_, args| async move {
+                crate::tool::catalog::ToolOptions::default().result::<Payload>(),
+                crate::tests::serving(|_, args: Args| async move {
                     if args.fail {
                         Err(ToolError::with_output(
                             "expected failure",
@@ -291,7 +318,7 @@ mod tests {
                             nullable: None,
                         })
                     }
-                },
+                }),
             )
             .unwrap();
         crate::tool::builtins::jobs::register(&mut builder, runtime.jobs.clone()).unwrap();
@@ -381,9 +408,13 @@ mod tests {
         let spec = JobSpec {
             background: true,
             name: Some("fast-job".parse().unwrap()),
-            ..JobSpec::test(runtime.agent.clone(), "fast")
+            ..crate::tests::job_spec("fast")
         };
-        let job = runtime.jobs.test_running(spec).await.into_test_id();
+        let job = runtime
+            .jobs
+            .test_running(&runtime.agent, spec)
+            .await
+            .into_test_id();
         let launched = Box::new(runtime.jobs.snapshot(job).await.unwrap());
         let payload = json!({"data": null});
         complete(&runtime, job, payload.clone()).await;

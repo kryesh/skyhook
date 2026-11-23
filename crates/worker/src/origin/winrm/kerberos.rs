@@ -215,28 +215,6 @@ pub(super) async fn exchange(request: &NetworkRequest) -> Result<Vec<u8>, WinrmE
     }
 }
 
-/// This machine's name, the workstation a Kerberos request comes from.
-pub(super) fn computer_name() -> String {
-    #[cfg(unix)]
-    {
-        let mut name = [0u8; 256];
-        // SAFETY: `name` is writable for its whole length, which is passed with it.
-        let result = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) };
-        let end = name
-            .iter()
-            .position(|&byte| byte == 0)
-            .unwrap_or(name.len());
-        match result {
-            0 => String::from_utf8_lossy(&name[..end]).into_owned(),
-            _ => String::new(),
-        }
-    }
-    #[cfg(windows)]
-    {
-        std::env::var("COMPUTERNAME").unwrap_or_default()
-    }
-}
-
 skyhook_base::decode_from_str!(Kdc);
 
 #[cfg(test)]

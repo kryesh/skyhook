@@ -1,18 +1,18 @@
 //! Messages request encoding.
 use super::{Dialect, SystemState, native::BlockType};
-use crate::provider::model::Effort;
-use crate::provider::{
-    ProviderError,
-    ProviderErrorKind::InvalidRequest,
-    codec::{
-        StateRole,
-        common::{PreparedImages, is_sealed, own_replay, signed_context, tagged, user_parts},
-        placement::{breakpoint, path, push_history},
-        set_each,
-    },
-    protocol::{AssistantItem, Entry, Message, ModelRequest, ReplayFormat, State, StateLifetime},
+use crate::provider::codec::{
+    StateRole,
+    common::{PreparedImages, is_sealed, own_replay, signed_context, tagged, user_parts},
+    placement::{breakpoint, path, push_history},
+    set_each,
 };
 use serde_json::{Map, Value, json};
+use skyhook_display::provider::model::Effort;
+use skyhook_display::provider::{
+    ProviderError,
+    ProviderErrorKind::InvalidRequest,
+    protocol::{AssistantItem, Entry, Message, ModelRequest, ReplayFormat, State, StateLifetime},
+};
 use skyhook_media::Image;
 
 /// The body fields this codec writes.
@@ -247,15 +247,14 @@ mod tests {
     use super::*;
     use crate::provider::codec::common::tests::{envelope, notes, tool_result};
     use crate::provider::codec::{NonEmpty, StateRole};
-    use crate::provider::protocol::{Entry, StateLifetime, entries, state};
-    use crate::provider::{
-        http::images::FittedImages,
-        protocol::{
-            AssistantItem, Binding, HistoryLifetime, Replay, ResponseSchema, SystemSegment,
-            ToolCall, UserContent,
-        },
+    use crate::provider::http::images::FittedImages;
+    use crate::tests::{entries, state};
+    use skyhook_display::provider::protocol::{
+        AssistantItem, Binding, HistoryLifetime, Replay, ResponseSchema, SystemSegment, ToolCall,
+        UserContent,
     };
-    use crate::tool::catalog::ToolDefinition;
+    use skyhook_display::provider::protocol::{Entry, StateLifetime};
+    use skyhook_display::tool::ToolDefinition;
     use skyhook_media::{AttachmentRef, ImageRef, Prepared};
 
     fn signed_envelope(model: &str, payload: serde_json::Value) -> Replay {
@@ -429,7 +428,8 @@ mod tests {
     /// and a state no user turn precedes is not sent.
     #[test]
     fn system_role_sends_states_as_system_messages_after_user_turns() {
-        use crate::provider::protocol::{StateLifetime::*, state};
+        use crate::tests::state;
+        use skyhook_display::provider::protocol::StateLifetime::*;
         let system = Dialect {
             state_role: StateRole::System,
             system_state: SystemState::TurnScoped,

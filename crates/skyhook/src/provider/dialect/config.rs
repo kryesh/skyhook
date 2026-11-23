@@ -13,9 +13,9 @@ use crate::provider::{
             ConfiguredHeaders, HeaderError, Pending, Scheme, ValueError, ValueField, admit,
         },
     },
-    model::{LimitsError, ModelName},
 };
 use skyhook_base::bounded::TimeoutSecs;
+use skyhook_display::provider::model::{LimitsError, ModelName};
 use skyhook_worker::secret::Credential;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -34,7 +34,7 @@ pub enum ModelError {
     ExplicitCaching,
     #[error("reasoning `{effort}` is not one of: {levels}")]
     Reasoning {
-        effort: crate::provider::model::Effort,
+        effort: skyhook_display::provider::model::Effort,
         levels: EffortLevels,
     },
 }

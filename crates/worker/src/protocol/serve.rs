@@ -3,13 +3,14 @@
 use std::collections::HashMap;
 
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
 
 use super::{
-    CallId, ClientFrame, FrameReader, Outbox, Violation, Wire, WorkerFrame, encoded_bytes,
+    CallId, Calls, Carried, ClientFrame, FrameReader, Outbox, PREAMBLE, Set, Violation,
+    WorkerFrame, encoded_bytes,
     flow::{Credits, QUEUE},
     write_frame,
 };
@@ -40,35 +41,41 @@ pub enum Ended {
     Unrequested,
 }
 
-/// Serve one connection over `input` and `output` under `settings`. Its calls end
-/// with it however it ends; nothing outlives it.
-pub async fn serve<R, W>(input: R, mut output: W, settings: Settings) -> Result<Ended, ServeError>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    output.write_all(super::PREAMBLE).await?;
+/// Serve one connection that carries `S` over `input` and `output` under `settings`, on
+/// the machine `machine` makes of this one as `settings` open it. Its calls end with it
+/// however it ends; nothing outlives it.
+pub async fn serve<S: Set>(
+    mut input: impl AsyncRead + Unpin + Send + 'static,
+    mut output: impl AsyncWrite + Unpin + Send + 'static,
+    settings: Settings,
+    machine: impl FnOnce(Local) -> S::Machine + Send,
+) -> Result<Ended, ServeError> {
+    let own = S::VERSION;
+    output.write_all(PREAMBLE).await?;
+    output.write_u32(own).await?;
     output.flush().await?;
-    let mut input = FrameReader::new(input);
-    match input.next::<ClientFrame>().await? {
-        Some(ClientFrame::Hello) => {}
-        Some(frame) => {
-            let received = format!("{frame:?}");
-            return Err(Violation::ExpectedHello { received }.into());
+    match input.read_u32().await {
+        Ok(peer) if peer == own => {}
+        Ok(peer) => return Err(Violation::Version { peer, own }.into()),
+        Err(departed) if departed.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Ok(Ended::Unrequested);
         }
-        None => return Ok(Ended::Unrequested),
+        Err(error) => return Err(error.into()),
     }
+    let mut input = FrameReader::new(input, Calls::Peer);
     let local = match Local::open(&settings) {
         Ok(local) => local,
         Err(error) => {
-            write_frame(&mut output, &WorkerFrame::Refused(error)).await?;
+            write_frame(&mut output, &WorkerFrame::<S>::Refused(error)).await?;
             return Ok(Ended::Unrequested);
         }
     };
-    write_frame(&mut output, &WorkerFrame::Ready(local.facts())).await?;
+    let machine = machine(local);
+    let facts = machine.as_ref().facts();
+    write_frame(&mut output, &WorkerFrame::<S>::Ready(facts)).await?;
     let (outbox, writer) = Outbox::new();
-    let mut connection = Connection {
-        local,
+    let mut connection = Connection::<S> {
+        machine,
         outbox,
         calls: HashMap::new(),
         tasks: JoinSet::new(),
@@ -91,9 +98,24 @@ where
     ended
 }
 
-struct Connection {
-    local: Local,
-    outbox: Outbox<WorkerFrame>,
+/// How long a process that served its standard streams waits for its runtime's threads
+/// as it exits: its connection has already waited for its calls' blocking work, but a
+/// read of its standard input cannot be cancelled.
+pub const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub async fn serve_standard_streams<S: Set>(
+    root: String,
+    machine: impl FnOnce(Local) -> S::Machine + Send,
+) -> Result<Ended, ServeError> {
+    let settings = Settings {
+        authorization_root: root,
+    };
+    serve::<S>(tokio::io::stdin(), tokio::io::stdout(), settings, machine).await
+}
+
+struct Connection<S: Set> {
+    machine: S::Machine,
+    outbox: Outbox<WorkerFrame<S>>,
     calls: HashMap<CallId, Slot>,
     tasks: JoinSet<CallId>,
 }
@@ -113,14 +135,14 @@ impl Drop for Slot {
     }
 }
 
-impl Connection {
+impl<S: Set> Connection<S> {
     /// End every call, once its task, and with it its operation, has been dropped,
-    /// the blocking work its operation started has stopped or finished, the SSH
-    /// processes its operations started are killed and the shells they opened deleted.
+    /// the blocking work its operation started has stopped or finished, the processes
+    /// its operations started are killed and the shells they opened deleted.
     async fn stop(&mut self) {
         self.calls.clear();
         self.tasks.shutdown().await;
-        self.local.work().finished().await;
+        self.machine.as_ref().work().finished().await;
     }
 
     async fn run<R: AsyncRead + Unpin>(
@@ -130,7 +152,7 @@ impl Connection {
         loop {
             let frame = tokio::select! {
                 biased;
-                frame = input.next::<ClientFrame>() => frame?,
+                frame = input.next::<ClientFrame<S>>() => frame?,
                 finished = self.tasks.join_next(), if !self.tasks.is_empty() => {
                     match finished.expect("nonempty call set") {
                         Ok(id) => {
@@ -151,7 +173,7 @@ impl Connection {
         }
     }
 
-    fn handle(&mut self, frame: ClientFrame) -> Result<(), ServeError> {
+    fn handle(&mut self, frame: ClientFrame<S>) -> Result<(), ServeError> {
         match frame {
             ClientFrame::Call { id, op, contained } => self.start(id, contained, op)?,
             ClientFrame::Resume { id } => {
@@ -187,7 +209,6 @@ impl Connection {
             ClientFrame::Cancel { id } => {
                 self.calls.remove(&id);
             }
-            ClientFrame::Hello => return Err(Violation::SecondHello.into()),
             ClientFrame::End => unreachable!("handled by the connection loop"),
         }
         Ok(())
@@ -199,7 +220,7 @@ impl Connection {
         &mut self,
         id: CallId,
         paths: Option<crate::op::Resolve>,
-        mut op: Box<super::Op>,
+        mut op: Box<S::Op>,
     ) -> Result<(), ServeError> {
         if self.calls.contains_key(&id) {
             return Err(Violation::DuplicateCall(id).into());
@@ -209,7 +230,12 @@ impl Connection {
         let requested = paths
             .iter()
             .flat_map(|paths| paths.paths.iter().map(|(path, _)| path));
-        if paths.is_some() && !op.paths().into_iter().map(|path| &*path).eq(requested) {
+        if paths.is_some()
+            && !S::paths(&mut op)
+                .into_iter()
+                .map(|path| &*path)
+                .eq(requested)
+        {
             return Err(Violation::ContainedPaths(id).into());
         }
         let (input, received) = mpsc::channel(QUEUE);
@@ -221,14 +247,15 @@ impl Connection {
             credits: credits.clone(),
             input: received,
         };
-        let local = self.local.clone();
-        let task = self.tasks.spawn(self.local.work().scope(async move {
+        let machine = self.machine.clone();
+        let work = self.machine.as_ref().work();
+        let task = self.tasks.spawn(work.scope(async move {
             if let Some(paths) = paths {
-                let resolved = paths.resolve(&local).await;
+                let resolved = paths.resolve(machine.as_ref()).await;
                 let inside = (resolved.iter()).all(|resolved| {
                     matches!(&resolved.resolution, Ok(Resolution::Resolved(path)) if !path.outside)
                 });
-                crate::op::Resolved::place(&resolved, op.paths());
+                crate::op::Resolved::place(&resolved, S::paths(&mut op));
                 let landed = match inside {
                     true => WorkerFrame::Performing { id, resolved },
                     false => WorkerFrame::Held { id, resolved },
@@ -238,7 +265,7 @@ impl Connection {
                     return id;
                 }
             }
-            op.serve(&local, call).await;
+            S::serve(*op, &machine, call).await;
             id
         }));
         let slot = Slot {
@@ -252,19 +279,19 @@ impl Connection {
     }
 }
 
-/// One call's side of the connection: its frames out and its input in.
-pub(crate) struct Call {
+/// One call's side of a connection that carries `S`: its frames out and its input in.
+pub struct Call<S: Set> {
     id: CallId,
-    outbox: Outbox<WorkerFrame>,
+    outbox: Outbox<WorkerFrame<S>>,
     credits: Credits,
     input: mpsc::Receiver<Option<Vec<u8>>>,
 }
 
-impl Call {
-    /// Perform `operation` within this call's task, so that the call's end is the
-    /// operation's, its events sent in frames taking one credit each, then send its
-    /// end.
-    pub(crate) async fn run<O: Wire>(self, local: &Local, mut operation: O) {
+impl<S: Set> Call<S> {
+    /// Perform `operation` on `on` within this call's task, so that the call's end is
+    /// the operation's, its events sent in frames taking one credit each, then send
+    /// its end.
+    pub async fn run<O: Carried<S>>(self, mut operation: O, on: &O::On) {
         let Self {
             id,
             outbox,
@@ -275,7 +302,7 @@ impl Call {
             *slot = Input::new(input_reader(id, input, outbox.clone()));
         }
         let (sender, mut events) = mpsc::channel(crate::local::EVENTS);
-        let perform = operation.perform(local, Events::new(sender));
+        let perform = operation.perform(on, Events::new(sender));
         let forward = async {
             let mut next = None;
             while let Some(first) = match next.take() {
@@ -284,12 +311,12 @@ impl Call {
             } {
                 credits.take().await;
                 // Events queued while the credit was awaited share its frame.
-                let events = O::event_frame(gather(first, &mut events, &mut next));
+                let events = O::into_events(gather(first, &mut events, &mut next));
                 outbox.send_data(WorkerFrame::Events { id, events }).await;
             }
         };
         let (answer, ()) = tokio::join!(perform, forward);
-        let outcome = O::outcome(answer);
+        let outcome = O::into_outcome(answer);
         outbox.send(WorkerFrame::Done { id, outcome });
     }
 }
@@ -316,10 +343,10 @@ fn gather<E: serde::Serialize>(
 
 /// The call's input as it arrives, each chunk acknowledged as it is taken so the
 /// client may send another.
-fn input_reader(
+fn input_reader<S: Set>(
     id: CallId,
     input: mpsc::Receiver<Option<Vec<u8>>>,
-    outbox: Outbox<WorkerFrame>,
+    outbox: Outbox<WorkerFrame<S>>,
 ) -> impl AsyncRead + Send + 'static {
     let chunks = futures_util::stream::unfold(input, move |mut input| {
         let outbox = outbox.clone();
@@ -338,12 +365,11 @@ pub(crate) mod tests {
     use crate::{
         op::{Exec, ExecEvent, PathKind, Program, Resolution, Resolve, TargetPath},
         protocol::tests::call_id,
-        protocol::{EventFrame, PREAMBLE},
+        protocol::{EventFrame, Operations, VERSION, Wire},
         target::SettingsError,
         tests::bounded,
     };
     use std::assert_matches;
-    use tokio::io::AsyncReadExt as _;
 
     pub(crate) type Served = tokio::task::JoinHandle<Result<Ended, ServeError>>;
 
@@ -354,16 +380,26 @@ pub(crate) mod tests {
         pub(crate) sent: tokio::io::DuplexStream,
     }
 
-    /// A client's end of a connection served under `settings`, past its preamble.
-    pub(crate) async fn connect(settings: Settings) -> (Peer, Served) {
+    /// A client's end of a connection served under `settings`, the worker's preamble
+    /// and version read and not yet answered.
+    async fn opened(settings: Settings) -> (Peer, Served) {
         let (sent, input) = tokio::io::duplex(64 * 1024);
         let (output, mut frames) = tokio::io::duplex(64 * 1024);
-        let served = tokio::spawn(serve(input, output, settings));
+        let served = tokio::spawn(serve::<Operations>(input, output, settings, Local::from));
         let preamble = &mut [0; PREAMBLE.len()];
         bounded(frames.read_exact(preamble)).await.unwrap();
         assert_eq!(preamble, PREAMBLE);
-        let frames = FrameReader::new(frames);
+        assert_eq!(bounded(frames.read_u32()).await.unwrap(), VERSION);
+        let frames = FrameReader::new(frames, Calls::Peer);
         (Peer { frames, sent }, served)
+    }
+
+    /// A client's end of a connection served under `settings`, answered with this
+    /// version: the worker's next frame is its handshake's answer.
+    pub(crate) async fn connect(settings: Settings) -> (Peer, Served) {
+        let (mut client, served) = opened(settings).await;
+        client.sent.write_u32(VERSION).await.unwrap();
+        (client, served)
     }
 
     fn settings(root: &std::path::Path) -> Settings {
@@ -390,20 +426,26 @@ pub(crate) mod tests {
         bounded(served).await.unwrap().unwrap()
     }
 
+    /// A client of another version fails the connection with the version it stated,
+    /// and is sent no frame. One of this version is refused settings the worker cannot
+    /// use, and one that departs before it answers never ended the connection.
     #[tokio::test]
-    async fn handshakes_refuse_unusable_settings_and_fail_on_another_builds_frames() {
+    async fn handshakes_refuse_another_version_and_unusable_settings() {
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
         let usable = settings(&root);
-        // A client of another build sends what this one cannot decode.
-        let (mut client, served) = connect(usable.clone()).await;
-        write_frame(&mut client.sent, &"Unknown").await.unwrap();
-        assert_matches!(bounded(served).await.unwrap(), Err(ServeError::Io(_)));
+        let (mut client, served) = opened(usable.clone()).await;
+        let other = VERSION + 1;
+        client.sent.write_u32(other).await.unwrap();
+        assert_matches!(
+            bounded(served).await.unwrap(),
+            Err(ServeError::Violation(Violation::Version { peer, own }))
+                if (peer, own) == (other, VERSION)
+        );
         assert_matches!(receive(&mut client).await, None);
 
         let missing = root.join("missing");
         let (mut client, served) = connect(settings(&missing)).await;
-        send(&mut client, ClientFrame::Hello).await;
         assert_matches!(
             receive(&mut client).await,
             Some(WorkerFrame::Refused(SettingsError::AuthorizationRoot { path, .. }))
@@ -411,7 +453,7 @@ pub(crate) mod tests {
         );
         assert_eq!(ended(served).await, Ended::Unrequested);
 
-        let (client, served) = connect(usable).await;
+        let (client, served) = opened(usable).await;
         drop(client);
         assert_eq!(ended(served).await, Ended::Unrequested);
     }
@@ -427,7 +469,6 @@ pub(crate) mod tests {
         let file = TargetPath::new(root.join("file").to_str().unwrap());
         for requested in [true, false] {
             let (mut client, served) = connect(settings(&root)).await;
-            send(&mut client, ClientFrame::Hello).await;
             let Some(WorkerFrame::Ready(facts)) = receive(&mut client).await else {
                 panic!("expected the worker to be ready");
             };
@@ -493,7 +534,6 @@ pub(crate) mod tests {
         let text = root.to_str().unwrap();
         for requested in [true, false] {
             let (mut client, served) = connect(settings(&root)).await;
-            send(&mut client, ClientFrame::Hello).await;
             assert_matches!(receive(&mut client).await, Some(WorkerFrame::Ready(_)));
             let exec = Exec {
                 program: Program::Shell("echo $$; exec sleep 60".into()),
@@ -538,7 +578,7 @@ pub(crate) mod tests {
                 let segments = vec![TargetPath::new(text)];
                 let op = Box::new(crate::op::Workspace { segments }.into_op());
                 let (id, contained) = (call_id(2), None);
-                let answered = ClientFrame::Call { id, op, contained };
+                let answered: ClientFrame = ClientFrame::Call { id, op, contained };
                 write_frame(&mut sent, &answered).await.unwrap();
                 assert_matches!(bounded(served).await.unwrap(), Err(ServeError::Io(_)));
                 assert!(!running(&pid), "a process outlived its connection");
@@ -575,7 +615,6 @@ pub(crate) mod tests {
             }
         }
         let (mut client, served) = connect(settings(&root)).await;
-        send(&mut client, ClientFrame::Hello).await;
         assert_matches!(receive(&mut client).await, Some(WorkerFrame::Ready(_)));
         let remove = crate::op::Remove {
             path: TargetPath::new(tree.to_str().unwrap()),
@@ -614,13 +653,13 @@ pub(crate) mod tests {
         std::fs::create_dir(&root).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
         let (mut client, served) = connect(settings(&root)).await;
-        send(&mut client, ClientFrame::Hello).await;
         assert_matches!(receive(&mut client).await, Some(WorkerFrame::Ready(_)));
         // Call `id` writing `named`, resolving `requested`.
         let contained = |id, named: &str, requested: &str| {
             let write = Write {
                 path: named.into(),
                 content: Content::Inline(b"written".to_vec()),
+                mode: None,
             };
             let paths = Resolve {
                 workspace: TargetPath::new(root.to_str().unwrap()),
@@ -715,7 +754,6 @@ pub(crate) mod tests {
         let root = crate::fs::canonical(root.path()).unwrap();
         let text = root.to_str().unwrap();
         let (mut client, served) = connect(settings(&root)).await;
-        send(&mut client, ClientFrame::Hello).await;
         assert_matches!(receive(&mut client).await, Some(WorkerFrame::Ready(_)));
         let exec = Exec {
             program: Program::Shell("sleep 60".into()),

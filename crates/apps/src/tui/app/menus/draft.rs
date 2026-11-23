@@ -1,7 +1,7 @@
 //! The draft's pastes and attachments, and queued follow-ups taken back to edit.
 use super::{Item, Menu, MenuKind};
 use crate::text::brief;
-use crate::tui::app::{App, QueuedInputId};
+use crate::tui::app::App;
 use skyhook_media::Attachment;
 
 /// A draft item in the attachments menu: pasted text by id, or an attachment by index.
@@ -76,15 +76,7 @@ impl App {
                 let id = items[index].value;
                 self.remove_queued(id);
             }
-            _ => return,
-        }
-        self.refresh_menu();
-    }
-    /// Take a queued follow-up back into the composer, queueing the current draft
-    /// in its place.
-    pub(super) fn edit_queued(&mut self, id: QueuedInputId) {
-        if let Some(submission) = self.begin_edit(id) {
-            self.replace_draft(submission);
+            _ => {}
         }
     }
 }
@@ -125,10 +117,11 @@ mod tests {
             .iter()
             .map(|input| &input.submission.text)
             .collect();
-        // The edited row keeps its place until the edit ends.
-        assert_eq!(texts, ["draft", "first", "second"]);
+        // The draft is queued behind; the edited row keeps its place until the edit
+        // ends.
+        assert_eq!(texts, ["first", "second", "draft"]);
         assert_eq!(
-            app.queue[0].submission.attachments,
+            app.queue[2].submission.attachments,
             [png_attachment("draft.png").await]
         );
         app.command(Command::Queue);

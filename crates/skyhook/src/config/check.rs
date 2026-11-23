@@ -2,17 +2,20 @@
 //! the running product declares. One run decodes a document and checks these against
 //! whatever decoded, so each refusal is reported where it is written, beside every value
 //! the decoding refused. The default mode and model are checked when the configuration is
-//! sealed, after its host's edits.
+//! sealed, after its product's edits.
 
+use crate::config::mode::Instructions;
 use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
 use skyhook_base::decode::{Context, Decode, Diagnostics, Expected, Node, Path, Segment, Value};
 
 use super::Config;
-use super::mode::{Mode, ModeName};
 use crate::mcp::config::McpServerConfig;
-use crate::tool::policy::{HostCapabilityDeclaration, UnknownCapability, undeclared};
+use crate::target::Routes;
+use skyhook_display::config::mode::Mode;
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::tool::policy::{HostCapabilityDeclaration, UnknownCapability};
 
 /// A refused setting of a configuration, by its path from the document root.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -57,7 +60,14 @@ pub fn process<T: Decode>(
     root: &Node,
     check: impl FnOnce(&T) -> Vec<Refused>,
 ) -> Result<T, Diagnostics> {
-    let mut cx = Context::default();
+    process_in(root, Context::default(), check)
+}
+
+pub(super) fn process_in<T: Decode>(
+    root: &Node,
+    mut cx: Context,
+    check: impl FnOnce(&T) -> Vec<Refused>,
+) -> Result<T, Diagnostics> {
     let value = T::decode(root, &mut cx);
     if let Some(value) = &value {
         let refusals = check(value).into_iter();
@@ -89,11 +99,10 @@ fn report(root: &Node, cx: &mut Context, refused: Refused) {
 /// Every capability a mode or an MCP server lists that `declared` does not, refused at the
 /// grant.
 pub fn undeclared_capabilities(
-    modes: &IndexMap<ModeName, Mode>,
+    modes: &IndexMap<ModeName, Mode<Instructions>>,
     mcp: &BTreeMap<String, McpServerConfig>,
     declared: &[HostCapabilityDeclaration],
 ) -> Vec<Refused> {
-    let names = || declared.iter().map(|declaration| declaration.name.clone());
     let modes = (modes.iter()).map(|(name, mode)| {
         let capabilities = Vec::from_iter(mode.capabilities.iter());
         ("modes", name.as_str(), capabilities)
@@ -103,14 +112,9 @@ pub fn undeclared_capabilities(
     let mut refusals = Vec::new();
     for (section, name, capabilities) in modes.chain(mcp) {
         let path = vec![key(section), key(name), key("capabilities")];
-        let known = |name: &_| names().any(|declared| declared == *name);
-        for name in undeclared(capabilities, known) {
-            let error = UnknownCapability {
-                name: name.to_string(),
-                declared: names().collect(),
-            };
+        for error in UnknownCapability::among(capabilities, declared) {
             refusals.push(Refused {
-                item: Some(name.to_string()),
+                item: Some(error.name.clone()),
                 ..Refused::new(path.clone(), error)
             });
         }
@@ -119,16 +123,15 @@ pub fn undeclared_capabilities(
 }
 
 impl Config {
-    /// Everything the configuration's parts refuse of each other, and with `declared`, the
-    /// host capabilities it grants that the running product does not declare. Only a
-    /// `complete` configuration refuses a route through a target it does not define: a
-    /// layer may name what a later one defines.
+    /// Everything the configuration's parts refuse of each other, of its targets' routes
+    /// those `routes` says, and with `declared`, the host capabilities it grants that the
+    /// running product does not declare.
     pub fn refusals(
         &self,
         declared: Option<&[HostCapabilityDeclaration]>,
-        complete: bool,
+        routes: Routes,
     ) -> Vec<Refused> {
-        let mut refusals = self.targets.refusals(complete);
+        let mut refusals = self.targets.refusals(routes);
         if let Some(declared) = declared {
             let undeclared = undeclared_capabilities(&self.modes, &self.mcp, declared);
             refusals.extend(undeclared);
@@ -136,13 +139,22 @@ impl Config {
         refusals
     }
 
-    /// What sealing refuses of the configuration's parts, the mode and model new sessions
-    /// start with among them; else where the default model is declared, by provider and
-    /// model. A host edits those until it seals, so no document is refused for them.
-    pub(crate) fn sealable(&self) -> Result<Option<(usize, usize)>, Refused> {
-        if let Some(refused) = self.refusals(None, true).into_iter().next() {
+    /// What sealing refuses of the configuration's parts, of its targets' routes those
+    /// `routes` says, the mode and model new sessions start with among them; else where
+    /// the default model is declared, by provider and model.
+    pub(crate) fn sealable(&self, routes: Routes) -> Result<Option<(usize, usize)>, Refused> {
+        if let Some(refused) = self.refusals(None, routes).into_iter().next() {
             return Err(refused);
         }
+        self.defaults()
+    }
+
+    /// Where the model new sessions start with is declared, by provider and model, none
+    /// where the configuration names none; unless it or the mode they start in names
+    /// nothing configured. A product edits both before its launch seals them, so a file
+    /// is not refused for them; a host that keeps the configuration a product is
+    /// launched from may refuse a change for them.
+    pub fn defaults(&self) -> Result<Option<(usize, usize)>, Refused> {
         if !self.modes.contains_key(&self.default_mode) {
             let declared = self.declared_modes();
             let message = format!("default_mode is not a declared mode, {declared}");
@@ -159,12 +171,12 @@ impl Config {
     }
 
     /// The configured models, as a refused model name lists them.
-    pub(crate) fn configured_models(&self) -> Expected<crate::provider::model::ModelRef> {
+    pub(crate) fn configured_models(&self) -> Expected<skyhook_display::provider::model::ModelRef> {
         Expected(self.models().map(|(model, _)| model).collect())
     }
 
     /// The declared modes, as a refused mode name lists them.
-    pub(crate) fn declared_modes(&self) -> Expected<super::mode::ModeName> {
+    pub(crate) fn declared_modes(&self) -> Expected<skyhook_display::config::mode::ModeName> {
         Expected(self.modes.keys().cloned().collect())
     }
 }

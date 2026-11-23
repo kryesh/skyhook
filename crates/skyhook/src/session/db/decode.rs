@@ -10,8 +10,8 @@ use super::{
     message::{Messages, Owner, Scope},
     *,
 };
-use crate::identity::{AgentId, SessionId};
-use crate::{
+use skyhook_display::identity::{AgentId, SessionId};
+use skyhook_display::{
     provider::model::ModelRef,
     session::{EntryKind, EventRecord, RecordSeq, SessionEvent},
 };
@@ -78,6 +78,22 @@ where
     T::try_from(text).map_err(|error| corrupt(error.to_string()))
 }
 
+/// [`parsed`] from nullable column `at`.
+pub(super) fn parsed_at<T>(row: &Row, at: i32) -> DbResult<Option<T>>
+where
+    T: TryFrom<String>,
+    T::Error: std::fmt::Display,
+{
+    row.get::<Option<String>>(at)?.map(parsed).transpose()
+}
+
+/// The committed message whose entry nullable column `at` holds.
+pub(super) fn message_at(row: &Row, at: i32) -> DbResult<Option<MessageSeq>> {
+    Ok(row
+        .get::<Option<i64>>(at)?
+        .map(|entry| sequence(entry).message()))
+}
+
 /// A journal sequence read back from its row.
 pub(super) fn sequence(value: i64) -> RecordSeq {
     RecordSeq::new(u64_of(value))
@@ -94,6 +110,11 @@ pub(in crate::session) fn u64_of(value: i64) -> u64 {
 
 pub(super) fn job(value: i64) -> DbResult<JobId> {
     JobId::new(u64_of(value)).map_err(|error| corrupt(error.to_string()))
+}
+
+/// [`job`] from nullable column `at`.
+pub(super) fn job_at(row: &Row, at: i32) -> DbResult<Option<JobId>> {
+    row.get::<Option<i64>>(at)?.map(job).transpose()
 }
 
 /// A statement and its parameters; plain text takes none.
@@ -140,8 +161,9 @@ pub(super) fn grouped<T>(
 
 /// A profile's qualified name, validated when it was written.
 pub(super) fn model_ref(provider: &str, name: &str) -> DbResult<ModelRef> {
-    let invalid =
-        |error: crate::provider::model::NameError| corrupt(format!("model_profile: {error}"));
+    let invalid = |error: skyhook_display::provider::model::NameError| {
+        corrupt(format!("model_profile: {error}"))
+    };
     Ok(ModelRef::new(
         provider.parse().map_err(invalid)?,
         name.parse().map_err(invalid)?,
@@ -214,7 +236,7 @@ pub(in crate::session) fn decode_records(
     messages.events(&mut events)?;
     requests::events(&mut events, &messages, &mut todos)?;
     job::events(&mut events)?;
-    let mut targets = contract::targets(&events)?;
+    let mut targets = contract::pins(&events)?;
     let agents = agent_paths(db, session, scope)?;
     let Query { sql, params } = events.scoped(
         "SELECT seq, agent, created_millis, kind FROM entry {scope} ORDER BY seq",
@@ -235,6 +257,7 @@ pub(in crate::session) fn decode_records(
             (EntryKind::SessionStarted, None) => SessionEvent::SessionStarted {
                 host: super::host(db)?,
                 targets: take(&mut targets, seq),
+                blocked: super::blocked(db)?,
             },
             (EntryKind::TargetsUpserted, None) => SessionEvent::TargetsUpserted {
                 targets: take(&mut targets, seq),

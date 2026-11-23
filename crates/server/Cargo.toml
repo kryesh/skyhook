@@ -1,0 +1,75 @@
+[package]
+name = "skyhook-server"
+description = "The central Skyhook server: accounts, sign-in and the machines and clients linked to it, over one plain-HTTP port"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "skyhook-server"
+path = "src/main.rs"
+test = false
+bench = false
+doc = false
+
+[dependencies]
+skyhook.workspace = true
+skyhook-base.workspace = true
+skyhook-chat.workspace = true
+skyhook-config.workspace = true
+skyhook-display.workspace = true
+skyhook-link.workspace = true
+skyhook-root.workspace = true
+skyhook-security.workspace = true
+skyhook-worker.workspace = true
+argon2 = "0.6"
+axum = { version = "0.8", default-features = false, features = [
+    "http1",
+    "json",
+    "tokio",
+] }
+base64.workspace = true
+chrono = { workspace = true, features = ["clock"] }
+futures-util.workspace = true
+getrandom.workspace = true
+# The versions axum serves with: a link's WebSocket is what a request's connection is
+# upgraded to.
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+# ID tokens are checked on the cryptography rustls already builds, and no other.
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+libsql.workspace = true
+mimalloc.workspace = true
+reqwest.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "net", "rt-multi-thread"] }
+# The version the link dials with, which the one axum's own WebSocket support builds is not.
+tokio-tungstenite = { version = "0.30", default-features = false, features = [
+    "handshake",
+] }
+tokio-util.workspace = true
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "fmt",
+    "json",
+] }
+# The version jsonschema already builds: which characters a label may hold.
+url = { workspace = true, features = ["serde"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+# The version and backend rustls already builds: the test provider's signing key.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+# The version the link encodes a stream's ticket with, which a peer presents.
+serde_bytes.workspace = true
+tempfile.workspace = true
+tower = { version = "0.5", default-features = false, features = ["util"] }
+# The version the library decodes images with: a prompt's attachments.
+image.workspace = true
+skyhook-media.workspace = true

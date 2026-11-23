@@ -7,19 +7,18 @@ use std::{
 
 use serde_json::Value;
 
-use crate::tool::catalog::{ToolDefinition, ToolSurface};
+use crate::tool::catalog::ToolSurface;
+use skyhook_display::tool::DOCUMENTED;
+use skyhook_display::tool::ToolDefinition;
 use skyhook_tools::schema::navigate::{Node, Resolver};
 
 static JOB_VIEW_TYPE: LazyLock<String> = LazyLock::new(|| {
-    let (rendered, definitions) =
-        result_type(&crate::job::JOB_VIEW_SCHEMAS.view, Documented::Expanded);
+    let (rendered, definitions) = result_type(
+        &skyhook_display::job::JOB_VIEW_SCHEMAS.view,
+        Documented::Expanded,
+    );
     format!("{rendered}{definitions}")
 });
-
-/// The schema keyword marking a type the prompt spells out in full, holding the name a result
-/// type gives it instead of expanding it. A mark, not a title, so that a host type sharing the
-/// name keeps its fields.
-pub(crate) const DOCUMENTED: &str = "x-skyhook-documented";
 
 /// Append the response type to `description` in its own paragraph, as the tool's rather
 /// than its last sentence's: a JobView of the result type, unless the result is plain JSON.
@@ -344,7 +343,7 @@ mod tests {
             describe("Send.", Some(&result)),
             "Send.\n\nResult: `JobView<{kind:\"full\", body:Body} | {body?:Body, once?:integer}>` where `Body = {text:string}`"
         );
-        let listing = &crate::job::JOB_VIEW_SCHEMAS.listing;
+        let listing = &skyhook_display::job::JOB_VIEW_SCHEMAS.listing;
         assert_eq!(
             describe("List.", Some(listing)),
             "List.\n\nResult: `JobView<{jobs:JobView[], older?:integer}>`",

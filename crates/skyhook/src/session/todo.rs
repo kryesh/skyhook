@@ -2,30 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-
-use crate::identity::AgentId;
-use crate::session::{
-    Command, EventRecord, MessageSeq, Plan, RecordSeq, SessionError, SessionEvent, SessionStore,
-};
-use skyhook_base::{enums::NamedEnum, newtype::Prose};
-
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema, PartialEq, Eq, NamedEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum TodoStatus {
-    Pending,
-    InProgress,
-    Completed,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct TodoItem {
-    /// Instruction or step to carry out
-    pub text: Prose,
-    pub status: TodoStatus,
-}
+use crate::session::{Command, Plan, SessionError, SessionStore};
+use skyhook_display::identity::AgentId;
+use skyhook_display::session::{EventRecord, MessageSeq, RecordSeq, SessionEvent};
+use skyhook_display::session::{TodoItem, TodoStatus};
 
 /// One agent's list as the core folds it.
 #[derive(Default)]

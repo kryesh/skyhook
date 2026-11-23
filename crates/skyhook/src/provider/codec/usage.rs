@@ -4,7 +4,8 @@
 
 use serde_json::Value;
 
-use crate::provider::{codec::common::lenient_u64, protocol::Usage};
+use crate::provider::codec::common::lenient_u64;
+use skyhook_display::provider::protocol::Usage;
 
 /// What a family's input counter includes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

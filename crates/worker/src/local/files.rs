@@ -4,7 +4,7 @@ use std::{io::Read as _, path::Path};
 use tokio::fs;
 
 use crate::diagnostic::{Effects, Failure, Fault, Operation, Subject};
-use crate::fs::{Contents, FileKind};
+use crate::fs::{Contents, FileKind, PermissionPolicy};
 use crate::op::{
     Content, CreateDirs, Directories, Entry, EntryKind, Events, Extent, FsError, Input, Never,
     OsError, Read, ReadEnd, ReadEvent, ReadFrom, ReadMode, Remove, RemoveKind, TargetPath, Write,
@@ -14,6 +14,7 @@ use crate::op::{
 use crate::op::CHUNK_BYTES;
 
 impl crate::op::Operation for Read {
+    type On = crate::local::Local;
     type Event = ReadEvent;
     type End = ReadEnd;
     type Error = Failure;
@@ -190,6 +191,7 @@ async fn list(path: &TargetPath, events: &Events<ReadEvent>) -> Result<(), Failu
 }
 
 impl crate::op::Operation for Write {
+    type On = crate::local::Local;
     type Event = Never;
     type End = Written;
     type Error = Failure;
@@ -209,9 +211,9 @@ impl crate::op::Operation for Write {
         let write = self;
         let path = write.path.native();
         let parents = match path.parent() {
-            Some(parent) => create_dirs(parent).await.map_err(|error| {
-                Failure::parents(TargetPath::new(parent.to_string_lossy()), error)
-            })?,
+            Some(parent) => {
+                directories(parent, PermissionPolicy::Inherit, Subject::ParentDirectory).await?
+            }
             None => Directories::Existed,
         };
         let contents = match write.content {
@@ -225,19 +227,46 @@ impl crate::op::Operation for Write {
                     .map_err(|error| Failure::from(Fault::from(error)).left_by(parents))?,
             ),
         };
-        let bytes = (crate::fs::atomic_write(path, contents).await)
+        let bytes = (crate::fs::atomic_write(path, contents, write.mode).await)
             .map_err(|error| Failure::atomic(&write.path, error).left_by(parents))?;
         Ok(Written { bytes })
     }
 }
 
+/// Make `directory`, with `mode`, and those missing above it; a failure names it as
+/// `subject` does.
+async fn directories(
+    directory: &Path,
+    mode: PermissionPolicy,
+    subject: fn(TargetPath) -> Subject,
+) -> Result<Directories, Failure> {
+    let failed = |fault: Fault| {
+        let shown = TargetPath::new(directory.to_string_lossy());
+        Failure::at(Operation::CreateDirectories, subject(shown), fault)
+    };
+    if !mode.private() {
+        return (create_dirs(directory).await)
+            .map_err(|error| failed(Fault::Os(error)).effects(Effects::PartialChange));
+    }
+    let directory = directory.to_owned();
+    let made = skyhook_base::blocking(move || {
+        let existed = std::fs::symlink_metadata(&directory).is_ok();
+        crate::fs::private_directory(&directory).map(|()| match existed {
+            true => Directories::Existed,
+            false => Directories::Created,
+        })
+    });
+    made.await.map_err(|unprivate| failed(unprivate.into()))
+}
+
 impl crate::op::Operation for CreateDirs {
+    type On = crate::local::Local;
     type Event = Never;
     type End = Directories;
-    type Error = OsError;
+    type Error = Failure;
 
-    async fn perform(self, _: &super::Local, _: Events<Never>) -> Result<Directories, OsError> {
-        create_dirs(self.path.native()).await
+    async fn perform(self, _: &super::Local, _: Events<Never>) -> Result<Directories, Failure> {
+        directories(self.path.native(), self.mode, Subject::Path).await
     }
 }
 
@@ -255,6 +284,7 @@ pub async fn create_dirs(directory: &Path) -> Result<Directories, OsError> {
 }
 
 impl crate::op::Operation for Remove {
+    type On = crate::local::Local;
     type Event = Never;
     type End = RemoveKind;
     type Error = Failure;

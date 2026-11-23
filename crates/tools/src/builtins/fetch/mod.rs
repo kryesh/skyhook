@@ -1,5 +1,6 @@
 //! HTTP requests.
 use crate::output::ProducedOutput;
+use crate::schema::Absence;
 use crate::spec::TargetTool;
 use crate::{
     error::{AdmissionError, CallError},
@@ -151,6 +152,7 @@ pub(super) struct FetchOutput {
     status: u16,
     headers: Option<BTreeMap<String, Vec<String>>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(transform = Absence::List)]
     redirects: Vec<Redirect>,
     body: ResponseBody,
     /// Decoded entity bytes received (before extraction)
@@ -204,7 +206,6 @@ impl TargetTool for Fetch {
     type Input = FetchArgs;
     type Admitted = FetchPlan;
     type Op = op::Fetch;
-    type Rendering = Rendering;
 
     fn result_schema() -> Option<Value> {
         Some(crate::schema::result_schema::<FetchOutput>())
@@ -263,26 +264,20 @@ impl TargetTool for Fetch {
         })
     }
 
-    fn rendering(plan: FetchPlan) -> Rendering {
-        let (progress, output) = (FetchProgress::new(), plan.output);
-        Rendering { progress, output }
-    }
-
     async fn render<U: Into<CallError> + Send + 'static>(
-        rendering: Rendering,
+        FetchPlan { output, .. }: FetchPlan,
         mut running: op::Running<op::Fetch, U>,
         call: &Call,
     ) -> Result<ProducedOutput, CallError> {
-        let Rendering {
-            mut progress,
-            output,
-        } = rendering;
+        let mut progress = FetchProgress::new();
         let mut received = Vec::new();
         loop {
+            // The steps already told are taken before a cancellation, which names the
+            // last the fetch reached, not one it had left.
             let event = tokio::select! {
                 biased;
-                () = call.cancelled() => return Err(progress.failure(CallError::cancelled())),
                 event = running.event() => event,
+                () = call.cancelled() => return Err(progress.failure(CallError::cancelled())),
             };
             match event {
                 None => break,
@@ -323,13 +318,6 @@ impl TargetTool for Fetch {
         output.spilled = spilled;
         Ok(output)
     }
-}
-
-/// A started fetch, as its events and end render: the steps it has reached, and
-/// whether its body returns in a format or was saved.
-pub struct Rendering {
-    progress: FetchProgress,
-    output: Output,
 }
 
 /// Where a fetch's body goes: returned in a format, when the target sends it back,
@@ -550,8 +538,8 @@ mod tests {
         assert_eq!(context.request, RequestEffects::MayHaveExecuted);
     }
 
-    /// Cancelled once the body is being staged, a download names the staging
-    /// step, leaves the destination as it was and removes what it staged.
+    /// Cancelled once the body is being staged, a download names receiving it to
+    /// its destination, leaves the destination as it was and removes what it staged.
     #[tokio::test]
     async fn cancellation_while_staging_names_the_download_and_leaves_the_destination() {
         let workspace = Workspace::new();

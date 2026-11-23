@@ -6,8 +6,7 @@ mod result;
 
 use super::manager::McpManager;
 use crate::tool::catalog::ToolPlacement;
-use crate::tool::catalog::{Invocation, RegistryError, ToolOptions};
-use crate::tool::policy::{Capability, ResourceId};
+use crate::tool::catalog::{Admitted, Invocation, RegistryError, ToolOptions};
 use crate::{
     session::SessionStore,
     tool::{ToolContext, ToolRegistryBuilder},
@@ -16,11 +15,12 @@ use arguments::Arguments;
 use naming::tool_names;
 use result::map_result;
 use serde_json::Value;
+use skyhook_display::tool::policy::{Capability, ResourceId};
 use std::sync::Arc;
 
 /// Register valid discovered tools, reporting individual failures without losing
-/// the rest of the catalog. The root and its children share the same manager.
-/// MCP calls always execute on the host, even from a remote workspace.
+/// the rest of the catalog. The root and its children share the same manager, whose
+/// servers their calls reach whichever target the caller works on.
 pub fn register(
     builder: &mut ToolRegistryBuilder,
     manager: Arc<McpManager>,
@@ -43,7 +43,6 @@ pub fn register(
             .external_schema()
             .background()
             .placement(ToolPlacement::Host)
-            .internal_result(|_| result::schema())
             .permission_resource(ResourceId::mcp(server, tool.name.as_ref()));
         let manager = manager.clone();
         let store = store.clone();
@@ -61,22 +60,19 @@ pub fn register(
         .collect::<Vec<_>>()
         .join(" ");
         let schema = adapted.schema.clone();
-        if let Err(error) = builder.register_schema(
-            name,
-            description,
-            schema,
-            options,
-            move |arguments| adapted.admit(arguments),
-            move |arguments| {
+        if let Err(error) =
+            builder.register_schema(name, description, schema, options, move |arguments, _| {
+                let arguments = adapted.admit(arguments)?;
                 let (manager, store) = (manager.clone(), store.clone());
                 let (server, upstream_name) = (server.clone(), upstream_name.clone());
-                Invocation::new(move |context: ToolContext| async move {
+                let invocation = Invocation::new(move |context: ToolContext| async move {
                     let cancellation = context.cancellation_token();
                     let result = manager.call(&server, &upstream_name, arguments, cancellation);
                     map_result(result.await?, &store).await
-                })
-            },
-        ) {
+                });
+                Ok(Admitted::host(invocation).with_result_schema(result::schema()))
+            })
+        {
             let error = match error {
                 RegistryError::Schema(_) => "input schema cannot be registered".to_owned(),
                 error => error.to_string(),
@@ -94,13 +90,13 @@ pub fn register(
 mod tests {
     use super::*;
     use crate::tool::catalog::InvocationKind;
-    use crate::tool::policy::CapabilitySet;
     use crate::{
         job::CancellationToken,
         tests::{RecordingPolicy, TestRuntime},
         tool::executor::ToolExecutor,
     };
     use serde_json::json;
+    use skyhook_display::tool::policy::CapabilitySet;
 
     const FIXTURE: &str = r#"
 import json, sys
@@ -138,14 +134,11 @@ for line in sys.stdin:
         .unwrap();
         let configs = std::collections::BTreeMap::from([("fixture".to_owned(), config)]);
         let defaults = CapabilitySet::default();
-        let manager = McpManager::connect(
-            &configs,
-            &defaults,
-            &std::env::temp_dir(),
-            CancellationToken::new(),
-        )
-        .await;
-        let manager = Arc::new(manager);
+        let workspace = std::env::temp_dir();
+        let cancellation = CancellationToken::new();
+        let manager =
+            crate::mcp::manager::tests::start(&configs, &defaults, &workspace, cancellation);
+        let manager = Arc::new(manager.await);
         assert_eq!(manager.catalog().len(), 3, "{:?}", manager.warnings());
         assert_eq!(
             manager.catalog()[0].capabilities,
@@ -168,9 +161,9 @@ for line in sys.stdin:
             );
         }
         let policy = RecordingPolicy::allowing();
-        let root = runtime.root.path().to_path_buf();
-        let router = crate::target::TargetRouter::over(&runtime.store, policy.clone());
-        let executor = ToolExecutor::new(registry, runtime.jobs.clone(), root, router);
+        let (jobs, root) = (&runtime.jobs, runtime.root.path());
+        let router = crate::target::TargetRouter::over(jobs, root, policy.clone());
+        let executor = ToolExecutor::here(registry, jobs.clone(), router);
         let agent = || runtime.agent.clone();
         let arguments = |output: &Value| output["structuredContent"]["arguments"].clone();
         let native_input =

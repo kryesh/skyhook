@@ -1,15 +1,10 @@
 //! Every open session: one `App` each, one of them on screen.
 use super::app::{App, HostRequest, PreparedObservation, SlotKey, Stage, Work};
-use skyhook::identity::SessionId;
-use skyhook::interaction::{Prompt, UiInteraction};
-use skyhook::launch::{Interface, Launch, LaunchError, OpenedSession};
-use skyhook::product::{Attendance, Opening};
-use skyhook::{provider::model::ModelRef, session::ObservedEvent};
-use std::sync::Arc;
-use tokio::sync::{
-    broadcast::error::{RecvError, TryRecvError},
-    mpsc,
-};
+use skyhook::display::Sessions;
+use skyhook_display::identity::SessionId;
+use skyhook_display::wire::Changed;
+use skyhook_display::{Attendance, Missed, Opening, Refusal, Update};
+use tokio::sync::{broadcast, mpsc};
 
 /// Observation events reduced together before one projection rebuild.
 const OBSERVATION_BURST: usize = 255;
@@ -18,40 +13,37 @@ struct Slot {
     key: SlotKey,
     app: App,
     work: mpsc::UnboundedReceiver<Work>,
-    prompts: mpsc::UnboundedReceiver<Prompt>,
 }
 pub enum SlotEvent {
-    Observation(Result<ObservedEvent, RecvError>),
-    Prompt(Prompt),
+    Update(Result<Update, Missed>),
     Work(Work),
 }
 impl Slot {
     async fn next(&mut self) -> SlotEvent {
         tokio::select! {
-            event = self.app.recv_observation() => SlotEvent::Observation(event),
-            Some(prompt) = self.prompts.recv() => SlotEvent::Prompt(prompt),
+            update = self.app.recv_observation() => SlotEvent::Update(update),
             Some(work) = self.work.recv() => SlotEvent::Work(work),
         }
     }
 }
 
-/// A saved session opened in the background, with its prompt channel.
+/// A saved session opened in the background.
 pub struct Opened {
     id: SessionId,
     /// The slot that asked, and its composer revision then: focus follows only an idle user.
     from: (SlotKey, u64),
-    ui: Arc<UiInteraction>,
-    prompts: mpsc::UnboundedReceiver<Prompt>,
-    result: Result<PreparedObservation, LaunchError>,
+    result: Result<PreparedObservation, Refusal>,
 }
 pub enum HostEvent {
     Slot(usize, SlotEvent),
     Opened(Box<Opened>),
+    /// The terminal's server says this changed of what its account holds.
+    Changed(Changed),
 }
 
 pub struct Host {
-    /// What a new draft and a saved session open with.
-    process: Launch,
+    /// What a new draft and a saved session open from.
+    process: Sessions,
     slots: Vec<Slot>,
     active: usize,
     next_key: SlotKey,
@@ -61,73 +53,56 @@ pub struct Host {
     /// Peers are summarized on each tick, or at once when the slots change.
     peers_due: bool,
     opening: Vec<SessionId>,
-    /// Sessions asked for while a closing slot still holds their lock, with who
-    /// asked: opened once that slot is gone.
-    waiting: Vec<(SessionId, (SlotKey, u64))>,
+    /// Sessions asked for while a slot here is still closing them, with whom they were
+    /// asked from: each is opened once that slot has let go of it.
+    closing: Vec<(SessionId, (SlotKey, u64))>,
     opened_tx: mpsc::UnboundedSender<Opened>,
     opened: mpsc::UnboundedReceiver<Opened>,
+    /// What the terminal's server says changed, where it has one.
+    changes: Option<broadcast::Receiver<Changed>>,
 }
 
-/// A session opened and observed, off the event loop, its prompts asked through `ui`; a
-/// session it cannot observe is shut down.
-pub async fn open(
-    launch: &Launch,
-    ui: &Arc<UiInteraction>,
-    opening: Opening<'_>,
-    model: Option<&ModelRef>,
-) -> Result<PreparedObservation, LaunchError> {
-    let interface = Interface::Attended(ui.clone());
-    let OpenedSession { session, extension } = launch.create(opening, &interface).await?;
-    let result = async {
-        let context = launch.context(opening, Attendance::Attended);
-        extension.opened(&session, context).await?;
-        if let Some(model) = model {
-            session.activate_on(model).await?;
+/// The next change `changes` tells, never where there are none to follow. Those missed
+/// may have changed the configuration.
+async fn changed(changes: &mut Option<broadcast::Receiver<Changed>>) -> Changed {
+    let Some(following) = changes else {
+        return std::future::pending().await;
+    };
+    match following.recv().await {
+        Ok(changed) => changed,
+        Err(broadcast::error::RecvError::Lagged(_)) => Changed::Configuration,
+        Err(broadcast::error::RecvError::Closed) => {
+            *changes = None;
+            std::future::pending().await
         }
-        let scope = extension.scope(&session).await?;
-        let budget = super::model::Budget::DEFAULT;
-        let mut observation = PreparedObservation::load(session.clone(), extension, budget).await?;
-        observation.scope = scope;
-        Ok::<_, LaunchError>(observation)
     }
-    .await;
-    if result.is_err() {
-        let _ = session.shutdown().await;
-    }
-    result
 }
 
 /// Run `open` off the event loop and hand what it opened to `deliver`; a session
-/// `deliver` hands back, as nobody received it, is shut down.
+/// `deliver` hands back, as nobody received it, is left as the terminal quits it.
 pub fn open_in_background(
-    open: impl Future<Output = Result<PreparedObservation, LaunchError>> + Send + 'static,
-    deliver: impl FnOnce(Result<PreparedObservation, LaunchError>) -> Option<PreparedObservation>
+    open: impl Future<Output = Result<PreparedObservation, Refusal>> + Send + 'static,
+    deliver: impl FnOnce(Result<PreparedObservation, Refusal>) -> Option<PreparedObservation>
     + Send
     + 'static,
 ) {
     tokio::spawn(async move {
         if let Some(unreceived) = deliver(open.await) {
-            let _ = unreceived.session().shutdown().await;
+            let _ = crate::leave(unreceived.viewer()).await;
         }
     });
 }
 
-/// A prompt channel of a session's own: a prompt then belongs to its session without
-/// having to name it.
-pub fn prompts() -> (Arc<UiInteraction>, mpsc::UnboundedReceiver<Prompt>) {
-    let (ui, prompts) = UiInteraction::new();
-    (Arc::new(ui), prompts)
-}
-
 impl Host {
-    pub fn new(
-        app: App,
-        work: mpsc::UnboundedReceiver<Work>,
-        prompts: mpsc::UnboundedReceiver<Prompt>,
-    ) -> Self {
+    pub fn new(app: App, work: mpsc::UnboundedReceiver<Work>) -> Self {
         let (opened_tx, opened) = mpsc::unbounded_channel();
+        let changes = match &app.sessions {
+            Sessions::Remote(remote) => Some(remote.changes()),
+            Sessions::Local(_) => None,
+        };
         let mut host = Self {
-            process: app.launch.clone(),
+            changes,
+            process: app.sessions.clone(),
             slots: Vec::new(),
             active: 0,
             next_key: SlotKey::default(),
@@ -135,11 +110,11 @@ impl Host {
             quitting: false,
             peers_due: true,
             opening: Vec::new(),
-            waiting: Vec::new(),
+            closing: Vec::new(),
             opened_tx,
             opened,
         };
-        host.push(app, work, prompts);
+        host.push(app, work);
         host
     }
     fn key(&self) -> SlotKey {
@@ -154,7 +129,7 @@ impl Host {
     }
     pub fn quit(&mut self) {
         self.quitting = true;
-        self.slots.iter_mut().for_each(|slot| slot.app.shutdown());
+        self.slots.iter_mut().for_each(|slot| slot.app.quit());
     }
     pub fn quitting(&self) -> bool {
         self.quitting
@@ -167,29 +142,22 @@ impl Host {
         }
     }
     /// Returns the new slot's index.
-    fn push(
-        &mut self,
-        app: App,
-        work: mpsc::UnboundedReceiver<Work>,
-        prompts: mpsc::UnboundedReceiver<Prompt>,
-    ) -> usize {
+    fn push(&mut self, app: App, work: mpsc::UnboundedReceiver<Work>) -> usize {
         self.next_key = self.next_key.next();
         self.peers_due = true;
         self.slots.push(Slot {
             key: self.next_key,
             app,
             work,
-            prompts,
         });
         self.slots.len() - 1
     }
     /// A draft beside the current session, brought forward.
     fn draft(&mut self) {
-        let (ui, prompts) = prompts();
         let (tx, work) = mpsc::unbounded_channel();
-        let launch = self.process.clone();
-        let app = self.app().sibling(None, launch, ui, tx);
-        let index = self.push(app, work, prompts);
+        let sessions = self.process.clone();
+        let app = self.app().sibling(None, sessions, tx);
+        let index = self.push(app, work);
         self.activate(index);
     }
     /// A draft a new one replaces rather than joins.
@@ -204,11 +172,10 @@ impl Host {
         if previous != index && previous < self.slots.len() {
             let replaceable = self.replaceable(previous);
             let left = &mut self.slots[previous].app;
-            if replaceable {
+            // Its viewer goes with it: a settled session unloads once nobody views it.
+            if replaceable || left.settled() && !left.stopping() {
                 self.slots.remove(previous);
                 self.active -= usize::from(previous < index);
-            } else if left.settled() {
-                left.shutdown();
             } else {
                 // A session out of view keeps only its summary.
                 left.release();
@@ -222,6 +189,7 @@ impl Host {
             slots,
             opened,
             turn,
+            changes,
             ..
         } = self;
         *turn = turn.wrapping_add(1);
@@ -237,6 +205,7 @@ impl Host {
                 HostEvent::Slot(index, event)
             }
             Some(opened) = opened.recv() => HostEvent::Opened(Box::new(opened)),
+            changed = changed(changes) => HostEvent::Changed(changed),
         }
     }
     pub async fn handle(&mut self, event: HostEvent) {
@@ -244,52 +213,66 @@ impl Host {
             HostEvent::Slot(index, event) => {
                 let app = &mut self.slots[index].app;
                 match event {
-                    SlotEvent::Observation(Ok(event)) => {
-                        let mut records = app.observe(event);
+                    SlotEvent::Update(Ok(update)) => {
+                        let mut records = app.observe(update);
                         for _ in 0..OBSERVATION_BURST {
                             match app.try_recv_observation() {
-                                Ok(event) => records |= app.observe(event),
-                                Err(TryRecvError::Lagged(_)) => {
-                                    app.resubscribe();
+                                Ok(Some(update)) => records |= app.observe(update),
+                                Ok(None) => break,
+                                Err(missed) => {
+                                    app.missed(missed);
                                     break;
                                 }
-                                Err(_) => break,
                             }
                         }
                         app.observed(records);
                     }
-                    SlotEvent::Observation(Err(RecvError::Lagged(_))) => app.resubscribe(),
-                    SlotEvent::Observation(Err(RecvError::Closed)) => app.close_observation(),
-                    SlotEvent::Prompt(prompt) => app.prompt(prompt),
-                    SlotEvent::Work(work) => app.work(work),
+                    SlotEvent::Update(Err(missed)) => app.missed(missed),
+                    SlotEvent::Work(work) => {
+                        let drafted = matches!(work, Work::Drafted(_));
+                        app.work(work);
+                        if drafted {
+                            self.redrafted();
+                        }
+                    }
                 }
             }
             HostEvent::Opened(opened) => self.opened(*opened).await,
+            HostEvent::Changed(Changed::Configuration) => {
+                let asked = self.app().ask_drafts().await;
+                self.app().drafted(asked);
+                self.redrafted();
+            }
+            HostEvent::Changed(Changed::Sessions | Changed::Machines) => {}
+        }
+    }
+    /// The drafts' catalog was asked again: every draft here reads it.
+    fn redrafted(&mut self) {
+        for slot in &mut self.slots {
+            slot.app.redrafted();
         }
     }
     async fn opened(&mut self, opened: Opened) {
         let Opened {
             id,
             from: (key, revision),
-            ui,
-            prompts,
             result,
         } = opened;
         self.opening.retain(|opening| *opening != id);
         match result {
             Ok(observation) if self.quitting => {
-                let _ = observation.session().shutdown().await;
+                let _ = crate::leave(observation.viewer()).await;
             }
             Ok(observation) => {
                 let (tx, work) = mpsc::unbounded_channel();
-                let launch = self.process.clone();
-                let mut app = self.app().sibling(Some(observation), launch, ui, tx);
+                let sessions = self.process.clone();
+                let mut app = self.app().sibling(Some(observation), sessions, tx);
                 let idle = self.key() == key && self.app().editor.revision() == revision;
                 if !idle {
                     // Opened out of view, it keeps only its summary.
                     app.release();
                 }
-                let index = self.push(app, work, prompts);
+                let index = self.push(app, work);
                 if idle {
                     self.activate(index);
                 } else {
@@ -297,8 +280,8 @@ impl Host {
                 }
             }
             // Only the toast: the session on screen is not what failed to open.
-            Err(error) if error.already_open() => {
-                let name = self.app().launch.identity().display_name;
+            Err(Refusal::AlreadyOpen(_)) => {
+                let name = self.app().catalog().profile.display_name.clone();
                 self.app()
                     .toast(format!("Session is open in another {name} instance"));
             }
@@ -328,6 +311,14 @@ impl Host {
         }
         let (active, open) = (self.key(), self.slots.len());
         self.slots.retain(|slot| slot.app.stage != Stage::Stopped);
+        let held = |id| self.slots.iter().any(|slot| slot.app.holds(id));
+        let (held, released) = std::mem::take(&mut self.closing)
+            .into_iter()
+            .partition(|(id, _)| held(*id));
+        self.closing = held;
+        for (id, from) in released {
+            self.start(id, from);
+        }
         if self.slots.is_empty() {
             return false;
         }
@@ -338,15 +329,6 @@ impl Host {
                 let live = self.slots.iter().position(|slot| !slot.app.stopping());
                 self.active = live.unwrap_or_default();
                 self.app().dirty = true;
-            }
-        }
-        // Launching reads the active slot, so only once `active` is valid again.
-        if !self.quitting {
-            let slots = &self.slots;
-            let held = |id| slots.iter().any(|slot| slot.app.session_id() == Some(id));
-            let released: Vec<_> = (self.waiting.extract_if(.., |(id, _)| !held(*id))).collect();
-            for (id, from) in released {
-                self.launch(id, from);
             }
         }
         if std::mem::take(&mut self.peers_due) {
@@ -363,39 +345,34 @@ impl Host {
         }
         true
     }
+    /// Bring the session `id` forward, opening it unless a slot holds it. One a slot
+    /// is closing is opened afresh once that slot has let go of it.
     fn open(&mut self, id: SessionId) {
-        let holds = |slot: &Slot| slot.app.session_id() == Some(id);
-        let held = self.slots.iter().position(holds);
-        if let Some(index) = held
-            && !self.slots[index].app.stopping()
-        {
+        let shows = |slot: &Slot| slot.app.holds(id) && !slot.app.stopping();
+        if let Some(index) = self.slots.iter().position(shows) {
             return self.activate(index);
         }
         self.app().toast("Opening session…");
-        if self.opening.contains(&id) || self.waiting.iter().any(|(waiting, _)| *waiting == id) {
+        if self.opening.contains(&id) {
             return;
         }
         let from = (self.key(), self.app().editor.revision());
-        match held {
-            Some(_) => self.waiting.push((id, from)),
-            None => self.launch(id, from),
+        self.opening.push(id);
+        match self.slots.iter().any(|slot| slot.app.holds(id)) {
+            true => self.closing.push((id, from)),
+            false => self.start(id, from),
         }
     }
-    fn launch(&mut self, id: SessionId, from: (SlotKey, u64)) {
-        self.opening.push(id);
-        let (ui, prompts) = prompts();
-        let (launch, asks) = (self.process.clone(), ui.clone());
+    fn start(&mut self, id: SessionId, from: (SlotKey, u64)) {
+        let sessions = self.process.clone();
         let opened = self.opened_tx.clone();
         open_in_background(
-            async move { open(&launch, &asks, Opening::Resume(id), None).await },
+            async move {
+                let opening = Opening::resume(id, Attendance::Attended);
+                PreparedObservation::open(&sessions, opening, None).await
+            },
             move |result| {
-                let opened = opened.send(Opened {
-                    id,
-                    from,
-                    ui,
-                    prompts,
-                    result,
-                });
+                let opened = opened.send(Opened { id, from, result });
                 match opened {
                     Err(mpsc::error::SendError(Opened {
                         result: Ok(observation),
@@ -406,34 +383,40 @@ impl Host {
             },
         );
     }
-    /// Shut down every handle still held, waiting for the ones still being opened.
-    pub async fn close(mut self) -> Result<(), skyhook::agent::HarnessError> {
-        while !self.opening.is_empty()
-            && let Some(opened) = self.opened.recv().await
-        {
-            self.opening.retain(|opening| *opening != opened.id);
-            if let Ok(observation) = opened.result {
-                let _ = observation.session().shutdown().await;
-            }
-        }
+    /// Quit every session still held, then the ones still being opened, and last stop
+    /// whatever this process still has open, a session it left among them; one waiting
+    /// for a slot here to let go of its session is not opened.
+    pub async fn close(mut self) -> Result<(), Refusal> {
         let mut result = Ok(());
-        for mut slot in self.slots {
+        for (id, _) in std::mem::take(&mut self.closing) {
+            self.opening.retain(|opening| *opening != id);
+        }
+        for mut slot in std::mem::take(&mut self.slots) {
             slot.work.close();
             while let Ok(work) = slot.work.try_recv() {
                 if let Work::Started {
                     result: Ok(prepared),
                 } = work
                 {
-                    let _ = prepared.session().shutdown().await;
+                    let _ = crate::leave(prepared.viewer()).await;
                 }
             }
-            slot.app.status.flush().await;
-            if let Some(session) = slot.app.session()
-                && let Err(error) = session.shutdown().await
+            slot.app.flushed().await;
+            if let Some(viewer) = slot.app.viewer()
+                && let Err(error) = crate::leave(viewer).await
             {
                 result = Err(error);
             }
         }
+        while !self.opening.is_empty()
+            && let Some(opened) = self.opened.recv().await
+        {
+            self.opening.retain(|opening| *opening != opened.id);
+            if let Ok(observation) = opened.result {
+                let _ = crate::leave(observation.viewer()).await;
+            }
+        }
+        self.process.close().await;
         result
     }
 }
@@ -441,21 +424,21 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::{app::tests::draft_fixture, commands::Command, editor::TextField};
+    use crate::tui::app::tests::{draft_fixture, sessions_directory, shut_down, shutdown};
+    use crate::tui::{commands::Command, editor::TextField};
     use skyhook::session::SessionStore;
+    use skyhook_display::Attendance::Attended;
 
     async fn host() -> (tempfile::TempDir, Host) {
         let (root, draft) = draft_fixture().await;
-        let (ui, prompts) = prompts();
         let (tx, work) = mpsc::unbounded_channel();
-        let app = draft.sibling(None, draft.launch.clone(), ui, tx);
-        (root, Host::new(app, work, prompts))
+        let app = draft.sibling(None, draft.sessions.clone(), tx);
+        (root, Host::new(app, work))
     }
     async fn saved(host: &mut Host) -> SessionId {
-        let session = host.app().create(Opening::New(None)).await.unwrap().session;
-        session.shutdown().await.unwrap();
-        session.close().await.unwrap();
-        session.id()
+        let viewer = host.app().create().await;
+        shutdown(&viewer).await;
+        viewer.facts().id
     }
     /// Pump events until `done`; false when the host closed first.
     async fn drive(host: &mut Host, done: impl Fn(&Host) -> bool) -> bool {
@@ -515,38 +498,34 @@ mod tests {
     /// switch is made before anything runs, not left for the next message.
     #[tokio::test]
     async fn a_resume_naming_a_model_switches_to_it_up_front() {
-        use crate::{tests::models, tui::app::tests::launch_of};
+        use crate::{tests::models, tui::app::tests::sessions_of};
         let (root, host) = host().await;
         let yaml = models(&["second"]);
-        let permissions = skyhook::launch::request::PermissionRequest::Mode(None);
         let product = skyhook::product::Skyhook;
-        let launch = launch_of(&product, root.path(), &yaml, permissions).await;
-        let ui = host.slots[0].app.ui.clone();
-        let session = super::open(&launch, &ui, Opening::New(None), None)
-            .await
-            .unwrap();
-        let session = session.session().clone();
-        session.shutdown().await.unwrap();
-        session.close().await.unwrap();
-        let second: ModelRef = "test/second".parse().unwrap();
-        let resume = Opening::Resume(session.id());
-        let prepared = super::open(&launch, &ui, resume, Some(&second))
-            .await
-            .unwrap();
-        let session = prepared.session().clone();
-        assert!(session.phase().runs());
+        let sessions = sessions_of(&product, root.path(), &yaml).await;
+        let new = crate::tui::app::tests::new_session(&sessions).await;
+        let created = PreparedObservation::open(&sessions, new, None);
+        let created = created.await.unwrap();
+        let session = created.viewer().facts().id;
+        shutdown(created.viewer()).await;
+        drop(created);
+        let second: skyhook_display::provider::model::ModelRef = "test/second".parse().unwrap();
+        let resume = Opening::resume(session, Attended);
+        let prepared = PreparedObservation::open(&sessions, resume, Some(second.clone()));
+        let prepared = prepared.await.unwrap();
         let (tx, _) = mpsc::unbounded_channel();
-        let app = host.slots[0].app.sibling(Some(prepared), launch, ui, tx);
+        let app = host.slots[0].app.sibling(Some(prepared), sessions, tx);
+        assert!(app.snapshot.phase.runs());
         assert_eq!(app.model, second);
-        session.shutdown().await.unwrap();
+        shut_down(&app).await;
     }
 
     /// Switching away keeps a session only while there is something to come back
-    /// to; one left settled is closed, freeing its lock for the saved list.
+    /// to; one left settled unloads, freeing its lock for the saved list.
     #[tokio::test]
-    async fn switching_away_closes_only_settled_sessions() {
+    async fn switching_away_keeps_only_unsettled_sessions() {
         let (_root, mut host) = host().await;
-        let sessions_root = host.app().launch.sessions().to_owned();
+        let sessions_root = sessions_directory(host.app());
         let (first, second) = (saved(&mut host).await, saved(&mut host).await);
         open(&mut host, first).await;
         // The untouched draft made way.
@@ -558,12 +537,17 @@ mod tests {
         assert_eq!(host.app().session_id(), Some(second));
         assert_eq!(host.app().peers.len(), 2);
         // Opening a live session again only brings it forward, and the settled one
-        // left behind is closed.
+        // left behind unloads.
         host.app().host = Some(HostRequest::Open(first));
         host.settle();
         assert_eq!(host.app().session_id(), Some(first));
-        assert!(drive(&mut host, |host| sessions(host) == [Some(first)]).await);
-        assert!(!SessionStore::is_open(&sessions_root, second).await.unwrap());
+        assert_eq!(sessions(&host), [Some(first)]);
+        crate::tests::bounded(async {
+            while SessionStore::is_open(&sessions_root, second).await.unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
 
         host.app().command(Command::New);
         assert!(drive(&mut host, |host| host.slots.len() == 2).await);
@@ -599,8 +583,8 @@ mod tests {
         open(&mut host, second).await;
         let closing = host.key();
         // Held at its first step, the closing slot's shutdown keeps the lock.
-        let (status, release) = crate::tui::status::StatusLog::held();
-        host.app().status = status;
+        let release = crate::tui::app::tests::hold_line(host.app());
+        host.app().command(Command::Close);
         host.app().host = Some(HostRequest::Open(first));
         host.settle();
         assert!(host.slots[1].app.stopping());
@@ -636,8 +620,7 @@ mod tests {
         host.app().editor.set("unsent".into());
         host.app().host = Some(HostRequest::Activate(host.slots[0].key));
         host.settle();
-        // With its draft gone the first session is settled: leaving it closes it.
-        host.app().editor.set(String::new());
+        host.app().command(Command::Close);
         host.app().host = Some(HostRequest::Activate(host.slots[1].key));
         host.settle();
         assert!(host.slots[0].app.stopping() && host.active == 1);
@@ -651,6 +634,43 @@ mod tests {
         assert!(host.quitting());
         crate::tests::bounded(host.wind_down()).await;
         host.close().await.unwrap();
+    }
+
+    /// Switching away from a settled session leaves it to whoever else views it, who is
+    /// told nothing, and switching back joins the instance they keep loaded. Quitting
+    /// returns only once a session left with nobody viewing it has closed.
+    #[tokio::test]
+    async fn a_settled_session_switched_away_from_is_left_not_stopped() {
+        let (_root, mut host) = host().await;
+        let sessions_root = sessions_directory(host.app());
+        let (first, second) = (saved(&mut host).await, saved(&mut host).await);
+        open(&mut host, first).await;
+        host.app().editor.set("unsent".into());
+        open(&mut host, second).await;
+        let guest = host.process.open(Opening::resume(second, Attended));
+        let guest = crate::tests::bounded(guest).await.unwrap();
+        let mut told = guest.observe().await.unwrap().updates;
+        open(&mut host, first).await;
+        assert_eq!(sessions(&host), [Some(first)]);
+        open(&mut host, second).await;
+        while let Some(update) = told.try_recv().unwrap() {
+            drop(update);
+        }
+        crate::tests::bounded(guest.call(skyhook_display::Title))
+            .await
+            .unwrap();
+        drop((guest, told));
+        open(&mut host, first).await;
+        host.app().editor.set(String::new());
+        host.app().command(Command::New);
+        host.settle();
+        assert_eq!(sessions(&host), [None]);
+        host.app().command(Command::Exit);
+        assert!(!drive(&mut host, |_| false).await);
+        host.close().await.unwrap();
+        for left in [first, second] {
+            assert!(!SessionStore::is_open(&sessions_root, left).await.unwrap());
+        }
     }
 
     #[tokio::test]
@@ -687,8 +707,15 @@ mod tests {
     async fn a_session_open_elsewhere_is_toasted() {
         let (_root, mut host) = host().await;
         let id = saved(&mut host).await;
-        let sessions_root = host.app().launch.sessions().to_owned();
-        let _elsewhere = SessionStore::open(&sessions_root, id, None).await.unwrap();
+        let sessions_root = sessions_directory(host.app());
+        let product = skyhook::product::Product::profile(&skyhook::product::Skyhook).host;
+        let elsewhere = SessionStore::open(
+            &sessions_root,
+            id,
+            &product,
+            skyhook::session::Schema::JOURNAL,
+        );
+        let _elsewhere = elsewhere.await.unwrap();
         host.app().editor.set("unsent".into());
         choose_locked(&mut host, id).await;
         assert!(drive(&mut host, |host| !host.opening.contains(&id)).await);
@@ -706,6 +733,83 @@ mod tests {
         host.close().await.unwrap();
     }
 
+    /// A terminal that joined a session across a connection, as a second terminal of a
+    /// tethered command line joins the first one's, leaves it as it quits, or as its input
+    /// ends: the turn under way goes on to its answer, and the terminal running it is told
+    /// nothing.
+    #[tokio::test]
+    async fn quitting_leaves_a_session_the_terminal_joined_running() {
+        use crate::tui::app::played::{answered, ask, observe_record, played_fixture};
+        for quits in [true, false] {
+            let (_root, mut running, mut model, session) = played_fixture().await;
+            let asked = ask(running.viewer().unwrap(), "question");
+            let turn = model.turn().await;
+            let served = crate::tui::app::tests::served(&running.sessions, std::future::pending());
+            let sessions = served.await;
+            let opening = Opening::resume(session.id(), Attended);
+            let joined = PreparedObservation::open(&sessions, opening, None);
+            let joined = crate::tests::bounded(joined).await.unwrap();
+            let (tx, work) = mpsc::unbounded_channel();
+            let mut joining = Host::new(running.sibling(Some(joined), sessions, tx), work);
+            if quits {
+                joining.quit();
+                crate::tests::bounded(joining.wind_down()).await;
+            }
+            crate::tests::bounded(joining.close()).await.unwrap();
+            turn.answer("answer");
+            let answer = crate::tests::bounded(asked).await.unwrap();
+            assert_eq!(answer.unwrap(), "answer");
+            observe_record(&mut running, answered).await;
+            session.shutdown().await.unwrap();
+        }
+    }
+
+    /// A session closed under the terminal, by another of its viewers here, is no
+    /// failure of the terminal's own leaving.
+    #[tokio::test]
+    async fn closing_after_a_session_was_closed_under_the_terminal_succeeds() {
+        let (_root, mut host) = host().await;
+        let id = saved(&mut host).await;
+        open(&mut host, id).await;
+        let guest = host.process.open(Opening::resume(id, Attended));
+        let guest = crate::tests::bounded(guest).await.unwrap();
+        shutdown(&guest).await;
+        crate::tests::bounded(host.close()).await.unwrap();
+    }
+
+    /// A session another viewer stopped while it asked is opened afresh when it is chosen
+    /// again, not brought back as the slot it closed under: that slot lets go of what the
+    /// session asked, reads what it left going as interrupted, and has nothing to come
+    /// back for.
+    #[tokio::test]
+    async fn a_session_closed_under_its_slot_is_opened_afresh() {
+        let (_root, mut host) = host().await;
+        let id = saved(&mut host).await;
+        open(&mut host, id).await;
+        let viewer = host.app().viewer().unwrap().clone();
+        let script = tokio::spawn(async move {
+            let script = "return await tool.exec({command:['true']});";
+            crate::tui::app::tests::execute(&viewer, script).await
+        });
+        let asked = |host: &Host| !host.slots[host.active].app.prompts.is_empty();
+        assert!(drive(&mut host, asked).await);
+        let guest = host.process.open(Opening::resume(id, Attended));
+        let guest = crate::tests::bounded(guest).await.unwrap();
+        shutdown(&guest).await;
+        let held = move |host: &Host| host.slots[host.active].app.holds(id);
+        assert!(drive(&mut host, |host| !held(host)).await);
+        assert!(host.app().prompts.is_empty());
+        assert!(host.app().settled());
+        let _ = script.await.unwrap();
+        host.app().host = Some(HostRequest::Open(id));
+        assert!(drive(&mut host, held).await);
+        assert_eq!(sessions(&host), [Some(id)]);
+        let viewer = host.app().viewer().unwrap().clone();
+        crate::tests::bounded(viewer.call(skyhook_display::Title))
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn a_background_prompt_stays_with_its_session_and_is_announced() {
         let (_root, mut host) = host().await;
@@ -714,10 +818,10 @@ mod tests {
         // A draft keeps the first session open once the second is on screen.
         host.app().editor.set("unsent".into());
         open(&mut host, second).await;
-        let background = host.slots[0].app.session().unwrap().clone();
+        let background = host.slots[0].app.viewer().unwrap().clone();
         let script = tokio::spawn(async move {
             let script = "return await tool.exec({command:['true']});";
-            background.run_script(script).await
+            crate::tui::app::tests::execute(&background, script).await
         });
         let asked = |host: &Host| !host.slots[0].app.prompts.is_empty();
         assert!(drive(&mut host, asked).await);
@@ -735,6 +839,27 @@ mod tests {
         host.quit();
         assert!(!drive(&mut host, |_| false).await);
         let _ = script.await.unwrap();
+        host.close().await.unwrap();
+    }
+
+    /// Told its configuration changed, the terminal asks its drafts' catalog again, and
+    /// every draft it holds takes what the catalog now offers.
+    #[tokio::test]
+    async fn a_configuration_notice_redrafts_every_draft() {
+        let (_root, mut host) = host().await;
+        let (tx, work) = mpsc::unbounded_channel();
+        let process = host.process.clone();
+        let second = host.app().sibling(None, process, tx);
+        host.push(second, work);
+        let other = crate::tests::CONFIG.replace("first:", "other:");
+        let skyhook = skyhook::product::Skyhook;
+        let workspace = host.app().workspace.clone();
+        host.app().sessions = crate::tests::sessions_of(&skyhook, &workspace, &other).await;
+        host.handle(HostEvent::Changed(Changed::Configuration))
+            .await;
+        let other: skyhook_display::provider::model::ModelRef = "test/other".parse().unwrap();
+        let models: Vec<_> = host.slots.iter().map(|slot| &slot.app.model).collect();
+        assert_eq!(models, [&other, &other]);
         host.close().await.unwrap();
     }
 }

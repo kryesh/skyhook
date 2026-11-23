@@ -1,43 +1,102 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::session::SessionEvent;
 use crate::target::TargetError;
-use crate::target::{
-    Password, Revisions, Route, SshJump, TargetDefinition, TargetEdge, TargetSource,
+use crate::target::{Route, Source, TargetDefinition};
+use skyhook_base::decode::Layer;
+use skyhook_config::target::Revisions;
+use skyhook_config::target::{
+    Endpoint, Origin, RouteError, TargetEdge, TargetName, check_settings,
 };
-use crate::tool::policy::ResourceId;
-use skyhook_tools::target::{TargetName, TargetRef};
+use skyhook_display::session::SessionEvent;
+use skyhook_display::tool::policy::ResourceId;
 
 type Entries = BTreeMap<TargetName, TargetDefinition>;
 
-/// The session's targets as its journal defines them: those it started with
-/// and those it added since, each at its revision.
+/// The session's targets as its journal defines them: those it started with and those
+/// it added since, each at its revision. A target [rerouted](rerouted) is no part of
+/// the session, nor, once the session has read its configuration, is a configured one
+/// the configuration now defines otherwise or not at all.
 #[derive(Clone, Default)]
 pub(crate) struct TargetRegistry {
+    defined: Entries,
+    /// What the configuration gives the session as it reads it, never journaled: a
+    /// session reopened under another configuration takes what this gives it now.
+    configured: Option<Entries>,
+    /// Those that are part of the session: those [`taken`] makes of `defined` that are
+    /// [usable], which alone sets it.
     entries: Entries,
+    /// The name of the machine the session is rooted on, which it read with its
+    /// configuration: as an origin it names the session's root.
+    root: Option<TargetName>,
 }
 
 impl TargetRegistry {
+    fn of(defined: Entries, configured: Option<Entries>, root: Option<TargetName>) -> Self {
+        Self {
+            entries: usable(taken(&defined, configured.as_ref(), root.as_ref())),
+            defined,
+            configured,
+            root,
+        }
+    }
+
+    pub(crate) fn configure(
+        &mut self,
+        configured: Vec<TargetDefinition>,
+        root: Option<TargetName>,
+    ) {
+        let configured = (configured.into_iter())
+            .map(|definition| (definition.name.clone(), definition))
+            .collect();
+        *self = Self::of(std::mem::take(&mut self.defined), Some(configured), root);
+    }
+
+    /// What the journal must add for the session to hold what its configuration gives
+    /// it: each configured target it holds otherwise or not at all, at its next
+    /// revision, unless the session defines that name itself.
+    pub(crate) fn reconfigured(&self) -> Vec<TargetDefinition> {
+        let configured = self.configured.iter().flat_map(BTreeMap::values);
+        (configured.filter_map(|now| {
+            let held = self.defined.get(&now.name);
+            if held.is_some_and(|held| held.source == Source::Session || same(held, now)) {
+                return None;
+            }
+            let revision = held.map_or(1, |held| held.revision.saturating_add(1));
+            Some(TargetDefinition {
+                revision,
+                ..now.clone()
+            })
+        }))
+        .collect()
+    }
+
+    /// The targets of a session whose journal holds `definitions` as their latest.
+    pub(crate) fn opened(definitions: impl IntoIterator<Item = TargetDefinition>) -> Self {
+        let defined = (definitions.into_iter())
+            .map(|definition| (definition.name.clone(), definition))
+            .collect();
+        Self::of(defined, None, None)
+    }
+
+    /// The targets `definitions` make, if each the session takes is valid.
+    #[cfg(test)]
     pub(crate) fn from_definitions(
         definitions: impl IntoIterator<Item = TargetDefinition>,
     ) -> Result<Self, TargetError> {
-        let entries = (definitions.into_iter())
-            .map(|definition| (definition.name.clone(), definition))
-            .collect();
-        validate_graph(&entries)?;
-        Ok(Self { entries })
+        let registry = Self::opened(definitions);
+        let taken = taken(&registry.defined, None, None);
+        (taken.keys()).try_for_each(|name| validate_entry(&taken, name))?;
+        Ok(registry)
     }
 
-    /// Fold the definitions a journaled event records, as their revisions stand.
-    pub(crate) fn apply(&mut self, event: &SessionEvent) {
-        if let SessionEvent::SessionStarted { targets, .. }
-        | SessionEvent::TargetsUpserted { targets } = event
-        {
-            let named = targets
-                .iter()
-                .map(|target| (target.name.clone(), target.clone()));
-            self.entries.extend(named);
+    pub(crate) fn apply(&mut self, event: &SessionEvent, defined: &[TargetDefinition]) {
+        if event.pins().is_empty() {
+            return;
         }
+        let pinned = (event.pins().iter()).filter_map(|pin| pinned(defined, pin));
+        let mut defined = std::mem::take(&mut self.defined);
+        defined.extend(pinned.map(|target| (target.name.clone(), target.clone())));
+        *self = Self::of(defined, self.configured.take(), self.root.take());
     }
 
     /// The named targets.
@@ -50,21 +109,32 @@ impl TargetRegistry {
     }
 
     pub(crate) fn route(&self, name: &TargetName) -> Result<Route, TargetError> {
-        route(&self.entries, name, &mut BTreeSet::new())
+        route(&self.entries, name)
     }
 
-    /// `definition` as the session would add it, at its next revision.
+    /// `definition` as the session would add it, at its next revision, if it is valid
+    /// and every target the session now holds stays valid beside it.
     pub(crate) fn upsert(
         &self,
-        mut definition: TargetDefinition,
+        definition: TargetDefinition,
     ) -> Result<TargetDefinition, TargetError> {
-        let mut next = self.entries.clone();
-        definition.source = TargetSource::Session;
-        definition.revision = next
-            .get(&definition.name)
-            .map_or(1, |old| old.revision.saturating_add(1));
-        next.insert(definition.name.clone(), definition.clone());
-        validate_graph(&next)?;
+        let mut definition = definition;
+        definition.source = Source::Session;
+        definition.revision =
+            (self.defined.get(&definition.name)).map_or(1, |old| old.revision.saturating_add(1));
+        let mut defined = self.defined.clone();
+        defined.insert(definition.name.clone(), definition.clone());
+        // Left out, the definition is routed through a target left out, which its route
+        // then finds unknown.
+        let mut next = taken(&defined, self.configured.as_ref(), self.root.as_ref());
+        if !next.contains_key(&definition.name) {
+            let root = self.root.as_ref().filter(|root| !next.contains_key(*root));
+            next.insert(definition.name.clone(), rooted(definition.clone(), root));
+        }
+        // One the session cannot use is no part of it here either: naming it names an
+        // unknown target.
+        next.retain(|name, _| *name == definition.name || self.entries.contains_key(name));
+        (next.keys()).try_for_each(|name| validate_entry(&next, name))?;
         Ok(definition)
     }
 
@@ -84,144 +154,293 @@ impl TargetRegistry {
         }
     }
 
-    /// Whether every target in `revisions` is still at its revision.
-    pub(crate) fn current(&self, revisions: &[(TargetName, u64)]) -> bool {
-        (revisions.iter()).all(|(name, revision)| {
-            (self.entries.get(name)).is_some_and(|target| target.revision == *revision)
+    /// Whether `route`, a route's identity, is still the whole route to the target it
+    /// ends at, each target on it at its revision: one that gained or lost a hop
+    /// reaches another machine. The root's, empty, always stands.
+    pub(crate) fn stands(&self, route: &[(TargetName, u64)]) -> bool {
+        (route.last()).is_none_or(|(destination, _)| {
+            (self.route(destination)).is_ok_and(|now| now.identity() == route)
         })
     }
 }
 
-/// Whether `redefined`, as a redefinition saves them, replaces any of `revisions`.
-pub(crate) fn replaces(redefined: &[TargetDefinition], revisions: &[(TargetName, u64)]) -> bool {
-    (revisions.iter()).any(|(name, revision)| {
-        (redefined.iter()).any(|target| &target.name == name && *revision < target.revision)
-    })
+pub(crate) fn pins(targets: &[TargetDefinition]) -> Revisions {
+    (targets.iter())
+        .map(|target| (target.name.clone(), target.revision))
+        .collect()
 }
 
-/// Every target is valid, and has a route.
-fn validate_graph(entries: &Entries) -> Result<(), TargetError> {
-    entries
-        .keys()
-        .try_for_each(|name| validate_entry(entries, name))
+pub(crate) fn pinned<'a>(
+    defined: &'a [TargetDefinition],
+    (name, revision): &(TargetName, u64),
+) -> Option<&'a TargetDefinition> {
+    (defined.iter()).find(|target| target.name == *name && target.revision == *revision)
 }
 
-/// The target `name` of `entries` is valid, gives a password its origin can read, and
-/// has a route through the others. The route is last: what precedes it holds whether or
-/// not every target the route names is defined yet.
-pub(super) fn validate_entry(entries: &Entries, name: &TargetName) -> Result<(), TargetError> {
-    let target = &entries[name];
-    target.validate()?;
-    validate_password(entries, target)?;
-    route(entries, name, &mut BTreeSet::new()).map(drop)
-}
-
-/// The password `target` gives is admitted for the machine that reads it, the
-/// target's origin (root is this host); one whose origin is not yet defined is
-/// admitted once it is.
-fn validate_password(entries: &Entries, target: &TargetDefinition) -> Result<(), TargetError> {
-    let reader = match &target.origin {
-        None => Some(skyhook_worker::target::Platform::current().os),
-        Some(origin) => entries.get(origin).map(|origin| origin.os),
-    };
-    let password = (target.connection.password()).and_then(Password::given);
-    if let (Some(reader), Some(password)) = (reader, password) {
-        let transport = target.connection.kind();
-        (password.admit(reader))
-            .map_err(|problem| TargetError::InvalidPassword { transport, problem })?;
-    }
-    Ok(())
-}
-
-/// The route to `name`, which no target on it already `visited`. An error names the
-/// target whose setting it refuses: a jump, where the jump's own route is at fault.
-/// Jumps belong to the
-/// connection their destination's origin starts, so a jump's key paths and agent are
-/// never reinterpreted on another machine: each is an SSH target of that origin. That
-/// connection's one terminal shows every prompt, so at most one of its targets has a
-/// secret: two could be told apart only by reading their prompts.
-fn route<'a>(
-    entries: &'a Entries,
-    name: &'a TargetName,
-    visited: &mut BTreeSet<&'a TargetName>,
-) -> Result<Route, TargetError> {
-    let destination = (entries.get(name)).ok_or_else(|| TargetError::Unknown(name.clone()))?;
-    visited.insert(name);
-    let mut reference = |from: &TargetDefinition, edge, reference: &'a TargetName| {
-        if !visited.insert(reference) {
-            return Err(TargetError::Cycle(reference.clone()));
+/// The targets of `defined` that are part of a session whose configuration gives it
+/// `configured`, where it was read: all but each configured target defined otherwise or
+/// not at all there, those [rerouted], and those whose route passes through a target
+/// left out; each [rooted] where none of them has the name of `root`, the machine the
+/// session is rooted on.
+fn taken(defined: &Entries, configured: Option<&Entries>, root: Option<&TargetName>) -> Entries {
+    let current = |target: &TargetDefinition| match (target.source, configured) {
+        (Source::Session, _) | (_, None) => true,
+        (_, Some(configured)) => {
+            (configured.get(&target.name)).is_some_and(|now| same(target, now))
         }
-        (entries.get(reference)).ok_or_else(|| TargetError::UnknownReference {
-            target: from.name.clone(),
-            edge,
-            reference: reference.clone(),
-        })
     };
-    let origin_of = |target: &TargetDefinition| {
-        (target.origin.clone()).map_or(TargetRef::Root, TargetRef::Named)
-    };
-    let mut jumps = Vec::new();
-    let mut from = destination;
-    while let Some(via) = &from.via {
-        let jump = reference(from, TargetEdge::Via, via)?;
-        let ssh = jump
-            .connection
-            .ssh()
-            .ok_or_else(|| TargetError::WinrmJump {
-                target: from.name.clone(),
-                jump: jump.name.clone(),
-            })?;
-        if jump.origin != destination.origin {
-            return Err(TargetError::OriginMismatch {
-                target: from.name.clone(),
-                jump: jump.name.clone(),
-                origin: origin_of(destination),
-                jump_origin: origin_of(jump),
-            });
-        }
-        jumps.push(SshJump {
-            name: jump.name.clone(),
-            revision: jump.revision,
-            host: jump.host.clone(),
-            ssh: ssh.clone(),
-        });
-        from = jump;
-    }
-    jumps.reverse();
-    let ssh = (jumps.iter()).map(|jump| (&jump.name, &jump.ssh));
-    let connection = ssh.chain(destination.connection.ssh().map(|ssh| (name, ssh)));
-    let secrets: Vec<_> = (connection.filter(|(_, ssh)| ssh.auth.password().is_some()))
-        .map(|(name, _)| name)
+    let held: Entries = (defined.iter())
+        .filter(|(_, target)| current(target))
+        .map(|(name, target)| (name.clone(), target.clone()))
         .collect();
-    if let [first, second, ..] = secrets[..] {
-        return Err(TargetError::SecretsInOneConnection {
-            first: first.clone(),
-            second: second.clone(),
-        });
-    }
-    let origin = match &destination.origin {
-        None => None,
-        Some(origin) => {
-            reference(destination, TargetEdge::Origin, origin)?;
-            Some(Box::new(self::route(entries, origin, visited)?))
+    let rerouted = rerouted(&held);
+    let mut taken: Entries = (held.iter())
+        .filter(|(name, _)| !rerouted.contains(name))
+        .map(|(name, target)| (name.clone(), target.clone()))
+        .collect();
+    loop {
+        let passing: Vec<_> = (taken.values())
+            .filter(|target| {
+                (target.next()).any(|next| defined.contains_key(next) && !taken.contains_key(next))
+            })
+            .map(|target| target.name.clone())
+            .collect();
+        if passing.is_empty() {
+            let root = root.filter(|root| !held.contains_key(*root));
+            let rooted = |(name, target)| (name, rooted(target, root));
+            return taken.into_iter().map(rooted).collect();
         }
-    };
-    Ok(Route {
-        origin,
-        jumps,
-        destination: destination.clone(),
-    })
+        passing.iter().for_each(|name| drop(taken.remove(name)));
+    }
+}
+
+/// Those of `entries` that are valid and have a route through the others: one that fails,
+/// such as one routed through a jump since redefined as a target no route passes
+/// through, is left out, and so is each routed through it.
+fn usable(mut entries: Entries) -> Entries {
+    loop {
+        let unusable: Vec<_> = (entries.keys())
+            .filter(|name| validate_entry(&entries, name).is_err())
+            .cloned()
+            .collect();
+        if unusable.is_empty() {
+            return entries;
+        }
+        unusable.iter().for_each(|name| drop(entries.remove(name)));
+    }
+}
+
+/// `definition`, started from the session's root where its origin names `root`.
+fn rooted(mut definition: TargetDefinition, root: Option<&TargetName>) -> TargetDefinition {
+    if let (Endpoint::Remote(remote), Some(root)) = (&mut definition.endpoint, root)
+        && remote.origin.target() == Some(root)
+    {
+        remote.origin = Origin::Root;
+    }
+    definition
+}
+
+/// Whether `held` defines what `now` does, at whatever revision.
+fn same(held: &TargetDefinition, now: &TargetDefinition) -> bool {
+    *held
+        == TargetDefinition {
+            revision: held.revision,
+            ..now.clone()
+        }
+}
+
+/// Each of the system's targets of `defined` that is no part of a session: each whose
+/// route passes through a target defined anywhere else, a machine of the account's own
+/// among them. What the system defines goes only where the system sends it, so who
+/// defined what a route names decides, as the definitions name it and whether or not the
+/// route holds. A target routed through one of these passes through a target left out.
+pub(super) fn rerouted(defined: &Entries) -> BTreeSet<&TargetName> {
+    let mut through = BTreeMap::<_, Vec<_>>::new();
+    for target in defined.values() {
+        for next in target.next() {
+            through.entry(next).or_default().push(target);
+        }
+    }
+    let system = |target: &&TargetDefinition| target.source == Source::Host(Layer::System);
+    // Those not the system's and those routed through one, each reached once however
+    // many routes lead to it: their number can double with each level of targets that
+    // share an origin with their jump.
+    let (mut outside, mut reached) = (BTreeSet::new(), Vec::new());
+    reached.extend(defined.values().filter(|target| !system(target)));
+    while let Some(target) = reached.pop() {
+        if outside.insert(&target.name) {
+            reached.extend(through.get(&target.name).into_iter().flatten());
+        }
+    }
+    (defined.values().filter(system))
+        .filter(|target| target.next().any(|next| outside.contains(next)))
+        .map(|target| &target.name)
+        .collect()
+}
+
+/// Why a target a session is given is no part of it.
+#[derive(Clone, Debug)]
+pub enum Unusable {
+    Refused(TargetError),
+    /// Its route is refused at the link its origin or its jump names.
+    Unroutable(RouteError, TargetEdge, TargetName),
+    /// One of the system's, it is routed through a target of another's.
+    Rerouted,
+    /// The target its origin or its jump names is no part of the session.
+    Through(TargetEdge, TargetName),
+}
+
+/// Each of `configured`, laid over `machines`, each replacing a machine of its name, that a
+/// session given them leaves out, with why: the one route rule, for a session and for
+/// whoever judges targets beside the machines a host links.
+pub fn judged(
+    configured: Vec<TargetDefinition>,
+    machines: Vec<TargetDefinition>,
+) -> BTreeMap<TargetName, Unusable> {
+    let defined: Entries = (machines.into_iter().chain(configured))
+        .map(|definition| (definition.name.clone(), definition))
+        .collect();
+    let rerouted = rerouted(&defined)
+        .into_iter()
+        .map(|name| (name.clone(), Unusable::Rerouted));
+    let refused = refused(&defined).into_iter().map(|(name, error)| {
+        let unusable = match error {
+            TargetError::Route(route) => match link(&defined, &defined[&name], &route) {
+                Some((edge, link)) => Unusable::Unroutable(route, edge, link),
+                // Unreached: a route error kept for a target is at a link of its own.
+                None => Unusable::Refused(TargetError::Route(route)),
+            },
+            error => Unusable::Refused(error),
+        };
+        (name, unusable)
+    });
+    let mut unusable: BTreeMap<_, _> = refused.chain(rerouted).collect();
+    loop {
+        let through: Vec<_> = (defined.values())
+            .filter(|target| !unusable.contains_key(&target.name))
+            .filter_map(|target| {
+                let next = [
+                    (TargetEdge::Origin, target.origin()),
+                    (TargetEdge::Via, target.via()),
+                ];
+                let (edge, next) = (next.into_iter()).find_map(|(edge, next)| {
+                    next.filter(|next| unusable.contains_key(*next))
+                        .map(|next| (edge, next))
+                })?;
+                Some((target.name.clone(), Unusable::Through(edge, next.clone())))
+            })
+            .collect();
+        if through.is_empty() {
+            return unusable;
+        }
+        unusable.extend(through);
+    }
+}
+
+/// The link of `target`, a target of `defined`, at which its route is refused for `error`:
+/// what the error names, or, for a cycle, the origin or jump the cycle passes through.
+fn link(
+    defined: &Entries,
+    target: &TargetDefinition,
+    error: &RouteError,
+) -> Option<(TargetEdge, TargetName)> {
+    let next = [
+        (TargetEdge::Origin, target.origin()),
+        (TargetEdge::Via, target.via()),
+    ];
+    let mut next = next
+        .into_iter()
+        .filter_map(|(edge, link)| Some((edge, link?.clone())));
+    match error {
+        RouteError::UnknownReference {
+            edge, reference, ..
+        } => Some((*edge, reference.clone())),
+        RouteError::NotJumpable { jump, .. } | RouteError::OriginMismatch { jump, .. } => {
+            Some((TargetEdge::Via, jump.clone()))
+        }
+        // The second secret is the target's own, the first one of its jumps'.
+        RouteError::SecretsInOneConnection { .. } => Some((TargetEdge::Via, target.via()?.clone())),
+        RouteError::Cycle(_) => {
+            next.find(|(_, link)| reaches(defined, link, &target.name, &mut BTreeSet::new()))
+        }
+    }
+}
+
+fn reaches<'a>(
+    defined: &'a Entries,
+    from: &'a TargetName,
+    to: &TargetName,
+    seen: &mut BTreeSet<&'a TargetName>,
+) -> bool {
+    if from == to {
+        return true;
+    }
+    let next = defined
+        .get(from)
+        .into_iter()
+        .flat_map(TargetDefinition::next);
+    let next: Vec<_> = next.filter(|next| seen.insert(*next)).collect();
+    next.into_iter()
+        .any(|next| reaches(defined, next, to, seen))
+}
+
+/// Each target a session over `defined` takes that is refused, with why: what a route
+/// refuses of another target it crosses is that target's refusal, not this one's. What
+/// the session does not take is never judged.
+pub(super) fn refused(defined: &Entries) -> Vec<(TargetName, TargetError)> {
+    let entries = taken(defined, None, None);
+    (entries.keys())
+        .filter_map(|name| match validate_entry(&entries, name) {
+            Err(TargetError::Route(route)) if route.target() != name => None,
+            Err(error) => Some((name.clone(), error)),
+            Ok(()) => None,
+        })
+        .collect()
+}
+
+/// The target `name` of `entries` is valid and has a route through the others. The
+/// route is last: what precedes it holds whether or not every target the route names is
+/// defined yet.
+fn validate_entry(entries: &Entries, name: &TargetName) -> Result<(), TargetError> {
+    let target = &entries[name];
+    if let Some(remote) = target.remote() {
+        let (via, origin) = (remote.via.as_ref(), remote.origin.target());
+        check_settings(name, &remote.host, via, origin, &remote.connection)?;
+    }
+    route(entries, name).map(drop)
+}
+
+fn route(entries: &Entries, name: &TargetName) -> Result<Route, TargetError> {
+    let (name, destination) =
+        (entries.get_key_value(name)).ok_or_else(|| TargetError::Unknown(name.clone()))?;
+    Ok(Route::walked(skyhook_config::target::route(
+        entries,
+        name,
+        destination,
+    )?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::target::{Start, tests::CONFIGURED};
+    use skyhook_config::target::{
+        InvalidTarget, Origin, Password, RouteError, SshAuth, TargetConfig, TargetEdge,
+    };
     use skyhook_tools::error::AdmissionError;
-    use skyhook_worker::diagnostic::Subject;
+    use skyhook_worker::{diagnostic::Subject, secret::Credential};
     use std::assert_matches;
 
     fn target(name: &str, via: Option<&str>) -> TargetDefinition {
         crate::target::tests::definition(name, ".", via)
+    }
+
+    /// Fold `targets` into `registry` as the record that pins them does.
+    fn journaled(registry: &mut TargetRegistry, targets: &[TargetDefinition]) {
+        let upserted = SessionEvent::TargetsUpserted {
+            targets: pins(targets),
+        };
+        registry.apply(&upserted, targets);
     }
 
     fn name(name: &str) -> TargetName {
@@ -232,6 +451,41 @@ mod tests {
         (route.identity().into_iter())
             .map(|(name, _)| name.into())
             .collect()
+    }
+
+    /// A target the session added through a configured jump is left out once the
+    /// configuration redefines that jump as one no route passes through: it is not
+    /// listed or routed, the session's later additions are judged without it, a target
+    /// added through it names an unknown one, and adding its name again replaces it.
+    #[test]
+    fn a_target_routed_through_a_jump_since_made_unjumpable_is_left_out() {
+        let configured = |registry: &mut TargetRegistry, targets: Vec<TargetDefinition>| {
+            registry.configure(targets, None);
+            let targets = registry.reconfigured();
+            journaled(registry, &targets);
+        };
+        let mut registry = TargetRegistry::default();
+        configured(&mut registry, vec![target("jump", None)]);
+        let db = registry.upsert(target("db", Some("jump"))).unwrap();
+        journaled(&mut registry, &[db]);
+        let winrm = crate::target::tests::winrm("jump", None);
+        configured(&mut registry, vec![winrm]);
+        let listed = Vec::from_iter(registry.list().into_iter().map(|target| target.name));
+        assert_eq!(listed, [name("jump")]);
+        assert_matches!(registry.route(&name("db")), Err(TargetError::Unknown(_)));
+        registry.upsert(target("other", None)).unwrap();
+        let through = |via| registry.upsert(target("x", Some(via))).map(drop);
+        assert_matches!(
+            through("db"),
+            Err(TargetError::Route(RouteError::UnknownReference { .. }))
+        );
+        assert_matches!(
+            through("jump"),
+            Err(TargetError::Route(RouteError::NotJumpable { target, .. })) if target == name("x")
+        );
+        let db = registry.upsert(target("db", None)).unwrap();
+        journaled(&mut registry, &[db]);
+        assert!(registry.route(&name("db")).is_ok());
     }
 
     #[test]
@@ -245,86 +499,158 @@ mod tests {
         let route = registry.route(&name("build")).unwrap();
         assert_eq!(names(&route), ["edge", "bastion", "build"]);
         let mut changed = target("edge", Some("build"));
-        changed.source = TargetSource::Session;
+        changed.source = Source::Session;
         let result = registry.upsert(changed);
-        assert_matches!(result, Err(TargetError::Cycle(_)));
+        assert_matches!(result, Err(TargetError::Route(RouteError::Cycle(_))));
     }
 
-    #[test]
-    fn missing_route_references_identify_the_edge() {
-        let registry = TargetRegistry::from_definitions([target("first", None)]).unwrap();
-        for edge in [TargetEdge::Via, TargetEdge::Origin] {
-            let mut invalid = target("invalid", None);
-            match edge {
-                TargetEdge::Via => invalid.via = Some(name("missing")),
-                TargetEdge::Origin => invalid.origin = Some(name("missing")),
-            }
-            let result = registry.upsert(invalid);
-            assert_matches!(result, Err(TargetError::UnknownReference {
-                target,
-                edge: actual,
-                reference,
-            }) if target == name("invalid") && actual == edge && reference == name("missing"));
-        }
-        assert_matches!(
-            registry.route(&name("absent")),
-            Err(TargetError::Unknown(unknown)) if unknown == name("absent")
-        );
+    fn secret(mut target: TargetDefinition, password: &str) -> TargetDefinition {
+        let password = Password::Given(Credential::Literal(password.into()));
+        crate::target::tests::ssh_mut(&mut target).auth = SshAuth::Password { password };
+        target
     }
 
-    /// Config and `target_add` alike refuse two secrets in one SSH connection, which
-    /// an origin between them splits in two.
+    /// Once the session adds a target that one of the system's layer is routed through,
+    /// the system's is no part of the session, nor is one routed through it: none is
+    /// listed or named, though a name the session adds again takes its next revision.
+    /// So it stays whatever the session redefines that target as, whether or not the
+    /// route through it would then hold, and the session's later additions are judged
+    /// without it. One of the system's routed through nothing else stays.
     #[test]
-    fn one_ssh_connection_types_at_most_one_secret() {
-        let secret = |name: &str, via: Option<&str>| {
-            let mut target = target(name, via);
-            let password = skyhook_worker::secret::Credential::Literal("pw".into());
-            let password = Password::Given(password);
-            target.ssh_mut().auth = crate::target::SshAuth::Password { password };
+    fn a_system_target_routed_through_one_the_session_adds_leaves_it() {
+        let system = |mut target: TargetDefinition| {
+            target.source = Source::Host(skyhook_base::decode::Layer::System);
             target
         };
-        let two = [secret("gateway", None), secret("build", Some("gateway"))];
-        let Err(error) = TargetRegistry::from_definitions(two) else {
-            panic!("two secrets were accepted");
+        let behind = |mut target: TargetDefinition, origin: &str| {
+            crate::target::tests::remote_mut(&mut target).origin = Origin::Target(name(origin));
+            target
         };
-        assert_matches!(&error, TargetError::SecretsInOneConnection { first, second }
-            if *first == name("gateway") && *second == name("build"));
-        assert!(error.to_string().contains("with `origin` instead of `via`"));
-        let registry = TargetRegistry::from_definitions([secret("gateway", None)]).unwrap();
-        let added = registry.upsert(secret("build", Some("gateway")));
-        assert_matches!(added, Err(TargetError::SecretsInOneConnection { .. }));
-        registry.upsert(target("build", Some("gateway"))).unwrap();
-        let mut split = secret("build", None);
-        split.origin = Some(name("gateway"));
-        registry.upsert(split).unwrap();
+        let mut registry = TargetRegistry::from_definitions([
+            system(target("bastion", None)),
+            system(target("kept", None)),
+            system(behind(target("prod", None), "bastion")),
+            system(secret(target("web", Some("bastion")), "system")),
+            behind(target("mine", None), "prod"),
+        ])
+        .unwrap();
+        let redefinitions = [
+            target("bastion", None),
+            crate::target::tests::winrm("bastion", None),
+            behind(target("bastion", None), "kept"),
+            secret(target("bastion", None), "mine"),
+        ];
+        for (revision, redefined) in (2..).zip(redefinitions) {
+            let added = registry.upsert(redefined).unwrap();
+            assert_eq!(added.revision, revision);
+            journaled(&mut registry, &[added]);
+            let listed = Vec::from_iter(registry.list().into_iter().map(|target| target.name));
+            assert_eq!(listed, [name("bastion"), name("kept")], "{revision}");
+            for left_out in ["prod", "web", "mine"] {
+                let route = registry.route(&name(left_out));
+                assert_matches!(route, Err(TargetError::Unknown(_)), "{revision}");
+            }
+            registry.upsert(target("other", None)).unwrap();
+        }
+        let through = registry.upsert(behind(target("other", None), "prod"));
+        assert_matches!(
+            through,
+            Err(TargetError::Route(RouteError::UnknownReference { .. }))
+        );
+        assert_eq!(registry.upsert(target("prod", None)).unwrap().revision, 2);
+        // Only the system's is rerouted: another's routed through it, on a cycle or not,
+        // passes through a target left out, and a cycle of no rerouted target is refused.
+        type Spec<'a> = (&'a str, bool, Option<&'a str>, Option<&'a str>);
+        let judging = |specs: &[Spec]| {
+            let defined = specs.iter().map(|&(at, system, origin, via)| {
+                let mut target = target(at, via);
+                if let Some(origin) = origin {
+                    target = behind(target, origin);
+                }
+                if system {
+                    target.source = Source::Host(skyhook_base::decode::Layer::System);
+                }
+                target
+            });
+            let shown = |(at, unusable): (TargetName, Unusable)| {
+                let shown = match unusable {
+                    Unusable::Rerouted => "rerouted".to_owned(),
+                    Unusable::Through(edge, next) => format!("{edge} {next} unusable"),
+                    Unusable::Unroutable(RouteError::Cycle(_), edge, next) => {
+                        format!("cycle at {edge} {next}")
+                    }
+                    unusable => format!("{unusable:?}"),
+                };
+                format!("{at}: {shown}")
+            };
+            Vec::from_iter(judged(defined.collect(), Vec::new()).into_iter().map(shown))
+        };
+        for (specs, expected) in [
+            (
+                &[("a", false, Some("s"), None), ("s", true, Some("a"), None)][..],
+                &["a: origin s unusable", "s: rerouted"][..],
+            ),
+            (
+                &[("a", false, None, Some("s")), ("s", true, Some("a"), None)],
+                &["a: via s unusable", "s: rerouted"],
+            ),
+            (
+                &[("a", false, Some("s"), None), ("s", true, None, Some("a"))],
+                &["a: origin s unusable", "s: rerouted"],
+            ),
+            (
+                &[("a", false, None, Some("s")), ("s", true, None, Some("a"))],
+                &["a: via s unusable", "s: rerouted"],
+            ),
+            (
+                &[
+                    ("a", false, Some("s"), None),
+                    ("b", false, Some("a"), None),
+                    ("s", true, Some("b"), None),
+                ],
+                &[
+                    "a: origin s unusable",
+                    "b: origin a unusable",
+                    "s: rerouted",
+                ],
+            ),
+            (
+                &[
+                    ("a", false, Some("s1"), None),
+                    ("s1", true, Some("s2"), None),
+                    ("s2", true, Some("a"), None),
+                ],
+                &["a: origin s1 unusable", "s1: rerouted", "s2: rerouted"],
+            ),
+            (
+                &[
+                    ("a", false, Some("s"), None),
+                    ("b", false, None, None),
+                    ("s", true, Some("b"), None),
+                ],
+                &["a: origin s unusable", "s: rerouted"],
+            ),
+            (&[("a", false, Some("a"), None)], &["a: cycle at origin a"]),
+            (&[("s", true, Some("s"), None)], &["s: cycle at origin s"]),
+            (
+                &[("a", false, Some("s"), None), ("s", true, Some("s"), None)],
+                &["a: origin s unusable", "s: cycle at origin s"],
+            ),
+        ] {
+            assert_eq!(judging(specs), expected, "{specs:?}");
+        }
     }
 
     #[test]
-    fn jumps_share_the_origin_that_starts_their_connection() {
+    fn a_route_nests_the_route_to_its_origin() {
         let shim = target("shim", None);
         let mut jump = target("jump", None);
-        jump.origin = Some(name("shim"));
+        crate::target::tests::remote_mut(&mut jump).origin = Origin::Target(name("shim"));
         let mut destination = target("destination", Some("jump"));
-        let mismatched = [shim.clone(), jump.clone(), destination.clone()];
-        assert!(matches!(
-            TargetRegistry::from_definitions(mismatched),
-            Err(TargetError::OriginMismatch { jump_origin, .. }) if jump_origin == name("shim").into()
-        ));
-        // A jump reached from root cannot continue a connection started on shim.
-        let mut remote = target("remote", Some("root-jump"));
-        remote.origin = Some(name("shim"));
-        let mismatched = [shim.clone(), target("root-jump", None), remote];
-        assert!(matches!(
-            TargetRegistry::from_definitions(mismatched),
-            Err(TargetError::OriginMismatch {
-                jump_origin: TargetRef::Root,
-                ..
-            })
-        ));
-        destination.origin = Some(name("shim"));
+        crate::target::tests::remote_mut(&mut destination).origin = Origin::Target(name("shim"));
         // Origins nest: deep's connection starts on destination, itself reached from shim.
         let mut deep = target("deep", None);
-        deep.origin = Some(name("destination"));
+        crate::target::tests::remote_mut(&mut deep).origin = Origin::Target(name("destination"));
         let registry = TargetRegistry::from_definitions([shim, jump, destination, deep]).unwrap();
         let route = registry.route(&name("deep")).unwrap();
         assert_eq!(names(&route), ["shim", "jump", "destination", "deep"]);
@@ -338,8 +664,8 @@ mod tests {
                 .collect();
             (route.destination.name.to_string(), jumps)
         };
-        let destination = route.origin.as_deref().unwrap();
-        let shim = destination.origin.as_deref().unwrap();
+        let destination = route.origin().unwrap();
+        let shim = destination.origin().unwrap();
         assert_eq!(shape(&route), ("deep".into(), vec![]));
         assert_eq!(
             shape(destination),
@@ -347,24 +673,32 @@ mod tests {
         );
         assert_eq!(
             (shape(shim), &shim.origin),
-            (("shim".into(), vec![]), &None)
+            (("shim".into(), vec![]), &Start::Root)
         );
         let from_config = |config: serde_json::Value| {
-            let config = serde_json::from_value(config).unwrap();
-            TargetDefinition::from_config("h".into(), config)
+            let config: TargetConfig = serde_json::from_value(config).unwrap();
+            config
+                .check("h".into(), CONFIGURED)
+                .map_err(TargetError::from)
         };
         let via_origin = from_config(
             serde_json::json!({"host": "h", "transport": {"ssh": {}}, "via": "shim", "origin": "shim"}),
         );
-        assert_matches!(via_origin, Err(TargetError::ViaIsOrigin(_)));
+        assert_matches!(
+            via_origin,
+            Err(TargetError::Invalid(InvalidTarget::ViaIsOrigin(_)))
+        );
         // `origin: root` spells the default; root is never a jump.
         let from_root = from_config(
             serde_json::json!({"host": "h", "transport": {"ssh": {}}, "origin": "root"}),
         );
-        assert_eq!(from_root.unwrap().origin, None);
+        assert_eq!(from_root.unwrap().origin(), None);
         let via_root =
             from_config(serde_json::json!({"host": "h", "transport": {"ssh": {}}, "via": "root"}));
-        assert_matches!(via_root, Err(TargetError::RootCannotBeJump));
+        assert_matches!(
+            via_root,
+            Err(TargetError::Invalid(InvalidTarget::RootCannotBeJump))
+        );
         // A bad link is the link's fault, not the valid name's.
         for edge in [TargetEdge::Origin, TargetEdge::Via] {
             let bad = from_config(
@@ -373,7 +707,8 @@ mod tests {
             let error = bad.unwrap_err();
             assert_matches!(
                 error,
-                TargetError::InvalidReference { edge: found } if found == edge
+                TargetError::Invalid(InvalidTarget::InvalidReference { edge: found })
+                    if found == edge
             );
             let diagnostic = AdmissionError::from(error).diagnostic();
             assert_eq!(
@@ -383,37 +718,67 @@ mod tests {
         }
     }
 
-    /// A WinRM target connects straight from its origin, any target, and is never a
-    /// jump; its password is admitted as SSH's.
+    /// The name of the machine the session is rooted on means its root as the origin of a
+    /// target the session adds, as of one its configuration gives, while no target of the
+    /// session's, added or configured, has the name.
     #[test]
-    fn winrm_targets_connect_from_an_origin_and_are_never_jumps() {
+    fn the_root_machines_name_as_an_origin_starts_from_the_root() {
+        let mut behind = target("behind", None);
+        crate::target::tests::remote_mut(&mut behind).origin = Origin::Target(name("home"));
+        let origin = |registry: &TargetRegistry| {
+            let behind = registry.get(&name("behind")).unwrap();
+            behind.origin().cloned()
+        };
+        let upserted = |registry: &mut TargetRegistry, target| {
+            let targets = [registry.upsert(target).unwrap()];
+            journaled(registry, &targets);
+        };
+        let mut registry = TargetRegistry::default();
+        registry.configure(Vec::new(), Some(name("home")));
+        upserted(&mut registry, behind.clone());
+        assert_eq!(origin(&registry), None);
+        upserted(&mut registry, target("home", None));
+        assert_eq!(origin(&registry), Some(name("home")));
+
+        let configured = |registry: &mut TargetRegistry, targets: &[&TargetDefinition]| {
+            let targets = targets.iter().map(|&target| target.clone()).collect();
+            registry.configure(targets, Some(name("home")));
+            let targets = registry.reconfigured();
+            journaled(registry, &targets);
+        };
+        let mut registry = TargetRegistry::default();
+        configured(&mut registry, &[&behind]);
+        assert_eq!(origin(&registry), None);
+        configured(&mut registry, &[&behind, &target("home", None)]);
+        assert_eq!(origin(&registry), Some(name("home")));
+    }
+
+    /// A WinRM target connects straight from its origin, any target, and does not jump;
+    /// its password's form is checked as SSH's. Nothing jumps through a machine.
+    #[test]
+    fn winrm_targets_connect_from_an_origin() {
         use crate::target::tests::winrm;
         let registry =
             TargetRegistry::from_definitions([target("gateway", None), winrm("win", None)])
                 .unwrap();
         let mut reached = winrm("inner", Some("win"));
         registry.upsert(reached.clone()).unwrap();
-        reached.via = Some(name("gateway"));
+        crate::target::tests::remote_mut(&mut reached).via = Some(name("gateway"));
         assert_matches!(
             registry.upsert(reached),
-            Err(TargetError::WinrmVia(target)) if target == name("inner")
+            Err(TargetError::Invalid(InvalidTarget::WinrmVia(target))) if target == name("inner")
         );
-        let mut behind = target("behind", Some("win"));
-        assert_matches!(
-            registry.upsert(behind.clone()),
-            Err(TargetError::WinrmJump { jump, .. }) if jump == name("win")
-        );
-        (behind.via, behind.origin) = (None, Some(name("win")));
-        registry.upsert(behind).unwrap();
 
         let config = |config: serde_json::Value| {
-            let config = serde_json::from_value(config).unwrap();
-            TargetDefinition::from_config("h".into(), config)
+            let config: TargetConfig = serde_json::from_value(config).unwrap();
+            config
+                .check("h".into(), CONFIGURED)
+                .map_err(TargetError::from)
         };
         let settings =
             serde_json::json!({"user": "u", "password": " ", "auth": "basic", "tls": "off"});
         let blank = config(serde_json::json!({"host": "h", "transport": {"winrm": settings}}));
-        let error = registry.upsert(blank.unwrap()).unwrap_err();
+        let error = blank.unwrap_err();
         let diagnostic = AdmissionError::from(error).diagnostic();
         assert_eq!(
             diagnostic.context.subject,
@@ -421,38 +786,36 @@ mod tests {
         );
         let windows = winrm("w", None);
         assert_eq!(windows.os, skyhook_worker::target::Os::Windows);
+        // A machine its host links is jumped through by no target.
+        let machine = crate::target::tests::daemon("lab", 7);
+        let jumped = TargetRegistry::from_definitions([machine, target("behind", Some("lab"))]);
+        let daemon = skyhook_config::target::TargetType::Daemon;
+        assert_matches!(
+            jumped.err(),
+            Some(TargetError::Route(RouteError::NotJumpable { kind, .. })) if kind == daemon
+        );
     }
 
-    /// A password file is judged by the rules of the origin that reads it, root's by
-    /// this host's, and refused before anything reads it.
+    /// The system's targets above an account's are rerouted however many levels they
+    /// stand, each level a target and its jump started from the level below: the routes
+    /// through them double with each level, so only a walk that reaches each target once
+    /// returns.
     #[test]
-    fn password_files_are_absolute_by_their_origins_rules() {
-        use skyhook_worker::secret::SourceProblem;
-        let definition = |name: &str, config| {
-            let config = serde_json::from_value(config).unwrap();
-            TargetDefinition::from_config(name.into(), config).unwrap()
+    fn nested_shared_origins_are_rerouted_reaching_each_target_once() {
+        let system = |at: String, origin: String, via: Option<String>| {
+            let mut target = target(&at, via.as_deref());
+            crate::target::tests::remote_mut(&mut target).origin = Origin::Target(name(&origin));
+            target.source = Source::Host(Layer::System);
+            (target.name.clone(), target)
         };
-        let windows = serde_json::json!({"host": "w", "transport": {"ssh": {}}, "os": "windows"});
-        let registry = TargetRegistry::from_definitions([definition("windows", windows)]).unwrap();
-        let reading = |origin: Option<&str>, file: &str| {
-            let target = serde_json::json!({"host": "h", "origin": origin,
-                "transport": {"ssh": {"password": {"file": file}}}});
-            registry.upsert(definition("t", target))
-        };
-        for (origin, file, admitted) in [
-            (None, "/etc/pw", true),
-            (None, r"C:\pw", false),
-            (Some("windows"), r"C:\pw", true),
-            (Some("windows"), "/etc/pw", false),
-        ] {
-            match reading(origin, file) {
-                Ok(_) => assert!(admitted, "{file} from {origin:?}"),
-                Err(TargetError::InvalidPassword {
-                    problem: SourceProblem::RelativeFile,
-                    ..
-                }) => assert!(!admitted, "{file} from {origin:?}"),
-                Err(error) => panic!("{file} from {origin:?}: {error}"),
-            }
+        let mut defined = Entries::from([(name("n0"), target("n0", None))]);
+        for level in 1..=64 {
+            let below = format!("n{}", level - 1);
+            let jump = system(format!("j{level}"), below.clone(), None);
+            let jumped = Some(jump.0.to_string());
+            defined.extend([jump, system(format!("n{level}"), below, jumped)]);
         }
+        let above = defined.keys().filter(|target| **target != name("n0"));
+        assert!(rerouted(&defined).into_iter().eq(above));
     }
 }

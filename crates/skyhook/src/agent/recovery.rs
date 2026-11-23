@@ -2,10 +2,10 @@
 //! that may end a turn.
 
 use super::{HarnessError, SessionRuntime, TurnContext};
-use crate::identity::AgentId;
-use crate::provider::protocol::Usage;
-use crate::session::AttemptFailure;
-use crate::session::SessionEvent;
+use skyhook_display::identity::AgentId;
+use skyhook_display::provider::protocol::Usage;
+use skyhook_display::session::AttemptFailure;
+use skyhook_display::session::SessionEvent;
 
 /// The fallback delay before a first retry, doubled per failure up to the cap.
 const BACKOFF_BASE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -14,7 +14,10 @@ const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(30);
 /// Server hints take precedence over the exponential fallback, including hints
 /// longer than its cap. `attempt` counts transient failures of the frozen
 /// request, independently of context/validation attempts.
-fn recovery_delay(error: &crate::provider::ProviderError, attempt: u64) -> std::time::Duration {
+fn recovery_delay(
+    error: &skyhook_display::provider::ProviderError,
+    attempt: u64,
+) -> std::time::Duration {
     error.retry_after().unwrap_or_else(|| {
         // Five doublings pass the cap; more would only overflow.
         (BACKOFF_BASE * (1 << attempt.saturating_sub(1).min(5))).min(BACKOFF_CAP)
@@ -29,28 +32,28 @@ pub(super) enum AttemptEnd {
 
 /// The journal records of a failure that may end its turn, or a refusal of
 /// what the turn took, which has none: it is the turn's failure itself,
-/// journaled even when an interrupt overtook it, and holds the queued batch
-/// it refused. One that ends the turn commits in `end_turn`'s plan, right
-/// ahead of the turn's end; one the turn recovers from commits on its own.
+/// journaled even when an interrupt overtook it. One that ends the turn commits
+/// in `end_turn`'s plan, right ahead of the turn's end; one the turn recovers
+/// from commits on its own.
 pub(super) enum FailureRecord {
     Journaled(Vec<SessionEvent>),
-    Refused(Option<Box<super::queue::Batch>>),
+    Refused,
 }
 
 impl FailureRecord {
     /// `attempt` failed for good, having reported `usage`.
     pub(super) fn attempt(
-        attempt: crate::session::AttemptRef,
+        attempt: skyhook_display::session::AttemptRef,
         usage: Usage,
-        failure: crate::session::Failure,
+        failure: skyhook_display::session::Failure,
     ) -> Self {
         let failed = AttemptEnd::Failed(AttemptFailure::Final(failure));
         Self::Journaled(attempt_events(attempt, usage, failed))
     }
 
     pub(super) fn compaction(
-        failure: crate::session::CompactionFailure,
-        error: crate::session::CompactionFault,
+        failure: skyhook_display::session::CompactionFailure,
+        error: skyhook_display::session::CompactionFault,
     ) -> Self {
         Self::Journaled(vec![SessionEvent::CompactionFailed { failure, error }])
     }
@@ -58,7 +61,7 @@ impl FailureRecord {
     pub(super) fn events(self, agent: &AgentId) -> impl Iterator<Item = (AgentId, SessionEvent)> {
         let events = match self {
             Self::Journaled(events) => events,
-            Self::Refused(_) => Vec::new(),
+            Self::Refused => Vec::new(),
         };
         events.into_iter().map(move |event| (agent.clone(), event))
     }
@@ -68,7 +71,7 @@ impl FailureRecord {
 /// waited there, which `end_turn` journals while the answer stands.
 pub(super) struct Answered {
     pub(super) text: String,
-    pub(super) refused: Option<super::queue::Refusal>,
+    pub(super) refused: Option<HarnessError>,
 }
 
 /// Why a turn's run ended short of its answer, with the record of the failure
@@ -89,9 +92,8 @@ impl<E: Into<HarnessError>> From<E> for TurnError {
 
 impl TurnError {
     /// A turn whose work the session refused fails with that refusal.
-    pub(super) fn refused(refusal: super::queue::Refusal) -> Self {
-        let super::queue::Refusal { error, batch } = refusal;
-        let record = Some(FailureRecord::Refused(batch));
+    pub(super) fn refused(error: HarnessError) -> Self {
+        let record = Some(FailureRecord::Refused);
         Self { error, record }
     }
 }
@@ -99,7 +101,7 @@ impl TurnError {
 /// An attempt's observed usage and how it ended, which commit together so a
 /// crash never separates them.
 fn attempt_events(
-    attempt: crate::session::AttemptRef,
+    attempt: skyhook_display::session::AttemptRef,
     usage: Usage,
     end: AttemptEnd,
 ) -> Vec<SessionEvent> {
@@ -123,10 +125,11 @@ impl SessionRuntime {
     pub(super) async fn recover_model_failure(
         &self,
         turn: &TurnContext<'_>,
-        (attempt, transient): (crate::session::AttemptRef, &mut u64),
+        (attempt, transient): (skyhook_display::session::AttemptRef, &mut u64),
         usage: Usage,
-        error: crate::provider::ProviderError,
-    ) -> Result<Option<(crate::provider::ProviderError, FailureRecord)>, HarnessError> {
+        error: skyhook_display::provider::ProviderError,
+    ) -> Result<Option<(skyhook_display::provider::ProviderError, FailureRecord)>, HarnessError>
+    {
         if !error.is_retryable() {
             let record = FailureRecord::attempt(attempt, usage, (&error).into());
             return Ok(Some((error, record)));
@@ -152,7 +155,7 @@ impl SessionRuntime {
     pub(super) async fn record_attempt(
         &self,
         agent: &AgentId,
-        attempt: crate::session::AttemptRef,
+        attempt: skyhook_display::session::AttemptRef,
         usage: Usage,
         end: AttemptEnd,
     ) -> Result<(), HarnessError> {
@@ -179,6 +182,7 @@ impl SessionRuntime {
 mod tests {
     //! Exercise provider-neutral recovery through the real agent loop and durable journal.
 
+    use crate::tests::new_id;
     use std::assert_matches;
     use std::sync::{Arc, atomic::Ordering};
 
@@ -189,14 +193,15 @@ mod tests {
     use crate::agent::tests::{
         Requests, Script, Sent, SentPart, Served, Step, bounded, count, delta, enqueue_prompts,
         ephemeral_session, events, input, journaled_usage, model_ref, next_recovery, recoverable,
-        rendered, response, retrying, send, spawn_prompt, spawned_child, summary_json,
-        test_builder, test_harness, tool_call, until_queued, usage,
+        rendered, response, retrying, send, spawn_prompt, spawned_child, summary_json, test_config,
+        test_harness, tool_call, until_queued, usage,
     };
-    use crate::provider::{
+    use crate::session::{Schema, tests::host};
+    use skyhook_display::provider::{
         ProviderError, ProviderErrorKind,
         protocol::{AssistantItem, ContextId, ResponseEvent},
     };
-    use crate::session::{ModelPurpose, RequestSeq};
+    use skyhook_display::session::{ModelPurpose, RequestSeq};
 
     /// A context overflow at invocation, or after streaming text as a Messages stop does.
     fn overflow(streaming: bool) -> Step {
@@ -233,7 +238,7 @@ mod tests {
             .map(|item| {
                 let text = match item {
                     AssistantItem::Text { .. } => item.text_content().unwrap(),
-                    AssistantItem::Reasoning { .. } => item.reasoning_text().unwrap(),
+                    AssistantItem::Reasoning { .. } => crate::tests::reasoning_text(item).unwrap(),
                     AssistantItem::ToolCall { call, .. } => {
                         serde_json::Value::Object(call.arguments().clone()).to_string()
                     }
@@ -256,8 +261,8 @@ mod tests {
             let script = Script::new(steps, &Requests::default());
             let provider = script.clone();
             let sessions = workspace.path().join("sessions");
-            let builder = test_builder(workspace.path(), &sessions, provider, true);
-            let session = ephemeral_session(&builder.build().await.unwrap()).await;
+            let config = test_config(workspace.path(), &sessions, provider, true);
+            let session = ephemeral_session(&Harness::new(config).await.unwrap()).await;
             Self {
                 workspace,
                 session,
@@ -535,7 +540,7 @@ mod tests {
         let phase = &requests.get(attempt.request).unwrap().phase;
         assert_matches!(
             phase,
-            crate::session::RequestPhase::Interrupted {
+            skyhook_display::session::RequestPhase::Interrupted {
                 attempt: Some(1),
                 ..
             }
@@ -558,7 +563,7 @@ mod tests {
             send(session, &child, recover).await;
             assert_eq!(next_recovery(&mut events).await.agent, child);
             let state = session.runtime.jobs.snapshot(owner).await.unwrap().state;
-            assert_eq!(state, crate::job::JobState::Running);
+            assert_eq!(state, skyhook_display::job::JobState::Running);
             bounded(received).await
         });
         assert_eq!(received.await.unwrap().unwrap(), "child recovered");
@@ -589,28 +594,20 @@ mod tests {
         let mut events = fixture.session.runtime.store.observe().updates;
         let turn = spawn_prompt(&fixture.session, "initial input");
         next_recovery(&mut events).await;
-        let session = fixture.session.clone();
-        let token_cancel = QueuedPromptCancellation::default();
         let prompt = QueuedPrompt {
             text: "queued input".into(),
-            cancellation: token_cancel.clone(),
             ..Default::default()
         };
-        let receipt =
-            tokio::spawn(
-                async move { enqueue_prompts(&session, vec![prompt]).await.pop().unwrap() },
-            );
         // The queued input reaches the inbox during backoff.
+        bounded(enqueue_prompts(&fixture.session, vec![prompt]))
+            .await
+            .unwrap();
         until_queued(&fixture.session, &fixture.session.root).await;
-        assert!(!token_cancel.is_claimed());
-        assert!(!receipt.is_finished());
         assert_eq!(fixture.requests().len(), 1);
         let (history, _) = fixture.history().await;
         assert!(!history.contains("queued input"));
         crate::tests::elapse(backoff).await;
-        bounded(receipt).await.unwrap().unwrap();
         bounded(turn).await.unwrap().unwrap();
-        assert!(token_cancel.is_claimed());
         let requests = fixture.requests();
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[0], requests[1]);
@@ -711,12 +708,13 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let sessions = workspace.path().join("sessions");
         let harness = test_harness(workspace.path(), &sessions, provider.clone()).await;
-        let session = harness.new_session().await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
         let prompt = spawn_prompt(&session, "test failure");
         let request = provider.request(0).await;
-        let records = SessionStore::read_records(&sessions, session.id()).await;
+        let records =
+            SessionStore::read_records(&sessions, session.id(), &host(), Schema::JOURNAL).await;
         let records = records.unwrap();
-        let SessionEvent::ModelAttemptStarted(crate::session::AttemptRef {
+        let SessionEvent::ModelAttemptStarted(skyhook_display::session::AttemptRef {
             request: sequence,
             attempt: 1,
         }) = records.last().unwrap().event

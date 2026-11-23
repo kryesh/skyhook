@@ -363,6 +363,12 @@ fn validation_expectation(kind: &jsonschema::error::ValidationErrorKind, depth: 
         Kind::AdditionalItems { limit } => format!("maximum items {limit}"),
         Kind::UniqueItems => "array items must be unique".into(),
         Kind::Contains => "array must contain an item matching the declared schema".into(),
+        Kind::MinContains { limit } => {
+            format!("array must contain at least {limit} items matching the declared schema")
+        }
+        Kind::MaxContains { limit } => {
+            format!("array must contain at most {limit} items matching the declared schema")
+        }
         Kind::Pattern { pattern } => format!("must match pattern {}", quoted(pattern)),
         Kind::Format { format } => format!("expected format {}", quoted(format)),
         Kind::ContentEncoding { content_encoding } => {
@@ -411,10 +417,9 @@ fn validation_expectation(kind: &jsonschema::error::ValidationErrorKind, depth: 
         Kind::PropertyNames { .. } => "property names must match the declared schema".into(),
         Kind::Not { .. } | Kind::FalseSchema => "value is not allowed by the schema".into(),
         Kind::FromUtf8 { .. } => "content must decode to UTF-8".into(),
-        Kind::BacktrackLimitExceeded { .. }
-        | Kind::RegexEngineFailure { .. }
-        | Kind::Referencing(_)
-        | Kind::Custom { .. } => "input could not be validated against the schema".into(),
+        Kind::BacktrackLimitExceeded { .. } | Kind::Referencing(_) | Kind::Custom { .. } => {
+            "input could not be validated against the schema".into()
+        }
     }
 }
 

@@ -54,14 +54,13 @@ fn kind(item: &Value) -> Result<ItemKind, ProviderError> {
     }
 }
 
-/// Validated view of consumed item identity; all vendor fields stay in `raw`.
+/// Validated view of consumed item identity.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct NativeItem<'a> {
-    pub(super) raw: &'a Value,
     pub(super) id: &'a str,
     pub(super) kind: ItemKind,
-    /// The item says it stopped short. Leaving the status out claims nothing.
-    pub(super) unfinished: bool,
+    /// Leaving the status out claims nothing.
+    pub(super) status: Option<ItemStatus>,
 }
 impl<'a> NativeItem<'a> {
     pub(super) fn parse(raw: &'a Value) -> Result<Self, ProviderError> {
@@ -69,42 +68,45 @@ impl<'a> NativeItem<'a> {
         if id.is_empty() {
             return Err(NATIVE.error("empty item ID"));
         }
-        let unfinished = match raw.get("status") {
-            None | Some(Value::Null) => false,
-            Some(status) => match status.as_str().and_then(ItemStatus::parse) {
-                Some(ItemStatus::Completed) => false,
-                Some(ItemStatus::InProgress | ItemStatus::Incomplete) => true,
-                None => return Err(NATIVE.error("unsupported output item status")),
-            },
+        let status = match raw.get("status") {
+            None | Some(Value::Null) => None,
+            Some(status) => Some(
+                (status.as_str().and_then(ItemStatus::parse))
+                    .ok_or_else(|| NATIVE.error("unsupported output item status"))?,
+            ),
         };
         Ok(Self {
-            raw,
             id,
             kind: kind(raw)?,
-            unfinished,
+            status,
         })
     }
 }
 
-/// The text parts of a message or reasoning item.
-pub(super) fn final_parts(item: &Value, kind: ItemKind) -> Result<Vec<String>, ProviderError> {
+/// The text parts of a message or reasoning item, by part position.
+pub(super) fn final_parts(
+    item: &Value,
+    kind: ItemKind,
+) -> Result<BTreeMap<usize, String>, ProviderError> {
     match kind {
         ItemKind::Text if item.get("role").is_some_and(|role| role != "assistant") => {
             Err(NATIVE.error("output message role is not assistant"))
         }
-        // Content parts other than text and refusals carry nothing representable.
+        // Content parts other than text and refusals carry nothing representable,
+        // and the parts beside them keep their places in the content.
         ItemKind::Text => array(item, "content")?
             .iter()
-            .filter_map(|part| {
+            .enumerate()
+            .filter_map(|(position, part)| {
                 let text = match tagged(part)? {
                     PartType::OutputText => NATIVE.string(part, "text"),
                     PartType::Refusal => NATIVE.string(part, "refusal"),
                     PartType::ReasoningText | PartType::SummaryText => return None,
                 };
-                Some(text.map(str::to_owned))
+                Some(text.map(|text| (position, text.to_owned())))
             })
             .collect(),
-        ItemKind::Reasoning => Ok(reasoning_parts(item)?.into_values().collect()),
+        ItemKind::Reasoning => reasoning_parts(item),
         ItemKind::ToolCall => Err(NATIVE.error("a function call has no text parts")),
     }
 }
@@ -130,21 +132,37 @@ pub(super) fn arguments(text: &str) -> Result<serde_json::Map<String, Value>, Pr
         .ok_or_else(|| NATIVE.error("function arguments must be a JSON object"))
 }
 
-impl ItemKind {
-    pub(super) fn part_id(self, position: usize) -> String {
-        match self {
-            Self::Text => format!("content_{position}"),
-            Self::Reasoning if position.is_multiple_of(2) => format!("summary_{}", position / 2),
-            Self::Reasoning => format!("content_{}", position / 2),
-            Self::ToolCall => format!("arguments_{position}"),
-        }
+pub(super) fn part_id(kind: ItemKind, position: usize) -> String {
+    match kind {
+        ItemKind::Text => format!("content_{position}"),
+        ItemKind::Reasoning if position.is_multiple_of(2) => format!("summary_{}", position / 2),
+        ItemKind::Reasoning => format!("content_{}", position / 2),
+        ItemKind::ToolCall => format!("arguments_{position}"),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{added, assemble, completed, message};
     use super::*;
-    use crate::provider::ProviderErrorKind;
+    use skyhook_display::provider::ProviderErrorKind;
+
+    /// A text part is numbered among all the parts of its content, as the events
+    /// that streamed it number it, so its final text replaces what streamed.
+    #[test]
+    fn a_text_part_keeps_its_place_among_unrepresented_parts() {
+        let mut stated = message("msg", "answer");
+        let content = stated["content"].as_array_mut().unwrap();
+        content.insert(0, json!({"type":"output_audio"}));
+        let reduced = assemble(vec![
+            added(0, message("msg", "")),
+            json!({"type":"response.output_text.delta", "item_id":"msg",
+                "content_index":1, "delta":"ans"}),
+            completed(vec![stated]),
+        ])
+        .unwrap();
+        assert_eq!(reduced.items()[0].text_content().as_deref(), Some("answer"));
+    }
 
     /// A completed call needs an identity and object arguments, but its name
     /// follows no Chat rules.

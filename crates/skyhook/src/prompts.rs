@@ -1,28 +1,31 @@
 //! Prompt text: embedded Tera templates, each checked at registration to read only the
 //! names its context defines. Every template renders from one agent's context: the
 //! library's for its system prompt, and a host's, beside them, for its persona and its
-//! modes' instructions, with the host's section of that context.
+//! modes' instructions.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt::Write as _,
-    marker::PhantomData,
     sync::{Arc, LazyLock},
 };
 
+use indexmap::IndexMap;
 use serde::Serialize;
 
+use crate::config::mode::Instructions;
 use crate::target::TargetDefinition;
-use crate::tool::policy::{Capability, CapabilitySet};
-use crate::{
-    config::mode::{Edition, Instructions, Mode, ModeName},
-    session::{cell, path_cell},
-};
 use skyhook_base::{
     newtype::{Blank, Prose, nonblank},
     string_newtype,
 };
-use skyhook_tools::target::TargetRef;
+use skyhook_config::target::TargetRef;
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::product::Rooting;
+use skyhook_display::tool::policy::{Capability, CapabilitySet, HostCapabilityDeclaration};
+use skyhook_display::{
+    config::mode::{Edition, Mode},
+    session::{cell, path_cell},
+};
 use skyhook_worker::target::Facts;
 
 string_newtype! {
@@ -63,23 +66,26 @@ macro_rules! templates {
     (@Verbatim $name:literal) => { concat!("prompts/", $name) };
 }
 
-/// The library's templates, and a host's beside them, which read the fields of its
-/// section `H` as top-level names.
-pub struct Templates<H> {
+/// The library's templates, and a host's beside them.
+pub struct Templates {
     tera: Arc<tera::Tera>,
-    section: PhantomData<fn(&H)>,
+    keys: Arc<Keys>,
 }
 
-impl<H: Serialize> Templates<H> {
-    /// The library's templates with the host's `sources` under their names. A template
-    /// reading a top-level name its context does not define is refused, with the names its
+impl Templates {
+    /// The library's templates with the host's `sources` under their names. Every agent's
+    /// context holds a key for each built-in capability, each of the host's `declared`
+    /// capabilities and each of the `modes` its templates may name, configured or not. A
+    /// template reading a name its context does not define is refused, with the names its
     /// includes read: only the system prompt reads the parts placed around an agent's
-    /// context, and only a host's templates read `sample`'s fields.
+    /// context. Two names read alike are refused.
     pub fn with(
         sources: impl IntoIterator<Item = (&'static str, Source)>,
-        sample: &H,
+        declared: &[HostCapabilityDeclaration],
+        modes: &[ModeName],
     ) -> Result<Self, TemplateError> {
-        let section = tera::Context::from_serialize(sample)?;
+        let keys = Arc::new(Keys::new(declared, modes)?);
+        // Which names a context defines does not depend on what the agent holds.
         let capabilities = CapabilitySet::default();
         let workspace = skyhook_worker::op::TargetPath::from("");
         let agent = Agent {
@@ -87,26 +93,26 @@ impl<H: Serialize> Templates<H> {
             available_depth: 0,
             capabilities: &capabilities,
             mode: None,
+            modes: &IndexMap::new(),
             workspace: &workspace,
             target: &TargetRef::Root,
             definition: None,
             facts: None,
+            rooting: Rooting::Workspace,
         };
-        let system = System::new(&agent, None, None, &[]);
+        let system = System::new(PromptContext::new(&agent, &keys), None, None, &[]);
         let agent = tera::Context::from_serialize(&system.agent)?;
         let system = tera::Context::from_serialize(&system)?;
-        let library: BTreeSet<_> = LIBRARY.iter().map(|(name, _)| *name).collect();
         let tera = registered(
             LIBRARY.into_iter().chain(sources),
             |template, read| match template {
                 SYSTEM => system.contains_key(read),
-                _ if library.contains(template) => agent.contains_key(read),
-                _ => agent.contains_key(read) || section.contains_key(read),
+                _ => agent.contains_key(read),
             },
         )?;
         Ok(Self {
             tera: Arc::new(tera),
-            section: PhantomData,
+            keys,
         })
     }
 }
@@ -138,9 +144,14 @@ fn registered(
         })
         .collect();
     tera.global_context().insert(VERBATIM, &verbatim);
-    tera.add_raw_templates(sources)?;
-    for name in tera.get_template_names() {
-        let read = tera.get_template_variables(name)?;
+    tera.add_raw_templates(sources.iter().map(|(name, text)| (name, text)))?;
+    let mut reads = (sources.iter())
+        .map(|(name, _)| Ok((*name, tera.get_template_variables(name)?)))
+        .collect::<Result<Vec<_>, tera::Error>>()?;
+    // An included template reads no more than its includer, so a name it reads is
+    // refused as its own.
+    reads.sort_by_key(|(_, read)| read.len());
+    for (name, read) in reads {
         let defined = |read: &&str| *read == VERBATIM || defined(name, read);
         if let Some(undefined) = read.iter().find(|read| !defined(read)) {
             let message = format!("template `{name}` reads undefined `{undefined}`");
@@ -150,12 +161,61 @@ fn registered(
     Ok(tera)
 }
 
+/// The name a template reads `name` of `kind` by: `kind_name`, with every character of
+/// `name` but an ASCII letter or digit spelt `_`.
+fn key(kind: &str, name: &str) -> String {
+    let name = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' });
+    format!("{kind}_{}", name.collect::<String>())
+}
+
+/// What every agent's context holds a key for beside its own fields: each built-in and
+/// declared capability, and each mode a host's templates may name.
+struct Keys {
+    capabilities: Vec<(String, Capability)>,
+    modes: Vec<(ModeName, String)>,
+}
+
+impl Keys {
+    /// The keys of the built-in capabilities, `declared` and `modes`; two names spelt as
+    /// one key are refused.
+    fn new(
+        declared: &[HostCapabilityDeclaration],
+        modes: &[ModeName],
+    ) -> Result<Self, tera::Error> {
+        let mut spelt = BTreeMap::new();
+        let mut keyed = |kind, name: &str| {
+            let key = key(kind, name);
+            match spelt.insert(key.clone(), name.to_owned()) {
+                Some(other) => Err(tera::Error::message(format!(
+                    "`{other}` and `{name}` are both read as `{key}`"
+                ))),
+                None => Ok(key),
+            }
+        };
+        let declared = declared
+            .iter()
+            .map(|declared| Capability::Host(declared.name.clone()));
+        let capabilities = (Capability::ALL.into_iter().chain(declared))
+            .map(|capability| Ok((keyed("capability", capability.as_str())?, capability)))
+            .collect::<Result<_, tera::Error>>()?;
+        let modes = (modes.iter())
+            .map(|mode| Ok((mode.clone(), keyed("mode", mode.as_str())?)))
+            .collect::<Result<_, tera::Error>>()?;
+        Ok(Self {
+            capabilities,
+            modes,
+        })
+    }
+}
+
 const LIBRARY: [(&str, Source); 9] = crate::templates!["skyhook":
     Template "system.md",
     Template "root.md",
     Template "child.md",
-    Template "tools.md",
     Template "workspace.md",
+    Template "scratch.md",
     Template "todo.md",
     Template "lifecycle.md",
     Template "targets.md",
@@ -167,47 +227,44 @@ const SYSTEM: &str = "skyhook/system.md";
 /// The global holding every verbatim source's text by name.
 const VERBATIM: &str = "verbatim";
 
-/// What renders every agent's prompt in a session: the templates, the host's section of
-/// each agent's context, and the host's persona template.
+/// What renders every agent's prompt in a session: the templates and the host's persona
+/// template.
 #[derive(Clone)]
 pub struct Prompts {
     tera: Arc<tera::Tera>,
-    section: tera::Context,
+    keys: Arc<Keys>,
     persona: Option<TemplateName>,
 }
 
 impl Default for Prompts {
     /// The library's templates alone.
     fn default() -> Self {
-        #[derive(Serialize)]
-        struct Library {}
-        static LIBRARY: LazyLock<Templates<Library>> =
-            LazyLock::new(|| Templates::with([], &Library {}).expect("library templates parse"));
+        static LIBRARY: LazyLock<Templates> =
+            LazyLock::new(|| Templates::with([], &[], &[]).expect("library templates parse"));
         Self {
             tera: LIBRARY.tera.clone(),
-            section: tera::Context::new(),
+            keys: LIBRARY.keys.clone(),
             persona: None,
         }
     }
 }
 
 impl Prompts {
-    /// The host's `templates`, with `section` in every agent's context and its `persona`
-    /// template placed after each agent's role.
-    pub fn host<H: Serialize>(
-        templates: &Templates<H>,
-        section: &H,
-        persona: TemplateName,
-    ) -> Result<Self, TemplateError> {
-        Ok(Self {
+    /// The host's `templates`, with its `persona` template placed after each agent's role.
+    pub fn host(templates: &Templates, persona: TemplateName) -> Self {
+        Self {
             tera: templates.tera.clone(),
-            section: tera::Context::from_serialize(section)?,
+            keys: templates.keys.clone(),
             persona: Some(persona),
-        })
+        }
     }
 
     /// `mode` as `agent`, entering it, runs it: a template instructing it rendered for it.
-    pub fn edition(&self, mode: &Mode, agent: &Agent<'_>) -> Result<Edition, TemplateError> {
+    pub fn edition(
+        &self,
+        mode: &Mode<Instructions>,
+        agent: &Agent<'_>,
+    ) -> Result<Edition, TemplateError> {
         let instructions = match &mode.instructions {
             Some(Instructions::Text(text)) => Some(text.clone()),
             Some(Instructions::Template(name)) => {
@@ -232,19 +289,23 @@ impl Prompts {
         instructions: Option<&Prose>,
         files: &[String],
     ) -> Result<String, TemplateError> {
+        let agent = PromptContext::new(agent, &self.keys);
         let persona = self.persona.as_ref();
         let persona = persona
-            .map(|name| self.render(name.as_str(), agent))
+            .map(|name| self.rendered(name.as_str(), &agent))
             .transpose()?;
         let system = System::new(agent, persona.as_deref(), instructions, files);
         let context = tera::Context::from_serialize(&system)?;
         Ok(self.tera.render(SYSTEM, &context)?)
     }
 
-    /// Template `name` rendered from `agent`'s context with the host's section.
+    /// Template `name` rendered from `agent`'s context.
     fn render(&self, name: &str, agent: &Agent<'_>) -> Result<String, TemplateError> {
-        let mut context = tera::Context::from_serialize(&PromptContext::new(agent))?;
-        context.extend(self.section.clone());
+        self.rendered(name, &PromptContext::new(agent, &self.keys))
+    }
+
+    fn rendered(&self, name: &str, agent: &PromptContext) -> Result<String, TemplateError> {
+        let context = tera::Context::from_serialize(agent)?;
         Ok(self.tera.render(name, &context)?)
     }
 }
@@ -255,12 +316,15 @@ pub struct Agent<'a> {
     pub available_depth: usize,
     pub capabilities: &'a CapabilitySet,
     pub mode: Option<&'a ModeName>,
+    /// The configured modes, of which it may give a child those offered to it.
+    pub modes: &'a IndexMap<ModeName, Mode<Instructions>>,
     pub workspace: &'a skyhook_worker::op::TargetPath,
     pub target: &'a TargetRef,
     /// The target's definition; None on the session host.
     pub definition: Option<TargetDefinition>,
     /// What the target's machine reported about itself, when it is known.
     pub facts: Option<Facts>,
+    pub rooting: Rooting,
 }
 
 /// What the system prompt renders from: the agent's context and the parts around it.
@@ -275,12 +339,11 @@ struct System {
 
 impl System {
     fn new(
-        agent: &Agent<'_>,
+        agent: PromptContext,
         persona: Option<&str>,
         instructions: Option<&Prose>,
         files: &[String],
     ) -> Self {
-        let agent = PromptContext::new(agent);
         let mode = instructions.map(|text| {
             let name = serde_json::json!(agent.mode);
             format!("<mode name={name}>\n{}\n</mode>", text.as_str().trim())
@@ -308,42 +371,48 @@ struct PromptContext {
     role: Role,
     /// How deep its children may delegate.
     available_depth: usize,
-    /// Every built-in capability by name, whether granted.
-    capabilities: BTreeMap<&'static str, bool>,
+    /// Each capability's key, whether the agent holds it, and each mode's, whether it is
+    /// offered to the agent.
+    #[serde(flatten)]
+    flags: BTreeMap<String, bool>,
     mode: Option<ModeName>,
+    rooting: Rooting,
     /// Its `context` lines: the workspace, the target where it may choose one, its
-    /// machine's operating system, shell and time zone when they are known, and how deep
-    /// its children may delegate where it may start them.
+    /// machine's operating system and time zone when they are known, with the shell where it
+    /// may run commands, and how deep its children may delegate where it may start them.
     context: String,
     /// The type every direct tool result follows.
     job_view: &'static str,
 }
 
 impl PromptContext {
-    fn new(agent: &Agent<'_>) -> Self {
+    fn new(agent: &Agent<'_>, keys: &Keys) -> Self {
         let definition = agent.definition.as_ref();
         let mut context = format!("workspace:{}", path_cell(agent.workspace.as_str()));
         if let Some(name) = agent.capabilities.visible_target(agent.target) {
-            let host = definition.map_or("localhost", |target| &target.host);
-            write!(
-                context,
-                "\ntarget:{} host={}",
-                cell(&name.to_string()),
-                cell(host)
-            )
-            .expect("strings take writes");
-            let routes =
-                definition.map(|target| [("via", &target.via), ("origin", &target.origin)]);
-            for (key, route) in routes.into_iter().flatten() {
-                if let Some(route) = route {
-                    write!(context, " {key}={}", cell(route.as_str()))
-                        .expect("strings take writes");
+            write!(context, "\ntarget:{}", cell(&name.to_string())).expect("strings take writes");
+            // A machine its host links is reached by no host of its own.
+            let remote = match definition {
+                None => Some(("localhost", None, None)),
+                Some(target) => (target.remote())
+                    .map(|remote| (&*remote.host, remote.via.as_ref(), remote.origin.target())),
+            };
+            if let Some((host, via, origin)) = remote {
+                write!(context, " host={}", cell(host)).expect("strings take writes");
+                for (key, route) in [("via", via), ("origin", origin)] {
+                    if let Some(route) = route {
+                        write!(context, " {key}={}", cell(route.as_str()))
+                            .expect("strings take writes");
+                    }
                 }
             }
         }
         if let Some(facts) = &agent.facts {
             let os = facts.platform.os;
-            write!(context, "\nos:{os} shell={}", os.shell()).expect("strings take writes");
+            write!(context, "\nos:{os}").expect("strings take writes");
+            if agent.capabilities.contains(&Capability::Exec) {
+                write!(context, " shell={}", os.shell()).expect("strings take writes");
+            }
             let zone = &facts.zone;
             let name = zone.name.as_deref().map(|name| format!("{} ", cell(name)));
             let sign = if zone.offset < 0 { '-' } else { '+' };
@@ -361,17 +430,20 @@ impl PromptContext {
             write!(context, "\navailable_depth:{}", agent.available_depth)
                 .expect("strings take writes");
         }
-        let granted = |capability: &'static Capability| {
-            (capability.as_str(), agent.capabilities.contains(capability))
-        };
+        let offered = |mode: &Mode<Instructions>| mode.offered_to(agent.capabilities);
+        let held = (keys.capabilities.iter())
+            .map(|(key, capability)| (key.clone(), agent.capabilities.contains(capability)));
+        let named = (keys.modes.iter())
+            .map(|(name, key)| (key.clone(), agent.modes.get(name).is_some_and(offered)));
         Self {
             role: match agent.depth {
                 0 if agent.capabilities.contains(&Capability::Interactive) => Role::Root,
                 _ => Role::Child,
             },
             available_depth: agent.available_depth,
-            capabilities: Capability::ALL.iter().map(granted).collect(),
+            flags: held.chain(named).collect(),
             mode: agent.mode.cloned(),
+            rooting: agent.rooting,
             context,
             job_view: crate::tool::catalog::job_view_type(),
         }
@@ -386,26 +458,34 @@ mod tests {
         target::{Arch, Os, Platform, TimeZone},
     };
 
-    #[derive(Serialize)]
-    struct Host {
-        live: bool,
-    }
-
     static WORKSPACE: std::sync::LazyLock<skyhook_worker::op::TargetPath> =
         std::sync::LazyLock::new(|| "/workspace".into());
 
-    /// A root on the session host holding `capabilities`, in no mode.
+    static UNCONFIGURED: LazyLock<IndexMap<ModeName, Mode<Instructions>>> =
+        LazyLock::new(IndexMap::new);
+
+    /// A root on the session host holding `capabilities`, in no mode and with none
+    /// configured.
     fn root(capabilities: &CapabilitySet) -> Agent<'_> {
         Agent {
             depth: 0,
             available_depth: 0,
             capabilities,
             mode: None,
+            modes: &UNCONFIGURED,
             workspace: &WORKSPACE,
             target: &TargetRef::Root,
             definition: None,
             facts: None,
+            rooting: Rooting::Workspace,
         }
+    }
+
+    /// What follows the paragraph `text` opens with, when that paragraph ends in its agent's
+    /// `role`.
+    fn after_role<'a>(text: &'a str, role: &str) -> Option<&'a str> {
+        let (opening, rest) = text.split_once("\n\n")?;
+        opening.ends_with(role).then_some(rest)
     }
 
     /// A bare root's prompt carries no capability-gated fragment, and works its task as a
@@ -425,47 +505,64 @@ mod tests {
         for absent in &fragments {
             assert!(!text.contains(absent), "{absent}");
         }
-        assert!(text.starts_with(&library.render("skyhook/child.md", &bare).unwrap()));
+        let role = library.render("skyhook/child.md", &bare).unwrap();
+        assert!(after_role(&text, &role).is_some(), "{text}");
         let interactive = [Capability::Read, Capability::Interactive]
             .into_iter()
             .collect();
         let asking = root(&interactive);
         let text = library.system(&asking, None, &[]).unwrap();
-        assert!(text.starts_with(&library.render("skyhook/root.md", &asking).unwrap()));
+        let role = library.render("skyhook/root.md", &asking).unwrap();
+        assert!(after_role(&text, &role).is_some(), "{text}");
 
-        let sources = [
-            ("host/persona.md", Source::Template("Persona text.")),
-            (
-                "host/look.md",
-                Source::Template("{% if live and capabilities.agents %}Mode text.{% endif %}"),
-            ),
-        ];
-        let host = Host { live: true };
-        let templates = Templates::with(sources, &host).unwrap();
-        let prompts = Prompts::host(&templates, &host, "host/persona.md".parse().unwrap()).unwrap();
-        let target = TargetDefinition {
-            name: "box".parse().unwrap(),
-            host: "box.example".into(),
-            os: Os::Windows,
-            connection: crate::target::Connection::Ssh(Default::default()),
-            workspace: "/remote".into(),
-            via: Some("jump".parse().unwrap()),
-            origin: None,
-            source: crate::target::TargetSource::Config,
-            revision: 1,
-        };
+        let declared = [HostCapabilityDeclaration {
+            name: "host.look".parse().unwrap(),
+            title: "Look".into(),
+        }];
         let capabilities = [Capability::Read, Capability::Targets, Capability::Agents];
-        let capabilities: CapabilitySet = capabilities.into_iter().collect();
+        let capabilities = capabilities
+            .into_iter()
+            .chain([Capability::Host(declared[0].name.clone())]);
+        let capabilities: CapabilitySet = capabilities.collect();
         let look = Mode {
             capabilities: capabilities.clone().try_into().unwrap(),
             instructions: Some(Instructions::Template("host/look.md".parse().unwrap())),
-            hint: None,
+            hint: Some("Looks".parse().unwrap()),
+        };
+        let modes = IndexMap::from([("look-up".parse().unwrap(), look)]);
+        let look = "{% if capability_agents %}Mode text.{% endif %}";
+        let sources = [
+            ("host/persona.md", Source::Template("Persona text.")),
+            ("host/look.md", Source::Template(look)),
+            (
+                "host/keys.md",
+                Source::Template("{{ capability_host_look }}/{{ mode_look_up }}"),
+            ),
+        ];
+        let named: Vec<_> = modes.keys().cloned().collect();
+        let templates = Templates::with(sources, &declared, &named).unwrap();
+        let prompts = Prompts::host(&templates, "host/persona.md".parse().unwrap());
+        let target = TargetDefinition {
+            name: "box".parse().unwrap(),
+            os: Os::Windows,
+            workspace: "/remote".into(),
+            endpoint: skyhook_config::target::Endpoint::Remote(Box::new(
+                skyhook_config::target::Remote {
+                    host: "box.example".into(),
+                    connection: skyhook_config::target::Connection::Ssh(Default::default()),
+                    via: Some("jump".parse().unwrap()),
+                    origin: skyhook_config::target::Origin::Root,
+                },
+            )),
+            source: crate::target::tests::CONFIGURED,
+            revision: 1,
         };
         let child = Agent {
             depth: 1,
             available_depth: 2,
             capabilities: &capabilities,
-            mode: Some(&"look".parse().unwrap()),
+            mode: Some(&named[0]),
+            modes: &modes,
             workspace: &"/remote/work".into(),
             target: &TargetRef::Named(target.name.clone()),
             definition: Some(target.clone()),
@@ -479,9 +576,11 @@ mod tests {
                     offset: -(3 * 3600 + 30 * 60),
                 },
                 authorization_root: TargetPath::new("/remote"),
+                cache: None,
             }),
+            rooting: Rooting::Workspace,
         };
-        let edition = prompts.edition(&look, &child).unwrap();
+        let edition = prompts.edition(&modes[0], &child).unwrap();
         let files = ["Instruction file.".to_owned()];
         let text = prompts
             .system(&child, edition.instructions.as_ref(), &files)
@@ -492,41 +591,127 @@ mod tests {
         }
         let positions = inputs.map(|part| text.find(part).unwrap_or_else(|| panic!("{part}")));
         assert!(positions.is_sorted());
+        // It reads that it holds the host's capability and is offered the mode, which it is
+        // not where the mode is not configured; an agent holding neither reads that it is not.
+        assert_eq!(prompts.render("host/keys.md", &child).unwrap(), "true/true");
+        let unconfigured = Agent {
+            modes: &UNCONFIGURED,
+            definition: None,
+            facts: None,
+            ..child
+        };
+        let unconfigured = prompts.render("host/keys.md", &unconfigured).unwrap();
+        assert_eq!(unconfigured, "true/false");
+        let reading = Agent {
+            capabilities: &read,
+            definition: None,
+            facts: None,
+            ..child
+        };
+        let read_only = prompts.render("host/keys.md", &reading).unwrap();
+        assert_eq!(read_only, "false/false");
         // The context is plain lines: a visible target's, its machine's platform and zone
-        // when known, and the delegation depth of an agent that may start children.
+        // when known, with its shell for an agent that may run commands, and the delegation
+        // depth of an agent that may start children.
         let block = |lines: &str| format!("<context>\n{lines}\n</context>");
-        let remote = "workspace:/remote/work\ntarget:box host=box.example via=jump\n\
-            os:windows shell=powershell-5.1\ntz:America/St_Johns -03:30\n\
-            available_depth:2";
-        assert!(text.ends_with(&block(remote)));
+        let remote = |os: &str| {
+            format!(
+                "workspace:/remote/work\ntarget:box host=box.example via=jump\n{os}\n\
+                tz:America/St_Johns -03:30\navailable_depth:2"
+            )
+        };
+        assert!(text.ends_with(&block(&remote("os:windows"))));
+        let mut running = capabilities.clone();
+        running.insert(Capability::Exec);
+        let runs = Agent {
+            capabilities: &running,
+            ..child
+        };
+        let text = prompts.system(&runs, None, &[]).unwrap();
+        assert!(text.ends_with(&block(&remote("os:windows shell=powershell-5.1"))));
+        // A machine its host links is reached by no host of its own.
+        let daemon = crate::target::tests::daemon("build-1", 7);
+        let on_daemon = Agent {
+            target: &TargetRef::Named(daemon.name.clone()),
+            definition: Some(daemon),
+            facts: None,
+            ..child
+        };
+        let text = prompts.system(&on_daemon, None, &[]).unwrap();
+        let context = "workspace:/remote/work\ntarget:build-1\navailable_depth:2";
+        assert!(text.ends_with(&block(context)), "{text}");
         let bare = library.system(&bare, None, &[]).unwrap();
         assert!(bare.ends_with(&block("workspace:/workspace")));
     }
 
-    /// A template may read only the names its context defines, those its includes read
-    /// among them: a host's reads an agent's context and its section's fields, and only
-    /// the system prompt reads the parts placed around an agent's context. Verbatim text
-    /// is never parsed.
+    /// A session rooted in a workspace is told how workspaces scope paths; one rooted in
+    /// the host's scratch place is told, in that paragraph's place, that its files are
+    /// confined to its own directory.
+    #[test]
+    fn the_paragraph_after_the_role_describes_where_the_session_is_rooted() {
+        let workspace = "Workspaces set the base directory; they do not isolate files. Agents \
+            on the same target share its filesystem. Paths/cwd may be absolute or relative \
+            (including `..`) on the selected machine.";
+        let scratch = "Files live in this session's own directory, shown as the workspace in \
+            context. No other file can be written, and of other files only offered skills can \
+            be read.";
+        let capabilities = [Capability::Read].into_iter().collect();
+        let library = Prompts::default();
+        for (rooting, given) in [(Rooting::Workspace, workspace), (Rooting::Scratch, scratch)] {
+            let agent = Agent {
+                rooting,
+                ..root(&capabilities)
+            };
+            let text = library.system(&agent, None, &[]).unwrap();
+            let role = library.render("skyhook/child.md", &agent).unwrap();
+            let rooted = after_role(&text, &role).unwrap_or_else(|| panic!("{text}"));
+            assert!(rooted.starts_with(&format!("{given}\n\n")), "{text}");
+        }
+    }
+
+    /// A template may read only the names its context defines, in any branch, those its
+    /// includes read among them, and is named for one it reads itself: a host's reads an
+    /// agent's context, with a key for each capability its host declares and each mode its
+    /// templates name, and only the system prompt reads the parts placed around an agent's
+    /// context. Two names read alike are refused. Verbatim text is never parsed.
     #[test]
     fn templates_read_only_their_context_and_verbatim_text_is_never_parsed() {
-        let host = |template: &'static str| {
-            let including = Source::Template("{% include \"host/b.md\" %}");
+        let declared = [HostCapabilityDeclaration {
+            name: "host.look".parse().unwrap(),
+            title: "Look".into(),
+        }];
+        let modes = ["sweep-part".parse().unwrap()];
+        let host = |template: &'static str, modes: &[ModeName]| {
+            let including = Source::Template("{{ role }}{% include \"host/b.md\" %}");
             let sources = [
                 ("host/a.md", including),
                 ("host/b.md", Source::Template(template)),
             ];
-            Templates::with(sources, &Host { live: false })
+            let templates = Templates::with(sources, &declared, modes);
+            templates.err().map(|error| error.to_string())
         };
-        assert!(host("{% if live and capabilities.agents %}live{% endif %}").is_ok());
-        assert!(host("{% if lvie %}live{% endif %}").is_err());
-        assert!(host("{{ persona }}").is_err());
+        let keyed = "{% if capability_host_look or mode_sweep_part %}{% endif %}";
+        assert_eq!(host(keyed, &modes), None);
+        assert!(host("{{ persona }}", &modes).is_some());
+        let undefined = |name| {
+            Some(format!(
+                "prompt template: template `host/b.md` reads undefined `{name}`"
+            ))
+        };
+        let unknown = "{% if capability_agents %}{{ capability_host_lok }}{% endif %}";
+        assert_eq!(host(unknown, &modes), undefined("capability_host_lok"));
+        let unknown = "{% if capability_agents %}{% elif mode_sweep_prat %}{% endif %}";
+        assert_eq!(host(unknown, &modes), undefined("mode_sweep_prat"));
+        let clashing = ["sweep-part".parse().unwrap(), "sweep_part".parse().unwrap()];
+        let clash =
+            "prompt template: `sweep-part` and `sweep_part` are both read as `mode_sweep_part`";
+        assert_eq!(host("", &clashing).as_deref(), Some(clash));
 
         let script = Source::Verbatim("{{ missing }} {% if %} {% endraw %}\n");
         let shown = Source::Template("```js\n{% include \"host/script.js\" %}\n```\n");
         let sources = [("host/script.js", script), ("host/t.md", shown)];
-        let host = Host { live: true };
-        let templates = Templates::with(sources, &host).unwrap();
-        let prompts = Prompts::host(&templates, &host, "host/t.md".parse().unwrap()).unwrap();
+        let templates = Templates::with(sources, &[], &[]).unwrap();
+        let prompts = Prompts::host(&templates, "host/t.md".parse().unwrap());
         let rendered = prompts.render("host/t.md", &root(&CapabilitySet::default()));
         assert_eq!(
             rendered.unwrap(),

@@ -14,6 +14,7 @@ use crate::process::{ProcessGroup, Shell};
 const PROCESS_CHUNK: usize = 8 * 1024;
 
 impl crate::op::Operation for Exec {
+    type On = crate::local::Local;
     type Event = ExecEvent;
     type End = ExecEnd;
     type Error = Failure;

@@ -11,6 +11,7 @@ pub(crate) use dialect::{
 };
 pub(crate) use encoder::{ASSISTANT_FIELDS, BODY_FIELDS, encode};
 
-use crate::provider::codec::{CodecName, common::Native};
+use crate::provider::codec::common::Native;
+use skyhook_display::provider::CodecName;
 
 const NATIVE: Native = Native(CodecName::ChatCompletions);

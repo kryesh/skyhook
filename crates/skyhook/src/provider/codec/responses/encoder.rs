@@ -1,15 +1,13 @@
 //! Encode request options and the input array as a native Responses body.
 use super::*;
-use crate::provider::{
-    codec::{
-        Cache, CacheControl,
-        common::{PreparedImages, system_text},
-        placement::breakpoint,
-        set_each,
-    },
-    protocol::{HistoryLifetime, ModelRequest},
+use crate::provider::codec::{
+    Cache, CacheControl,
+    common::{PreparedImages, system_text},
+    placement::breakpoint,
+    set_each,
 };
 use serde_json::Map;
+use skyhook_display::provider::protocol::{HistoryLifetime, ModelRequest};
 
 /// The body fields this codec writes.
 pub(crate) const BODY_FIELDS: &[&str] = &[
@@ -56,14 +54,10 @@ pub(crate) fn encode(
     if let Some(summary) = dialect.reasoning_summary {
         settings.insert("reasoning".into(), json!({"summary": summary}));
     }
-    match (system_text(request), dialect.instructions) {
-        (Some(system), _) => {
-            settings.insert("instructions".into(), Value::String(system));
-        }
-        (None, Instructions::RequiredEvenWhenEmpty) => {
-            settings.insert("instructions".into(), Value::String(String::new()));
-        }
-        (None, Instructions::WhenPresent) => {}
+    if dialect.instructions == Instructions::TopLevel
+        && let Some(system) = system_text(request)
+    {
+        settings.insert("instructions".into(), Value::String(system));
     }
     if !request.tools.is_empty() {
         let mut tools = Vec::new();
@@ -89,11 +83,9 @@ pub(crate) fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{
-        codec::{CacheTtl, common::tests::request},
-        protocol::{ResponseSchema, SystemSegment},
-    };
-    use crate::tool::catalog::ToolDefinition;
+    use crate::provider::codec::{CacheTtl, common::tests::request};
+    use skyhook_display::provider::protocol::{ResponseSchema, SystemSegment};
+    use skyhook_display::tool::ToolDefinition;
 
     #[test]
     fn summary_effort_and_access_programs_are_placed_by_the_dialect() {
@@ -102,7 +94,7 @@ mod tests {
             reasoning_summary: Some(ReasoningSummary::Auto),
             ..Dialect::stateless()
         };
-        for effort in [None, Some(crate::provider::model::Effort::High)] {
+        for effort in [None, Some(skyhook_display::provider::model::Effort::High)] {
             let expected = effort.as_ref().map(|e| json!(e));
             req.reasoning = effort;
             let body = encode(&req, Default::default(), &summarized).unwrap();
@@ -110,7 +102,7 @@ mod tests {
             assert_eq!(body["reasoning"].get("effort"), expected.as_ref());
             assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         }
-        req.reasoning = Some(crate::provider::model::Effort::Low);
+        req.reasoning = Some(skyhook_display::provider::model::Effort::Low);
         let silent = Dialect::stateless();
         let body = encode(&req, Default::default(), &silent).unwrap();
         assert_eq!(body["reasoning"], json!({"effort":"low"}));
@@ -164,10 +156,21 @@ mod tests {
         })];
         let schema = json!({"type":"object", "properties":{}, "additionalProperties":false});
         req.response_schema = Some(ResponseSchema::new("answer", schema.clone()).unwrap());
-        req.reasoning = Some(crate::provider::model::Effort::High);
+        req.reasoning = Some(skyhook_display::provider::model::Effort::High);
         let body = encode(&req, Default::default(), &Dialect::stateless()).unwrap();
         assert_eq!(body["instructions"], "system");
         assert_eq!(body["tools"][0]["name"], "search");
+        // The developer placement moves the instructions to open the input, and only that.
+        let opening = Dialect {
+            instructions: Instructions::Developer,
+            ..Dialect::stateless()
+        };
+        let mut moved = body.clone();
+        let system = moved.remove("instructions").unwrap();
+        let developer = json!({"type":"message", "role":"developer",
+            "content":[{"type":"input_text", "text":system}]});
+        moved["input"].as_array_mut().unwrap().insert(0, developer);
+        assert_eq!(encode(&req, Default::default(), &opening).unwrap(), moved);
         let format = json!({"type":"json_schema", "name":"answer", "schema":schema});
         assert_eq!(body["text"]["format"], format);
         assert_eq!(body["reasoning"], json!({"effort":"high"}));

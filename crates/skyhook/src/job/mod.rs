@@ -8,17 +8,21 @@ use thiserror::Error;
 use tokio::{sync::mpsc, task::AbortHandle};
 pub(crate) use tokio_util::sync::CancellationToken;
 
-use crate::identity::AgentId;
-use crate::tool::policy::CapabilitySet;
 use crate::{
-    agent::QuestionOutput,
-    session::{
-        Command, CoreState, Key, MessageSeq, Plan, Prepared, RecordSeq, SessionError, SessionEvent,
-        SessionStore, Wait,
-    },
+    session::{Command, CoreState, Key, Plan, Prepared, SessionError, SessionStore, Wait},
     tool::{ToolError, ToolOutput},
 };
-use skyhook_base::enums::{Kinds, NamedEnum};
+use skyhook_base::enums::Kinds;
+use skyhook_display::identity::AgentId;
+use skyhook_display::job::{
+    AgentMessage, AgentProgress, Ended, Invocation, JobEnd, JobEnvelope, JobName, JobRole, JobSpec,
+    JobState, JobTransition, JobView, MoveTrigger, RunTiming,
+};
+use skyhook_display::tool::policy::CapabilitySet;
+use skyhook_display::{
+    agent::QuestionOutput,
+    session::{MessageSeq, RecordSeq, SessionEvent},
+};
 use skyhook_media::ImageRef;
 use skyhook_tools::diagnostic::{Diagnostic, PartialDiagnostic};
 use skyhook_tools::target::ExecutionLocation;
@@ -32,7 +36,6 @@ mod index;
 mod input;
 mod lifecycle;
 mod messages;
-mod name;
 pub(crate) mod output;
 mod pages;
 mod persistence;
@@ -48,114 +51,24 @@ use entry::{
     Phase, Queued, Rejected, RoleState, Stamps, Start, addressed,
 };
 pub(crate) use entry::{AnswerKind, AskPhase, Run, WaitFloor};
-pub use entry::{Invocation, RunTiming};
 pub use error::{InputUnavailableReason, JobError};
 use index::Lookup;
 pub(crate) use index::issuing::Issuing;
 pub(crate) use index::{JobSeeds, Jobs};
 pub(crate) use input::Concluding;
 pub(crate) use lifecycle::woken;
-pub(crate) use name::NAME_PATTERN;
-pub use name::{InvalidJobName, JobName};
-pub use output::{
-    CaptureDescriptor, Continuation, ElementPage, FieldFile, LinePage, Match, MatchPage,
-    MemberPage, OutputArgs as JobOutputQuery, OutputPreview, OutputSelection, OutputTruncation,
-    PageLimit, PageUnit, PresentedOutput,
-};
+pub use output::{OutputArgs as JobOutputQuery, OutputSelection, PageLimit, PresentedOutput};
 pub use pages::JobScope;
 pub(crate) use persistence::{ChildStatus, JobStatus, Settled};
-pub(crate) use progress::AgentProgress;
 pub(crate) use questions::Asked;
 use questions::Asking;
 #[cfg(test)]
 pub(crate) use supervisor::JobWorker;
 pub(crate) use supervisor::Supervisor;
 pub use supervisor::{JobLease, stage};
-pub(crate) use views::{
-    JOB_VIEW_SCHEMAS, JobListing, MoveTrigger, Release, ViewKind, Waiting, release_records,
-};
-pub use views::{JobEnvelope, JobView, Notice, Presentation};
+pub(crate) use views::{Waiting, release_records, unpresentable_view};
 
 const JOB_INPUT_CAPACITY: usize = 32;
-
-/// Whether a job shows under its parent, as one its owner's script issued: a job a
-/// model call launched names the calling agent's own job as its parent, so it is a
-/// root of the calling agent's view, as is one without a parent.
-pub fn nests(parent: Option<JobId>, origin: &Option<crate::session::ModelCallOrigin>) -> bool {
-    parent.is_some() && origin.is_none()
-}
-
-#[derive(Clone, Copy, Debug, JsonSchema, Serialize, PartialEq, Eq, NamedEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum JobState {
-    Queued,
-    #[schemars(skip)]
-    AwaitingApproval,
-    Running,
-    WaitingInput,
-    Completed,
-    Failed,
-    Cancelled,
-    Interrupted,
-}
-
-impl JobState {
-    /// Agent-facing projection; authorization remains a host concern.
-    #[must_use]
-    pub const fn presented(self) -> Self {
-        match self {
-            Self::AwaitingApproval => Self::Queued,
-            state => state,
-        }
-    }
-
-    pub const fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
-        )
-    }
-}
-
-/// A live state a job is journaled entering; `Queued` is only ever created into.
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum JobTransition {
-    AwaitingApproval,
-    Running,
-    WaitingInput,
-}
-
-/// How a job's invocation ended.
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum JobEnd {
-    Completed,
-    Failed,
-    Cancelled,
-    Interrupted,
-}
-
-impl From<JobTransition> for JobState {
-    fn from(transition: JobTransition) -> Self {
-        match transition {
-            JobTransition::AwaitingApproval => Self::AwaitingApproval,
-            JobTransition::Running => Self::Running,
-            JobTransition::WaitingInput => Self::WaitingInput,
-        }
-    }
-}
-
-impl From<JobEnd> for JobState {
-    fn from(end: JobEnd) -> Self {
-        match end {
-            JobEnd::Completed => Self::Completed,
-            JobEnd::Failed => Self::Failed,
-            JobEnd::Cancelled => Self::Cancelled,
-            JobEnd::Interrupted => Self::Interrupted,
-        }
-    }
-}
 
 /// A child agent's result: its final reply, after the visible replies before
 /// it that its foreground call carries, oldest first. Presentation shortens
@@ -163,6 +76,7 @@ impl From<JobEnd> for JobState {
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq, Eq)]
 pub struct ChildResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(transform = skyhook_tools::schema::Absence::List)]
     pub messages: Vec<ChildReply>,
     #[schemars(transform = skyhook_tools::output::complete)]
     pub reply: String,
@@ -233,7 +147,7 @@ impl JobOutcome {
         }
     }
 
-    fn end(&self) -> JobEnd {
+    pub(crate) fn end(&self) -> JobEnd {
         use skyhook_tools::diagnostic::Cause;
         match self {
             Self::Completed(_) | Self::NoResult => JobEnd::Completed,
@@ -326,65 +240,6 @@ pub struct JobManager {
     inner: Arc<JobManagerInner>,
 }
 
-/// A visible child reply identified by its source MessageCommitted sequence.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct AgentMessage {
-    pub id: JobId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<JobName>,
-    /// Delivery bookkeeping for the journal and the TUI; the model never sees it.
-    #[serde(skip)]
-    pub message: MessageSeq,
-    pub text: String,
-}
-
-/// Semantic execution role, independent of extensible tool names.
-#[derive(Clone, Copy, Debug, Default, JsonSchema, Serialize, PartialEq, Eq, NamedEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum JobRole {
-    #[default]
-    Tool,
-    Agent,
-    Script,
-    Question,
-    /// A `wait`: the agent pauses for events rather than doing work.
-    Wait,
-}
-
-#[derive(Clone, Debug)]
-pub struct JobSpec {
-    pub origin: Option<crate::session::ModelCallOrigin>,
-    pub output_schema: Option<Value>,
-    pub agent: AgentId,
-    pub parent: Option<JobId>,
-    pub tool: String,
-    pub role: JobRole,
-    pub name: Option<JobName>,
-    pub arguments: Value,
-    pub accepts_input: bool,
-    pub background: bool,
-    pub location: ExecutionLocation,
-}
-
-#[cfg(test)]
-impl JobSpec {
-    pub(crate) fn test(agent: AgentId, tool: impl Into<String>) -> Self {
-        Self {
-            origin: None,
-            output_schema: None,
-            agent,
-            parent: None,
-            tool: tool.into(),
-            role: JobRole::Tool,
-            name: None,
-            arguments: Value::Object(serde_json::Map::new()),
-            accepts_input: false,
-            background: false,
-            location: ExecutionLocation::root(".".into()),
-        }
-    }
-}
-
 impl JobManager {
     #[must_use]
     pub fn new(store: SessionStore) -> Self {
@@ -459,14 +314,6 @@ impl JobManager {
             .await;
     }
 
-    /// Record that a call of `agent`'s response committed at `response` ended
-    /// without a job.
-    pub(crate) fn settled_jobless(&self, agent: &AgentId, response: MessageSeq) {
-        let agent = agent.clone();
-        let settled = move |state: &mut CoreState| state.jobs.settled_jobless(agent, response);
-        self.inner.store.enqueue(settled);
-    }
-
     /// Move those of `calls` still blocking their agent to the background, as `trigger`
     /// says; the limit leaves a child agent's call waiting, as its child reports on its own.
     /// Each call then returns its job, saying why.
@@ -489,13 +336,14 @@ impl JobManager {
                 .filter_map(|job| Some((state.jobs.get(*job)?.agent.clone(), *job)))
                 .map(|(agent, job)| (agent, SessionEvent::JobReleased { job }))
                 .collect();
-            let mark = move |state: &mut CoreState, _: &[Arc<crate::session::EventRecord>]| {
-                for job in moved {
-                    state
-                        .jobs
-                        .modify(job, |entry, _| entry.live.moved = Some(trigger));
-                }
-            };
+            let mark =
+                move |state: &mut CoreState, _: &[Arc<skyhook_display::session::EventRecord>]| {
+                    for job in moved {
+                        state
+                            .jobs
+                            .modify(job, |entry, _| entry.live.moved = Some(trigger));
+                    }
+                };
             Ok::<_, SessionError>(Plan::new(released, mark))
         };
         self.inner.store.commit(Command::Journal, moves).await
@@ -513,8 +361,11 @@ impl JobManager {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::session::Message;
+    use crate::session::{Schema, tests::host};
+    use skyhook_display::session::Message;
     use std::{collections::HashMap, sync::PoisonError};
+
+    pub(crate) use super::cancellation::CANCELLATION_GRACE;
 
     pub(super) async fn runtime() -> (tempfile::TempDir, JobManager, AgentId) {
         let runtime = crate::tests::TestRuntime::new().await;
@@ -526,7 +377,9 @@ pub(crate) mod tests {
     static HANDLERS: std::sync::LazyLock<Arc<Handlers>> = std::sync::LazyLock::new(Arc::default);
 
     #[derive(Default)]
-    struct Handlers(std::sync::Mutex<HashMap<(crate::identity::SessionId, JobId), ResumeHandler>>);
+    struct Handlers(
+        std::sync::Mutex<HashMap<(skyhook_display::identity::SessionId, JobId), ResumeHandler>>,
+    );
 
     impl Restarter for Handlers {
         fn resume(self: Arc<Self>, restarting: Restarting) -> Option<Resume> {
@@ -551,10 +404,47 @@ pub(crate) mod tests {
         let session = jobs.store().id();
         jobs.supervisor().drain().await;
         drop(jobs);
-        let store = SessionStore::open(&root.join("sessions"), session, None)
+        let store = SessionStore::open(&root.join("sessions"), session, &host(), Schema::JOURNAL)
             .await
             .unwrap();
         reopened(store).await
+    }
+
+    /// A resume handler that takes one input, then completes.
+    pub(crate) fn resumes() -> ResumeHandler {
+        Arc::new(|_, mut input| {
+            Box::pin(async move {
+                input.recv().await;
+                Ok(Completion::Reply("done".to_owned()))
+            })
+        })
+    }
+
+    /// Continue the session's jobs, as `continue` and `/retry` do: the jobs it
+    /// restarted, in id order.
+    pub(crate) async fn continued(jobs: &JobManager) -> Vec<JobId> {
+        let manager = jobs.clone();
+        let plan = move |state: &CoreState| {
+            let (running, restart) = manager.continue_resumable(state);
+            let restarted = (running.iter()).filter_map(|(_, event)| match event {
+                SessionEvent::JobStateChanged { job, .. } => Some(*job),
+                _ => None,
+            });
+            let mut restarted: Vec<_> = restarted.collect();
+            restarted.sort();
+            Ok::<_, SessionError>(Plan::new(running, move |state, _| {
+                restart(state);
+                restarted
+            }))
+        };
+        jobs.store().commit(Command::Start, plan).await.unwrap()
+    }
+
+    /// How agent job `id`, restarted by [`resumes`], ends once given its input.
+    pub(crate) async fn answered(jobs: &JobManager, id: JobId) -> JobState {
+        jobs.send(id, serde_json::json!("finish")).await.unwrap();
+        crate::tests::bounded(jobs.wait_settled(id)).await.unwrap();
+        jobs.snapshot(id).await.unwrap().state
     }
 
     /// The jobs of a reopened session, what its last process left running settled.
@@ -568,14 +458,16 @@ pub(crate) mod tests {
     }
 
     /// A parent notification presenting `events`.
-    pub(super) fn job_events(events: Vec<crate::session::JobEvent>) -> Message {
-        Message::User(vec![crate::session::UserPart::JobEvents { events }])
+    pub(super) fn job_events(events: Vec<skyhook_display::session::JobEvent>) -> Message {
+        Message::User(vec![skyhook_display::session::UserPart::JobEvents {
+            events,
+        }])
     }
 
     /// A one-question batch titled `header`.
     pub(super) fn question(header: &str) -> QuestionOutput {
         QuestionOutput {
-            questions: vec![crate::agent::Question::test(header)],
+            questions: vec![crate::tests::question(header)],
         }
     }
 
@@ -590,9 +482,9 @@ pub(crate) mod tests {
             parent: Some(job),
             role: JobRole::Question,
             accepts_input: true,
-            ..JobSpec::test(child, "ask")
+            ..crate::tests::job_spec("ask")
         };
-        let ask = manager.test_create(spec).await;
+        let ask = manager.test_create(&child, spec).await;
         manager.request_input(job, asked_by(ask, id)).await.unwrap();
         ask
     }
@@ -617,7 +509,7 @@ pub(crate) mod tests {
 
     /// Progress: a turn with a tool call beside its text.
     pub(super) fn progress(text: &str) -> Message {
-        use crate::provider::protocol::{AssistantItem, ToolCall};
+        use skyhook_display::provider::protocol::{AssistantItem, ToolCall};
         let call = ToolCall::new("call", "todo", serde_json::json!({}));
         Message::Assistant(vec![
             AssistantItem::text("text", 0, text),
@@ -650,8 +542,8 @@ pub(crate) mod tests {
     }
 
     /// A job's view as a notification presents it, with no result or metadata.
-    pub(super) fn job_view(job: JobId, state: JobState) -> crate::session::JobEvent {
-        crate::session::JobEvent::Job(Box::new(JobView {
+    pub(super) fn job_view(job: JobId, state: JobState) -> skyhook_display::session::JobEvent {
+        skyhook_display::session::JobEvent::Job(Box::new(JobView {
             id: Some(job),
             state: Some(state),
             result: None,
@@ -666,7 +558,7 @@ pub(crate) mod tests {
     #[test]
     fn changes_admit_only_lifecycle_order_and_cancel_interruptions() {
         use JobChange::{Advance, Ask, Finish};
-        use JobTransition::{AwaitingApproval, Running, WaitingInput};
+        use JobTransition::{Pending, Running, WaitingInput};
         let finished = |end| {
             Box::new(Finished {
                 end,
@@ -674,7 +566,7 @@ pub(crate) mod tests {
                 diagnostic: None,
             })
         };
-        let agent = AgentId::root(crate::identity::SessionId::generate().unwrap());
+        let agent = AgentId::root(skyhook_display::identity::SessionId::generate().unwrap());
         let id = JobId::new(1).unwrap();
         let created = crate::session::tests::job_created(id, JobRole::Agent);
         // Applies a change as the journal does, when the phase admits it.
@@ -694,24 +586,20 @@ pub(crate) mod tests {
             });
             jobs
         };
-        let running = [Advance(AwaitingApproval), Advance(Running)];
-        let waiting = [
-            Advance(AwaitingApproval),
-            Advance(Running),
-            Ask(Asking::default()),
-        ];
+        let running = [Advance(Pending), Advance(Running)];
+        let waiting = [Advance(Pending), Advance(Running), Ask(Asking::default())];
         let interrupted = [
-            Advance(AwaitingApproval),
+            Advance(Pending),
             Advance(Running),
             Finish(finished(JobEnd::Interrupted)),
         ];
         let completed = [
-            Advance(AwaitingApproval),
+            Advance(Pending),
             Advance(Running),
             Finish(finished(JobEnd::Completed)),
         ];
         let cancelled = [
-            Advance(AwaitingApproval),
+            Advance(Pending),
             Advance(Running),
             Finish(finished(JobEnd::Cancelled)),
         ];
@@ -719,8 +607,8 @@ pub(crate) mod tests {
             (
                 "queued approval",
                 &[],
-                Advance(AwaitingApproval),
-                Some(JobState::AwaitingApproval),
+                Advance(Pending),
+                Some(JobState::Pending),
             ),
             ("queued running", &[], Advance(Running), None),
             ("queued question", &[], Ask(Asking::default()), None),
@@ -734,8 +622,8 @@ pub(crate) mod tests {
             (
                 "running approval",
                 &running,
-                Advance(AwaitingApproval),
-                Some(JobState::AwaitingApproval),
+                Advance(Pending),
+                Some(JobState::Pending),
             ),
             (
                 "running question",
@@ -797,7 +685,12 @@ pub(crate) mod tests {
                 Advance(Running),
                 Some(JobState::Running),
             ),
-            ("cancelled restart", &cancelled, Advance(Running), None),
+            (
+                "cancelled restart",
+                &cancelled,
+                Advance(Running),
+                Some(JobState::Running),
+            ),
             (
                 "cancelled finish",
                 &cancelled,
@@ -844,21 +737,39 @@ pub(crate) mod tests {
     // Success-only fixture operations. A returned lease is the job's owner:
     // dropping it cancels the job.
     impl JobManager {
-        pub(super) async fn test_lease(&self, spec: JobSpec) -> JobLease {
-            self.create(spec).await.unwrap()
+        pub(crate) async fn create(
+            &self,
+            agent: &AgentId,
+            spec: JobSpec,
+        ) -> Result<JobLease, JobError> {
+            let mut leases = self.create_all(vec![(agent.clone(), spec)]).await?;
+            Ok(leases.pop().expect("a lease per created job"))
         }
 
-        pub(crate) async fn test_create(&self, spec: JobSpec) -> JobId {
-            self.test_lease(spec).await.into_test_id()
+        pub(super) async fn test_lease(&self, agent: &AgentId, spec: JobSpec) -> JobLease {
+            self.create(agent, spec).await.unwrap()
         }
 
-        pub(super) async fn test_approving(&self, spec: JobSpec) -> JobLease<stage::Approving> {
-            self.test_lease(spec).await.await_approval().await.unwrap()
+        pub(crate) async fn test_create(&self, agent: &AgentId, spec: JobSpec) -> JobId {
+            self.test_lease(agent, spec).await.into_test_id()
+        }
+
+        pub(super) async fn test_pending(
+            &self,
+            agent: &AgentId,
+            spec: JobSpec,
+        ) -> JobLease<stage::Pending> {
+            let lease = self.test_lease(agent, spec).await;
+            lease.pending().await.unwrap()
         }
 
         /// A running job with no worker.
-        pub(crate) async fn test_running(&self, spec: JobSpec) -> JobLease<stage::Running> {
-            self.test_lease(spec).await.test_run().await
+        pub(crate) async fn test_running(
+            &self,
+            agent: &AgentId,
+            spec: JobSpec,
+        ) -> JobLease<stage::Running> {
+            self.test_lease(agent, spec).await.test_run().await
         }
 
         /// The job's envelope once it ends, or asks while unacknowledged; with
@@ -893,7 +804,7 @@ pub(crate) mod tests {
             &self,
             child: &AgentId,
             job: JobId,
-            message: crate::session::Message,
+            message: skyhook_display::session::Message,
             follow: impl FnOnce(RecordSeq) -> Vec<(AgentId, SessionEvent)> + Send + 'static,
         ) -> Result<MessageSeq, JobError> {
             let child = child.clone();
@@ -932,6 +843,7 @@ pub(crate) mod tests {
         /// A running agent job of `spec`, its child installed, resumed by `handler`.
         pub(crate) async fn test_agent(
             &self,
+            agent: &AgentId,
             spec: JobSpec,
             handler: ResumeHandler,
         ) -> (JobLease<stage::Running>, AgentId) {
@@ -940,7 +852,7 @@ pub(crate) mod tests {
                 role: JobRole::Agent,
                 ..spec
             };
-            let lease = self.test_running(spec).await;
+            let lease = self.test_running(agent, spec).await;
             let child = self.test_install(lease.id()).await;
             self.test_resume_with(lease.id(), handler);
             (lease, child)
@@ -957,7 +869,9 @@ pub(crate) mod tests {
                 let answer = answer.clone();
                 Box::pin(async move { Ok(ToolOutput::new(answer).into()) })
             });
-            let (lease, _) = self.test_agent(JobSpec::test(agent, tool), handler).await;
+            let (lease, _) = self
+                .test_agent(&agent, crate::tests::job_spec(tool), handler)
+                .await;
             lease.into_test_id()
         }
 

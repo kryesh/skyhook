@@ -40,6 +40,7 @@ impl TargetPath {
     /// What follows the leading `~` of a path `os` reads from the home directory, from
     /// its separator on: `/` on unix, and `/` or `\` on Windows. It is appended to the
     /// home directory's own text, so nothing in it replaces that directory with a root.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn home_relative(&self, os: crate::target::Os) -> Option<&str> {
         let separators: &[char] = match os {
             crate::target::Os::Linux => &['/'],
@@ -49,7 +50,7 @@ impl TargetPath {
         rest.starts_with(separators).then_some(rest)
     }
 
-    pub(crate) fn native(&self) -> &std::path::Path {
+    pub fn native(&self) -> &std::path::Path {
         std::path::Path::new(&self.0)
     }
 }
@@ -137,6 +138,7 @@ pub struct Resolved {
 impl Resolved {
     /// Put each of `resolved`'s paths in the slot naming it, the path it resolved to
     /// as the call then names it; one that failed leaves its slot.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn place<'a>(
         resolved: &[Self],
         slots: impl IntoIterator<Item = &'a mut TargetPath>,

@@ -21,11 +21,6 @@ models:
 # limited impact scores below high; use medium for web and other logic-heavy targets.
 shortlist: high
 
-# Live work against a running target: probing it and demonstrating findings. Omit live
-# to ask interactively and default to no in batch mode. An explicit ask requires an
-# interactive session; use --live yes/no when automating this example.
-# live: ask
-
 # How many agents the orchestrator's scheduler runs at once. The default for a new
 # run; the run persists it, and a later launch's --workers can change it. It is not a
 # process sandbox or an enforced limit on spawned agents.
@@ -44,7 +39,7 @@ workers: 6
 # override the relevant child mode AND give its parent all capabilities that child needs.
 # modes:
 #   environment:
-#     capabilities: [read, write, exec, network, mcp, targets, security.research]
+#     capabilities: [read, write, exec, network, mcp, targets, security.research, security.live]
 #     instructions: |
 #       Prepare only the authorized test environment. Record startup, endpoints,
 #       credential references, and cleanup through the native environment tool.

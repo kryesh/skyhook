@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use crate::session::SessionError;
-use skyhook_base::enums::NamedEnum;
 use skyhook_tools::{
     diagnostic::{Cause, FailureSite, PartialContext, PartialDiagnostic},
     error::OperationError,
@@ -14,8 +13,8 @@ use skyhook_worker::diagnostic::{Effects, Operation, Subject};
 use tokio::sync::{Mutex, mpsc};
 
 use super::target_tools::ExecutionTarget;
-use crate::identity::AgentId;
-use crate::tool::policy::CapabilitySet;
+use skyhook_display::identity::AgentId;
+use skyhook_display::tool::policy::CapabilitySet;
 use skyhook_tools::target::ExecutionLocation;
 use skyhook_worker::job::JobId;
 
@@ -30,14 +29,17 @@ enum Authority {
 /// What an admitted invocation runs on.
 #[derive(Clone)]
 struct Invoked {
-    /// The machine the call runs on.
-    target: ExecutionTarget,
-    /// The machine the call's job runs on, which creates a workspace it lacks.
-    job_target: ExecutionTarget,
+    /// The machine the call runs on: none for a host tool's, which runs in this
+    /// process.
+    target: Option<ExecutionTarget>,
+    /// The machine the call's input places its job on, which creates a workspace
+    /// it lacks.
+    placed: Option<ExecutionTarget>,
     /// The opened source argument, when the tool has one.
     source: Option<skyhook_tools::source::Source>,
     /// How the call reaches what a job's target holds of its saved output.
     reach: Arc<dyn crate::job::output::Reach>,
+    root: super::RootFiles,
 }
 
 #[derive(Clone)]
@@ -87,20 +89,19 @@ impl ToolContext {
         }
     }
 
-    /// This context as an admitted invocation's, which runs on `target`, whose job
-    /// runs on `job_target`, and which reads what another job's target holds of its
-    /// saved output through `reach`.
     #[must_use]
     pub(crate) fn invoked(
         mut self,
-        (target, job_target): (ExecutionTarget, ExecutionTarget),
+        target: Option<ExecutionTarget>,
         reach: Arc<dyn crate::job::output::Reach>,
+        root: super::RootFiles,
     ) -> Self {
         self.authority = Authority::Invocation(Invoked {
             target,
-            job_target,
+            placed: None,
             source: None,
             reach,
+            root,
         });
         self
     }
@@ -123,13 +124,17 @@ impl ToolContext {
     }
 
     #[must_use]
-    pub(crate) fn with_job_location(
+    pub(crate) fn placing(
         mut self,
+        target: ExecutionTarget,
         location: ExecutionLocation,
         workspace: JobWorkspace,
     ) -> Self {
         self.job_location = location;
         self.job_workspace = workspace;
+        if let Authority::Invocation(invoked) = &mut self.authority {
+            invoked.placed = Some(target);
+        }
         self
     }
 
@@ -140,14 +145,16 @@ impl ToolContext {
         }
     }
 
-    /// The machine the call runs on.
+    /// The machine the call runs on, which a host tool's call has none of.
     pub(crate) fn target(&self) -> Result<&ExecutionTarget, ToolError> {
-        Ok(&self.invocation()?.target)
+        (self.invocation()?.target.as_ref()).ok_or_else(machineless)
     }
 
-    /// The machine the call's job runs on.
+    /// The machine the call's job runs on: where its input places it, or else
+    /// where the call runs.
     pub(crate) fn job_target(&self) -> Result<&ExecutionTarget, ToolError> {
-        Ok(&self.invocation()?.job_target)
+        let invoked = self.invocation()?;
+        (invoked.placed.as_ref().or(invoked.target.as_ref())).ok_or_else(machineless)
     }
 
     /// This invocation, given the source argument it opened.
@@ -170,6 +177,12 @@ impl ToolContext {
     /// The tables the session's host keeps in it, when its harness has them.
     pub fn extension(&self) -> Option<&crate::session::ExtensionDb> {
         self.store().extension()
+    }
+
+    /// The files of the session's root, which a host's tool reaches on its caller's
+    /// authority alone.
+    pub fn root(&self) -> Result<&super::RootFiles, ToolError> {
+        Ok(&self.invocation()?.root)
     }
 
     pub fn agent(&self) -> &AgentId {
@@ -212,8 +225,11 @@ impl ToolContext {
                 )
                 .effects(Effects::PartialChange);
                 let target = self.job_target()?;
-                let path = workspace.clone();
-                let created = target.call(skyhook_worker::op::CreateDirs { path }).await?;
+                let create = skyhook_worker::op::CreateDirs {
+                    path: workspace.clone(),
+                    mode: skyhook_worker::fs::PermissionPolicy::Inherit,
+                };
+                let created = target.call(create).await?;
                 created.map_err(ToolError::annotated(context))
             }
         }
@@ -276,14 +292,12 @@ fn unavailable() -> AuthorizationError {
     AuthorizationError::Denied("runtime authorization is unavailable".to_owned())
 }
 
+fn machineless() -> ToolError {
+    ToolError::failed("the call runs on no machine").at(FailureSite::Host)
+}
+
 /// Output the session host holds, its captures imported into the job.
 pub type ToolOutput = skyhook_tools::output::Output<crate::job::output::CompletedCapture>;
-
-#[derive(Clone, Copy, Debug, serde::Serialize, schemars::JsonSchema, PartialEq, Eq, NamedEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum DenialCode {
-    PermissionDenied,
-}
 
 pub type ToolError = OperationError<ToolOutput>;
 /// A session error's facts: its classification, never the detail it may hold.
@@ -298,20 +312,15 @@ impl From<&SessionError> for PartialDiagnostic {
                 cause
             }
             Unconfirmed(_) => Message(crate::session::JOURNAL_FAILED.into()),
-            JournalFailed(failure) => return failure.cause().into(),
+            JournalFailed(cause) => return cause.as_ref().into(),
             Refused(phase) => Message(format!("the session is {phase}")),
             Database(_) => Message("session database operation failed".into()),
-            ModelRequestReplay { sequence, reason } => Message(format!(
-                "cannot reconstruct model request at sequence {sequence}: {reason}"
-            )),
             WriterLost => Message("session writer was lost".into()),
             NotFound(session) => Message(format!("session {session} was not found")),
             Random(_) => Message("session identifier generation failed".into()),
             AlreadyOpen(session) => Message(format!("session {session} is already open")),
-            UnsupportedVersion(version) => {
-                Message(format!("unsupported session version {version}"))
-            }
-            WrongSession => Message("event belongs to another session".into()),
+            Unsupported(foreign) => Message(format!("unsupported session {foreign}")),
+            NoAgent(_) => Message("the session has started no such agent".into()),
             IllegalTransition { sequence } => Message(format!(
                 "journal entry {sequence} changes a job's phase illegally"
             )),
@@ -337,8 +346,8 @@ impl<O> From<SessionError> for OperationError<O> {
 mod tests {
     use std::{assert_matches, io};
 
-    use crate::tool::policy::CapabilitySet;
     use serde_json::json;
+    use skyhook_display::tool::policy::CapabilitySet;
     use skyhook_worker::diagnostic::{Effects, Operation, Subject};
     use skyhook_worker::job::JobId;
 
@@ -355,7 +364,7 @@ mod tests {
                 "database operation failed",
             ),
             (
-                SessionError::Refused(crate::session::SessionPhase::Closed),
+                SessionError::Refused(skyhook_display::session::SessionPhase::Closed),
                 "session is closed",
             ),
             (

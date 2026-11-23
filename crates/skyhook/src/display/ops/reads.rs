@@ -1,0 +1,238 @@
+//! What a viewer reads of its session beside observing it.
+use crate::agent::{HarnessError, SessionHandle};
+use crate::display::local::Viewer;
+use crate::job::{JobScope, PresentedOutput};
+use skyhook_display::job::{Ended, JobEnvelope, JobRole};
+use skyhook_display::session::Page;
+use skyhook_display::tool::policy::CapabilitySet;
+use skyhook_display::{
+    AgentGrants, ChildPage, Grants, Load, Loaded, Outcome, Outline, Outlined, Output, Read, Title,
+    Want, shown,
+};
+use skyhook_display::{Perform, Refusal};
+use skyhook_worker::job::JobId;
+use std::collections::VecDeque;
+
+/// Children a parent's page holds.
+const CHILD_PAGE: usize = 16;
+
+/// Child pages a load reads under the scripts it shows, nearest first.
+const FAMILY_PAGES: usize = 32;
+
+impl Perform<Viewer> for Outline {
+    async fn perform(self, on: &Viewer) -> Result<Outlined, Refusal> {
+        let session = on.session();
+        let outlined = async {
+            let agents = session.store().agents().await?;
+            let owners = agents.agents.iter();
+            let owners = owners.filter_map(|agent| agent.outline.owner_job);
+            let owners = session.jobs().views(owners.collect()).await?;
+            Ok::<_, HarnessError>(Outlined { agents, owners })
+        };
+        Ok(outlined.await?)
+    }
+}
+
+impl Perform<Viewer> for Load {
+    async fn perform(self, on: &Viewer) -> Result<Loaded, Refusal> {
+        Ok(load(on.session(), self).await?)
+    }
+}
+
+async fn load(session: &SessionHandle, load: Load) -> Result<Loaded, HarnessError> {
+    let Load {
+        agent,
+        want,
+        page: size,
+        list,
+    } = load;
+    let (read, jobs, parents) = match want {
+        Want::Transcript(page) => {
+            let read = session.store().transcript(&agent, page, size).await?;
+            let named = read.records.iter().flat_map(|record| shown(record));
+            let jobs = session.jobs().views(named.collect()).await?;
+            (Read::Transcript(page, Box::new(read)), jobs, Vec::new())
+        }
+        Want::Requests(page) => {
+            let requests = session.store().requests(&agent, page, list).await?;
+            (Read::Requests(page, requests), Vec::new(), Vec::new())
+        }
+        Want::Roots(page) => {
+            let scope = JobScope::Roots(agent);
+            let jobs = session.jobs().page(scope, page, list).await?;
+            (Read::Roots(page), jobs, Vec::new())
+        }
+        Want::Children(parents) => (Read::Children, Vec::new(), parents),
+    };
+    let children = families(session, &jobs, parents).await?;
+    Ok(Loaded {
+        read,
+        jobs,
+        children,
+    })
+}
+
+/// The children of each parent in `parents` after its key, and of each script among
+/// `jobs`, with theirs, a page each, [`FAMILY_PAGES`] at most.
+async fn families(
+    session: &SessionHandle,
+    jobs: &[JobEnvelope],
+    parents: Vec<(JobId, Option<JobId>)>,
+) -> Result<Vec<ChildPage>, HarnessError> {
+    let scripts = |jobs: &[JobEnvelope]| -> Vec<(JobId, Option<JobId>)> {
+        let scripts = jobs.iter().filter(|job| job.spec.role == JobRole::Script);
+        scripts.map(|job| (job.id, None)).collect()
+    };
+    let mut parents: VecDeque<_> = parents.into_iter().chain(scripts(jobs)).collect();
+    let mut pages = Vec::new();
+    while pages.len() < FAMILY_PAGES
+        && let Some((parent, after)) = parents.pop_front()
+    {
+        let page = after.map_or(Page::First, Page::After);
+        let read = (session.jobs())
+            .page(JobScope::Children(parent), page, CHILD_PAGE)
+            .await?;
+        let more = read.len() == CHILD_PAGE;
+        parents.extend(scripts(&read));
+        pages.push(ChildPage {
+            parent,
+            after,
+            jobs: read,
+            more,
+        });
+    }
+    Ok(pages)
+}
+
+impl Perform<Viewer> for Grants {
+    async fn perform(self, on: &Viewer) -> Result<AgentGrants, Refusal> {
+        let session = on.session();
+        let root = self.agent == *session.root_agent();
+        let changing = (session.modes()).filter(|mode| root && session.changes_mode(mode));
+        let sent = changing.map(|mode| {
+            let granted = session.root_grants(mode);
+            (mode.clone(), granted.unwrap_or(CapabilitySet::empty()))
+        });
+        Ok(AgentGrants {
+            running: session.agent_capabilities(&self.agent),
+            sent: sent.collect(),
+        })
+    }
+}
+
+impl Perform<Viewer> for Title {
+    async fn perform(self, on: &Viewer) -> Result<Self::Reply, Refusal> {
+        Ok(on.session().store().title().await?)
+    }
+}
+
+impl Perform<Viewer> for Outcome {
+    async fn perform(self, on: &Viewer) -> Result<Ended, Refusal> {
+        let ended = on.session().jobs().ended(self.job).await;
+        Ok(ended.map_err(HarnessError::from)?)
+    }
+}
+
+impl Perform<Viewer> for Output {
+    async fn perform(self, on: &Viewer) -> Result<Self::Reply, Refusal> {
+        let output = on.session().inspect_output_with_captures(self.job).await;
+        let output = output.map_err(|error| Refusal::Said(error.to_string()))?;
+        Ok(PresentedOutput::into_inspection(output))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display::local::Sessions;
+    use crate::display::local::tests::new;
+    use crate::launch::tests::{hosting, moded, skyhook};
+    use crate::tests::bounded;
+    use skyhook_display::job::JobEnd;
+    use skyhook_display::product::RootMode;
+
+    /// A job's outcome answers once the job has ended, however it ended, and again of
+    /// one the session has let go of since, in this process or across a connection.
+    #[tokio::test]
+    async fn a_jobs_outcome_answers_once_it_ended_and_after_the_session_let_go_of_it() {
+        use crate::display::local::tests::sessions;
+        use crate::display::ops::prompts::tests::next;
+        use crate::display::serve::tests::{joined, wired};
+        use skyhook_display::session::RuntimeEvent;
+        use skyhook_display::{Interrupt, Scripted, StartScript};
+        let root = tempfile::tempdir().unwrap();
+        let sessions = sessions(root.path());
+        let local = new(&sessions).await;
+        let wired = wired(&sessions).await;
+        let across = joined(&wired.client, &local).await;
+        for viewer in [crate::display::Viewer::Local(local.clone()), across] {
+            let mut updates = bounded(viewer.observe()).await.unwrap().updates;
+            let start = |source: &str| {
+                let source = source.to_owned();
+                bounded(viewer.call(StartScript { source }))
+            };
+            let Scripted { job } = start("await sleep(60000);").await.unwrap();
+            let outcome = tokio::spawn({
+                let viewer = viewer.clone();
+                async move { viewer.call(Outcome { job }).await }
+            });
+            bounded(viewer.call(Interrupt)).await.unwrap();
+            let cancelled = bounded(outcome).await.unwrap().unwrap();
+            assert_eq!(cancelled.end, JobEnd::Cancelled);
+            for (source, end) in [
+                ("return 1;", JobEnd::Completed),
+                ("throw 1;", JobEnd::Failed),
+            ] {
+                let Scripted { job } = start(source).await.unwrap();
+                assert_eq!(
+                    bounded(viewer.call(Outcome { job })).await.unwrap().end,
+                    end
+                );
+                let unheld = |event| match event {
+                    RuntimeEvent::JobsUnheld(jobs) => jobs.contains(&job).then_some(()),
+                    _ => None,
+                };
+                next(&mut updates, unheld).await;
+                assert_eq!(
+                    bounded(viewer.call(Outcome { job })).await.unwrap().end,
+                    end
+                );
+            }
+        }
+        local.session().shutdown().await.unwrap();
+    }
+
+    /// A root whose mode switches is offered its product's every mode, and one whose mode
+    /// is fixed its default alone: the catalog lists those, the grants count those, and
+    /// an opening or a message naming another names an unknown mode.
+    #[tokio::test]
+    async fn a_root_is_offered_and_sent_in_the_modes_it_runs_in() {
+        use crate::display::local::tests::{catalog, opening};
+        use skyhook_display::Opening;
+        let root = tempfile::tempdir().unwrap();
+        for (root_mode, offered) in [(RootMode::Switchable, true), (RootMode::Fixed, false)] {
+            let (startup, other) = moded(root.path(), root_mode);
+            let sessions = Sessions::own(skyhook(), startup, hosting(root.path()));
+            let catalog = catalog(&sessions).await;
+            assert_eq!(catalog.catalog.modes.contains_key(&other), offered);
+            let mut named = opening(&sessions).await;
+            if let Opening::New { mode, .. } = &mut named {
+                *mode = Some(other.clone());
+            }
+            let opened = bounded(sessions.open(named)).await;
+            let unknown = (!offered).then(|| Refusal::UnknownMode(other.clone()));
+            assert_eq!(opened.as_ref().err(), unknown.as_ref(), "{root_mode:?}");
+            if let Ok(viewer) = opened {
+                viewer.session().shutdown().await.unwrap();
+            }
+            let viewer = new(&sessions).await;
+            let agent = viewer.facts().root.clone();
+            let grants = bounded(viewer.call(Grants { agent })).await.unwrap();
+            assert_eq!(grants.sent.contains_key(&other), offered, "{root_mode:?}");
+            let session = viewer.session();
+            let sent = session.selection(None, Some(&other)).err();
+            assert_eq!(sent.is_none(), offered, "{root_mode:?}");
+            session.shutdown().await.unwrap();
+        }
+    }
+}

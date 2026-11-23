@@ -1,22 +1,30 @@
-use super::queue::RowState;
-use super::{App, Phase, Stage};
+use super::line::Ask;
+use super::{App, Phase};
 use crate::tui::model;
 use crate::tui::model::{Entry, View};
-use skyhook::identity::AgentId;
-use skyhook::interaction::PromptKind;
-use skyhook::session::{Message, ObservedEvent, RuntimeEvent, SessionEvent};
+use skyhook_display::identity::AgentId;
+use skyhook_display::interaction::Asked;
+use skyhook_display::session::{Message, RuntimeEvent, SessionEvent};
+use skyhook_display::{Streamed, Update};
 use skyhook_worker::job::JobId;
 use std::time::Instant;
 
 impl App {
-    pub(super) fn notifier(&self) -> crate::tui::status::StatusSender {
-        self.status.sender(self.session(), &self.selected)
+    pub fn notice(&mut self, message: impl Into<String>) {
+        self.note(self.selected.clone(), message.into());
     }
-    pub(super) fn root_notifier(&self) -> crate::tui::status::StatusSender {
-        self.status.sender(self.session(), self.root_agent())
+    pub(super) fn root_notice(&mut self, message: impl Into<String>) {
+        self.note(self.root_agent().clone(), message.into());
     }
-    pub fn notice(&self, message: impl Into<String>) {
-        self.notifier().send(message);
+    fn note(&mut self, agent: AgentId, message: String) {
+        if message.trim().is_empty() {
+            return;
+        }
+        match self.phase {
+            Phase::Open { .. } => self.ask(Ask::Note { agent, message }),
+            // Before the first message, notices are UI-only.
+            Phase::Draft { .. } => self.push_local(agent, message),
+        }
     }
     /// Transient UI feedback; never sent to the status log or conversation.
     pub fn toast(&mut self, message: impl Into<String>) {
@@ -29,20 +37,25 @@ impl App {
     pub fn viewed(&self) -> Option<&View> {
         self.views.get(&self.selected, self.tab)
     }
-    pub fn observe(&mut self, event: ObservedEvent) -> bool {
-        // While what the app shows is read again, its history waits for the updates;
-        // the live slice, observed again already, follows them, so what streams shows.
-        if self.held().is_some() {
-            if let RuntimeEvent::ResponseChanged { agent, request } = &event.event {
-                self.changed_response(agent, *request);
+    /// Fold an update, as the session's stream yields it, into what the app shows of
+    /// the session's history and live slice. Returns whether it folded a record.
+    pub fn observe(&mut self, update: Update) -> bool {
+        let event = match update {
+            Update::Event(event) => {
+                self.observe_prompt(&event.event);
+                event
             }
-            self.apply_live(event.clone());
-            self.content_cache.observe(&event.event);
-            self.dirty = true;
-            self.content_dirty = true;
-            self.held().expect("held while reading").push(event);
-            return false;
-        }
+            // The response replaces the live one, or a settled one at its journal
+            // position.
+            Update::Response(streamed) => {
+                let shown = streamed.agent == self.selected;
+                self.streamed(streamed);
+                self.prune(false);
+                self.dirty |= shown;
+                self.content_dirty |= shown;
+                return false;
+            }
+        };
         if let RuntimeEvent::Record(record) = &event.event {
             let retitles = match &record.event {
                 SessionEvent::TitleSet { .. } | SessionEvent::TitleCleared => true,
@@ -56,13 +69,8 @@ impl App {
                 self.load_title();
             }
         }
-        // A response that changed is read as it streamed so far: a read may run ahead
-        // of the updates still queued, which each fold of their own after it.
-        if let RuntimeEvent::ResponseChanged { agent, request } = &event.event {
-            self.changed_response(agent, *request);
-        }
-        // Response updates replace the live response or a settled one at its
-        // journal position; records reach history through the projection.
+        // A settlement replaces the live response; records reach history through the
+        // projection.
         self.content_cache.observe(&event.event);
         let job = match &event.event {
             RuntimeEvent::Job(job) => Some(job.id),
@@ -76,7 +84,7 @@ impl App {
         // update carries: it is observed again.
         let replaced = matches!(
             &event.event,
-            RuntimeEvent::Phase(skyhook::session::SessionPhase::Failed(_))
+            RuntimeEvent::Phase(skyhook_display::session::SessionPhase::Failed(_))
         );
         let (records, repaint, content) = match &event.event {
             RuntimeEvent::Record(_) => (true, true, true),
@@ -84,16 +92,28 @@ impl App {
             RuntimeEvent::Job(_) => (false, false, false),
             // The views it lets go of are kept where they show.
             RuntimeEvent::JobsUnheld(_) => (false, false, false),
-            RuntimeEvent::ResponseChanged { agent, .. }
-            | RuntimeEvent::ResponseSettled { agent, .. } => {
+            // The stream yields the response in its place.
+            RuntimeEvent::ResponseChanged { .. } => (false, false, false),
+            RuntimeEvent::ResponseSettled { agent, .. } => {
                 (false, agent == &self.selected, agent == &self.selected)
             }
             RuntimeEvent::Activity { agent, .. } => (false, true, agent == &self.selected),
             RuntimeEvent::TurnCompleted { .. } => (false, true, false),
             RuntimeEvent::OutputChanged { job, .. } => (false, self.outputs.changed(*job), false),
             RuntimeEvent::Phase(_) => (false, true, true),
+            // What it asks shows beside the conversation, and on its agent's row.
+            RuntimeEvent::Asked { .. } | RuntimeEvent::Unasked(_) => (false, true, false),
+            // The footer shows it.
+            RuntimeEvent::Approvals(_) => (false, true, false),
+            // The sidebar shows the servers.
+            RuntimeEvent::Prepared { .. } => (false, true, false),
         };
-        let applied = self.apply_live(event);
+        let prepared = matches!(&event.event, RuntimeEvent::Prepared { .. });
+        let shown = prepared.then(|| self.snapshot.warnings.clone());
+        let applied = self.snapshot.apply(event);
+        if let Some(shown) = shown {
+            self.show_warnings(&shown);
+        }
         if let Some(record) = record
             && let Some(ordinal) = applied.entry
         {
@@ -106,7 +126,7 @@ impl App {
         {
             window.superseded(*request, superseded);
         }
-        let released = self.projection.release(&applied.unheld);
+        let released = self.projection.release(applied.unheld);
         self.prune(released);
         // A stopped reading interrupts jobs without a job view of its own.
         for &job in job.iter().chain(&applied.stopped.jobs) {
@@ -120,77 +140,24 @@ impl App {
         }
         records
     }
-    /// Read a changed response whose conversation is presented; another is read once it
-    /// is, the session telling of it no more until then.
-    fn changed_response(&mut self, agent: &AgentId, request: skyhook::session::RequestSeq) {
-        if self.presents(agent) {
-            self.read_response(agent, request);
-        } else {
-            self.unread_responses.insert((agent.clone(), request));
-        }
-    }
-
-    /// Whether `agent`'s streamed responses are on screen: it is viewed on the Conversation
-    /// tab of the transcript rather than a view, and the session is in the foreground,
-    /// holding a window. Both a notice and the catch-up read only through this.
-    fn presents(&self, agent: &AgentId) -> bool {
-        agent == &self.selected
-            && matches!(self.panel, super::Shown::Transcript)
+    /// Whether the viewed agent's streamed responses are on screen: it is viewed on the
+    /// Conversation tab of the transcript rather than a view, and the session is in the
+    /// foreground, holding a window.
+    pub(super) fn presents(&self) -> bool {
+        matches!(self.panel, super::Shown::Transcript)
             && self.tab == crate::tui::model::Tab::Conversation
             && self.window.is_some()
     }
 
-    /// Read what streamed for the presented conversation while it was not presented.
-    pub(crate) fn read_presented_responses(&mut self) {
-        let agent = self.selected.clone();
-        if !self.presents(&agent) {
-            return;
-        }
-        let unread: Vec<_> = (self.unread_responses.iter())
-            .filter(|(owner, _)| owner == &agent)
-            .map(|(_, request)| *request)
-            .collect();
-        if unread.is_empty() {
-            return;
-        }
-        for request in unread {
-            self.read_response(&agent, request);
-        }
-        self.invalidate_content();
-    }
-
-    /// Apply `event` to the live slice. A response it lets go of has nothing left to read;
-    /// one it holds no record of yet, its notice outrunning the records, stays unread.
-    fn apply_live(&mut self, event: ObservedEvent) -> skyhook::session::Applied {
-        let responses = &self.snapshot.views.responses;
-        let held: Vec<_> = (self.unread_responses.iter())
-            .filter(|key| responses.contains_key(*key))
-            .cloned()
-            .collect();
-        let applied = self.snapshot.apply(event);
-        let responses = &self.snapshot.views.responses;
-        for key in held {
-            if !responses.contains_key(&key) {
-                self.unread_responses.remove(&key);
-            }
-        }
-        applied
-    }
-
-    /// A live slice observed again holds every response as it streamed so far.
-    pub(super) fn forget_unread_responses(&mut self) {
-        self.unread_responses.clear();
-    }
-
-    /// Read `agent`'s `request` as it streamed so far into the live slice. One the
-    /// session let go of keeps what the slice holds until its own updates arrive.
-    fn read_response(&mut self, agent: &AgentId, request: skyhook::session::RequestSeq) {
-        self.unread_responses.remove(&(agent.clone(), request));
-        let read = self
-            .session()
-            .and_then(|session| session.store().response(agent, request));
-        if let Some(response) = read {
-            (self.snapshot.views.responses).insert((agent.clone(), request), response);
+    pub(super) fn streamed(&mut self, streamed: Streamed) {
+        let Streamed {
+            agent,
+            request,
+            change,
+        } = streamed;
+        self.content_cache.streamed(&agent, request);
+        if let Err(missed) = self.snapshot.streamed(agent, request, change) {
+            self.missed(missed);
         }
     }
     /// Fold a record the live slice applied, its agent's entry `ordinal`, which the
@@ -198,8 +165,8 @@ impl App {
     fn observe_record(
         &mut self,
         ordinal: u64,
-        record: &std::sync::Arc<skyhook::session::EventRecord>,
-        fact: Option<skyhook::session::Fact>,
+        record: &std::sync::Arc<skyhook_display::session::EventRecord>,
+        fact: Option<skyhook_display::session::Fact>,
     ) {
         self.projection.observe(record, &self.snapshot);
         let turn = self.projection.turn_started(&record.agent);
@@ -209,11 +176,6 @@ impl App {
             .filter(|window| window.agent == record.agent)
         {
             window.observe(ordinal, record, fact, turn);
-        }
-        if &record.agent == self.root_agent()
-            && matches!(record.event, SessionEvent::AgentFailed { .. })
-        {
-            self.root_failed = true;
         }
         #[cfg(test)]
         self.journal.push(record.clone());
@@ -232,7 +194,7 @@ impl App {
         let Some(shown) = shown else {
             return;
         };
-        self.projection.retain_released(&shown);
+        self.projection.retain_seen(&shown);
         let held = &self.snapshot.jobs;
         self.outputs
             .retain(|job| shown.contains(job) || held.contains_key(job));
@@ -246,15 +208,9 @@ impl App {
     /// Act once on what a burst of observed updates changed: bring the agents in
     /// line with their owner jobs, then what follows from it.
     pub fn observed(&mut self, records: bool) {
-        // Updates held for a read that has not landed change nothing yet.
-        if !records && self.held().is_some() {
-            return;
-        }
         if records {
             self.projection.reconcile(&self.snapshot);
         }
-        self.hold_after_root_failure();
-        self.refresh_menu();
         self.deliver_queue();
     }
     pub(super) fn invalidate_content(&mut self) {
@@ -263,7 +219,6 @@ impl App {
     }
     pub fn refresh(&mut self) {
         self.projection.reconcile(&self.snapshot);
-        self.refresh_menu();
         self.dirty = true;
         self.invalidate_content();
     }
@@ -286,6 +241,7 @@ impl App {
                 today: self.clock.day(),
                 scope: scope.as_ref().map(|scope| scope as &dyn Fn() -> Entry),
             };
+            let catalog = self.phase.catalog(&self.drafts);
             let inputs = model::Inputs {
                 live: &self.snapshot,
                 window,
@@ -293,29 +249,41 @@ impl App {
                 presentation,
                 outputs: &self.outputs,
                 unsaved: &self.unsaved_status,
-                config: self.launch.model().config(),
+                catalog: &catalog,
             };
             self.content_cache.update(inputs, changed);
             self.content_dirty = false;
         }
     }
-    /// The root's turn ended, or is held, interrupted: nothing more to interrupt.
+    /// Whether a stop holds what is queued for the root, for `/retry`.
+    pub(crate) fn root_held(&self) -> bool {
+        let activity = self.snapshot.activity.get(self.root_agent());
+        activity.is_some_and(|activity| activity.held)
+    }
+
+    /// The root's turn ended, or is held, interrupted, or the session being created for
+    /// a draft was for its first action, which an interrupt took back: nothing more to
+    /// interrupt.
     pub(super) fn root_interrupted(&self) -> bool {
-        self.snapshot
-            .activity
-            .get(self.root_agent())
+        use super::lifecycle::Creation;
+        matches!(
+            self.phase,
+            Phase::Draft {
+                creation: Creation::Queue,
+                ..
+            }
+        ) || (self.snapshot.activity.get(self.root_agent()))
             .is_some_and(|activity| activity.state.is_retryable())
     }
 
     pub fn busy(&self) -> bool {
-        let claimed = match (&self.phase, self.stage) {
-            (_, Stage::Stopping | Stage::Stopped) => true,
-            (Phase::Draft { start, .. }, Stage::Running) => start.is_some(),
-            (Phase::Open { owns_root, .. }, Stage::Running) => *owns_root,
-        };
-        claimed
-            || self.snapshot.revision < self.queue_activity_revision
-            || (self.queue.iter()).any(|input| matches!(input.state, RowState::InFlight(_)))
+        self.stopping()
+            || self.creating()
+            || self.owns_root()
+            || self.sending()
+            || self.snapshot.revision < self.activity_revision
+            // Rows a stop holds wait for `/retry`, which is not work.
+            || (!self.root_held() && !self.root_rows().is_empty())
             || self
                 .snapshot
                 .activity
@@ -326,16 +294,18 @@ impl App {
         self.busy() || self.snapshot.open_jobs() || std::sync::Arc::strong_count(&self.tasks) > 1
     }
     pub fn agent_status(&self, agent: &model::AgentInfo) -> model::AgentDisplayState {
-        let pending = self.prompts.iter().find(|prompt| match &prompt.kind {
-            PromptKind::Approval { request, .. } => request.agent == agent.id,
-            PromptKind::Questions { agent: owner, .. } => owner == &agent.id,
-            _ => false,
+        let mut asked = self.prompts.iter().filter_map(|prompt| prompt.asked());
+        let pending = asked.find(|asked| match asked {
+            Asked::Approval(request) => request.agent == agent.id,
+            Asked::Questions { agent: owner, .. } => owner == &agent.id,
         });
-        match pending.map(|prompt| &prompt.kind) {
-            Some(PromptKind::Approval { .. }) => {
+        match pending {
+            Some(Asked::Approval(_)) => {
                 model::AgentDisplayState::Waiting(model::WaitReason::Permission)
             }
-            Some(_) => model::AgentDisplayState::Waiting(model::WaitReason::Input),
+            Some(Asked::Questions { .. }) => {
+                model::AgentDisplayState::Waiting(model::WaitReason::Input)
+            }
             None => self.projection.status(agent, &self.snapshot),
         }
     }

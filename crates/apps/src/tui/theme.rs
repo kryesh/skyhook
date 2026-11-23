@@ -77,7 +77,7 @@ impl Palette {
         success: Color::Rgb(0, 208, 147),
         warning: Color::Rgb(246, 185, 1),
         caution: Color::Rgb(255, 140, 40),
-        error: Color::Rgb(255, 102, 127),
+        error: Color::Rgb(255, 85, 85),
     };
 }
 

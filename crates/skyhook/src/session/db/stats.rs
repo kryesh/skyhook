@@ -9,9 +9,9 @@ use super::{
     decode::*,
     *,
 };
-use crate::identity::AgentId;
-use crate::job::JobRole;
-use crate::{
+use skyhook_display::identity::AgentId;
+use skyhook_display::job::JobRole;
+use skyhook_display::{
     provider::model::ModelRef,
     session::{
         EntryKind, RequestRecord, RequestSeq,
@@ -44,7 +44,7 @@ pub(in crate::session) fn starts(db: &Db) -> DbResult<HashMap<i64, Started>> {
         ),
         params![EntryKind::AgentStarted],
         |row| {
-            let owner_job = row.get::<Option<i64>>(4)?.map(job).transpose()?;
+            let owner_job = job_at(row, 4)?;
             let outcome = outcome_at(row, 6)?;
             let outcome =
                 outcome.map(|outcome| DbResult::Ok(AgentOutcome::of(outcome, row.get(10)?)));
@@ -133,14 +133,14 @@ pub(in crate::session) fn each_request(
     mut each: impl FnMut(RequestSeq, RequestRecord),
 ) -> DbResult<()> {
     const PAGE: usize = 256;
-    let mut page = crate::session::Page::First;
+    let mut page = skyhook_display::session::Page::First;
     loop {
         let requests = super::requests(db, agent, page, PAGE)?;
         let full = requests.len() == PAGE;
         let Some((last, _)) = requests.last() else {
             return Ok(());
         };
-        page = crate::session::Page::After(*last);
+        page = skyhook_display::session::Page::After(*last);
         requests
             .into_iter()
             .for_each(|(seq, request)| each(seq, request));

@@ -6,7 +6,6 @@
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    convert::Infallible,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
@@ -17,7 +16,7 @@ use super::{Db, DbError, DbResult};
 
 /// How a reader connection opens the database at a path: read-only, with whatever
 /// checks and settings its owner gives every reader.
-pub(crate) type Opener = Arc<dyn Fn(&Path) -> DbResult<Db> + Send + Sync>;
+pub type Opener = Arc<dyn Fn(&Path) -> DbResult<Db> + Send + Sync>;
 
 /// Reader threads a pool starts at most, each with a connection of its own. A read
 /// beyond them waits for one rather than opening another: an open parses the whole
@@ -28,37 +27,19 @@ pub(crate) const CONNECTIONS: usize = 4;
 /// A turn on a resource that serves one caller at a time, so that a caller waiting
 /// for it holds no thread.
 #[derive(Default)]
-pub(crate) struct Turn(Arc<tokio::sync::Mutex<()>>);
+pub struct Turn(Arc<tokio::sync::Mutex<()>>);
 
 impl Turn {
-    pub(crate) async fn take<T: Send + 'static>(
-        &self,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> T {
-        let Ok(done) = self
-            .take_unless(std::future::pending::<Infallible>(), work)
-            .await;
-        done
-    }
-
-    /// Run `work` on a blocking thread once it is this caller's turn, unless `stop`
-    /// comes first. The work holds the turn until it returns: a caller that stops
-    /// waiting cannot stop work already started, so the next turn must not begin
-    /// beside it.
-    pub(crate) async fn take_unless<T: Send + 'static, S>(
-        &self,
-        stop: impl Future<Output = S>,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<T, S> {
-        let turn = tokio::select! {
-            turn = Arc::clone(&self.0).lock_owned() => turn,
-            stopped = stop => return Err(stopped),
-        };
-        Ok(skyhook_base::blocking(move || {
+    /// Run `work` on a blocking thread once it is this caller's turn. The work holds
+    /// the turn until it returns: a caller that stops waiting cannot stop work already
+    /// started, so the next turn must not begin beside it.
+    pub async fn take<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> T {
+        let turn = Arc::clone(&self.0).lock_owned().await;
+        skyhook_base::blocking(move || {
             let _turn = turn;
             work()
         })
-        .await)
+        .await
     }
 }
 
@@ -101,7 +82,7 @@ impl Own {
 
 /// Read-only connections to one database, each owned by a reader thread that runs
 /// the work queued for it, started as the work needs them.
-pub(crate) struct ReadPool {
+pub struct ReadPool {
     shared: Arc<Shared>,
     readers: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -141,7 +122,8 @@ thread_local! {
 }
 
 impl ReadPool {
-    pub(crate) fn new(path: PathBuf, opener: Opener) -> Self {
+    /// The readers of the database at `path`, each opened by `opener` at its first read.
+    pub fn new(path: PathBuf, opener: Opener) -> Self {
         Self {
             shared: Arc::new(Shared {
                 path,
@@ -162,7 +144,7 @@ impl ReadPool {
 
     /// Read in one snapshot on the connection of the reader this runs on: only work
     /// a hold runs reads the pool.
-    pub(crate) fn read<T, E: From<DbError>>(
+    pub fn read<T, E: From<DbError>>(
         &self,
         read: impl FnOnce(&Db) -> Result<T, E>,
     ) -> Result<T, E> {
@@ -180,10 +162,7 @@ impl ReadPool {
     /// its connection serving all of its reads. Waiting for a reader holds no thread.
     /// `work` must not wait on reads made on another thread, and its panic is raised
     /// again in the caller, as in any blocking task.
-    pub(crate) async fn hold<T: Send + 'static>(
-        &self,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> T {
+    pub async fn hold<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> T {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.push(Box::new(move || {
             // A caller that has gone needs nothing read.
@@ -314,8 +293,7 @@ mod tests {
     }
 
     /// A caller that stops waiting leaves its started work holding the turn, so the
-    /// next caller's work runs after it, never beside it, and one stopped while still
-    /// waiting runs nothing.
+    /// next caller's work runs after it, never beside it.
     #[tokio::test]
     async fn cancelled_work_keeps_the_turn_until_it_returns() {
         let turn = Arc::new(Turn::default());
@@ -343,10 +321,6 @@ mod tests {
             turn.0.try_lock().is_err(),
             "the started work still holds the turn"
         );
-        let stopped = turn.take_unless(std::future::ready(()), || {
-            panic!("a stopped wait runs nothing")
-        });
-        assert!(bounded(stopped).await.is_err());
         release.send(()).unwrap();
         let second = log.clone();
         let next = move || second.lock().unwrap().push("second");

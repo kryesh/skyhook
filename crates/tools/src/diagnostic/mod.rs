@@ -8,16 +8,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::target::ExecutionLocation;
 use skyhook_base::enums::{Kinds, NamedEnum};
-use skyhook_worker::diagnostic::{Effects, Failure, Operation, PathFact, PathRole, Subject};
+use skyhook_worker::diagnostic::{Effects, Operation, PathFact, PathRole, Subject};
 use skyhook_worker::job::JobId;
 use skyhook_worker::op::{OsError, TargetPath};
 
+#[cfg(not(target_family = "wasm"))]
 mod fault;
 mod render;
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) use fault::write_too_large;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use render::quoted;
+pub(crate) use render::safe_text;
 pub use render::{DiagnosticViewer, TargetView, escape_controls};
-pub(crate) use render::{quoted, safe_text};
 
 /// What a request sent over the network, to an MCP server or to a remote
 /// target may have done there, independent of the local [`Effects`].
@@ -209,6 +213,8 @@ pub enum ConnectionFault {
     Password,
     /// The connection's startup did not finish.
     Startup,
+    /// The session's host could not connect its root.
+    Connector,
 }
 
 impl Cause {
@@ -258,20 +264,6 @@ impl PartialDiagnostic {
     }
     pub fn resolve(self) -> Diagnostic {
         Diagnostic::new(self.context.resolve(), self.cause)
-    }
-}
-
-/// A target's failure, its fault rendered and filled with what only its tool names.
-impl From<Failure> for PartialDiagnostic {
-    fn from(failure: Failure) -> Self {
-        let (cause, named) = fault::render(failure.fault);
-        let context = PartialContext {
-            operation: failure.operation.or(named),
-            effects: failure.effects,
-            paths: failure.paths,
-            ..PartialContext::default()
-        };
-        Self::new(context, cause)
     }
 }
 

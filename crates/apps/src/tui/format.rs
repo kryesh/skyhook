@@ -1,7 +1,7 @@
 use super::commands::Command;
 use crate::text::duration;
 use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, TimeZone};
-use skyhook::provider::{
+use skyhook_display::provider::{
     model::ModelRef,
     protocol::{UsageTotals, WireModel},
 };
@@ -42,14 +42,16 @@ pub fn footer_stats(usage: UsageTotals, context: Option<(u64, u64)>) -> [String;
     ]
 }
 
-/// A harness error as a notice: one about a model points at /model.
-pub fn harness_error(error: &skyhook::agent::HarnessError) -> String {
-    match error {
-        skyhook::agent::HarnessError::UnknownModel(model) => {
-            let choose = Command::Model;
-            format!("model `{model}` is not configured; choose another with {choose}")
-        }
-        error => error.to_string(),
+/// What a model the configuration does not have reads as: it points at /model.
+pub fn unknown_model(model: &skyhook_display::provider::model::ModelRef) -> String {
+    let choose = Command::Model;
+    format!("model `{model}` is not configured; choose another with {choose}")
+}
+
+pub fn refusal(refusal: &skyhook_display::Refusal) -> String {
+    match refusal {
+        skyhook_display::Refusal::UnknownModel(model) => unknown_model(model),
+        _ => refusal.to_string(),
     }
 }
 
@@ -161,9 +163,9 @@ impl Timing {
     }
 }
 
-impl From<skyhook::job::RunTiming> for Timing {
-    fn from(timing: skyhook::job::RunTiming) -> Self {
-        use skyhook::job::RunTiming;
+impl From<skyhook_display::job::RunTiming> for Timing {
+    fn from(timing: skyhook_display::job::RunTiming) -> Self {
+        use skyhook_display::job::RunTiming;
         match timing {
             RunTiming::Unstarted => Self::Untimed,
             RunTiming::Since(since) => Self::Since(since),

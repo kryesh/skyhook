@@ -6,9 +6,10 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::{Db, DbResult, corrupt, params, rejected};
-use crate::identity::AgentId;
-use crate::session::{EventRecord, SessionEvent};
-use skyhook_tools::target::TargetRef;
+use crate::target::TargetDefinition;
+use skyhook_config::target::TargetRef;
+use skyhook_display::identity::AgentId;
+use skyhook_display::session::{EventRecord, SessionEvent};
 
 pub(super) fn json(value: &impl Serialize) -> DbResult<String> {
     serde_json::to_string(value).map_err(|error| corrupt(error.to_string()))
@@ -49,19 +50,32 @@ impl Encoder {
         records: &[Arc<EventRecord>],
     ) -> DbResult<()> {
         for record in records {
-            if let SessionEvent::SessionStarted { host, .. } = &record.event {
+            if let SessionEvent::SessionStarted { host, blocked, .. } = &record.event {
                 db.execute(
                     "INSERT INTO session (singleton, public_id, host) VALUES (1, ?1, ?2)",
                     params![record.agent.session().to_bytes().to_vec(), host.as_str()],
                 )?;
+                for capability in blocked.iter() {
+                    super::codes::record_capability(db, capability)?;
+                    db.execute(
+                        "INSERT INTO session_blocked (capability) VALUES (?1)",
+                        params![capability],
+                    )?;
+                }
             }
             self.start_agent(db, record)?;
         }
         Ok(())
     }
 
-    /// Encode `record`, in sequence order after the records ahead of it.
-    pub(in crate::session) fn record(&mut self, db: &Db, record: &EventRecord) -> DbResult<()> {
+    /// Encode `record`, in sequence order after the records ahead of it, with the
+    /// definitions of `defined` it pins.
+    pub(in crate::session) fn record(
+        &mut self,
+        db: &Db,
+        record: &EventRecord,
+        defined: &[TargetDefinition],
+    ) -> DbResult<()> {
         let kind = record.event.kind();
         let entry = Entry {
             seq: record.sequence.get(),
@@ -80,6 +94,7 @@ impl Encoder {
             ],
         )
         .and_then(|_| self.subtype(db, entry, &record.event))
+        .and_then(|_| self.targets(db, entry.seq, record.event.pins(), defined))
         .map_err(|error| match error {
             super::DbError::Sql(error) => {
                 rejected(format!("{kind} entry {}: {error}", record.sequence))
@@ -118,9 +133,7 @@ impl Encoder {
     fn subtype(&mut self, db: &Db, entry: Entry, event: &SessionEvent) -> DbResult<()> {
         use SessionEvent as E;
         match event {
-            E::SessionStarted { .. }
-            | E::TargetsUpserted { .. }
-            | E::AgentStarted { .. }
+            E::AgentStarted { .. }
             | E::ModeChanged { .. }
             | E::ModelChanged { .. }
             | E::ModelContext { .. } => self.contract(db, entry, event),
@@ -165,7 +178,11 @@ impl Encoder {
             | E::JobMessageReleased { .. }
             | E::JobInjected { .. }
             | E::JobMessageDelivered { .. } => self.job(db, entry, event),
-            E::TitleCleared | E::AgentCompleted | E::AgentInterrupted => Ok(()),
+            E::SessionStarted { .. }
+            | E::TargetsUpserted { .. }
+            | E::TitleCleared
+            | E::AgentCompleted
+            | E::AgentInterrupted => Ok(()),
         }
     }
 
@@ -186,6 +203,8 @@ impl Encoder {
         if let Some(id) = self.agents.get(agent.path()) {
             return Ok(*id);
         }
+        // Admission refuses an entry naming an unstarted agent, so only an agent the
+        // core started under an unstarted parent reaches this.
         let id = agent_row(db, agent)?
             .ok_or_else(|| rejected(format!("agent {agent} has not started")))?;
         self.agents.insert(agent.path().to_vec(), id);
@@ -235,28 +254,29 @@ mod tests {
     // Encode -> decode round trip of every session event kind.
     use serde_json::json;
 
-    use crate::{job::JobRole, tool::catalog::ToolDefinition};
     use crate::{
-        job::{JobEnd, JobState, JobTransition, JobView},
-        provider::{
-            codec::common::tests::envelope,
-            protocol::{
-                AssistantItem, Binding, HistoryLifetime, ReplayFormat, ResponseSchema,
-                SystemSegment, ToolCall, Usage,
-            },
-        },
-        session::CompactionFault,
+        provider::codec::common::tests::envelope,
         session::{
-            AttemptRef, CompactionCheckpoint, CompactionFailure, CompletedOutcome, JobEvent,
-            Message, ModelCallOrigin, ModelContext, ModelPurpose, RecordSeq, RuntimeState,
-            SessionEvent, StateJob, StateJobKind, TitleSource, Truncation, UserPart,
             db::tests::{Fixture, result, user},
             tests::{child_started, profile},
         },
     };
+    use skyhook_config::target::TargetRef;
+    use skyhook_display::{job::JobRole, tool::ToolDefinition};
+    use skyhook_display::{
+        job::{JobEnd, JobState, JobTransition, JobView},
+        provider::protocol::{
+            AssistantItem, Binding, HistoryLifetime, ReplayFormat, ResponseSchema, SystemSegment,
+            ToolCall, Usage,
+        },
+        session::{
+            AttemptRef, CompactionCheckpoint, CompactionFailure, CompactionFault, CompletedOutcome,
+            JobEvent, Message, ModelCallOrigin, ModelContext, ModelPurpose, RecordSeq,
+            RuntimeState, SessionEvent, StateJob, StateJobKind, TitleSource, Truncation, UserPart,
+        },
+    };
     use skyhook_media::{AttachmentRef, ImageFormat, ImageRef, TextRef};
     use skyhook_tools::target::ExecutionLocation;
-    use skyhook_tools::target::TargetRef;
     use skyhook_worker::job::JobId;
 
     #[test]
@@ -276,7 +296,7 @@ mod tests {
             blob: image,
         };
         let mut profile = profile();
-        profile.profile.reasoning = Some(crate::provider::model::Effort::High);
+        profile.profile.reasoning = Some(skyhook_display::provider::model::Effort::High);
         let agent_context = ModelContext {
             purpose: ModelPurpose::Agent,
             profile: profile.clone(),
@@ -296,11 +316,11 @@ mod tests {
         });
         // A mode that grants nothing still records the change. An entry with a
         // definition records its name's next edition; one without names the latest.
-        let edition = |instructions: Option<&str>| crate::config::mode::Mode {
+        let edition = |instructions: Option<&str>| skyhook_display::config::mode::Mode {
             capabilities: instructions
-                .map(|_| crate::tool::policy::Capability::Read)
+                .map(|_| skyhook_display::tool::policy::Capability::Read)
                 .into_iter()
-                .collect::<crate::tool::policy::CapabilitySet>()
+                .collect::<skyhook_display::tool::policy::CapabilitySet>()
                 .try_into()
                 .unwrap(),
             instructions: instructions.map(|text| text.parse().unwrap()),
@@ -312,11 +332,11 @@ mod tests {
             ("look", edition(Some("Look closer."))),
         ];
         for (mode, definition) in editions {
-            let capabilities: crate::tool::policy::CapabilitySet =
+            let capabilities: skyhook_display::tool::policy::CapabilitySet =
                 definition.capabilities.clone().into();
             for definition in [Some(definition), None] {
                 one!(SessionEvent::ModeChanged {
-                    mode: crate::session::ModeSelection {
+                    mode: skyhook_display::session::ModeSelection {
                         name: mode.parse().unwrap(),
                         definition,
                     },
@@ -358,9 +378,9 @@ mod tests {
         one!(SessionEvent::ModelAttemptStarted(attempt(1)));
         one!(SessionEvent::ModelFailed {
             attempt: attempt(1),
-            failure: crate::session::AttemptFailure::Retrying {
+            failure: skyhook_display::session::AttemptFailure::Retrying {
                 message: "lost".into(),
-                kind: crate::provider::ProviderErrorKind::Transport,
+                kind: skyhook_display::provider::ProviderErrorKind::Transport,
                 delay: std::time::Duration::from_secs(1).into(),
             },
         });
@@ -406,21 +426,25 @@ mod tests {
         // A model call's job keeps no copy of its call's arguments, unless they were
         // repaired; a script's call has its own. Equal schemas are stored once.
         let schema = std::sync::Arc::new(json!({"type": "object"}));
-        let read = |id, parent, call: Option<&str>, arguments| SessionEvent::JobCreated {
-            job: JobId::new(id).unwrap(),
-            parent,
-            origin: call.map(|call| ModelCallOrigin {
-                message: assistant.message(),
-                call_id: call.into(),
-            }),
-            tool: "read".into(),
-            role: JobRole::Tool,
-            name: Some("reader".parse().unwrap()),
-            arguments,
-            output_schema: Some(schema.clone()),
-            accepts_input: false,
-            background: true,
-            location: ExecutionLocation::named("build".parse().unwrap(), "/srv".into()),
+        let read = |id, parent, call: Option<&str>, arguments| {
+            let spec = skyhook_display::job::JobSpec {
+                parent,
+                origin: call.map(|call| ModelCallOrigin {
+                    message: assistant.message(),
+                    call_id: call.into(),
+                }),
+                name: Some("reader".parse().unwrap()),
+                arguments,
+                output_schema: Some(schema.clone()),
+                background: true,
+                location: ExecutionLocation::named("build".parse().unwrap(), "/srv".into()),
+                ..crate::tests::job_spec("read")
+            };
+            let job = JobId::new(id).unwrap();
+            SessionEvent::JobCreated {
+                job,
+                spec: std::sync::Arc::new(spec),
+            }
         };
         one!(read(1, None, Some("b"), json!({"path": "b"})));
         one!(read(3, None, Some("a"), json!({"path": "a/"})));
@@ -472,17 +496,37 @@ mod tests {
             ssh(json!({"key": "/k", "password": "pw"})),
             winrm(json!({"user": "u", "password": "pw"})),
         ];
-        let definition = |name: String, config| {
+        use crate::target::Source;
+        let definition = |name: String, config, source| {
             let config = serde_json::from_value(config).unwrap();
-            crate::target::TargetDefinition::from_config(name, config).unwrap()
+            skyhook_config::target::TargetConfig::check(&config, name, source).unwrap()
         };
-        let given = (given.into_iter().enumerate())
-            .map(|(index, config)| definition(format!("t{index}"), config));
-        let configured = (configured.into_iter().enumerate())
-            .map(|(index, config)| definition(format!("c{index}"), config));
+        let given = (given.into_iter().enumerate()).map(|(index, config)| {
+            let source = [Source::Session, Source::RootFile][index % 2];
+            definition(format!("t{index}"), config, source)
+        });
+        let configured = (configured.into_iter().enumerate()).map(|(index, config)| {
+            definition(
+                format!("c{index}"),
+                config,
+                crate::target::tests::CONFIGURED,
+            )
+        });
         let configured = crate::target::ConfiguredTargets::of(configured.collect());
-        let targets = given.chain(configured.definitions()).collect();
-        one!(SessionEvent::TargetsUpserted { targets });
+        let machine = crate::target::tests::daemon("lab", 7);
+        let mut targets: Vec<_> = (given.chain(configured.definitions()))
+            .chain([machine])
+            .collect();
+        let pinned = SessionEvent::TargetsUpserted {
+            targets: crate::target::pins(&targets),
+        };
+        fixture
+            .commit_defining(vec![(root.clone(), pinned)], &targets)
+            .unwrap();
+        let mut defined = super::super::contract::definitions(&fixture.db).unwrap();
+        defined.sort_by(|a, b| a.name.cmp(&b.name));
+        targets.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(defined, targets);
         one!(SessionEvent::JobClaimed { job });
         one!(SessionEvent::JobCancelRequested { job });
         one!(SessionEvent::JobReleased { job });
@@ -499,14 +543,14 @@ mod tests {
             notification: None,
         });
         one!(SessionEvent::TodosReplaced {
-            items: vec![crate::session::TodoItem {
+            items: vec![skyhook_display::session::TodoItem {
                 text: "todo".parse().unwrap(),
-                status: crate::session::TodoStatus::InProgress,
+                status: skyhook_display::session::TodoStatus::InProgress,
             }],
         });
         one!(SessionEvent::TodosReplaced { items: Vec::new() });
         // A compaction summary request and its checkpoint.
-        let frontier = RecordSeq::from(fixture.records.len() as u64);
+        let frontier = RecordSeq::new(fixture.records.len() as u64);
         let summary_context = one!(SessionEvent::ModelContext {
             context: ModelContext {
                 purpose: ModelPurpose::Compaction,
@@ -537,13 +581,13 @@ mod tests {
                 message: Message::User(vec![UserPart::Compaction {
                     text: "summary".into(),
                 }]),
-                todos: vec![crate::session::TodoItem {
+                todos: vec![skyhook_display::session::TodoItem {
                     text: "kept".parse().unwrap(),
-                    status: crate::session::TodoStatus::Pending,
+                    status: skyhook_display::session::TodoStatus::Pending,
                 }],
                 retained: vec![prompt.message()],
                 attempt: summary_attempt,
-                trigger: crate::session::CompactionTrigger::Occupancy(100),
+                trigger: skyhook_display::session::CompactionTrigger::Occupancy(100),
             },
         });
         one!(SessionEvent::ModelRequested {
@@ -557,7 +601,7 @@ mod tests {
         for (failure, error) in [
             (
                 CompactionFailure::BeforeRequest,
-                CompactionFault::Checkpoint(crate::session::CheckpointError::StaleTodos),
+                CompactionFault::Checkpoint(skyhook_display::session::CheckpointError::StaleTodos),
             ),
             (
                 CompactionFailure::Requested(summary.request()),
@@ -573,21 +617,17 @@ mod tests {
         // A child agent with an owner job and its own events.
         let child = root.child(1);
         let owner = JobId::new(2).unwrap();
-        one!(SessionEvent::JobCreated {
-            job: owner,
-            parent: None,
-            origin: None,
-            tool: "agent".into(),
+        let spec = skyhook_display::job::JobSpec {
             role: JobRole::Agent,
-            name: None,
             arguments: json!({"prompt": "work"}),
-            output_schema: None,
             accepts_input: true,
-            background: false,
             location: ExecutionLocation::root("/workspace".into()),
-        });
+            ..crate::tests::job_spec("agent")
+        };
+        let spec = std::sync::Arc::new(spec);
+        one!(SessionEvent::JobCreated { job: owner, spec });
         // Runtime content names journaled jobs, targets and message sources.
-        let progress = crate::job::AgentProgress {
+        let progress = skyhook_display::job::AgentProgress {
             turns: 2,
             tool_calls: 5,
         };
@@ -619,15 +659,15 @@ mod tests {
                 },
                 reader,
             ],
-            todos: vec![crate::session::TodoItem {
+            todos: vec![skyhook_display::session::TodoItem {
                 text: "todo".parse().unwrap(),
-                status: crate::session::TodoStatus::Completed,
+                status: skyhook_display::session::TodoStatus::Completed,
             }],
             location: ExecutionLocation::root("/workspace".into()),
             host: None,
         };
         let events = vec![
-            JobEvent::Message(crate::job::AgentMessage {
+            JobEvent::Message(skyhook_display::job::AgentMessage {
                 id: owner,
                 name: Some("worker".parse().unwrap()),
                 message: assistant.message(),
@@ -658,7 +698,7 @@ mod tests {
         });
         let location = ExecutionLocation::root("/workspace".into());
         let failed = SessionEvent::AgentFailed {
-            failure: crate::session::Failure::Refused("filtered".into()),
+            failure: skyhook_display::session::Failure::Refused("filtered".into()),
         };
         let started = child_started(Some(owner), location);
         let child_events = [started, failed].map(|event| (child.clone(), event));
@@ -702,7 +742,7 @@ mod tests {
         let decoded = fixture.decode().unwrap();
         let schemas: Vec<_> = (decoded.iter())
             .filter_map(|record| match &record.event {
-                SessionEvent::JobCreated { output_schema, .. } => output_schema.clone(),
+                SessionEvent::JobCreated { spec, .. } => spec.output_schema.clone(),
                 _ => None,
             })
             .collect();

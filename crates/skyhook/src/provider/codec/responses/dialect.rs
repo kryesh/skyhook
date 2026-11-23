@@ -5,12 +5,13 @@ use crate::provider::codec::{
 };
 use skyhook_base::enums::NamedEnum;
 
-/// Whether `instructions` is sent without system segments.
+/// Where the system segments go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Instructions {
-    WhenPresent,
-    /// The service rejects requests without the field.
-    RequiredEvenWhenEmpty,
+    /// The top-level `instructions` field.
+    TopLevel,
+    /// A `developer` message opening `input`.
+    Developer,
 }
 
 /// The detail of the reasoning summaries requested, as `reasoning.summary` spells it.
@@ -60,7 +61,7 @@ impl Dialect {
     /// requested.
     pub(crate) fn stateless() -> Self {
         Self {
-            instructions: Instructions::WhenPresent,
+            instructions: Instructions::TopLevel,
             output_limit: Locations::one(const { path("max_output_tokens") }),
             reasoning_summary: None,
             cyber_access_program: None,

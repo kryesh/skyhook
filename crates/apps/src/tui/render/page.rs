@@ -13,9 +13,9 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use skyhook::product::page::{
-    Block, Cell, Detail, Disclosed, Fact, Page, Panel, Section, Stage, StageState, Toggle, Tone,
-    Weight,
+use skyhook_display::product::page::{
+    Align, Block, Cell, Detail, Disclosed, Fact, Page, Panel, Section, Stage, StageState, Toggle,
+    Tone, Weight,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -122,8 +122,8 @@ fn stage(stage: &Stage) -> (Vec<Span<'static>>, Option<usize>) {
     let (glyph, tone, label) = match stage.state {
         StageState::Done => ("✓", Tone::Success, Tone::Normal),
         StageState::Active => (spinner(0), Tone::Accent, Tone::Normal),
+        StageState::Waiting => ("◷", Tone::Accent, Tone::Normal),
         StageState::Pending => ("·", Tone::Muted, Tone::Muted),
-        StageState::Blocked => ("!", Tone::Warning, Tone::Warning),
     };
     let mut spans = vec![
         Span::styled(format!("{} {}", stage.label, stage.value), style(label)),
@@ -334,7 +334,7 @@ fn bar(value: u64, total: u64, width: usize) -> String {
 }
 
 fn section_rows(section: &Section, open: &Disclosed, width: usize) -> Vec<PageLine> {
-    let opened = open.limit(section.key).is_some();
+    let opened = open.limit(&section.key).is_some();
     let mut header = vec![
         muted(model::Disclosure::new(opened).glyph()),
         Span::styled(
@@ -349,7 +349,7 @@ fn section_rows(section: &Section, open: &Disclosed, width: usize) -> Vec<PageLi
     }
     header.push(muted(format!(" ({counts})")));
     // An open section's own rows, like an open record's detail, close it when clicked.
-    let own = || Some(Toggle::Section(section.key));
+    let own = || Some(Toggle::Section(section.key.clone()));
     let mut lines = vec![toggled(clipped(Line::from(header), width), own())];
     if !opened {
         return lines;
@@ -369,9 +369,17 @@ fn section_rows(section: &Section, open: &Disclosed, width: usize) -> Vec<PageLi
                 spans.push(Span::raw("  "));
             }
             let cell = clipped(Line::from(cell), *width);
-            let pad = (index + 1 < widths.len()).then(|| " ".repeat(width - cell.width()));
-            spans.extend(cell.spans);
-            spans.extend(pad.map(Span::raw));
+            let pad = Span::raw(" ".repeat(width - cell.width()));
+            match (section.columns.get(index)).map_or(Align::Left, |column| column.align) {
+                Align::Right => {
+                    spans.push(pad);
+                    spans.extend(cell.spans);
+                }
+                Align::Left => {
+                    spans.extend(cell.spans);
+                    spans.extend((index + 1 < widths.len()).then_some(pad));
+                }
+            }
         }
         spans
     };
@@ -383,11 +391,11 @@ fn section_rows(section: &Section, open: &Disclosed, width: usize) -> Vec<PageLi
     heading.extend(row(titles.collect()));
     lines.push(toggled(Line::from(heading), own()));
     for record in &section.records {
-        let opened = open.detail(section.key, &record.key).is_some();
+        let opened = open.detail(&section.key, &record.key).is_some();
         let glyph = model::Disclosure::new(opened).glyph();
         let mut spans = vec![Span::raw(" ".repeat(RECORD_INDENT)), muted(glyph)];
         spans.extend(row(record.cells.iter().map(span).collect()));
-        let toggle = Toggle::Record(section.key, record.key.clone());
+        let toggle = Toggle::Record(section.key.clone(), record.key.clone());
         lines.push(toggled(
             clipped(Line::from(spans), width),
             Some(toggle.clone()),
@@ -396,7 +404,7 @@ fn section_rows(section: &Section, open: &Disclosed, width: usize) -> Vec<PageLi
             lines.extend(detail_rows(&detail.lines, width, &toggle));
             if detail.more {
                 let more = muted(format!("{}… more", " ".repeat(DETAIL_INDENT)));
-                let toggle = Toggle::MoreDetail(section.key, record.key.clone());
+                let toggle = Toggle::MoreDetail(section.key.clone(), record.key.clone());
                 lines.push(toggled(Line::from(more), Some(toggle)));
             }
         }
@@ -408,7 +416,10 @@ fn section_rows(section: &Section, open: &Disclosed, width: usize) -> Vec<PageLi
             " ".repeat(indent),
             section.total
         ));
-        lines.push(toggled(Line::from(more), Some(Toggle::More(section.key))));
+        lines.push(toggled(
+            Line::from(more),
+            Some(Toggle::More(section.key.clone())),
+        ));
     }
     lines
 }
@@ -557,7 +568,7 @@ pub(super) fn draw_extension(frame: &mut Frame<'_>, app: &mut App, navigation: b
     let key = (view, open, width);
     if page.laid.as_ref() != Some(&key) {
         page.lines = match loaded {
-            Some(Ok(loaded)) => lay_out(loaded, &key.1, width),
+            Some(Ok((_, page))) => lay_out(page, &key.1, width),
             Some(Err(error)) => vec![PageLine::text(format::clean(&error.to_string()))],
             None => vec![PageLine::text("Loading view…".to_owned())],
         };
@@ -668,7 +679,7 @@ fn page_area(area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skyhook::product::page::{Column, Meter, PanelRow, Record, RecordKey, SectionKey};
+    use skyhook_display::product::page::{Column, Meter, PanelRow, Record, RecordKey, SectionKey};
 
     fn panel(title: &str) -> Panel {
         Panel {
@@ -713,10 +724,11 @@ mod tests {
         assert_eq!(tops(70), [2, 1]);
         assert_eq!(tops(30), [1, 1, 1]);
 
-        const KEY: SectionKey = SectionKey("s");
+        const KEY: SectionKey = SectionKey::new("s");
         let column = |title: &str, priority| Column {
             title: title.to_owned(),
             priority,
+            align: Align::Left,
         };
         let section = Page {
             blocks: vec![Block::Section(Section {
@@ -772,7 +784,7 @@ mod tests {
                 cells: vec![Cell::new("seven", Tone::Normal)],
             },
         ];
-        let record = Toggle::Record(SectionKey("s"), RecordKey("1".to_owned()));
+        let record = Toggle::Record(SectionKey::new("s"), RecordKey("1".to_owned()));
         let rows = |width| text(&detail_rows(&detail, width, &record));
         assert_eq!(
             rows(40),

@@ -3,29 +3,28 @@
 mod config;
 mod definition;
 mod error;
-mod options;
+pub mod files;
 mod registry;
 mod router;
-mod ssh;
-mod winrm;
 
-pub use config::{Connection, ConnectionKind, Password, TargetConfig, TargetsConfig};
-pub use definition::{
-    Revisions, Route, RouteArguments, RouteHop, SshJump, TargetDefinition, TargetSource,
-};
-pub use error::{TargetEdge, TargetError};
-pub use options::TargetField;
-pub use ssh::{SshAuth, SshAuthKind, SshOptions};
-pub use winrm::WinrmOptions;
+pub use config::{Routes, TargetEntry, TargetsConfig};
+pub use definition::{Linked, Route, RouteArguments, RouteHop, SshJump, Start};
+pub use error::TargetError;
+pub use skyhook_config::target::{Source, TargetDefinition};
 
 pub(crate) use config::{ConfiguredPasswords, ConfiguredTargets, PasswordUnconfigured};
-pub(crate) use options::SshOption;
-pub(crate) use registry::{TargetRegistry, replaces};
-pub(crate) use router::TargetRouter;
+pub(crate) use definition::Reach;
+pub(crate) use registry::{TargetRegistry, pinned, pins};
+pub use registry::{Unusable, judged};
+pub(crate) use router::{Machine, RootMachine, TargetRouter};
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{Connection, SshOptions, TargetConfig, TargetDefinition};
+    use super::{Source, TargetDefinition};
+    use skyhook_config::target::{Connection, Endpoint, Remote, SshOptions, TargetConfig};
+
+    /// Where the fixtures' targets come from: the host's configuration, as its user's.
+    pub(crate) const CONFIGURED: Source = Source::Host(skyhook_base::decode::Layer::User);
 
     /// The configured SSH target `name`, its workspace `workspace`, jumping through `via`.
     pub(crate) fn definition(
@@ -41,7 +40,7 @@ pub(crate) mod tests {
             via: via.map(str::to_owned),
             origin: None,
         };
-        TargetDefinition::from_config(name.to_owned(), config).unwrap()
+        config.check(name.to_owned(), CONFIGURED).unwrap()
     }
 
     /// The configured WinRM target `name`, reached from `origin`.
@@ -51,7 +50,35 @@ pub(crate) mod tests {
             "transport": {"winrm":
                 {"user": "alice", "password": "pw", "auth": "negotiate", "tls": "system"}},
         });
-        let config = serde_json::from_value(config).unwrap();
-        TargetDefinition::from_config(name.to_owned(), config).unwrap()
+        let config: TargetConfig = serde_json::from_value(config).unwrap();
+        config.check(name.to_owned(), CONFIGURED).unwrap()
+    }
+
+    /// The machine `machine` its host links, as the target `name`.
+    pub(crate) fn daemon(name: &str, machine: i64) -> TargetDefinition {
+        TargetDefinition {
+            name: name.parse().unwrap(),
+            os: skyhook_worker::target::Os::Linux,
+            workspace: ".".into(),
+            endpoint: Endpoint::Daemon(skyhook_config::target::MachineId(machine)),
+            source: CONFIGURED,
+            revision: 1,
+        }
+    }
+
+    /// What reaches `target`, a remote target.
+    pub(crate) fn remote_mut(target: &mut TargetDefinition) -> &mut Remote {
+        match &mut target.endpoint {
+            Endpoint::Remote(remote) => remote,
+            Endpoint::Daemon(_) => panic!("{} is not a remote target", target.name),
+        }
+    }
+
+    /// The settings of `target`, an SSH target.
+    pub(crate) fn ssh_mut(target: &mut TargetDefinition) -> &mut SshOptions {
+        match &mut remote_mut(target).connection {
+            Connection::Ssh(ssh) => ssh,
+            Connection::Winrm(_) => panic!("an SSH target was expected"),
+        }
     }
 }

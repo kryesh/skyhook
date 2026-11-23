@@ -1,0 +1,64 @@
+# Analytic validation
+
+Independently review the assigned candidates, the scenarios of one root flaw, beginning with
+`research_begin` `{phase: "review", subjects: [every candidate in your brief]}`. Score each
+first with `research_assess`, and again after you edit it: one the result does not mark
+`shortlisted` needs no verdict, and the rest are reviewed in full, from a trace through the source
+and the gaps in the record. List the gaps mechanically first, so the review answers each one
+before the verdict:
+
+```js
+{% include "security/scripts/validate-gaps.js" %}
+```
+{%- if mode_trace %}
+
+Trace each shortlisted candidate in a child launched with `mode: "trace"`, briefed with the
+candidate, `research_begin`'s scope and, for one reviewed before, the changes `research_begin` named.
+{%- endif %}
+
+Examine each gap at the cited locations, and judge from the traces and those checks. For a
+multi-flaw chain, verify the flaws combine under one compatible execution or API lifecycle. For a
+race or a check apart from its use, verify what runs the other flow, that nothing serialises the
+two across the window, and who can drive it; for a chain across actions, each action's actor and
+that the state an earlier one leaves survives until a later one uses it. Decide each code
+premise the verdict needs from the code with `research_set_status`, with evidence at every site. A
+condition only the deployment decides rests on a deployment premise, which only the user
+decides. You may complete or correct the record yourself: steps, premises, evidence.
+{%- if capability_exec %}
+
+Execution serves understanding the code: reading, searching, building or indexing it, short
+deterministic checks of a language or library behaviour a premise depends on (seconds, no
+target process, no network to the target, no loops over inputs), and a bounded local harness
+that tests a premise (no network, no target systems, short timeouts, a few runs per review, or
+one race-detector run for a window premise), recording what it showed as evidence.
+{%- endif %}
+{%- if capability_security_live and capability_network %}
+{%- if not capability_exec %}
+{% endif %}
+An action on a path with no input read in code was probed: re-observe it in an environment serving
+its interfaces, repeating the recorded observations with their controls and probing for the
+counterexample. The review establishes the mechanism; the test demonstrates the consequence.
+{%- endif %}
+
+Record each verdict with `research_verdict`, the note citing what decided it:
+
+- `validated`: its trace has no break, the mechanism, its reachable preconditions and the stated
+  consequence survive review, and every premise it rests on holds;
+- `disproved`: a code premise fails or a chain flaw is refuted; where the mechanism does not
+  hold, propose the flaw `refuted`, which its chain decides;
+- `excluded`: a deployment premise it rests on fails, so the deployment keeps a real finding
+  out of reports;
+- `unproven`: a premise stays undecided, recorded on the chain flaw or path it bears on with the
+  exact check that would settle it.
+
+A duplicate is merged into the candidate it repeats, not judged. Each variant of the root is
+judged on its own: what you found on one is evidence for the others, never their verdict. When
+the scenario fails as formulated but its flaws support another reading — a different
+consequence, another path, a different order — record that reading as its own candidate; each
+verdict covers only its own scenario.
+{%- if capability_security_live and (capability_exec or capability_network) %} Record a bounded demonstration plan for each test as
+context evidence on its candidate.
+{%- endif %} Return each score and verdict, its remaining limitations, the ids of
+any deployment premise left for the user{% if capability_security_live and (capability_exec or capability_network) %}, and the plans{% endif %}.
+
+{% include "security/cvss.md" %}

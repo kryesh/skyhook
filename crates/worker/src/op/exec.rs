@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::TargetPath;
+use super::{Pipe, TargetPath};
 use crate::fs::spill::SpillName;
 
 /// What a process runs.
@@ -121,12 +121,6 @@ pub enum StreamRest {
     Spilled(SpilledStream),
     /// Its file could not be kept, and the rest was discarded.
     Lost(crate::diagnostic::Fault),
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub enum Pipe {
-    Stdout,
-    Stderr,
 }
 
 /// How a terminated process ended: with an exit code (Windows' 32-bit codes as

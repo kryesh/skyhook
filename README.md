@@ -24,18 +24,16 @@ workflows, or embed its Rust core in your own application.
 
 ## Install
 
-Requires **Rust 1.99 or newer**, [just](https://github.com/casey/just) and
-[Zig](https://ziglang.org/download/) on `PATH`:
+Requires [just](https://github.com/casey/just) and Docker or Podman:
 
 ```sh
 git clone https://github.com/kryesh/skyhook.git && cd skyhook
-just setup     # Rust-side tooling and targets; names any missing build tool
-just install   # release shims and both applications, into ~/.local/bin
+just install   # both applications with release shims, into ~/.local/bin
 ```
 
-The first build compiles V8 from source and takes a while. The
-[installation guide](docs/src/getting-started/installation.md) covers the build tools it needs and
-static builds.
+The release build runs in a container image build; the first one compiles V8 from source and takes
+a while. The [installation guide](docs/src/getting-started/installation.md) covers what it needs
+and produces.
 
 Configure a provider and model, then start a session. If you already have a
 configuration, keep it rather than downloading over it:

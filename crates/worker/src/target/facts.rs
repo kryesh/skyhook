@@ -49,10 +49,10 @@ pub struct Platform {
 }
 
 impl Platform {
-    /// Parses an operating system and architecture spelling, such as trimmed
-    /// lowercase `uname -s` and `uname -m` output.
+    /// The platform `name` spells as `<os>-<arch>`, as it is displayed.
     #[must_use]
-    pub fn parse(os: &str, arch: &str) -> Option<Self> {
+    pub fn parse(name: &str) -> Option<Self> {
+        let (os, arch) = name.split_once('-')?;
         Some(Self {
             os: os.parse().ok()?,
             arch: arch.parse().ok()?,
@@ -82,6 +82,29 @@ impl fmt::Display for Platform {
     }
 }
 
+/// This machine's name, as it knows itself; empty when it has none to give.
+#[cfg(not(target_family = "wasm"))]
+pub fn computer_name() -> String {
+    #[cfg(unix)]
+    {
+        let mut name = [0u8; 256];
+        // SAFETY: `name` is writable for its whole length, which is passed with it.
+        let result = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) };
+        let end = name
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(name.len());
+        match result {
+            0 => String::from_utf8_lossy(&name[..end]).into_owned(),
+            _ => String::new(),
+        }
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME").unwrap_or_default()
+    }
+}
+
 /// What a target reports about itself as a connection opens: what tools that run
 /// there need of its environment.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -91,6 +114,9 @@ pub struct Facts {
     pub zone: TimeZone,
     /// The connection's authorization root, as the target resolved it.
     pub authorization_root: TargetPath,
+    /// Its user's [Skyhook cache directory](crate::fs::cache), where it keeps what it
+    /// holds for sessions; none when its user has none, or none whose path is text.
+    pub cache: Option<TargetPath>,
 }
 
 /// A machine's time zone as it read it: the IANA name of the zone its clock follows,
@@ -102,6 +128,7 @@ pub struct TimeZone {
 }
 
 /// Where the clock reads a zone `TZ` names, as `chrono::Local` looks for it.
+#[cfg(not(target_family = "wasm"))]
 const ZONE_DIRECTORIES: [&str; 4] = [
     "/usr/share/zoneinfo",
     "/share/zoneinfo",
@@ -109,6 +136,7 @@ const ZONE_DIRECTORIES: [&str; 4] = [
     "/usr/share/lib/zoneinfo",
 ];
 
+#[cfg(not(target_family = "wasm"))]
 impl TimeZone {
     /// This machine's zone now, named as the clock that gives its offset selects it.
     pub fn local() -> Self {
@@ -123,6 +151,7 @@ impl TimeZone {
 
 /// The zone `tz`, the `TZ` value, selects: the zone it names, `:` aside; none when it
 /// gives a rule or nothing rather than a name; the `system` zone without it.
+#[cfg(not(target_family = "wasm"))]
 fn zone_name(
     tz: Option<&str>,
     is_zone: impl Fn(&str) -> bool,
@@ -136,6 +165,7 @@ fn zone_name(
 }
 
 /// Whether `name` is a zone of the tz database the clock reads.
+#[cfg(not(target_family = "wasm"))]
 fn is_zone(name: &str) -> bool {
     let relative = std::path::Path::new(name);
     let within = relative
@@ -154,12 +184,12 @@ mod tests {
 
     #[test]
     fn platforms_parse_canonical_spellings_and_aliases() {
-        let platform = Platform::parse("linux", "x86_64").unwrap();
+        let platform = Platform::parse("linux-x86_64").unwrap();
         assert_eq!(platform.to_string(), "linux-x86_64");
-        assert_eq!(Platform::parse("linux", "amd64"), Some(platform));
+        assert_eq!(Platform::parse("linux-amd64"), Some(platform));
         assert_eq!("arm64".parse::<Arch>().unwrap(), Arch::Aarch64);
-        assert!(Platform::parse("linux", "riscv64").is_none());
-        assert!(Platform::parse("darwin", "x86_64").is_none());
+        assert!(Platform::parse("linux-riscv64").is_none());
+        assert!(Platform::parse("darwin-x86_64").is_none());
     }
 
     /// `TZ` selects the zone it names, as the clock does, and only an offset when it

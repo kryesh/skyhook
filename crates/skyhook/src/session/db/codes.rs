@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::session::{FailureKind, FaultKind};
-use crate::tool::policy::Capability;
+use skyhook_display::session::{FailureKind, FaultKind};
+use skyhook_display::tool::policy::Capability;
 
 impl Sql for &Capability {
     fn sql(self) -> Value {
@@ -24,16 +24,19 @@ pub(super) fn record_capability(db: &Db, capability: &Capability) -> DbResult<()
 /// Seed each dictionary with its enum's spellings and flags, or check them.
 pub(super) fn seed(dictionaries: &Dictionaries<'_>) -> DbResult<()> {
     let Dictionaries(db, seeding) = *dictionaries;
-    use crate::job::JobRole;
-    use crate::target::{ConnectionKind, SshAuthKind, TargetSource};
-    use crate::{
-        job::{AnswerKind, JobState},
+    use crate::job::AnswerKind;
+    use crate::target::Source;
+    use skyhook_base::enums::NamedEnum;
+    use skyhook_config::target::SshAuthKind;
+    use skyhook_display::job::JobRole;
+    use skyhook_display::session::ResponseOutcome;
+    use skyhook_display::{
+        job::JobState,
         provider::{
             model::{Effort, StateMode},
             protocol::{Binding, HistoryLifetime, ItemKind, ReplayFormat},
         },
-        session::TodoStatus,
-        session::{EntryKind, ModelPurpose, TitleSource, Truncation, event::ResponseOutcome},
+        session::{EntryKind, ModelPurpose, TitleSource, TodoStatus, Truncation},
     };
     use skyhook_media::ImageFormat;
     use skyhook_tools::diagnostic::{CauseKind, ConnectionFault, RequestEffects, SiteKind};
@@ -44,8 +47,8 @@ pub(super) fn seed(dictionaries: &Dictionaries<'_>) -> DbResult<()> {
         [kind.is_activity()]
     })?;
     dictionaries.names("title_source", &TitleSource::ALL)?;
-    dictionaries.names("target_source", &TargetSource::ALL)?;
-    dictionaries.names("transport", &ConnectionKind::ALL)?;
+    dictionaries.names("target_source", Source::ALL)?;
+    dictionaries.names("transport", &skyhook_config::target::TargetType::ALL)?;
     dictionaries.names("ssh_auth", &SshAuthKind::ALL)?;
     dictionaries.names("winrm_auth", &skyhook_worker::origin::winrm::AuthKind::ALL)?;
     dictionaries.names("winrm_tls", &skyhook_worker::origin::winrm::TlsKind::ALL)?;
@@ -54,10 +57,16 @@ pub(super) fn seed(dictionaries: &Dictionaries<'_>) -> DbResult<()> {
     dictionaries.names("state_mode", &StateMode::ALL)?;
     dictionaries.names("reasoning_effort", &Effort::ALL)?;
     dictionaries.names("model_purpose", &ModelPurpose::ALL)?;
-    dictionaries.names("message_role", &crate::session::MessageRole::ALL)?;
+    dictionaries.names("message_role", &skyhook_display::session::MessageRole::ALL)?;
     dictionaries.names("image_format", &ImageFormat::ALL)?;
-    dictionaries.names("user_part_kind", &crate::session::UserPartKind::ALL)?;
-    dictionaries.names("job_event_kind", &crate::session::JobEventKind::ALL)?;
+    dictionaries.names(
+        "user_part_kind",
+        &skyhook_display::session::UserPartKind::ALL,
+    )?;
+    dictionaries.names(
+        "job_event_kind",
+        &skyhook_display::session::JobEventKind::ALL,
+    )?;
     dictionaries.names("item_kind", &ItemKind::ALL)?;
     dictionaries.names("replay_binding", &Binding::ALL)?;
     dictionaries.names("replay_format", &ReplayFormat::ALL)?;
@@ -88,19 +97,25 @@ pub(super) fn seed(dictionaries: &Dictionaries<'_>) -> DbResult<()> {
         [state.is_terminal()]
     })?;
     dictionaries.names("job_answer", &AnswerKind::ALL)?;
-    dictionaries.names("request_phase", &crate::session::requests::PhaseKind::ALL)?;
+    dictionaries.names(
+        "request_phase",
+        &skyhook_display::session::requests::PhaseKind::ALL,
+    )?;
     dictionaries.names("agent_last", &crate::session::agent_state::LastKind::ALL)?;
     dictionaries.names(
         "agent_outcome",
-        &crate::session::agent_state::OutcomeKind::ALL,
+        &skyhook_display::session::agent_state::OutcomeKind::ALL,
     )?;
     dictionaries.names("failure_kind", &FailureKind::ALL)?;
     dictionaries.names(
         "provider_error_kind",
-        &crate::provider::ProviderErrorKind::ALL,
+        &skyhook_display::provider::ProviderErrorKind::ALL,
     )?;
     dictionaries.names("compaction_fault", &FaultKind::ALL)?;
-    dictionaries.names("checkpoint_error", &crate::session::CheckpointError::ALL)?;
+    dictionaries.names(
+        "checkpoint_error",
+        &skyhook_display::session::CheckpointError::ALL,
+    )?;
     Ok(())
 }
 

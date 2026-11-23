@@ -100,6 +100,7 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn root(&self) -> Node<'a> {
         Node::root(self.root)
     }
@@ -130,6 +131,7 @@ impl<'a> Resolver<'a> {
 
     /// Follow `$ref`s to a node without one. `None` when a reference is
     /// unresolvable, the chain is cyclic or too long, or the budget is exhausted.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn resolve(&self, mut node: Node<'a>) -> Option<Node<'a>> {
         for _ in 0..MAX_DEPTH {
             if node.schema.get("$ref").is_none() {

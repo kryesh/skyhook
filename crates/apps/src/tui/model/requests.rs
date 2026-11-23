@@ -5,8 +5,10 @@ use super::Entry;
 use crate::tui::format::{Precision, local_time};
 use crate::tui::format::{Timing, clean, number};
 use chrono::{Local, NaiveDate};
-use skyhook::provider::protocol::Usage;
-use skyhook::session::{ModelPurpose, RequestNumber, RequestPhase, RequestRecord, RequestSeq};
+use skyhook_display::provider::protocol::Usage;
+use skyhook_display::session::{
+    ModelPurpose, RequestNumber, RequestPhase, RequestRecord, RequestSeq,
+};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct RequestRow {

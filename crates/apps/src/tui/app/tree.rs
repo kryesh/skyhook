@@ -2,7 +2,7 @@
 use super::extensions::Shown;
 use super::{App, Pane};
 use crate::tui::commands::Command;
-use skyhook::identity::AgentId;
+use skyhook_display::identity::AgentId;
 
 impl App {
     /// View the agent above or below the viewed one in the tree, wrapping.

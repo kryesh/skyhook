@@ -1,10 +1,24 @@
 //! How a target's typed faults read, and what failed where only the tool can name it.
-use skyhook_worker::diagnostic::{Fault, Operation, Subject};
+use skyhook_worker::diagnostic::{Failure, Fault, Operation, Subject, Unkeepable};
 use skyhook_worker::op::{IoKind, OsError, Pipe, Protected, SHOWN_LINES};
 
-use super::Cause;
+use super::{Cause, PartialContext, PartialDiagnostic};
 
-pub(super) fn render(fault: Fault) -> (Cause, Option<(Operation, Subject)>) {
+/// A target's failure, its fault rendered and filled with what only its tool names.
+impl From<Failure> for PartialDiagnostic {
+    fn from(failure: Failure) -> Self {
+        let (cause, named) = render(failure.fault);
+        let context = PartialContext {
+            operation: failure.operation.or(named),
+            effects: failure.effects,
+            paths: failure.paths,
+            ..PartialContext::default()
+        };
+        Self::new(context, cause)
+    }
+}
+
+fn render(fault: Fault) -> (Cause, Option<(Operation, Subject)>) {
     let message = |text: &str| Cause::Message(text.to_owned());
     let invalid = |text: &str| Cause::InvalidArguments(text.to_owned());
     let argument = |text: &str, pointer: &[&str]| {
@@ -72,6 +86,19 @@ pub(super) fn render(fault: Fault) -> (Cause, Option<(Operation, Subject)>) {
         Fault::NoCacheDirectory => message("this user has no cache directory"),
         Fault::NotPrivate => message("not a directory only its user can use"),
         Fault::NotUnicode => message("this user's cache directory has a path that is not Unicode"),
+        Fault::Unkeepable(unkeepable) => Cause::Message(match unkeepable {
+            Unkeepable::Reserved => "the root's machine reserves this name for a device".into(),
+            Unkeepable::Trailing => {
+                "the root's machine drops a dot or a space ending a name".into()
+            }
+            Unkeepable::Character(character) => {
+                format!("the root's machine allows no {character:?} in a name")
+            }
+            Unkeepable::Case(other) => format!(
+                "the root's machine ignores case in names, and this one differs from `{other}` \
+                 only by case"
+            ),
+        }),
         Fault::Pipe { pipe, error } => {
             let subject = Subject::Label(pipe_name(pipe).to_owned());
             return match error {

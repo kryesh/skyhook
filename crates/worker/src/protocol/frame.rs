@@ -1,22 +1,27 @@
 //! Frames on the wire: each a big-endian `u32` length, then its MessagePack bytes,
-//! fields in order. Same-source builds need no field names. A frame of a call's
-//! stream too large for one is sent as pieces of its bytes on that stream, other
-//! streams' frames going between them. A frame may carry a credential, so its bytes
-//! are held only where they are zeroed once written or decoded, in buffers that
-//! never grow and so leave no copy behind.
+//! fields in order. Ends of one [`VERSION`](super::VERSION) need no field names. A
+//! frame of a call's stream too large for one is sent as pieces of its bytes on that
+//! stream, other streams' frames going between them. A reader holds at most
+//! [`Unfinished::CONNECTION`] of frames whose pieces have begun and not ended, and room
+//! for no more than has arrived of them. A frame's size is the bytes of its encoding, at
+//! both ends: a writer begins a frame in pieces only once those it has begun leave room
+//! for it whole, in bytes and in number, or none is begun. A frame may carry a
+//! credential, so its bytes are held only where they are zeroed once written or
+//! decoded, in buffers never grown in place, which so leave no copy behind.
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
 use serde::{Deserialize, Serialize};
+use skyhook_base::{limits::Unfinished, msgpack};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     sync::{mpsc, oneshot},
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
-use super::{CallId, Frame};
+use super::{CallId, CallIds, Frame, Violation};
 
 /// The most bytes a frame of a call's stream takes before it is sent in pieces.
 const PART_BYTES: usize = 64 * 1024;
@@ -24,6 +29,9 @@ const PART_BYTES: usize = 64 * 1024;
 const MAX_FRAME_BYTES: usize = 2 * PART_BYTES;
 /// How many bytes of waiting frames a writer gathers into one write.
 const WRITE_BYTES: usize = 64 * 1024;
+/// The least room a reader takes for a piece where the ceiling leaves it, which the
+/// pieces of a few bytes after it then share: no writer sends those, but a peer could.
+const ROOM: usize = 4 * 1024;
 
 fn too_large() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "RPC frame is too large")
@@ -38,7 +46,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What one frame on the wire carries: a frame whole, or a piece of the bytes of a
-/// call's frame too large for one, `rest` more of them to follow on its stream.
+/// call's frame too large for one, more following on its stream until its last.
 #[derive(Deserialize, Serialize)]
 enum Sent<'a, F> {
     Whole(F),
@@ -46,7 +54,11 @@ enum Sent<'a, F> {
         call: CallId,
         #[serde(with = "serde_bytes")]
         bytes: &'a [u8],
-        rest: usize,
+    },
+    Last {
+        call: CallId,
+        #[serde(with = "serde_bytes")]
+        bytes: &'a [u8],
     },
 }
 
@@ -68,8 +80,11 @@ fn encode_into<F: Serialize>(buffer: &mut Vec<u8>, sent: &Sent<F>) -> std::io::R
 
 /// Append `frame` to `buffer`, or when it is too large for one frame its first
 /// piece, what is left of it returned to follow on its stream's later turns.
-fn encode_frame<F: Frame>(buffer: &mut Vec<u8>, frame: F) -> std::io::Result<Option<Pieces>> {
-    let length = encoded_bytes(&frame);
+fn encode_frame<F: Frame>(
+    buffer: &mut Vec<u8>,
+    queued: Queued<F>,
+) -> std::io::Result<Option<Pieces>> {
+    let Queued { frame, length, .. } = queued;
     if length <= PART_BYTES {
         return encode_into(buffer, &Sent::Whole(frame)).map(|()| None);
     }
@@ -92,10 +107,14 @@ impl Pieces {
     fn encode_next(mut self, buffer: &mut Vec<u8>) -> std::io::Result<Option<Self>> {
         let left = &self.bytes[self.sent..];
         let bytes = &left[..left.len().min(PART_BYTES)];
-        let (call, rest) = (self.call, left.len() - bytes.len());
-        encode_into(buffer, &Sent::<()>::Piece { call, bytes, rest })?;
+        let (call, last) = (self.call, bytes.len() == left.len());
+        let sent = match last {
+            true => Sent::<()>::Last { call, bytes },
+            false => Sent::Piece { call, bytes },
+        };
+        encode_into(buffer, &sent)?;
         self.sent += bytes.len();
-        Ok((rest > 0).then_some(self))
+        Ok((!last).then_some(self))
     }
 }
 
@@ -113,14 +132,31 @@ where
 }
 
 /// Where one end of a connection sends its frames, for its [`FrameWriter`] alone to
-/// write. Sending never waits, so dropping a sender can never cut a frame.
+/// write, within what its peer holds unfinished. Sending never waits, so dropping a
+/// sender can never cut a frame.
 pub struct Outbox<F> {
     waiting: Weak<Mutex<Waiting<F>>>,
     wake: mpsc::Sender<()>,
 }
 
-/// A frame waiting for the writer, and what it drops once it has written the frame.
-type Queued<F> = (F, Option<oneshot::Sender<()>>);
+/// A frame waiting for the writer, the bytes of its encoding, and what it drops once it
+/// has written the frame.
+struct Queued<F> {
+    frame: F,
+    length: usize,
+    written: Option<oneshot::Sender<()>>,
+}
+
+impl<F: Frame> Queued<F> {
+    fn of(frame: F, written: Option<oneshot::Sender<()>>) -> Self {
+        let length = encoded_bytes(&frame);
+        Self {
+            frame,
+            length,
+            written,
+        }
+    }
+}
 
 impl<F> Clone for Outbox<F> {
     fn clone(&self) -> Self {
@@ -134,9 +170,15 @@ impl<F> Clone for Outbox<F> {
 impl<F: Frame> Outbox<F> {
     /// A connection end's outbox and the writer of what it sends.
     pub fn new() -> (Self, FrameWriter<F>) {
+        Self::within(Unfinished::CONNECTION)
+    }
+
+    /// [`new`](Self::new), its peer holding at most `ceiling` of the frames it has begun.
+    fn within(ceiling: Unfinished) -> (Self, FrameWriter<F>) {
         let waiting = Arc::new(Mutex::new(Waiting {
             acknowledgements: VecDeque::new(),
             streams: VecDeque::new(),
+            ceiling,
         }));
         let (wake, woken) = mpsc::channel(1);
         let outbox = Self {
@@ -158,7 +200,8 @@ impl<F: Frame> Outbox<F> {
     /// Send `frame` after every frame sent before it on its stream. Once the writer
     /// has stopped, the frame is dropped.
     pub fn send(&self, frame: F) {
-        self.queue(|waiting| waiting.push((frame, None)));
+        let queued = Queued::of(frame, None);
+        self.queue(|waiting| waiting.push(queued));
     }
 
     /// [`send`](Self::send) a frame of a stream's data; what this returns waits until
@@ -167,7 +210,8 @@ impl<F: Frame> Outbox<F> {
     /// frame and a credit of its own.
     pub fn send_data(&self, frame: F) -> impl Future<Output = ()> + use<F> {
         let (taken, written) = oneshot::channel::<()>();
-        self.queue(|waiting| waiting.push((frame, Some(taken))));
+        let queued = Queued::of(frame, Some(taken));
+        self.queue(|waiting| waiting.push(queued));
         async move {
             let _ = written.await;
         }
@@ -176,7 +220,8 @@ impl<F: Frame> Outbox<F> {
     /// Send credit for a call's stream ahead of the frames waiting: returning
     /// credit never waits behind another call's data.
     pub fn acknowledge(&self, frame: F) {
-        self.queue(|waiting| waiting.acknowledgements.push_back(frame));
+        let queued = Queued::of(frame, None);
+        self.queue(|waiting| waiting.acknowledgements.push_back(queued));
     }
 
     /// Take back the frames of `call`'s stream that still wait whole for the writer,
@@ -189,10 +234,12 @@ impl<F: Frame> Outbox<F> {
 
 /// The frames waiting to be written: acknowledgements, then the streams with any, in
 /// the order they take turns. Each turn writes one frame of a stream, or one piece
-/// of a frame it sends in pieces, so a large frame holds up no other stream's.
+/// of a frame it sends in pieces, so a large frame holds up no other stream's; one to
+/// send in pieces waits its turns until those begun leave room for it within `ceiling`.
 struct Waiting<F> {
-    acknowledgements: VecDeque<F>,
+    acknowledgements: VecDeque<Queued<F>>,
     streams: VecDeque<Stream<F>>,
+    ceiling: Unfinished,
 }
 
 /// A stream's waiting frames: what is left of the one it is sending in pieces, then
@@ -226,17 +273,37 @@ impl<F: Frame> Waiting<F> {
     }
 
     fn push(&mut self, queued: Queued<F>) {
-        self.stream(queued.0.call()).frames.push_back(queued);
+        self.stream(queued.frame.call()).frames.push_back(queued);
     }
 
-    /// The next to write: an acknowledgement, else what the next stream writes in
-    /// its turn, which passes on. What is left of a frame taken to send in pieces is
+    /// The next to write: an acknowledgement, else what the next stream that may write
+    /// writes in its turn, which passes on. A stream sending a frame in pieces goes on,
+    /// one whose next frame is whole goes, and one whose next frame takes pieces waits
+    /// until those begun leave room for it, or none is begun: some stream always may.
+    /// A frame larger than a connection carries is so sent alone, and its reader ends
+    /// the connection for it. What is left of a frame taken to send in pieces is
     /// [`kept`](Self::keep) before the next is taken.
     fn take(&mut self) -> Option<Taken<F>> {
         if let Some(acknowledgement) = self.acknowledgements.pop_front() {
-            return Some(Taken::Frame((acknowledgement, None)));
+            return Some(Taken::Frame(acknowledgement));
         }
-        let mut stream = self.streams.pop_front()?;
+        let begun = self
+            .streams
+            .iter()
+            .filter_map(|stream| stream.pieces.as_ref());
+        let (count, bytes) = begun.fold((0, 0), |(count, bytes), pieces| {
+            (count + 1, bytes + pieces.bytes.len())
+        });
+        let ceiling = self.ceiling;
+        let room = |length: usize| {
+            count == 0 || (count < ceiling.messages && bytes + length <= ceiling.bytes)
+        };
+        let ready = self.streams.iter().position(|stream| {
+            stream.pieces.is_some()
+                || (stream.frames.front())
+                    .is_some_and(|next| next.length <= PART_BYTES || room(next.length))
+        })?;
+        let mut stream = self.streams.remove(ready)?;
         let taken = match stream.pieces.take() {
             Some(pieces) => Taken::Pieces(pieces),
             None => Taken::Frame(stream.frames.pop_front()?),
@@ -255,7 +322,7 @@ impl<F: Frame> Waiting<F> {
     }
 
     fn withdraw(&mut self, call: CallId) -> Vec<F> {
-        (self.acknowledgements).retain(|frame| frame.call() != Some(call));
+        (self.acknowledgements).retain(|queued| queued.frame.call() != Some(call));
         let waiting = |stream: &Stream<F>| stream.call == Some(call);
         let Some(at) = self.streams.iter().position(waiting) else {
             return Vec::new();
@@ -264,7 +331,7 @@ impl<F: Frame> Waiting<F> {
         if self.streams[at].pieces.is_none() {
             self.streams.remove(at);
         }
-        frames.into_iter().map(|(frame, _)| frame).collect()
+        frames.into_iter().map(|queued| queued.frame).collect()
     }
 }
 
@@ -288,9 +355,9 @@ impl<F: Frame> FrameWriter<F> {
             let taken = lock(&self.waiting).take();
             let idle = taken.is_none();
             let left = match taken {
-                Some(Taken::Frame((frame, sender))) => {
-                    written.extend(sender);
-                    encode_frame(&mut buffer, frame)?
+                Some(Taken::Frame(mut queued)) => {
+                    written.extend(queued.written.take());
+                    encode_frame(&mut buffer, queued)?
                 }
                 Some(Taken::Pieces(pieces)) => pieces.encode_next(&mut buffer)?,
                 None => None,
@@ -353,30 +420,54 @@ pub struct FrameReader<R> {
     /// The bytes read and not yet decoded; every other byte of the buffer is zero.
     start: usize,
     end: usize,
-    /// The pieces so far of each call's frame sent in pieces.
-    parts: HashMap<CallId, Zeroizing<Vec<u8>>>,
+    parts: Parts,
+}
+
+/// Who issues the calls whose frames a reader receives.
+pub enum Calls {
+    /// Its peer: a piece may begin the frame of a call this end has not heard of.
+    Peer,
+    /// This end, by these: a piece of a call they never issued breaks the protocol.
+    Own(CallIds),
+}
+
+/// The pieces so far of each call's frame sent in pieces, within what a reader may
+/// hold: each in room of its own size, which is the room a writer's pieces take, or of
+/// [`ROOM`] at least.
+struct Parts {
+    held: HashMap<CallId, Vec<Zeroizing<Vec<u8>>>>,
+    /// The room every piece held takes.
+    reserved: usize,
+    calls: Calls,
+    ceiling: Unfinished,
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
-    pub fn new(reader: R) -> Self {
+    pub fn new(reader: R, calls: Calls) -> Self {
         Self {
             reader,
             buffer: Zeroizing::new(vec![0; 4 + MAX_FRAME_BYTES]),
             start: 0,
             end: 0,
-            parts: HashMap::new(),
+            parts: Parts {
+                held: HashMap::new(),
+                reserved: 0,
+                calls,
+                ceiling: Unfinished::CONNECTION,
+            },
         }
     }
 
-    /// The next frame, or none once the stream ends between frames. Dropping the
-    /// future loses nothing: what it read stays for the next call.
+    /// The next frame, or none once the stream ends between frames; one that ends
+    /// inside a frame, or between the pieces of one, fails. Dropping the future loses
+    /// nothing: what it read stays for the next call.
     pub async fn next<F: Frame>(&mut self) -> std::io::Result<Option<F>> {
         loop {
             if let Some(frame) = self.decoded()? {
                 return Ok(Some(frame));
             }
             if !self.fill().await? {
-                return match self.start == self.end {
+                return match self.start == self.end && self.parts.held.is_empty() {
                     true => Ok(None),
                     false => Err(std::io::ErrorKind::UnexpectedEof.into()),
                 };
@@ -415,9 +506,10 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             }
             let sent = &mut self.buffer[self.start..self.start + whole];
             self.start += whole;
-            let frame = match rmp_serde::from_slice(&sent[4..]) {
+            let frame = match msgpack::decode(&sent[4..]) {
                 Ok(Sent::Whole(frame)) => Ok(Some(frame)),
-                Ok(Sent::Piece { call, bytes, rest }) => gather(&mut self.parts, call, bytes, rest),
+                Ok(Sent::Piece { call, bytes }) => self.parts.gather(call, bytes).map(|()| None),
+                Ok(Sent::Last { call, bytes }) => self.parts.finish(call, bytes).map(Some),
                 Err(error) => Err(invalid(error)),
             };
             sent.zeroize();
@@ -428,25 +520,65 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     }
 }
 
-/// Add `bytes` to the pieces of `call`'s frame, `rest` more to follow: the frame,
-/// once none do. Its first piece reserves room for it all.
-fn gather<F: Frame>(
-    parts: &mut HashMap<CallId, Zeroizing<Vec<u8>>>,
-    call: CallId,
-    bytes: &[u8],
-    rest: usize,
-) -> std::io::Result<Option<F>> {
-    let mut whole = parts.remove(&call).unwrap_or_default();
-    if whole.is_empty() {
-        let length = bytes.len().saturating_add(rest);
-        whole.try_reserve_exact(length).map_err(|_| too_large())?;
+impl Parts {
+    /// Hold `bytes` of `call`'s frame: in the room its last piece has left, else in
+    /// room of their own, never grown, the frame's earlier pieces kept where they are.
+    fn gather(&mut self, call: CallId, bytes: &[u8]) -> std::io::Result<()> {
+        self.issued(call)?;
+        let begun = self.held.contains_key(&call);
+        if !begun && self.held.len() == self.ceiling.messages {
+            return Err(invalid(Violation::UnfinishedFrames));
+        }
+        let pieces = self.held.entry(call).or_default();
+        if let Some(last) = pieces.last_mut()
+            && last.capacity() - last.len() >= bytes.len()
+        {
+            last.extend_from_slice(bytes);
+            return Ok(());
+        }
+        let left = self.ceiling.bytes - self.reserved;
+        if bytes.len() > left {
+            return Err(invalid(Violation::UnfinishedBytes));
+        }
+        let room = match ROOM <= left {
+            true => bytes.len().max(ROOM),
+            false => bytes.len(),
+        };
+        let mut piece = Zeroizing::new(Vec::new());
+        piece.try_reserve_exact(room).map_err(|_| too_large())?;
+        piece.extend_from_slice(bytes);
+        self.reserved += piece.capacity();
+        pieces.push(piece);
+        Ok(())
     }
-    whole.extend_from_slice(bytes);
-    if rest > 0 {
-        parts.insert(call, whole);
-        return Ok(None);
+
+    /// `call`'s frame, its pieces put together in room taken once, each zeroed as it
+    /// goes.
+    fn finish<F: Frame>(&mut self, call: CallId, bytes: &[u8]) -> std::io::Result<F> {
+        self.issued(call)?;
+        if self.reserved + bytes.len() > self.ceiling.bytes {
+            return Err(invalid(Violation::UnfinishedBytes));
+        }
+        let pieces = self.held.remove(&call).unwrap_or_default();
+        self.reserved -= pieces.iter().map(|piece| piece.capacity()).sum::<usize>();
+        let gathered = pieces.iter().map(|piece| piece.len()).sum::<usize>();
+        let mut whole = Zeroizing::new(Vec::new());
+        whole
+            .try_reserve_exact(gathered + bytes.len())
+            .map_err(|_| too_large())?;
+        for piece in pieces {
+            whole.extend_from_slice(&piece);
+        }
+        whole.extend_from_slice(bytes);
+        msgpack::decode(&whole).map_err(invalid)
     }
-    rmp_serde::from_slice(&whole).map(Some).map_err(invalid)
+
+    fn issued(&self, call: CallId) -> std::io::Result<()> {
+        match &self.calls {
+            Calls::Own(ids) if !ids.issued(call) => Err(invalid(Violation::UnissuedCall(call))),
+            Calls::Own(_) | Calls::Peer => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -503,7 +635,7 @@ mod tests {
                     writer.write_all(piece).await.unwrap();
                 }
             });
-            let mut frames = FrameReader::new(reader);
+            let mut frames = FrameReader::new(reader, Calls::Peer);
             let mut received = Vec::new();
             while let Some(frame) = bounded(frames.next::<WorkerFrame>()).await.unwrap() {
                 received.push(format!("{frame:?}"));
@@ -512,7 +644,7 @@ mod tests {
             assert!(frames.buffer.iter().all(|byte| *byte == 0));
             bounded(written).await.unwrap();
         }
-        let mut frames = FrameReader::new(&stream[..stream.len() - 1]);
+        let mut frames = FrameReader::new(&stream[..stream.len() - 1], Calls::Peer);
         let mut last = frames.next::<WorkerFrame>().await;
         while let Ok(Some(_)) = last {
             last = frames.next().await;
@@ -537,7 +669,7 @@ mod tests {
         outbox.acknowledge(acknowledgement(1));
         assert_eq!(outbox.withdraw(call_id(1)).len(), 1);
         drop(outbox);
-        let mut frames = FrameReader::new(input);
+        let mut frames = FrameReader::new(input, Calls::Peer);
         let mut received = Vec::new();
         while let Some(frame) = bounded(frames.next::<WorkerFrame>()).await.unwrap() {
             received.push(frame);
@@ -547,5 +679,134 @@ mod tests {
         let mut whole = received.iter().zip(small().chain([large()]));
         assert!(whole.all(|(frame, sent)| format!("{frame:?}") == format!("{sent:?}")));
         bounded(writing).await.unwrap().unwrap();
+    }
+
+    /// Append `frame` to `stream`, in pieces when it is too large for one frame.
+    fn encoded(stream: &mut Vec<u8>, frame: WorkerFrame) {
+        let mut pieces = encode_frame(stream, Queued::of(frame, None)).unwrap();
+        while let Some(left) = pieces {
+            pieces = left.encode_next(stream).unwrap();
+        }
+    }
+
+    /// Append to `stream` a piece of call `id`'s frame, more to follow.
+    fn piece(stream: &mut Vec<u8>, id: u64, bytes: &[u8]) {
+        let call = call_id(id);
+        encode_into(stream, &Sent::<()>::Piece { call, bytes }).unwrap();
+    }
+
+    /// A reader of `stream` that holds at most `bytes` in `messages` unfinished frames.
+    fn holding(stream: &[u8], calls: Calls, bytes: usize, messages: usize) -> FrameReader<&[u8]> {
+        let mut frames = FrameReader::new(stream, calls);
+        frames.parts.ceiling = Unfinished { bytes, messages };
+        frames
+    }
+
+    async fn violation(frames: &mut FrameReader<&[u8]>) -> Violation {
+        let error = bounded(frames.next::<WorkerFrame>()).await.unwrap_err();
+        error.downcast::<Violation>().unwrap()
+    }
+
+    /// Read `frames` to the end of their stream, which comes between the pieces of a
+    /// frame.
+    async fn cut(frames: &mut FrameReader<&[u8]>) {
+        let ended = bounded(frames.next::<WorkerFrame>()).await;
+        assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    /// A frame of as many bytes as a reader may hold unfinished arrives whole from many
+    /// pieces; a piece past that hold, its own or beside another's, breaks the protocol.
+    #[tokio::test]
+    async fn unfinished_frames_hold_no_more_bytes_than_the_ceiling() {
+        let large = |id| events(id, 4 * PART_BYTES);
+        let size = encoded_bytes(&large(1));
+        let mut stream = Vec::new();
+        encoded(&mut stream, large(1));
+        piece(&mut stream, 2, &[0]);
+        encoded(&mut stream, large(3));
+        let mut frames = holding(&stream, Calls::Peer, size, 2);
+        let first = bounded(frames.next::<WorkerFrame>()).await.unwrap();
+        assert_eq!(format!("{first:?}"), format!("{:?}", Some(large(1))));
+        assert_eq!(violation(&mut frames).await, Violation::UnfinishedBytes);
+    }
+
+    /// A writer begins a frame in pieces only once those begun leave room for it whole,
+    /// in number and in bytes, sending whole frames meanwhile, so that its reader,
+    /// holding as much, takes every frame, one as large as it holds too.
+    #[tokio::test]
+    async fn a_writer_sends_no_frame_its_reader_must_refuse() {
+        let large = |id| events(id, 4 * PART_BYTES);
+        let size = encoded_bytes(&large(1));
+        let alone = Unfinished {
+            bytes: size,
+            messages: 64,
+        };
+        let two = Unfinished {
+            bytes: 3 * size,
+            messages: 2,
+        };
+        for ceiling in [alone, two] {
+            let (outbox, writer) = Outbox::within(ceiling);
+            (1..=3).for_each(|id| outbox.send(large(id)));
+            outbox.send(events(4, 1));
+            drop(outbox);
+            let mut stream = Vec::new();
+            bounded(writer.write(&mut stream)).await.unwrap();
+            let mut frames = holding(&stream, Calls::Peer, ceiling.bytes, ceiling.messages);
+            let mut calls = Vec::new();
+            while let Some(frame) = bounded(frames.next::<WorkerFrame>()).await.unwrap() {
+                calls.push(frame.call().unwrap());
+            }
+            assert_eq!(calls, [4, 1, 2, 3].map(call_id));
+        }
+    }
+
+    /// A reader holds as many unfinished frames as it may; one more breaks the protocol.
+    #[tokio::test]
+    async fn unfinished_frames_are_no_more_than_the_ceiling() {
+        let mut stream = Vec::new();
+        (1..=3).for_each(|id| piece(&mut stream, id, &[1; 16]));
+        let mut frames = holding(&stream, Calls::Peer, 1024, 2);
+        assert_eq!(violation(&mut frames).await, Violation::UnfinishedFrames);
+    }
+
+    /// Unfinished frames reserve no more room than the ceiling, which counts the room
+    /// their pieces take: pieces of a few bytes share theirs, and one past the room left
+    /// breaks the protocol though the bytes held would fit. A stream that ends with frames
+    /// unfinished fails.
+    #[tokio::test]
+    async fn unfinished_frames_reserve_no_more_than_the_ceiling() {
+        let mut stream = Vec::new();
+        for id in [1, 1, 2] {
+            piece(&mut stream, id, &[1; 16]);
+        }
+        let mut frames = holding(&stream, Calls::Peer, 2 * ROOM, 2);
+        cut(&mut frames).await;
+        assert!(frames.parts.held.values().all(|pieces| pieces.len() == 1));
+        piece(&mut stream, 2, &[1; ROOM]);
+        let mut frames = holding(&stream, Calls::Peer, 2 * ROOM, 2);
+        assert_eq!(violation(&mut frames).await, Violation::UnfinishedBytes);
+        let pieces = frames.parts.held.values().flatten();
+        let reserved: usize = pieces.map(|piece| piece.capacity()).sum();
+        assert!(reserved <= 2 * ROOM, "{reserved} bytes reserved");
+    }
+
+    /// The end that issues calls takes pieces of those it issued alone; the end whose
+    /// peer issues them takes a piece of a call it has not heard of, which begins one.
+    #[tokio::test]
+    async fn pieces_belong_to_issued_calls() {
+        let mut stream = Vec::new();
+        piece(&mut stream, 1, &[1; 16]);
+        piece(&mut stream, 2, &[1; 16]);
+        let ids = CallIds::default();
+        ids.next();
+        let mut frames = FrameReader::new(&stream[..], Calls::Own(ids));
+        assert_eq!(
+            violation(&mut frames).await,
+            Violation::UnissuedCall(call_id(2))
+        );
+        let mut frames = FrameReader::new(&stream[..], Calls::Peer);
+        cut(&mut frames).await;
+        assert_eq!(frames.parts.held.len(), 2);
     }
 }

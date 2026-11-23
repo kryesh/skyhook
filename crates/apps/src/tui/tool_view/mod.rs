@@ -325,7 +325,7 @@ fn lead(indent: usize, marker: Option<Span<'static>>) -> Line<'static> {
 pub(crate) mod tests {
     use super::*;
     use serde_json::Value;
-    use skyhook::job::JobView;
+    use skyhook_display::job::JobView;
 
     pub(crate) fn view(fields: Value) -> JobView {
         serde_json::from_value(fields).unwrap()

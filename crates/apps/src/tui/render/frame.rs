@@ -20,6 +20,8 @@ use crate::tui::wrapping::{clipped, wrap_plain};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::interaction::ApprovalMode;
 use unicode_width::UnicodeWidthStr;
 
 /// One input row between the composer's padding rows.
@@ -40,7 +42,7 @@ fn leader_hints(app: &App) -> Vec<(Command, &'static str)> {
         (Command::Model, "Model"),
         (Command::Agents, "Inspect agent"),
     ]);
-    if !app.queue.is_empty() {
+    if app.follow_ups() + app.waiting_here() > 0 {
         hints.push((Command::Queue, "Edit queue"));
     }
     // Advertise continuing only while something can be continued, so a refusal
@@ -78,13 +80,21 @@ fn notice(app: &App, prompt_shown: bool) -> Option<(String, Option<Hit>)> {
         let hint = hint.unwrap_or("/sessions".into());
         let message = format!("{waiting} other session(s) need attention · {hint}");
         Some((message, Some(Hit::Sessions)))
-    } else if !app.queue.is_empty() {
+    } else if app.waiting_here() > 0 {
         let paused = if app.paused.is_some() {
             " · paused"
         } else {
             ""
         };
-        let message = format!("{} follow-up(s) queued{paused} · /queue", app.queue.len());
+        let message = format!("{} prompt(s) not sent{paused} · /queue", app.waiting_here());
+        Some((message, Some(Hit::Queue)))
+    } else if app.follow_ups() > 0 {
+        let held = if app.root_held() {
+            " · held · /retry"
+        } else {
+            ""
+        };
+        let message = format!("{} prompt(s) queued{held} · /queue", app.follow_ups());
         Some((message, Some(Hit::Queue)))
     } else {
         None
@@ -94,6 +104,7 @@ fn notice(app: &App, prompt_shown: bool) -> Option<(String, Option<Hit>)> {
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     fill(frame, area, theme().ui.base);
+    app.refresh_menu();
     app.render.hits.clear();
     app.render.animating = false;
     if area.width < 20 || area.height < 9 {
@@ -114,7 +125,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .context
         .get(&app.selected)
         .map(|c| (c.tokens, c.capacity));
-    let mut usage = skyhook::provider::protocol::UsageTotals::default();
+    let mut usage = skyhook_display::provider::protocol::UsageTotals::default();
     app.snapshot
         .usage
         .values()
@@ -126,7 +137,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else {
         1
     };
-    let prompt_shown = !app.is_view_only() && app.prompt_shown();
+    let prompt_shown = app.prompt_shown();
     let target = app.input_target();
     let editor_width = width.saturating_sub(4).max(1) as usize;
     app.editor.set_width(editor_width);
@@ -237,7 +248,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let navigation_active = matches!(target, InputTarget::Pane(_));
     let latest_width = match app.panel {
         super::super::app::Shown::Transcript => {
-            app.read_presented_responses();
+            app.watch_presented();
             let prompt_fences = prompt_layout.as_ref().map(|layout| &layout.fences);
             prepare_rows(app, content_width, prompt_fences);
             app.reveal_scope();
@@ -344,16 +355,9 @@ fn draw_header(frame: &mut Frame, app: &mut App, width: u16) {
 fn draw_footer(frame: &mut Frame, app: &App, rect: Rect, stats: &str, stat_lines: &[String]) {
     fill(frame, rect, theme().ui.base);
     let model = footer_model(app);
-    let access = if app.is_view_only() {
-        "view-only · "
-    } else {
-        ""
-    };
-    let session = app.session().as_ref().map_or_else(
-        || "new session".to_owned(),
-        |session| session.id().to_string(),
-    );
-    let workspace = format!("{access}{}", app.launch.workspace().display());
+    let session = app.session_id();
+    let session = session.map_or_else(|| "new session".to_owned(), |id| id.to_string());
+    let workspace = app.workspace.display().to_string();
     let (width, y) = (rect.width, rect.y);
     if rect.height > 1 {
         let metadata = footer_metadata(&model, &workspace, &session, width.saturating_sub(2));
@@ -394,44 +398,59 @@ fn draw_footer(frame: &mut Frame, app: &App, rect: Rect, stats: &str, stat_lines
 }
 
 /// The viewed agent's model. The root composer's next message goes out in the
-/// chosen mode; a child's mode is fixed.
-fn footer_model(app: &App) -> String {
-    let root = app.selected.path().is_empty();
-    let pending = root && !app.is_view_only();
+/// chosen mode, under the session's approval mode; a child's mode is fixed.
+fn footer_model(app: &App) -> Label<'_> {
+    let child = !app.selected.path().is_empty();
     let agent = app.projection.agents.iter().find(|a| a.id == app.selected);
-    let model = if pending {
-        &app.model
-    } else {
-        agent.map_or(&app.model, |a| &a.outline.model)
+    let model = match agent {
+        Some(agent) if child => &agent.outline.model,
+        _ => &app.model,
     };
-    let profile = app.launch.model().config().model(model);
-    let model = model_label(model, profile.map(|profile| &profile.model));
-    let mode = if pending {
-        Some(&app.mode)
-    } else {
-        agent.and_then(|agent| agent.outline.mode.as_ref())
-    };
-    if root && let Some(mode) = mode {
-        format!("{mode} · {model}")
-    } else {
-        model
+    let catalog = app.catalog();
+    let served = catalog.models.get(model);
+    let model = model_label(model, served.map(|model| &model.served));
+    let root = (!child).then_some((&app.mode, app.approvals()));
+    Label { root, model }
+}
+
+/// What the footer says of the viewed agent: the root's mode and approval mode, then
+/// its model.
+struct Label<'a> {
+    root: Option<(&'a ModeName, Option<ApprovalMode>)>,
+    model: String,
+}
+
+impl Label<'_> {
+    /// The label as `width` holds it, without the approval word where the whole would
+    /// not fit.
+    fn within(&self, width: usize) -> String {
+        let Some((mode, approvals)) = self.root else {
+            return self.model.clone();
+        };
+        let model = &self.model;
+        let whole = approvals.map(|approvals| format!("{mode} · {approvals} · {model}"));
+        let whole = whole.filter(|whole| whole.width() <= width);
+        whole.unwrap_or_else(|| format!("{mode} · {model}"))
     }
 }
 
-/// Keep both model and session identifiable when the footer is compact; the
-/// workspace between them takes only what is left.
-fn footer_metadata(model: &str, workspace: &str, session: &str, width: u16) -> Line<'static> {
+/// The footer's metadata within `width`. When the line cannot hold it all, its parts
+/// give way in this order: the workspace, then the approval word, then the model and
+/// the session, which stay identifiable as each is clipped to its share.
+fn footer_metadata(label: &Label, workspace: &str, session: &str, width: u16) -> Line<'static> {
     let clip = |text: &str, width: u16| clipped(Line::from(text.to_owned()), width as usize);
     if width < 5 {
-        return clip(model, width);
+        return clip(&label.within(width.into()), width);
     }
     let available = width - 3; // Separator between model and session.
     let session_width = session
         .width()
         .min((available - (available / 2).min(16)) as usize);
-    let model_width = model.width().min(available as usize - session_width) as u16;
+    let share = available as usize - session_width;
+    let model = label.within(share);
+    let model_width = model.width().min(share) as u16;
     let session_width = available - model_width;
-    let mut line = clip(model, model_width);
+    let mut line = clip(&model, model_width);
     let spare = (available as usize).saturating_sub(model.width() + session.width());
     if spare > 3 + 4 {
         line.spans.push(Span::raw(" · "));
@@ -460,8 +479,8 @@ mod tests {
                 recorded, sleeping_script, spawn_children, user,
             },
             tests::{
-                capture_work, draw_sized, draw_sized_buffer, fetch_output, fixture, job_named,
-                prefs_saved, run_script, settled,
+                draw_sized, draw_sized_buffer, fetch_output, fixture, job_named, prefs_saved,
+                run_script, settled,
             },
         },
         commands::Command,
@@ -471,10 +490,9 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::style::Color;
     use serde_json::json;
-    use skyhook::interaction::{Prompt, PromptKind};
-    use skyhook::provider::protocol::AssistantItem;
-    use skyhook::session::AgentActivity;
-    use skyhook::session::SessionEvent;
+    use skyhook_display::provider::protocol::AssistantItem;
+    use skyhook_display::session::AgentActivity;
+    use skyhook_display::session::SessionEvent;
 
     async fn reply(app: &mut App, model: &mut Model, text: &str) {
         let answer = vec![AssistantItem::text("frame-test", 0, text)];
@@ -485,7 +503,7 @@ mod tests {
     /// card spins in place of its glyph; one waiting for input keeps its glyph.
     #[tokio::test]
     async fn live_job_cards_paint_counters_and_only_running_ones_spin() {
-        use skyhook::job::JobState;
+        use skyhook_display::job::JobState;
         let (_root, mut app, mut model, session) = played_fixture().await;
         let screen = |app: &mut App| {
             let buffer = draw_sized_buffer(app, 80, 40);
@@ -496,13 +514,13 @@ mod tests {
             };
             (0..40).map(row).collect::<Vec<Vec<_>>>()
         };
-        let script = sleeping_script(&session);
+        let script = sleeping_script(app.viewer().unwrap());
         for (state, name, glyph) in [
             (JobState::Running, "Running", spinner(0)),
             (JobState::WaitingInput, "Waiting for input", "?"),
         ] {
             if state == JobState::WaitingInput {
-                asking_child(&session, &mut model, json!({"prompt": "ask"})).await;
+                asking_child(app.viewer().unwrap(), &mut model, json!({"prompt": "ask"})).await;
             }
             let live = |app: &App| {
                 let mut jobs = app.snapshot.jobs.values();
@@ -551,9 +569,9 @@ mod tests {
     /// the row keeps just the disclosure glyph, the title's text stays.
     #[tokio::test]
     async fn spinners_never_cover_narrow_titles() {
-        use skyhook::provider::protocol::ItemKind;
+        use skyhook_display::provider::protocol::ItemKind;
         let (_root, mut app, mut model, _session) = played_fixture().await;
-        let asked = ask(app.session().unwrap(), "question");
+        let asked = ask(app.viewer().unwrap(), "question");
         let turn = model.turn().await;
         let mut thought = String::new();
         for (width, more, shown) in [
@@ -578,7 +596,7 @@ mod tests {
     async fn sidebar_narrows_only_the_transcript_and_persists_its_toggle() {
         let (_root, mut app, mut model, _session) = played_fixture().await;
         let text = "right-aligned user text ".repeat(12);
-        let asked = ask(app.session().unwrap(), &text);
+        let asked = ask(app.viewer().unwrap(), &text);
         observe_record(&mut app, committed(user)).await;
         let screen = |app: &mut App, width| draw_sized(app, width, 24);
         // Sections with nothing to list are left out, title included.
@@ -625,10 +643,6 @@ mod tests {
         let beside: String = rows[notice.unwrap()].chars().skip(88).collect();
         assert!(!beside.contains("notice") && noticed.contains("· Use MCP tools"));
         app.toast = None;
-        // A pending mode shows what the next message will be granted.
-        app.mode = "missing".parse().unwrap();
-        assert!(!screen(&mut app, 120).contains("Capabilities"));
-        app.mode = "general".parse().unwrap();
         assert_eq!(app.render.content_rect.width, 88);
         assert!(
             app.render
@@ -647,17 +661,16 @@ mod tests {
             ),
             (99, true)
         );
-        let mut rx = capture_work(&mut app);
         app.command(Command::Sidebar);
         assert!(!screen(&mut app, 120).contains("Todos"));
         assert_eq!(app.render.content_rect.width, 120);
-        assert!(!prefs_saved(&mut app, &mut rx).await.sidebar);
+        assert!(!prefs_saved(&app).await.sidebar);
     }
 
     #[tokio::test]
     async fn request_headers_stay_outside_the_scrolling_rows() {
-        let (_root, mut app, mut model, session) = played_fixture().await;
-        let _asked = ask(&session, "question");
+        let (_root, mut app, mut model, _session) = played_fixture().await;
+        let _asked = ask(app.viewer().unwrap(), "question");
         for index in 0..8 {
             let failing = failing_call(&format!("call-{index}"));
             model.turn().await.end(vec![failing]);
@@ -702,11 +715,7 @@ mod tests {
     #[tokio::test]
     async fn expanded_items_paint_solid_code_backgrounds_across_clipped_rows() {
         let (_root, mut app) = fixture().await;
-        std::fs::write(
-            app.launch.workspace().join("body.txt"),
-            "body\n\n".repeat(20),
-        )
-        .unwrap();
+        std::fs::write(app.workspace.join("body.txt"), "body\n\n".repeat(20)).unwrap();
         run_script(&mut app, "return await tool.read({path:'body.txt'});").await;
         let job = job_named(&app, "read");
         fetch_output(&mut app, job).await;
@@ -785,23 +794,17 @@ mod tests {
     /// and highlights the same code anew under another fence language.
     #[tokio::test]
     async fn prompt_code_highlights_on_completion_and_per_language() {
-        let (_root, mut app) = fixture().await;
+        use crate::tui::app::tests::{asking, asking_fixture, titled};
+        let (_root, mut app, asks) = asking_fixture().await;
         let (notify, mut ready) = tokio::sync::mpsc::unbounded_channel();
         app.render = RenderState::new(app.selected.clone(), notify);
         let source = "let answer = 42;";
         let question = |header: &str, language: &str| {
             let prompt = format!("```{language}\n{source}\n```");
-            crate::tui::app::tests::titled(header, &prompt, vec![])
+            titled(header, &prompt, vec![])
         };
-        let (reply, _answer) = tokio::sync::oneshot::channel();
         let questions = vec![question("first", "rust"), question("second", "c")];
-        let kind = PromptKind::Questions {
-            questions,
-            agent: app.root_agent().clone(),
-            background: false,
-            reply,
-        };
-        app.prompt(Prompt { id: 1, kind });
+        let _asked = asking(&mut app, &asks, false, questions).await;
         for question in 0..2 {
             if question > 0 {
                 app.event(Event::Key(KeyCode::Right.into()));
@@ -919,5 +922,26 @@ mod tests {
         draw_sized_buffer(&mut app, 80, 25);
         assert!(app.render.scroll().is_none());
         assert!(latest(&app).is_none());
+    }
+
+    /// When the footer cannot hold everything, the approval word gives way before the
+    /// model name is clipped.
+    #[tokio::test]
+    async fn the_approval_word_gives_way_before_the_model_name() {
+        let (_root, mut app) = fixture().await;
+        let mut footer = |width| {
+            let screen = draw_sized(&mut app, width, 24);
+            screen.lines().last().unwrap().to_owned()
+        };
+        let roomy = footer(90);
+        assert!(
+            roomy.starts_with(" general · ask · test/first (fixture) · "),
+            "{roomy}"
+        );
+        let narrow = footer(80);
+        assert!(
+            narrow.starts_with(" general · test/first (fixtur… · "),
+            "{narrow}"
+        );
     }
 }

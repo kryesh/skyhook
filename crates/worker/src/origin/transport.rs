@@ -12,7 +12,7 @@ use tokio::{
 
 use super::error::TransportError;
 
-pub(crate) type Reader = Box<dyn AsyncRead + Unpin + Send>;
+pub type Reader = Box<dyn AsyncRead + Unpin + Send>;
 pub type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 pub struct Transport {
     pub input: Writer,

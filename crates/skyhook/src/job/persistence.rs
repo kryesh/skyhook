@@ -1,10 +1,8 @@
 //! The jobs the journal records, as the core folds them and their status rows hold
 //! them, and what reopening settles.
 use super::*;
-use crate::{
-    db::DbError,
-    session::{EventRecord, JobRow, ModelCallOrigin},
-};
+use crate::{db::DbError, session::JobRow};
+use skyhook_display::session::{EventRecord, ModelCallOrigin};
 
 impl Jobs {
     /// Fold one record: live commits, opening and reading back alike. Returns the
@@ -73,7 +71,7 @@ impl Jobs {
             // No input restarts it any more.
             SessionEvent::JobCancelRequested { job } => {
                 return Ok(self.modify(*job, |entry, _| {
-                    entry.cancel = CancelState::Recorded;
+                    entry.cancel = CancelState::Recorded { watched: None };
                     *job
                 }));
             }
@@ -120,7 +118,7 @@ impl Jobs {
             if entry.background {
                 return;
             }
-            let caller = (entry.parent)
+            let caller = (entry.spec.parent)
                 .filter(|parent| self.get(*parent).is_some_and(|it| it.agent == entry.agent));
             match caller {
                 Some(caller) => blocked = caller,
@@ -164,7 +162,7 @@ impl Jobs {
                 entry.agent == *agent
                     && entry.end().is_none()
                     && entry.child().is_some()
-                    && entry.origin.as_ref() == Some(origin)
+                    && entry.spec.origin.as_ref() == Some(origin)
             })
             .map(|(id, entry)| entry.envelope(id))
     }
@@ -176,7 +174,7 @@ impl Jobs {
     /// is released to report to its owner.
     pub(crate) fn reopened(&self) -> Vec<(AgentId, SessionEvent)> {
         let settled = |job: JobId, entry: &JobFacts| match entry.end() {
-            None if entry.restart().is_none() && entry.origin.is_some() => {
+            None if entry.restart().is_none() && entry.spec.origin.is_some() => {
                 Some(SessionEvent::JobClaimed { job })
             }
             None => Some(SessionEvent::JobReleased { job }),
@@ -258,7 +256,7 @@ impl JobStatus {
             state: entry.state(),
             invocation: entry.invocation,
             background: entry.background,
-            cancel_recorded: entry.cancel == CancelState::Recorded,
+            cancel_recorded: entry.cancel_recorded(),
             pending: match entry.delivery {
                 DeliveryState::Pending { stamp } => Some(stamp),
                 DeliveryState::Acknowledged => None,
@@ -273,39 +271,19 @@ impl JobStatus {
 impl JobFacts {
     /// The job `record` creates, as its creation leaves it.
     fn created(record: &EventRecord) -> Option<(JobId, Self)> {
-        let SessionEvent::JobCreated {
-            origin,
-            job,
-            parent,
-            tool,
-            role,
-            name,
-            arguments,
-            accepts_input,
-            background,
-            location,
-            output_schema,
-        } = &record.event
-        else {
+        let SessionEvent::JobCreated { job, spec } = &record.event else {
             return None;
         };
         let entry = Self {
-            origin: origin.clone(),
-            output_schema: output_schema.clone(),
+            spec: Arc::clone(spec),
             agent: record.agent.clone(),
-            parent: *parent,
-            tool: tool.clone(),
-            role: RoleState::new(*role),
-            name: name.clone(),
-            arguments: Arc::new(arguments.clone()),
+            role: RoleState::new(spec.role),
             created_at_millis: record.timestamp_millis,
             phase: Phase::Queued,
-            accepts_input: *accepts_input,
             delivery: DeliveryState::Pending {
                 stamp: record.sequence.get(),
             },
-            background: *background,
-            location: location.clone(),
+            background: spec.background,
             invocation: Invocation::default(),
             timing: RunTiming::Unstarted,
             cancel: CancelState::Open,
@@ -332,7 +310,7 @@ impl JobFacts {
                 return None;
             };
             let text = messages::Reply::of(committed)?.text;
-            let name = entry.name.clone();
+            let name = entry.spec.name.clone();
             let reply = AgentMessage {
                 id,
                 name,
@@ -347,7 +325,7 @@ impl JobFacts {
         };
         let phase = match status.state {
             JobState::Queued => Phase::Queued,
-            JobState::AwaitingApproval => Phase::AwaitingApproval,
+            JobState::Pending => Phase::Pending,
             JobState::Running => Phase::Running,
             JobState::WaitingInput => Phase::WaitingInput(Asking::default()),
             _ => finished()?,
@@ -391,7 +369,7 @@ impl JobFacts {
         entry.invocation = status.invocation;
         entry.background = status.background;
         if status.cancel_recorded {
-            entry.cancel = CancelState::Recorded;
+            entry.cancel = CancelState::Recorded { watched: None };
         }
         entry.delivery = (status.pending).map_or(DeliveryState::Acknowledged, |stamp| {
             DeliveryState::Pending { stamp }
@@ -421,14 +399,14 @@ impl JobFacts {
             self.state(),
             self.delivery,
             self.background,
-            self.cancel == CancelState::Recorded,
-            self.parent,
+            self.cancel_recorded(),
+            self.spec.parent,
             self.created_at_millis,
             self.invocation,
             self.timing,
-            self.origin,
-            self.name,
-            self.arguments,
+            self.spec.origin,
+            self.spec.name,
+            self.spec.arguments,
         )
     }
 }
@@ -463,7 +441,11 @@ impl Settled {
 
     /// Add `read`'s jobs; returns their parents these do not hold.
     pub(crate) fn merge(&mut self, read: Self) -> Vec<JobId> {
-        let mut parents: Vec<_> = read.0.values().filter_map(|entry| entry.parent).collect();
+        let mut parents: Vec<_> = read
+            .0
+            .values()
+            .filter_map(|entry| entry.spec.parent)
+            .collect();
         self.0.extend(read.0);
         parents.retain(|parent| !self.0.contains_key(parent));
         parents
@@ -504,17 +486,22 @@ impl JobManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::job::JobRole;
-    use crate::job::tests::reopen;
-    use crate::job::{JOB_VIEW_SCHEMAS, JobOutcome, JobState, JobTransition};
-    use crate::tool::policy::CapabilitySet;
+    use crate::job::JobOutcome;
+    use crate::job::tests::{answered, continued, reopen, resumes};
     use crate::{job::output, tool::ToolOutput};
+    use skyhook_display::job::JobRole;
+    use skyhook_display::job::{JOB_VIEW_SCHEMAS, JobState, JobTransition};
+    use skyhook_display::tool::policy::CapabilitySet;
     use skyhook_tools::target::ExecutionLocation;
     use skyhook_worker::job::JobId;
     use std::assert_matches;
 
     /// An on-disk runtime, so `reopen` can open its journal again.
-    async fn runtime() -> (tempfile::TempDir, JobManager, crate::identity::AgentId) {
+    async fn runtime() -> (
+        tempfile::TempDir,
+        JobManager,
+        skyhook_display::identity::AgentId,
+    ) {
         let crate::tests::TestRuntime {
             root, jobs, agent, ..
         } = crate::tests::TestRuntime::on_disk().await;
@@ -528,8 +515,8 @@ mod tests {
 
     #[tokio::test]
     async fn diagnostic_replay_filters_targets_per_viewer() {
-        use crate::tool::policy::Capability;
         use serde_json::json;
+        use skyhook_display::tool::policy::Capability;
         use skyhook_tools::diagnostic::{Cause, FailureSite, PartialContext, PartialDiagnostic};
         use skyhook_worker::diagnostic::{Effects, Operation, PathRole, Subject};
         use skyhook_worker::op::IoKind;
@@ -555,7 +542,7 @@ mod tests {
         .resolve();
         let payload = json!({"path":"missing.txt", "text":"ordinary output\n"});
         let failed = jobs
-            .test_create(JobSpec::test(agent.clone(), "fixture"))
+            .test_create(&agent, crate::tests::job_spec("fixture"))
             .await;
         let error = ToolError::io(std::io::Error::from_raw_os_error(2))
             .context(context)
@@ -600,7 +587,7 @@ mod tests {
     async fn the_journal_refuses_a_transition_the_phase_does_not_admit() {
         let (_root, jobs, agent) = runtime().await;
         let lease = jobs
-            .test_running(JobSpec::test(agent.clone(), "exec"))
+            .test_running(&agent, crate::tests::job_spec("exec"))
             .await;
         let regressed = SessionEvent::JobStateChanged {
             job: lease.id(),
@@ -608,11 +595,11 @@ mod tests {
         };
         let before = jobs.store().records().len();
         let refused = jobs.store().append(agent, regressed).await;
-        let sequence = RecordSeq::from(before as u64 + 1);
+        let sequence = RecordSeq::new(before as u64 + 1);
         let Err(SessionError::JournalFailed(failure)) = refused else {
             panic!("a refused transition stops the journal: {refused:?}");
         };
-        assert_matches!(failure.cause(),
+        assert_matches!(failure.as_ref(),
             SessionError::IllegalTransition { sequence: refused } if *refused == sequence);
         assert_eq!(jobs.store().records().len(), before);
         assert_eq!(
@@ -625,9 +612,9 @@ mod tests {
     /// anew from a later invocation; one that never ran stays unstarted.
     #[test]
     fn invocations_are_timed_from_their_first_run_to_their_end() {
-        use JobTransition::{AwaitingApproval, Running, WaitingInput};
+        use JobTransition::{Pending, Running, WaitingInput};
         use RunTiming::{Since, Took, Unstarted};
-        let agent = AgentId::root(crate::identity::SessionId::generate().unwrap());
+        let agent = AgentId::root(skyhook_display::identity::SessionId::generate().unwrap());
         let (mut jobs, mut at) = (Jobs::default(), 0);
         let mut step = |jobs: &mut Jobs, job: u64, event: SessionEvent| {
             at += 1;
@@ -652,7 +639,7 @@ mod tests {
         };
         let (first, _) = step(&mut jobs, 1, created(1));
         for (event, timing) in [
-            (changed(AwaitingApproval), Unstarted),
+            (changed(Pending), Unstarted),
             (changed(Running), Since(3)),
             (changed(WaitingInput), Since(3)),
             (changed(Running), Since(3)),
@@ -672,7 +659,7 @@ mod tests {
         let (_root, jobs, agent) = crate::job::tests::runtime().await;
         let capabilities = CapabilitySet::default();
         let job = jobs
-            .test_approving(JobSpec::test(agent, "exec"))
+            .test_pending(&agent, crate::tests::job_spec("exec"))
             .await
             .into_test_id();
         for jobs in [jobs.clone(), jobs.test_replay()] {
@@ -683,7 +670,7 @@ mod tests {
             );
         }
         let schema = JOB_VIEW_SCHEMAS.view.to_string();
-        assert!(!schema.contains("awaiting_approval"));
+        assert!(!schema.contains("\"pending\""));
     }
 
     #[tokio::test]
@@ -709,9 +696,9 @@ mod tests {
             let spec = JobSpec {
                 background: true,
                 location,
-                ..JobSpec::test(agent.clone(), "exec")
+                ..crate::tests::job_spec("exec")
             };
-            let lease = manager.test_running(spec).await;
+            let lease = manager.test_running(&agent, spec).await;
             manager
                 .output(lease.id())
                 .await
@@ -746,11 +733,14 @@ mod tests {
             assert_eq!(view["presentation"]["captures"][0], capture);
             let snapshot = restored.snapshot(id).await.unwrap();
             assert_eq!(
-                (snapshot.state, snapshot.location),
+                (snapshot.state, snapshot.spec.location.clone()),
                 (JobState::Interrupted, location)
             );
         }
-        let next = restored.create(JobSpec::test(agent, "next")).await.unwrap();
+        let next = restored
+            .create(&agent, crate::tests::job_spec("next"))
+            .await
+            .unwrap();
         assert_eq!(next.id().get(), 4);
     }
 
@@ -837,11 +827,8 @@ mod tests {
                 settled.unwrap();
             }
             let projection = stored_projection(&jobs, id).await;
-            let cancelled = matches!(
-                case,
-                Case::CancelledWithResult | Case::InterruptedThenCancelled
-            );
-            assert_eq!(projection["resumable"], !cancelled);
+            // Input resumes an agent job however it ended.
+            assert_eq!(projection["resumable"], true);
             // The saved payload is never replaced by the in-memory question.
             if matches!(
                 case,
@@ -864,13 +851,13 @@ mod tests {
     async fn a_job_let_go_reads_back_as_it_was_held() {
         let (_root, jobs, agent) = runtime().await;
         let script = jobs
-            .test_running(JobSpec::test(agent.clone(), "script"))
+            .test_running(&agent, crate::tests::job_spec("script"))
             .await;
         let spec = JobSpec {
             parent: Some(script.id()),
-            ..JobSpec::test(agent, "exec")
+            ..crate::tests::job_spec("exec")
         };
-        let launched = jobs.test_running(spec).await;
+        let launched = jobs.test_running(&agent, spec).await;
         jobs.test_finish(script.id(), serde_json::json!("done"))
             .await;
         jobs.test_claim(script.id()).await.unwrap();
@@ -893,16 +880,29 @@ mod tests {
         );
     }
 
-    /// A running foreground agent job of `owner`, called by `parent`'s own calls
-    /// if any, with its child, which runs until its next input once resumed.
-    /// A resume handler that takes one input, then completes.
-    fn resumes() -> super::super::ResumeHandler {
-        std::sync::Arc::new(|_, mut input| {
-            Box::pin(async move {
-                input.recv().await;
-                Ok(crate::job::Completion::Reply("done".to_owned()))
-            })
-        })
+    /// A process exit records no cancellation: reopened, a continue restarts the
+    /// child it left running and the one that had failed, as the journal has them.
+    #[tokio::test]
+    async fn a_process_exit_leaves_its_children_restartable() {
+        let (root, jobs, agent) = runtime().await;
+        let launch = async || {
+            let launched = jobs.test_agent(&agent, crate::tests::job_spec("agent"), resumes());
+            launched.await.0
+        };
+        let (running, failed) = (launch().await, launch().await.into_test_id());
+        jobs.finish(failed, ToolError::failed("failed").into())
+            .await
+            .unwrap();
+        let children = [running.id(), failed];
+        abandon(running);
+        let jobs = reopen(jobs, root.path()).await;
+        for id in children {
+            jobs.test_resume_with(id, resumes());
+        }
+        assert_eq!(continued(&jobs).await, children);
+        for id in children {
+            assert_eq!(answered(&jobs, id).await, JobState::Completed);
+        }
     }
 
     /// The replies and the states of `job` that `owner` has pending.
@@ -926,7 +926,7 @@ mod tests {
         use crate::job::tests::commit;
         let (root, jobs, owner) = runtime().await;
         let (lease, child) = jobs
-            .test_agent(JobSpec::test(owner.clone(), "agent"), resumes())
+            .test_agent(&owner, crate::tests::job_spec("agent"), resumes())
             .await;
         let job = lease.into_test_id();
         jobs.finish(job, ToolError::interrupted().into())
@@ -955,7 +955,7 @@ mod tests {
         for finished in [false, true] {
             let (root, jobs, owner) = runtime().await;
             let (lease, child) = jobs
-                .test_agent(JobSpec::test(owner.clone(), "agent"), resumes())
+                .test_agent(&owner, crate::tests::job_spec("agent"), resumes())
                 .await;
             let job = lease.id();
             let reply = commit(&jobs, &child, job, "progress").await;
@@ -1000,18 +1000,19 @@ mod tests {
             let (root, jobs, owner) = runtime().await;
             let spec = JobSpec {
                 role: JobRole::Script,
-                ..JobSpec::test(owner.clone(), "script")
+                ..crate::tests::job_spec("script")
             };
             let script = match scripted {
-                true => Some(jobs.test_running(spec).await),
+                true => Some(jobs.test_running(&owner, spec).await),
                 false => None,
             };
             let parent = script.as_ref().map(crate::job::JobLease::id);
             let (lease, child) = jobs
                 .test_agent(
+                    &owner,
                     JobSpec {
                         parent,
-                        ..JobSpec::test(owner.clone(), "agent")
+                        ..crate::tests::job_spec("agent")
                     },
                     resumes(),
                 )

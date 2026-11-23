@@ -68,7 +68,7 @@ its target, and writing the destination, except that a remote source path outsid
 authorization root is approved separately when its target requests it. A copy between machines
 passes through the session host, and the destination is replaced only once the whole copy has
 arrived.
-For example, an agent on a remote target can copy a file from the session host with
+For example, an agent on a remote target can copy a file from the root with
 `write({path: "tool.bin", source: {path: "/srv/tools/tool.bin", target: "root"}})`.
 
 ## Further contracts

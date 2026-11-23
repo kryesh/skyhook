@@ -30,8 +30,6 @@ pub trait TargetTool: Send + Sync + 'static {
     type Input: DeserializeOwned + JsonSchema + 'static;
     type Admitted: Send + 'static;
     type Op: Wire;
-    /// What rendering the operation needs of the admitted input.
-    type Rendering: Send + 'static;
 
     /// The result's schema; a tool without one completes without a result.
     fn result_schema() -> Option<serde_json::Value>;
@@ -47,13 +45,10 @@ pub trait TargetTool: Send + Sync + 'static {
     /// which stay there to take their resolutions.
     fn op(admitted: &mut Self::Admitted, call: &Call) -> Result<Self::Op, CallError>;
 
-    /// What rendering the operation keeps of the admitted input, its paths resolved.
-    fn rendering(admitted: Self::Admitted) -> Self::Rendering;
-
-    /// The call's result, from its running operation's events and end. Dropping
-    /// `running` stops the operation.
+    /// The call's result, from its running operation's events and end, with its
+    /// admitted input as its paths resolved. Dropping `running` stops the operation.
     fn render<U: Into<CallError> + Send + 'static>(
-        rendering: Self::Rendering,
+        admitted: Self::Admitted,
         running: Running<Self::Op, U>,
         call: &Call,
     ) -> impl Future<Output = Result<ProducedOutput, CallError>> + Send;
@@ -338,7 +333,7 @@ pub(crate) mod tests {
             let rendered = async {
                 let op = S::op(&mut admitted, &call)?;
                 let Ok(running) = local.run(op).await;
-                S::render(S::rendering(admitted), running, &call).await
+                S::render(admitted, running, &call).await
             };
             rendered.await.map_err(|error| error.or(fallback))
         };

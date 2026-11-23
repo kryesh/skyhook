@@ -1,6 +1,7 @@
 //! Remote connection, deployment and authorization errors, with tool-facing conversion.
-use crate::target::ConnectionKind;
+use super::ConnectorError;
 use crate::tool::authorization::AuthorizationError;
+use skyhook_config::target::TargetRef;
 use skyhook_tools::{
     diagnostic::{ConnectionFault, PartialContext},
     error::{AdmissionError, OperationError},
@@ -30,21 +31,82 @@ pub(crate) enum RemoteFault {
     Authorization(AuthorizationError),
     #[error("remote connection startup task failed: {0}")]
     StartupFailed(#[source] Arc<tokio::task::JoinError>),
-    #[error("remote shim deployment failed: {0}")]
-    Deployment(#[from] DeploymentError),
-    #[error(transparent)]
-    PasswordUnconfigured(#[from] crate::target::PasswordUnconfigured),
+    /// The connection to `target` failed for the reason its route, its shim's deployment
+    /// or its transport gave.
+    #[error("{fault}")]
+    Unreached {
+        target: Box<TargetRef>,
+        fault: Box<Unreached>,
+    },
     /// The worker refused a connection setting.
     #[error("{error}")]
     Refused {
-        transport: ConnectionKind,
-        error: SettingsError,
+        carrier: Carrier,
+        error: Box<SettingsError>,
+    },
+    /// The session's host could not connect its root, or a machine it links, for the
+    /// reason it gave.
+    #[error("{error}")]
+    Connector {
+        carrier: Carrier,
+        error: ConnectorError,
     },
     /// The host stopped the connection: its session, startup or caller was cancelled.
     #[error("target connection was cancelled")]
     Cancelled,
+}
+
+/// Why a connection did not reach its target, or lost it, as what raised it said.
+#[derive(Clone, Debug, Error)]
+pub(crate) enum Unreached {
+    #[error("remote shim deployment failed: {0}")]
+    Deployment(#[from] DeploymentError),
     #[error(transparent)]
-    Transport(TransportError),
+    Password(#[from] crate::target::PasswordUnconfigured),
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+}
+
+/// A failure on the way to a target, before the connection reaching it names it: raised
+/// on the way, or told already by the connection it is carried over, naming its own.
+#[derive(Debug)]
+pub(crate) enum Unnamed {
+    Raised(Unreached),
+    Told(RemoteError),
+}
+
+impl Unnamed {
+    pub(crate) fn reaching(self, target: &TargetRef) -> RemoteError {
+        match self {
+            Self::Told(error) => error,
+            Self::Raised(Unreached::Transport(TransportError::Cancelled)) => {
+                RemoteFault::Cancelled.into()
+            }
+            Self::Raised(fault) => RemoteFault::Unreached {
+                target: target.clone().into(),
+                fault: fault.into(),
+            }
+            .into(),
+        }
+    }
+}
+
+/// What carries a connection to the target it names, which a failure to connect names.
+#[derive(Clone, Debug)]
+pub(crate) enum Carrier {
+    /// The host's connector, to the session's root or to the target of a machine it
+    /// links.
+    Connector(Box<TargetRef>),
+    /// The SSH or WinRM transport the session started.
+    Transport(Box<TargetRef>),
+}
+
+impl Carrier {
+    pub(super) fn target(&self) -> &TargetRef {
+        match self {
+            Self::Connector(target) | Self::Transport(target) => target,
+        }
+    }
 }
 
 /// Why no shim could be installed on the remote host.
@@ -70,6 +132,12 @@ pub(crate) enum DeploymentError {
 }
 
 impl RemoteError {
+    /// The session's root, which its host could not connect for `error`.
+    pub(crate) fn root(error: ConnectorError) -> Self {
+        let carrier = Carrier::Connector(TargetRef::Root.into());
+        RemoteFault::Connector { carrier, error }.into()
+    }
+
     /// Fill the facts still unset without replacing those already reported.
     #[must_use]
     pub(crate) fn or(mut self, context: PartialContext) -> Self {
@@ -85,44 +153,70 @@ impl RemoteError {
     }
 }
 
-/// A target that could not be reached fails the operation sent to it: with what its
-/// fault says of itself, then the facts its call reported.
+/// Who reads why a connection failed: a host's reason is told to each in its own words.
+#[derive(Clone, Copy)]
+pub(crate) enum Reader {
+    Person,
+    Model,
+}
+
+/// A call's result is read by its model.
 impl<O> From<RemoteError> for OperationError<O> {
-    fn from(RemoteError { fault, facts }: RemoteError) -> Self {
+    fn from(error: RemoteError) -> Self {
+        error.told(Reader::Model)
+    }
+}
+
+impl RemoteError {
+    /// The failure of the operation sent to a target that could not be reached, as
+    /// `reader` is told it: with what its fault says of itself, then the facts its call
+    /// reported.
+    pub(crate) fn told<O>(self, reader: Reader) -> OperationError<O> {
+        type Failed<O> = OperationError<O>;
         use ConnectionFault as Fault;
-        let connect = |failed: Self, subject: &str| {
-            failed.operation(Operation::Connect, Subject::Label(subject.into()))
+        let Self { fault, facts } = self;
+        let connect = |failed: Failed<O>, target: &TargetRef| {
+            failed.operation(Operation::Connect, Subject::Label(target.as_str().into()))
+        };
+        let reason = |error: ConnectorError| match reader {
+            Reader::Person => error.to_string(),
+            Reader::Model => error.model(),
         };
         let failed = match fault {
             RemoteFault::Authorization(error) => AdmissionError::from(error).widen(),
-            RemoteFault::Cancelled | RemoteFault::Transport(TransportError::Cancelled) => {
-                Self::cancelled()
-            }
-            RemoteFault::Transport(TransportError::Start(error) | TransportError::Io(error)) => {
-                error.into()
-            }
-            RemoteFault::Refused { transport, error } => {
-                connect(Self::connection(Fault::Refused, error), transport.as_str())
+            RemoteFault::Cancelled => Failed::cancelled(),
+            RemoteFault::Refused { carrier, error } => {
+                connect(Failed::connection(Fault::Refused, *error), carrier.target())
                     .effects(Effects::NotStarted)
             }
-            RemoteFault::PasswordUnconfigured(error) => {
-                connect(Self::connection(Fault::Password, error), "target route")
-                    .effects(Effects::NotStarted)
+            RemoteFault::Connector { carrier, error } => {
+                let failed = Failed::connection(Fault::Connector, reason(error));
+                connect(failed, carrier.target()).effects(Effects::NotStarted)
             }
-            RemoteFault::Deployment(error) => {
-                connect(Self::connection(Fault::Deployment, error), "remote shim")
-                    .effects(Effects::NotStarted)
-            }
-            error @ RemoteFault::StartupFailed(_) => Self::connection(Fault::Startup, error),
-            RemoteFault::Transport(TransportError::Ssh(error)) => {
-                connect(Self::connection(Fault::Ssh, error), "ssh")
-            }
-            RemoteFault::Transport(TransportError::Winrm(error)) => {
-                connect(Self::connection(Fault::Winrm, error), "winrm")
-            }
-            RemoteFault::Transport(error @ TransportError::Protocol(_)) => {
-                Self::connection(Fault::Protocol, error)
-            }
+            error @ RemoteFault::StartupFailed(_) => Failed::connection(Fault::Startup, error),
+            RemoteFault::Unreached { target, fault } => match *fault {
+                Unreached::Password(error) => {
+                    connect(Failed::connection(Fault::Password, error), &target)
+                        .effects(Effects::NotStarted)
+                }
+                Unreached::Deployment(error) => {
+                    connect(Failed::connection(Fault::Deployment, error), &target)
+                        .effects(Effects::NotStarted)
+                }
+                Unreached::Transport(TransportError::Ssh(error)) => {
+                    connect(Failed::connection(Fault::Ssh, error), &target)
+                }
+                Unreached::Transport(TransportError::Winrm(error)) => {
+                    connect(Failed::connection(Fault::Winrm, error), &target)
+                }
+                Unreached::Transport(TransportError::Start(error) | TransportError::Io(error)) => {
+                    error.into()
+                }
+                Unreached::Transport(error @ TransportError::Protocol(_)) => {
+                    Failed::connection(Fault::Protocol, error)
+                }
+                Unreached::Transport(TransportError::Cancelled) => Failed::cancelled(),
+            },
         };
         failed.or(*facts)
     }
@@ -143,33 +237,37 @@ impl From<std::convert::Infallible> for RemoteFault {
     }
 }
 
-/// A transport stream reports its producer's failure as its read error.
-impl From<io::Error> for RemoteError {
+impl<F: Into<Unreached>> From<F> for Unnamed {
+    fn from(fault: F) -> Self {
+        Self::Raised(fault.into())
+    }
+}
+
+impl From<RemoteError> for Unnamed {
+    fn from(error: RemoteError) -> Self {
+        Self::Told(error)
+    }
+}
+
+/// A transport stream reports its producer's failure as its read error: a relayed
+/// one's as its relay told it.
+impl From<io::Error> for Unnamed {
     fn from(error: io::Error) -> Self {
         error
             .downcast()
-            .unwrap_or_else(|error| TransportError::from(error).into())
+            .map_or_else(|error| TransportError::from(error).into(), Self::Told)
     }
 }
 
-impl From<SshError> for RemoteFault {
+impl From<SshError> for Unreached {
     fn from(error: SshError) -> Self {
-        TransportError::from(error).into()
+        Self::Transport(error.into())
     }
 }
 
-impl From<Violation> for RemoteFault {
+impl From<Violation> for Unreached {
     fn from(violation: Violation) -> Self {
-        TransportError::from(violation).into()
-    }
-}
-
-impl From<TransportError> for RemoteFault {
-    fn from(error: TransportError) -> Self {
-        match error {
-            TransportError::Cancelled => Self::Cancelled,
-            error => Self::Transport(error),
-        }
+        Self::Transport(violation.into())
     }
 }
 

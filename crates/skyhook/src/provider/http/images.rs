@@ -2,11 +2,8 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use crate::provider::{
-    ProviderError, ProviderErrorKind,
-    codec::common::{PreparedImages, blob_error},
-    protocol::ModelRequest,
-};
+use crate::provider::codec::common::{PreparedImages, blob_error};
+use skyhook_display::provider::{ProviderError, ProviderErrorKind, protocol::ModelRequest};
 use skyhook_media::{BlobDigest, ImageLimits, Prepared};
 
 /// Prepared copies by stored original. A context sends to one model, so each
@@ -54,13 +51,11 @@ impl FittedImages {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{
-        codec::{
-            Codec, chat_completions,
-            common::tests::{LIMITS, image, request, tool_result},
-        },
-        protocol::entries,
+    use crate::provider::codec::{
+        Codec, chat_completions,
+        common::tests::{LIMITS, image, request, tool_result},
     };
+    use crate::tests::entries;
     use skyhook_media::FitError;
 
     #[tokio::test]

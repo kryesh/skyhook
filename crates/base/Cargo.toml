@@ -10,11 +10,15 @@ repository.workspace = true
 [dependencies]
 schemars.workspace = true
 indexmap.workspace = true
+rmp-serde.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 skyhook-macros.workspace = true
 thiserror.workspace = true
+unicode-general-category = "1"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio.workspace = true
 tokio-util.workspace = true
 

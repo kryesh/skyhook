@@ -1,13 +1,16 @@
 use crate::tui::format;
 use events::Gesture;
-pub use events::{Hit, Operation, Owner, Work};
-pub use input::InputTarget;
-use lifecycle::PendingStart;
+pub use events::{Hit, Operation, Work};
+pub use input::{InputTarget, StartOn};
+use lifecycle::{Claim, Creation};
+use line::Ask;
 pub use menus::{Emphasis, ItemRef, Menu, MenuId, MenuKind, MenuLayout, SavedStatus, SessionRef};
 use prompts::UiPrompt;
-use queue::QueueDelivery;
 pub use queue::{Paused, QueuedInput, QueuedInputId};
-use skyhook::{config::mode::ModeName, provider::model::ModelRef};
+use skyhook_display::config::mode::ModeName;
+use skyhook_display::interaction::ApprovalMode;
+use skyhook_display::provider::model::ModelRef;
+use std::cell::Cell;
 mod commands;
 mod events;
 mod extensions;
@@ -22,6 +25,7 @@ mod output;
 mod pages;
 mod projection;
 pub use prompts::{QuestionPage, TabState};
+mod line;
 #[cfg(test)]
 pub(super) mod played;
 mod prompts;
@@ -41,14 +45,16 @@ use crate::state::Prefs;
 use crossterm::event::KeyEvent;
 #[cfg(test)]
 use ratatui::layout::Rect;
-use skyhook::identity::{AgentId, SessionId};
-use skyhook::interaction::UiInteraction;
-use skyhook::launch::Launch;
-use skyhook::{session::ObservationSnapshot, session::SessionTitle};
+use skyhook::display::{Sessions, local};
+use skyhook_display::identity::{AgentId, HostName, SessionId};
+use skyhook_display::session::{ObservationSnapshot, SessionTitle};
+use skyhook_display::tool::policy::ModeCapabilities;
+use skyhook_display::{Attendance, Catalog, DraftCatalog, Refusal, wire::ViewerRequest};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -81,6 +87,48 @@ fn draft_root() -> AgentId {
     AgentId::root(id)
 }
 
+/// What each draft of the terminal opens from, shared by every open session: what each
+/// session it creates blocks, its command line's, and the catalog of a draft so blocked,
+/// asked as the terminal starts and again whenever it may no longer hold. A session it
+/// resumes or joins keeps its own.
+pub struct Drafts {
+    product: HostName,
+    blocked: ModeCapabilities,
+    catalog: std::cell::RefCell<Arc<DraftCatalog>>,
+}
+
+impl Drafts {
+    /// What the drafts of `product`'s sessions in `sessions` blocking `blocked` open from.
+    pub async fn ask(
+        sessions: &Sessions,
+        product: &HostName,
+        blocked: ModeCapabilities,
+    ) -> Result<Self, Refusal> {
+        let catalog = crate::catalog(sessions, product, Attendance::Attended, &blocked);
+        let catalog = std::cell::RefCell::new(Arc::new(catalog.await?));
+        let product = product.clone();
+        Ok(Self {
+            product,
+            blocked,
+            catalog,
+        })
+    }
+
+    pub fn catalog(&self) -> Arc<DraftCatalog> {
+        self.catalog.borrow().clone()
+    }
+
+    /// The drafts' catalog asked again of `sessions`, as it is configured now.
+    fn asked_again(
+        &self,
+        sessions: &Sessions,
+    ) -> impl Future<Output = Result<DraftCatalog, Refusal>> + Send + 'static {
+        let (sessions, product) = (sessions.clone(), self.product.clone());
+        let blocked = self.blocked.clone();
+        async move { crate::catalog(&sessions, &product, Attendance::Attended, &blocked).await }
+    }
+}
+
 /// Recall that started from an empty draft; editing the recalled text ends it.
 struct HistoryBrowse {
     index: usize,
@@ -95,16 +143,32 @@ struct HistoryBrowse {
 enum Phase {
     Draft {
         root: AgentId,
-        /// The action a session is being created for: one creation at a time, its
-        /// completion the current one.
-        start: Option<PendingStart>,
+        creation: Creation,
     },
     Open {
         observation: ActiveObservation,
-        attached_draft: Option<AgentId>,
-        /// Whether a script or continuation this app ran owns the root.
-        owns_root: bool,
+        /// Where what the app tells and asks of its session is sent, in order.
+        line: mpsc::UnboundedSender<Ask>,
+        claim: Claim,
     },
+}
+impl Phase {
+    /// What a session in this phase is offered: the drafts' until it opens, then its own.
+    fn catalog(&self, drafts: &Drafts) -> Arc<Catalog> {
+        match self {
+            Self::Draft { .. } => drafts.catalog().catalog.clone(),
+            Self::Open { observation, .. } => observation.viewer.facts().catalog.clone(),
+        }
+    }
+
+    fn open(observation: ActiveObservation, tx: mpsc::UnboundedSender<Work>) -> Self {
+        let line = line::open(observation.viewer.clone(), tx);
+        Self::Open {
+            observation,
+            line,
+            claim: Claim::Free,
+        }
+    }
 }
 
 /// Whether the slot runs, is shutting its session down, or has.
@@ -117,19 +181,25 @@ pub enum Stage {
 
 pub struct App {
     phase: Phase,
-    pub launch: Launch,
-    /// The session's own prompt channel, which asks this app.
-    pub ui: Arc<UiInteraction>,
+    /// What this app's session was, or will be, opened from.
+    pub sessions: Sessions,
+    /// The directory the terminal runs in: its own files are attached from there.
+    pub workspace: Rc<Path>,
     /// UI-only choice, captured by each submitted user message.
     pub model: ModelRef,
     /// UI-only choice like `model`; a new session starts in it.
     pub mode: ModeName,
+    /// The approval mode chosen for the run of the terminal, shared by every open session:
+    /// its drafts' catalog's when the terminal starts, none where it offers no choice. A
+    /// session this terminal creates runs in it: its opening names it, and one chosen
+    /// after the opening was sent is set as the session starts. A session joined or
+    /// resumed keeps its own.
+    approvals: Rc<Cell<Option<ApprovalMode>>>,
+    drafts: Rc<Drafts>,
     /// The state file's settings, as the process last saved them: shared by every
     /// open session.
     pub prefs: Rc<Prefs>,
     pub snapshot: ObservationSnapshot,
-    /// Responses the session told of for agents not shown, read once one is.
-    unread_responses: HashSet<(AgentId, skyhook::session::RequestSeq)>,
     pub projection: Projection,
     /// The viewed agent's tab, loaded around the view; none while out of view.
     pub window: Option<model::Window>,
@@ -145,14 +215,17 @@ pub struct App {
     pub editor: Composer,
     pub history: Vec<String>,
     history_browse: Option<HistoryBrowse>,
+    /// What the session has not been given, in order.
     pub queue: VecDeque<QueuedInput>,
-    next_queued_id: QueuedInputId,
-    queue_sender: Option<mpsc::UnboundedSender<Vec<QueueDelivery>>>,
-    queue_activity_revision: u64,
-    /// The root journaled a failed turn the queue has not been held for. Failures
-    /// journaled before the session was shown hold nothing: no input queued
-    /// behind them.
-    root_failed: bool,
+    next_queued_id: u64,
+    /// Batches sent to the session, until it shows them.
+    sending: VecDeque<queue::Sending>,
+    /// Rows the session refused, never sent again, in the order they were queued: the
+    /// composer's once every batch on its way is answered.
+    refused: Vec<QueuedInput>,
+    /// Busy until the snapshot reaches this revision, from which it shows the work a
+    /// continuation set running.
+    activity_revision: u64,
     /// Why queue delivery is paused, if it is.
     pub paused: Option<Paused>,
     pub prompts: VecDeque<UiPrompt>,
@@ -170,12 +243,14 @@ pub struct App {
     // Pending attachment reads belong to one composer draft, not the next submission/session.
     // Local edits, clear, and composer-only history navigation preserve it.
     draft_ticket: Ticket,
-    pub status: super::status::StatusLog,
     // UI-only notices, including startup diagnostics and failed status writes.
     unsaved_status: Vec<model::UnsavedStatus>,
     /// The session's title as the session list shows it.
     pub title: Option<SessionTitle>,
     title_ticket: Ticket,
+    /// The agent whose grants the session was last asked for, and its answer once it
+    /// lands.
+    grants: Option<(session::GrantsKey, Option<skyhook_display::AgentGrants>)>,
     pub stage: Stage,
     pub details: bool,
     pub outputs: OutputStore,
@@ -203,11 +278,17 @@ pub struct App {
     pub budget: model::Budget,
     /// Every record observed, in order, for tests to read what the session journaled.
     #[cfg(test)]
-    pub journal: Vec<std::sync::Arc<skyhook::session::EventRecord>>,
+    pub journal: Vec<std::sync::Arc<skyhook_display::session::EventRecord>>,
 }
 impl App {
     pub fn entries(&self) -> &[Entry] {
         self.content_cache.entries()
+    }
+
+    /// What its session is offered: its product, models, modes and MCP servers; a
+    /// draft's, until the session it is written for opens.
+    pub fn catalog(&self) -> Arc<Catalog> {
+        self.phase.catalog(&self.drafts)
     }
 
     fn advance_draft(&mut self) {
@@ -220,24 +301,69 @@ impl App {
         self.history_browse = None;
     }
 
+    /// Call `op` of the session off the event loop; what `reply` makes of its answer
+    /// returns as work. Nothing is called before the session exists.
+    fn call<O>(
+        &self,
+        op: O,
+        reply: impl FnOnce(Result<O::Reply, Refusal>) -> Option<Work> + Send + 'static,
+    ) -> Option<tokio::task::JoinHandle<()>>
+    where
+        O: skyhook_display::Perform<local::Viewer> + Into<ViewerRequest>,
+    {
+        let (viewer, tx) = (self.viewer()?.clone(), self.tx.clone());
+        Some(tokio::spawn(async move {
+            if let Some(work) = reply(viewer.call(op).await) {
+                let _ = tx.send(work);
+            }
+        }))
+    }
+
     /// Save the preferences as they are now; a failure toasts what it saved.
     fn save_prefs(&mut self, what: &'static str) {
         let tx = self.tx.clone();
         self.prefs.save(move |saved| {
-            let saved = saved.map_err(|error| format!("Could not save {what}: {error}"));
-            let _ = tx.send(Work::PrefsSaved(saved));
+            if let Err(error) = saved {
+                let _ = tx.send(Work::Toast(format!("Could not save {what}: {error}")));
+            }
         });
     }
 
-    /// A new session starts in `mode` when the modes on offer have it, and in
-    /// the configured default otherwise. An opened session's root keeps its own
-    /// mode where the session still offers it.
+    /// A new session starts on `model` and in `mode` where its catalog offers them,
+    /// and on its defaults otherwise, and in the drafts' approval mode. An opened
+    /// session's root keeps its own model, and its own mode where the session still
+    /// offers it. Each session it creates is drafted as `drafts` says.
     pub fn new(
         observation: Option<PreparedObservation>,
-        launch: Launch,
-        ui: Arc<UiInteraction>,
-        mode: Option<&ModeName>,
+        sessions: Sessions,
+        workspace: Rc<Path>,
+        selection: (Option<&ModelRef>, Option<&ModeName>),
         prefs: Rc<Prefs>,
+        drafts: Drafts,
+        tx: mpsc::UnboundedSender<Work>,
+    ) -> Self {
+        let approvals = Rc::new(Cell::new(drafts.catalog().catalog.approvals));
+        let shared = (approvals, Rc::new(drafts));
+        Self::sharing(
+            observation,
+            sessions,
+            workspace,
+            selection,
+            prefs,
+            shared,
+            tx,
+        )
+    }
+
+    /// [`App::new`], its new sessions opening in the approval mode `approvals` holds, and
+    /// each session it creates drafted as `drafts` says.
+    fn sharing(
+        observation: Option<PreparedObservation>,
+        sessions: Sessions,
+        workspace: Rc<Path>,
+        (model, mode): (Option<&ModelRef>, Option<&ModeName>),
+        prefs: Rc<Prefs>,
+        (approvals, drafts): (Rc<Cell<Option<ApprovalMode>>>, Rc<Drafts>),
         tx: mpsc::UnboundedSender<Work>,
     ) -> Self {
         let draft = observation.is_none();
@@ -257,11 +383,7 @@ impl App {
             }) => (
                 {
                     scope = opened.and_then(scope::ScopePanel::sent);
-                    Phase::Open {
-                        observation: active,
-                        attached_draft: None,
-                        owns_root: false,
-                    }
+                    Phase::open(active, tx.clone())
                 },
                 *snapshot,
                 *projection,
@@ -271,25 +393,29 @@ impl App {
             None => (
                 Phase::Draft {
                     root: draft_root(),
-                    start: None,
+                    creation: Creation::Idle,
                 },
                 ObservationSnapshot::default(),
-                Projection::empty(&launch.identity().host),
+                Projection::empty(&drafts.catalog().catalog.profile.host),
                 None,
                 model::Budget::DEFAULT,
             ),
         };
         let selected = match &phase {
             Phase::Draft { root, .. } => root.clone(),
-            Phase::Open { observation, .. } => observation.session.root_agent().clone(),
+            Phase::Open { observation, .. } => observation.viewer.facts().root.clone(),
         };
+        // An open session's root then selects what its outline says it runs in.
+        let drafted = drafts.catalog();
         let mut app = Self {
-            model: launch.model().name(),
-            mode: launch.model().config().default_mode().clone(),
+            model: drafted.model_of(model).clone(),
+            mode: drafted.default_mode.clone(),
+            approvals,
+            drafts,
             prefs,
             phase,
-            launch,
-            ui,
+            sessions,
+            workspace,
             snapshot,
             projection,
             window,
@@ -300,16 +426,15 @@ impl App {
             views: Views::default(),
             focus: Pane::Composer,
             tree_cursor: 0,
-            unread_responses: HashSet::new(),
             tree_view: Viewport::default(),
             editor: Composer::default(),
             history: vec![],
             history_browse: None,
             queue: VecDeque::new(),
-            next_queued_id: QueuedInputId::default(),
-            queue_sender: None,
-            queue_activity_revision: 0,
-            root_failed: false,
+            next_queued_id: 0,
+            sending: VecDeque::new(),
+            refused: Vec::new(),
+            activity_revision: 0,
             paused: None,
             prompts: VecDeque::new(),
             scope,
@@ -319,10 +444,10 @@ impl App {
             peer: None,
             next_menu_id: MenuId::default(),
             draft_ticket: Ticket::default(),
-            status: super::status::StatusLog::new(tx.clone()),
             unsaved_status: Vec::new(),
             title: None,
             title_ticket: Ticket::default(),
+            grants: None,
             stage: Stage::Running,
             details: false,
             outputs: OutputStore::default(),
@@ -346,6 +471,7 @@ impl App {
             journal: Vec::new(),
         };
         app.refresh();
+        app.sync_prompts();
         if let Some(mode) = mode {
             app.select_mode(mode);
         }
@@ -357,7 +483,7 @@ impl App {
                 app.select_mode(&mode);
             }
         }
-        app.show_warnings();
+        app.show_warnings(&[]);
         app.load_title();
         if draft {
             app.open_scope_panel();
@@ -370,8 +496,8 @@ impl App {
 pub(super) mod tests {
     use super::*;
     use crate::state::{self, SavedState};
+    use crate::tests::CONFIG;
     pub(super) use crate::tests::bounded;
-    use crate::tests::{CONFIG, Fixture};
     use crate::tui::model::View;
     use crossterm::event::Event;
     use crossterm::event::KeyCode;
@@ -379,85 +505,102 @@ pub(super) mod tests {
     use crossterm::event::MouseButton;
     use crossterm::event::MouseEventKind;
     pub(super) use serde_json::json;
+    use skyhook::agent::QuestionError;
     use skyhook::agent::SessionHandle;
-    pub(super) use skyhook::agent::{Question, QuestionAnswer, QuestionOption, QuestionReply};
-    use skyhook::config::RuntimeConfig;
-    use skyhook::interaction::Prompt;
-    use skyhook::interaction::PromptKind;
-    use skyhook::session::RuntimeEvent;
-    use skyhook::session::SessionEvent;
+    use skyhook::display::Viewer;
+    use skyhook_display::Attendance::Attended;
+    pub(super) use skyhook_display::agent::{
+        Question, QuestionAnswer, QuestionOption, QuestionReply,
+    };
+    use skyhook_display::session::SessionEvent;
+    use skyhook_display::session::{ObservedEvent, RuntimeEvent};
+    use skyhook_display::{
+        CancelJob, Load, Loaded, Note, Noted, Opening, Outcome, Outline, Read, Refusal, Scripted,
+        Shutdown, StartScript, Update, Want,
+    };
     use skyhook_media::Attachment;
     use skyhook_worker::job::JobId;
     use std::sync::Arc;
-    pub(super) use tokio::sync::oneshot;
 
     impl App {
-        /// A session opened as this app opens one, its prompts asking this app.
-        pub(crate) async fn create(
-            &self,
-            opening: skyhook::product::Opening<'_>,
-        ) -> Result<skyhook::launch::OpenedSession, skyhook::launch::LaunchError> {
-            let interface = skyhook::launch::Interface::Attended(self.ui.clone());
-            self.launch.create(opening, &interface).await
+        /// A new session opened from what this app opens its sessions from, as the
+        /// launch selected its root.
+        pub(crate) async fn create(&self) -> Viewer {
+            let mut opening = new_session(&self.sessions).await;
+            if let Opening::New { mode, .. } = &mut opening {
+                *mode = Some(self.mode.clone());
+            }
+            bounded(self.sessions.open(opening)).await.unwrap()
+        }
+
+        /// The saved session `session`, opened from what this app opens its sessions
+        /// from.
+        pub(crate) async fn resume(&self, session: SessionId) -> Viewer {
+            let opening = Opening::resume(session, Attended);
+            bounded(self.sessions.open(opening)).await.unwrap()
         }
     }
 
-    /// `product`'s launch in `root` as the terminal starts one, configured by `yaml` with
-    /// its root in `permissions`.
-    pub(crate) async fn launch_of(
-        product: &impl skyhook::product::Product<Options = ()>,
-        root: &std::path::Path,
-        yaml: &str,
-        permissions: skyhook::launch::request::PermissionRequest,
-    ) -> Launch {
-        use skyhook::launch::{config::HostConfig, request::ExecutionRequest};
-        use skyhook::product::Attendance::Attended;
-        let config = skyhook::yaml::parse::<HostConfig>(yaml).unwrap();
-        let request = ExecutionRequest {
-            resume: None,
-            model: None,
-        };
-        let host = skyhook::launch::configure(product, (), config, root, &request, Attended);
-        let host = host.await.unwrap();
-        let (prefs, _) = Prefs::load(host.workspace(), "state.json");
-        let saved = prefs.saved.into_inner();
-        let remembered = (saved.model.as_ref(), saved.mode.as_ref());
-        let catalog = skyhook::remote::EmbeddedShimCatalog::default();
-        skyhook::launch::startup::prepare(host, &request, &permissions, remembered, catalog)
-            .unwrap()
+    /// Where `app`'s sessions are kept.
+    pub(crate) fn sessions_directory(app: &App) -> std::path::PathBuf {
+        crate::workspace::sessions(&app.workspace)
     }
 
+    pub(crate) use crate::tests::{new_session, served, sessions_of};
+
     impl App {
-        /// Open this app's next sessions as `product`'s, configured by `yaml` with the
-        /// root in `permissions`.
+        /// Open this app's next sessions as `product`'s, configured by `yaml`, its drafts
+        /// asked again.
         pub(crate) async fn relaunch(
             &mut self,
-            product: &impl skyhook::product::Product<Options = ()>,
+            product: &(impl skyhook::product::Product<Launch = ()> + Clone),
             yaml: &str,
-            permissions: skyhook::launch::request::PermissionRequest,
         ) {
-            let root = self.launch.workspace().to_owned();
-            self.launch = launch_of(product, &root, yaml, permissions).await;
+            self.sessions = sessions_of(product, &self.workspace, yaml).await;
+            let (host, blocked) = (product.profile().host, self.drafts.blocked.clone());
+            let drafts = Drafts::ask(&self.sessions, &host, blocked);
+            self.drafts = Rc::new(bounded(drafts).await.unwrap());
         }
 
         /// [`App::relaunch`] as Skyhook, its root in the default mode.
         pub(crate) async fn reconfigure(&mut self, yaml: &str) {
-            let permissions = skyhook::launch::request::PermissionRequest::Mode(None);
-            self.relaunch(&skyhook::product::Skyhook, yaml, permissions)
-                .await;
+            self.relaunch(&skyhook::product::Skyhook, yaml).await
         }
+    }
+
+    /// What the drafts of the product `sessions` offer first open from, blocking
+    /// `blocked`.
+    pub(crate) async fn drafts_blocking(sessions: &Sessions, blocked: ModeCapabilities) -> Drafts {
+        let product = &sessions.offered()[0].profile.host;
+        bounded(Drafts::ask(sessions, product, blocked))
+            .await
+            .unwrap()
+    }
+
+    /// [`drafts_blocking`] nothing.
+    pub(crate) async fn drafts(sessions: &Sessions) -> Drafts {
+        drafts_blocking(sessions, ModeCapabilities::empty()).await
     }
 
     pub(in super::super) async fn draft_fixture() -> (tempfile::TempDir, App) {
         let root = tempfile::tempdir().unwrap();
-        let permissions = skyhook::launch::request::PermissionRequest::Mode(None);
-        let product = skyhook::product::Skyhook;
-        let launch = launch_of(&product, root.path(), CONFIG, permissions).await;
+        let skyhook = skyhook::product::Skyhook;
+        let sessions = sessions_of(&skyhook, root.path(), CONFIG).await;
         let (tx, _) = mpsc::unbounded_channel();
         let general = "general".parse().unwrap();
-        let (ui, _) = crate::tui::shell::prompts();
         let (prefs, _) = Prefs::load(root.path(), "state.json");
-        let app = App::new(None, launch, ui, Some(&general), Rc::new(prefs), tx);
+        let prefs = Rc::new(prefs);
+        let workspace = std::fs::canonicalize(root.path()).unwrap().into();
+        let drafts = drafts(&sessions).await;
+        let app = App::new(
+            None,
+            sessions,
+            workspace,
+            (None, Some(&general)),
+            prefs,
+            drafts,
+            tx,
+        );
         // Unit fixtures must not change the user's global model preference.
         let mut saved = app.prefs.saved.borrow_mut();
         saved.model = Some("test/first".parse().unwrap());
@@ -474,79 +617,56 @@ pub(super) mod tests {
     ) -> (tempfile::TempDir, App) {
         let (root, mut app) = draft_fixture().await;
         app.budget = budget;
-        let session = app
-            .create(skyhook::product::Opening::New(None))
-            .await
-            .unwrap()
-            .session;
-        attach(&mut app, session).await;
+        let viewer = app.create().await;
+        attach(&mut app, viewer).await;
         (root, app)
     }
-    /// Recorded by a different host, reopened without its capabilities or modes.
-    pub(crate) async fn foreign_fixture() -> (tempfile::TempDir, App) {
-        use skyhook::tool::policy::AllowAll;
-        use skyhook::tool::policy::{Capability, HostCapability};
-        let (root, mut app) = draft_fixture().await;
-        let review = "example.review".parse::<HostCapability>().unwrap();
-        let report = "example.report_detailed_findings"
-            .parse::<HostCapability>()
-            .unwrap();
-        let mut other = Fixture::default();
-        other.identity.host = "other-host".parse().unwrap();
-        let mode = skyhook::launch::request::PermissionRequest::Mode(None);
-        let other_host = launch_of(&other, root.path(), CONFIG, mode).await;
-        let (owner, mut model) =
-            played::played_harness(&other_host, Arc::new(AllowAll), |builder| {
-                builder
-                    .host_capabilities([review.clone(), report.clone()].map(|name| {
-                        skyhook::tool::policy::HostCapabilityDeclaration {
-                            name,
-                            title: "Host action",
-                        }
-                    }))
-                    .modes(Default::default())
-                    .capabilities(
-                        [
-                            Capability::Read,
-                            Capability::Host(review),
-                            Capability::Host(report),
-                        ]
-                        .into_iter()
-                        .collect(),
-                    )
-            })
-            .await;
-        let session = owner.new_session().await.unwrap();
-        let asked = played::ask(&session, "Foreign prompt");
-        model.turn().await.answer("Foreign response");
-        bounded(asked).await.unwrap().unwrap();
-        session.rename(Some("Other session".into())).await.unwrap();
-        let id = session.id();
-        session.shutdown().await.unwrap();
-        session.close().await.unwrap();
-        let foreign = app
-            .create(skyhook::product::Opening::Resume(id))
-            .await
-            .unwrap()
-            .session;
-        let title = foreign.store().title().await.unwrap();
-        attach(&mut app, foreign).await;
-        app.title = title;
-        (root, app)
-    }
-
-    /// A session that approves every tool call, attached.
-    pub(crate) async fn approving_fixture() -> (tempfile::TempDir, App, SessionHandle) {
-        let (root, mut app) = draft_fixture().await;
-        app.reconfigure(&format!("{CONFIG}approve_all: true\n"))
-            .await;
-        let session = app
-            .create(skyhook::product::Opening::New(None))
-            .await
-            .unwrap()
-            .session;
-        attach(&mut app, session.clone()).await;
+    /// An app open on a played session that approves every call, and the session, which
+    /// [`asking`] asks through.
+    pub(crate) async fn asking_fixture() -> (tempfile::TempDir, App, SessionHandle) {
+        let (root, app, _, session) = played::played_fixture().await;
         (root, app, session)
+    }
+    /// Shut `app`'s session down, as leaving it does.
+    pub(crate) async fn shut_down(app: &App) {
+        shutdown(app.viewer().expect("an open session")).await;
+    }
+    /// Stop `viewer`'s session, releasing it to be opened again.
+    pub(crate) async fn shutdown(viewer: &Viewer) {
+        bounded(viewer.call(Shutdown)).await.unwrap();
+    }
+    /// Leave `message` in `agent`'s conversation as a status of `viewer`'s session.
+    pub(crate) async fn record_status(
+        viewer: &Viewer,
+        agent: AgentId,
+        message: String,
+    ) -> Result<Noted, Refusal> {
+        viewer.call(Note { agent, message }).await
+    }
+    /// Run `source` on `viewer`'s session as a host script, to its end.
+    pub(crate) async fn execute(
+        viewer: &Viewer,
+        source: impl Into<String>,
+    ) -> Result<skyhook_display::job::JobEnd, Refusal> {
+        let source = source.into();
+        let Scripted { job } = viewer.call(StartScript { source }).await?;
+        Ok(viewer.call(Outcome { job }).await?.end)
+    }
+    /// Cancel `job` of `viewer`'s session.
+    pub(crate) async fn cancel_job(
+        viewer: &Viewer,
+        job: JobId,
+    ) -> Result<skyhook_display::job::JobState, Refusal> {
+        viewer.call(CancelJob { job }).await
+    }
+    /// A session that approves every tool call, attached.
+    pub(crate) async fn approving_fixture() -> (tempfile::TempDir, App) {
+        let (root, mut app) = draft_fixture().await;
+        app.reconfigure(&format!("{CONFIG}default_approvals: allow\n"))
+            .await;
+        let viewer = app.create().await;
+        attach(&mut app, viewer).await;
+        (root, app)
     }
     /// Load `job`'s output as the UI does, shown or not.
     pub(crate) async fn fetch_output(app: &mut App, job: JobId) {
@@ -563,32 +683,40 @@ pub(super) mod tests {
             }
         }
     }
-    /// `session` observed, as opening it reads it.
-    pub(crate) async fn prepared(session: SessionHandle) -> PreparedObservation {
-        prepared_within(session, model::Budget::DEFAULT).await
+    /// `viewer`'s session observed, as opening it reads it.
+    pub(crate) async fn prepared(viewer: Viewer) -> PreparedObservation {
+        prepared_within(viewer, model::Budget::DEFAULT).await
     }
     /// [`prepared`], its windows reading and keeping `budget`.
-    async fn prepared_within(session: SessionHandle, budget: model::Budget) -> PreparedObservation {
-        crate::tests::bounded(PreparedObservation::load(session, Arc::new(()), budget))
+    async fn prepared_within(viewer: Viewer, budget: model::Budget) -> PreparedObservation {
+        crate::tests::bounded(PreparedObservation::load(viewer, budget))
             .await
             .unwrap()
     }
-    /// Every record `session` journaled, in order, read from its store.
+    /// Every record `viewer`'s session journaled, in order, read page by page.
     pub(crate) async fn journal(
-        session: &SessionHandle,
-    ) -> Vec<std::sync::Arc<skyhook::session::EventRecord>> {
+        viewer: &Viewer,
+    ) -> Vec<std::sync::Arc<skyhook_display::session::EventRecord>> {
         crate::tests::bounded(async {
-            let agents = session.store().agents().await.unwrap();
+            let agents = viewer.call(Outline).await.unwrap().agents;
             let mut records = Vec::new();
             for agent in agents.agents {
-                let mut page = Some(skyhook::session::Page::First);
+                let mut page = Some(skyhook_display::session::Page::First);
                 let size = model::Budget::DEFAULT.page;
                 while let Some(read) = page {
-                    let store = session.store();
-                    let read = store.transcript(&agent.agent, read, size).await;
-                    let read = read.unwrap();
-                    page = (read.records.len() == size)
-                        .then(|| skyhook::session::Page::After(read.first + size as u64 - 1));
+                    let load = Load {
+                        agent: agent.agent.clone(),
+                        want: Want::Transcript(read),
+                        page: size,
+                        list: size,
+                    };
+                    let Loaded { read, .. } = viewer.call(load).await.unwrap();
+                    let Read::Transcript(_, read) = read else {
+                        panic!("a transcript page");
+                    };
+                    page = (read.records.len() == size).then(|| {
+                        skyhook_display::session::Page::After(read.first + size as u64 - 1)
+                    });
                     records.extend(read.records);
                 }
             }
@@ -599,10 +727,10 @@ pub(super) mod tests {
     }
     /// What the app shows of one agent's conversation, read whole from a store.
     pub(crate) struct Whole {
-        pub(crate) live: skyhook::session::ObservationSnapshot,
+        pub(crate) live: skyhook_display::session::ObservationSnapshot,
         pub(crate) window: model::Window,
         pub(crate) projection: Projection,
-        pub(crate) config: RuntimeConfig,
+        pub(crate) catalog: Arc<Catalog>,
     }
 
     impl Whole {
@@ -632,21 +760,25 @@ pub(super) mod tests {
                 presentation,
                 outputs,
                 unsaved: &[],
-                config: &self.config,
+                catalog: &self.catalog,
             }
         }
     }
 
-    /// What the app shows of `agent`'s conversation, read whole from `session`'s store:
-    /// its live slice, every page of it, and every agent's summary.
-    pub(crate) async fn read(app: &App, session: &SessionHandle, agent: &AgentId) -> Whole {
+    /// What `app` shows of `agent`'s conversation, read whole from its session's
+    /// store: its live slice, every page of it, and every agent's summary.
+    pub(crate) async fn read(app: &App, agent: &AgentId) -> Whole {
         crate::tests::bounded(async {
-            let prepared = prepared(session.clone()).await;
+            let viewer = app.viewer().unwrap();
+            let prepared = prepared(viewer.clone()).await;
+            let (window, read) = pages::whole(viewer, agent).await.unwrap();
+            let mut projection = *prepared.shown.projection;
+            projection.read(read);
             Whole {
                 live: *prepared.shown.snapshot,
-                window: pages::whole(session, agent).await.unwrap(),
-                projection: *prepared.shown.projection,
-                config: app.launch.model().config().clone(),
+                window,
+                projection,
+                catalog: app.catalog().clone(),
             }
         })
         .await
@@ -655,11 +787,11 @@ pub(super) mod tests {
     /// The viewed conversation as a fresh build shows it once `app` has applied every
     /// record: its pages read whole from the store, beside what `app` holds live.
     pub(crate) async fn whole_entries(app: &mut App, details: bool) -> Vec<Entry> {
-        let session = app.session().unwrap().clone();
-        let newest = journal(&session).await.last().map(|record| record.sequence);
+        let viewer = app.viewer().unwrap().clone();
+        let newest = journal(&viewer).await.last().map(|record| record.sequence);
         let applied = |app: &App| Some(app.snapshot.applied) >= newest;
         played::observe_until(app, applied).await;
-        let mut read = read(app, &session, &app.selected).await;
+        let mut read = read(app, &app.selected).await;
         read.live = app.snapshot.clone();
         read.entries(&app.outputs, details)
     }
@@ -679,16 +811,11 @@ pub(super) mod tests {
         })
         .await;
     }
-    /// Replace a draft fixture with one opened on `session`.
-    /// `session` attached to `app`, its windows reading and keeping `app`'s budget.
-    pub(crate) async fn attach(app: &mut App, session: SessionHandle) {
-        let observation = prepared_within(session, app.budget).await;
-        *app = app.sibling(
-            Some(observation),
-            app.launch.clone(),
-            app.ui.clone(),
-            app.tx.clone(),
-        );
+    /// `viewer`'s session attached to `app`, its windows reading and keeping `app`'s
+    /// budget.
+    pub(crate) async fn attach(app: &mut App, viewer: Viewer) {
+        let observation = prepared_within(viewer, app.budget).await;
+        *app = app.sibling(Some(observation), app.sessions.clone(), app.tx.clone());
     }
     /// A 1x1 PNG.
     pub(super) fn png() -> Vec<u8> {
@@ -723,23 +850,23 @@ pub(super) mod tests {
             presentation,
             outputs: &app.outputs,
             unsaved: &app.unsaved_status,
-            config: app.launch.model().config(),
+            catalog: &app.catalog(),
         };
         model::entries(inputs, true)
     }
-    /// An app of its own viewing `session`'s `tab`, its first page loaded.
-    pub(crate) async fn viewing(session: &SessionHandle, tab: Tab) -> (tempfile::TempDir, App) {
-        viewing_within(session, tab, model::Budget::DEFAULT).await
+    /// An app of its own viewing the `tab` of `viewer`'s session, its first page loaded.
+    pub(crate) async fn viewing(viewer: &Viewer, tab: Tab) -> (tempfile::TempDir, App) {
+        viewing_within(viewer, tab, model::Budget::DEFAULT).await
     }
     /// [`viewing`], its windows reading and keeping `budget`.
     pub(crate) async fn viewing_within(
-        session: &SessionHandle,
+        viewer: &Viewer,
         tab: Tab,
         budget: model::Budget,
     ) -> (tempfile::TempDir, App) {
         let (root, mut app) = draft_fixture().await;
         app.budget = budget;
-        attach(&mut app, session.clone()).await;
+        attach(&mut app, viewer.clone()).await;
         app.tab = tab;
         settled(&mut app).await;
         (root, app)
@@ -760,25 +887,66 @@ pub(super) mod tests {
         })
         .await;
     }
+    /// Ask the session what `app`'s viewed agent holds, as drawing the sidebar does,
+    /// and apply its answer.
+    pub(crate) async fn grants_read(app: &mut App) {
+        let mut work = capture_work(app);
+        app.grants = None;
+        app.read_grants();
+        bounded(async {
+            while app.grants().is_none() {
+                let work = work.recv().await.expect("work channel open");
+                app.work(work);
+            }
+        })
+        .await;
+    }
+    /// What `app` sends as work from now on, its line opened again to report there.
     pub(crate) fn capture_work(app: &mut App) -> mpsc::UnboundedReceiver<Work> {
         let (tx, rx) = mpsc::unbounded_channel();
         app.tx = tx;
+        if let Phase::Open {
+            observation, line, ..
+        } = &mut app.phase
+        {
+            *line = line::open(observation.viewer.clone(), app.tx.clone());
+        }
         rx
+    }
+    /// Hold what `app` tells and asks of its session until `release` is sent, then pass
+    /// it on in order.
+    pub(crate) fn hold_line(app: &mut App) -> tokio::sync::oneshot::Sender<()> {
+        let (held, mut asked) = mpsc::unbounded_channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let Phase::Open { line, .. } = &mut app.phase else {
+            panic!("an open session");
+        };
+        let line = std::mem::replace(line, held);
+        tokio::spawn(async move {
+            let _ = released.await;
+            while let Some(ask) = asked.recv().await {
+                let _ = line.send(ask);
+            }
+        });
+        release
     }
     /// Observe records until a title change, which is returned.
     pub(super) async fn next_title_change(app: &mut App) -> SessionEvent {
         bounded(async {
             loop {
-                let event = app.recv_observation().await.expect("observation open");
-                let title = match &event.event {
-                    RuntimeEvent::Record(record) => matches!(
+                let update = app.recv_observation().await.expect("observation open");
+                let title = match &update {
+                    Update::Event(ObservedEvent {
+                        event: RuntimeEvent::Record(record),
+                        ..
+                    }) => matches!(
                         record.event,
                         SessionEvent::TitleSet { .. } | SessionEvent::TitleCleared
                     )
                     .then(|| record.event.clone()),
                     _ => None,
                 };
-                app.observe(event);
+                app.observe(update);
                 if let Some(title) = title {
                     return title;
                 }
@@ -800,12 +968,13 @@ pub(super) mod tests {
     pub(super) fn key(app: &mut App, code: KeyCode, modifiers: M) {
         app.event(Event::Key(KeyEvent::new(code, modifiers)));
     }
-    pub(crate) fn question(
+    pub(crate) async fn question(
         app: &mut App,
+        asks: &SessionHandle,
         prompt: String,
         options: Vec<QuestionOption>,
     ) -> QuestionReceiver {
-        questions(app, false, vec![("answer", &prompt, options)])
+        questions(app, asks, false, vec![("answer", &prompt, options)]).await
     }
     /// A reply answering each question header with plain text.
     pub(super) fn texts(answers: &[(&str, &str)]) -> QuestionReply {
@@ -833,44 +1002,116 @@ pub(super) mod tests {
             multiple: false,
         }
     }
-    pub(super) fn questions(
+    pub(super) async fn questions(
         app: &mut App,
+        asks: &SessionHandle,
         background: bool,
         questions: Vec<(&str, &str, Vec<QuestionOption>)>,
     ) -> QuestionReceiver {
         let questions = questions
             .into_iter()
             .map(|(header, prompt, options)| titled(header, prompt, options));
-        asking(app, background, questions.collect())
+        asking(app, asks, background, questions.collect()).await
     }
-    /// Have the root ask `questions` as one batch.
-    pub(crate) fn asking(
+    /// Have the root ask `questions` of whoever attends its session as one batch, from a
+    /// host script of `asks`, each in the background where `background` says, and
+    /// observe until `app` is asked.
+    pub(crate) async fn asking(
         app: &mut App,
+        asks: &SessionHandle,
         background: bool,
         questions: Vec<Question>,
     ) -> QuestionReceiver {
-        let (reply, receiver) = oneshot::channel();
-        app.prompt(Prompt {
-            id: 1,
-            kind: PromptKind::Questions {
-                questions,
-                agent: app.session().unwrap().root_agent().clone(),
-                background,
-                reply,
-            },
+        let headers: Vec<_> = questions
+            .iter()
+            .map(|question| question.header.clone())
+            .collect();
+        let questions = serde_json::to_string(&questions).unwrap();
+        let session = asks.clone();
+        let answer = tokio::spawn(async move {
+            let answers = match background {
+                false => format!(
+                    "return await Promise.all({questions}.map(async question => \
+                     (await tool.ask(question)).unwrap()));"
+                ),
+                true => {
+                    let source = format!(
+                        "return await Promise.all({questions}.map(async question => \
+                         (await tool.ask({{...question, bg: true}})).id));"
+                    );
+                    let jobs = scripted(&session, source).await?;
+                    let jobs: Vec<JobId> = serde_json::from_value(jobs).unwrap();
+                    ended(&session, &jobs).await;
+                    let jobs = serde_json::to_string(&jobs).unwrap();
+                    format!(
+                        "return await Promise.all({jobs}.map(async job => \
+                         (await tool.jobs({{job}})).unwrap()));"
+                    )
+                }
+            };
+            let answers = scripted(&session, answers).await?;
+            let answers: Vec<QuestionAnswer> = serde_json::from_value(answers).unwrap();
+            Ok(headers.into_iter().zip(answers).collect())
         });
-        receiver
+        asked(app).await;
+        QuestionReceiver {
+            session: asks.clone(),
+            answer,
+        }
     }
-    /// The agent's view of a question batch.
-    pub(crate) type QuestionReceiver =
-        oneshot::Receiver<Result<QuestionReply, skyhook::interaction::Dismissed>>;
-    /// Whether a reply is still outstanding.
-    pub(super) trait Pending {
-        fn is_pending(&mut self) -> bool;
+    /// What the host script `source` returns on `session`.
+    async fn scripted(
+        session: &SessionHandle,
+        source: String,
+    ) -> Result<serde_json::Value, QuestionError> {
+        let ran = session.run_script(source).await;
+        let ran = ran.map_err(|error| QuestionError::Failed(error.to_string()))?;
+        let value = ran.value.get("value").cloned();
+        value.ok_or_else(|| QuestionError::Failed(ran.value.to_string()))
     }
-    impl<T> Pending for oneshot::Receiver<T> {
-        fn is_pending(&mut self) -> bool {
-            matches!(self.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+    /// Once each of `jobs` of `session` has ended.
+    async fn ended(session: &SessionHandle, jobs: &[JobId]) {
+        let mut observed = session.store().observe();
+        loop {
+            let ended =
+                |job| (observed.snapshot.jobs.get(job)).is_some_and(|job| job.state.is_terminal());
+            if jobs.iter().all(ended) {
+                return;
+            }
+            match observed.updates.recv().await {
+                Ok(update) => drop(observed.snapshot.apply(update)),
+                Err(_) => observed = session.store().observe(),
+            }
+        }
+    }
+    /// Observe until the session asks `app` something more.
+    pub(crate) async fn asked(app: &mut App) {
+        let held = app.prompts.len();
+        played::observe_until(app, |app| app.prompts.len() > held).await;
+    }
+    /// The asker's view of a question batch: its answer, once it has one.
+    pub(crate) struct QuestionReceiver {
+        session: SessionHandle,
+        answer: tokio::task::JoinHandle<Result<QuestionReply, QuestionError>>,
+    }
+    impl QuestionReceiver {
+        /// Give up asking: each ask still open is cancelled, which withdraws it.
+        pub(crate) fn abort(self) {
+            self.answer.abort();
+            let session = self.session;
+            tokio::spawn(async move {
+                let jobs = session.store().observe().snapshot.jobs.into_values();
+                for ask in jobs.filter(|job| job.spec.tool == "ask" && !job.state.is_terminal()) {
+                    let _ = session.cancel_job(ask.id).await;
+                }
+            });
+        }
+    }
+    impl std::future::IntoFuture for QuestionReceiver {
+        type Output = Result<Result<QuestionReply, QuestionError>, tokio::task::JoinError>;
+        type IntoFuture = tokio::task::JoinHandle<Result<QuestionReply, QuestionError>>;
+        fn into_future(self) -> Self::IntoFuture {
+            self.answer
         }
     }
     pub(super) fn draw_buffer(app: &mut App) -> ratatui::buffer::Buffer {
@@ -923,20 +1164,16 @@ pub(super) mod tests {
     pub(crate) async fn recv(rx: &mut mpsc::UnboundedReceiver<Work>) -> Work {
         bounded(rx.recv()).await.expect("work channel open")
     }
-    /// Apply work until every preference save `app` started has finished, returning
-    /// the state file as they left it.
-    pub(crate) async fn prefs_saved(
-        app: &mut App,
-        rx: &mut mpsc::UnboundedReceiver<Work>,
-    ) -> SavedState {
-        while !app.prefs.written() {
-            let work = recv(rx).await;
-            app.work(work);
-        }
+    /// The state file once every preference save `app` started has finished.
+    pub(crate) async fn prefs_saved(app: &App) -> SavedState {
+        // A successful save tells the app nothing: its writer going idle is all there is.
+        bounded(async {
+            while !app.prefs.written() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
         state::load(&app.prefs.path).0
-    }
-    pub(super) fn pending(response: &mut impl Pending) -> bool {
-        response.is_pending()
     }
     /// Press `Ctrl+X` followed by `code`.
     pub(super) fn chord(app: &mut App, code: KeyCode) {
@@ -951,9 +1188,8 @@ pub(super) mod tests {
     }
     /// Run a script to completion and observe what the app is told of it.
     pub(crate) async fn run_script(app: &mut App, source: &str) {
-        let session = app.session().unwrap().clone();
-        let script = session.run_script(source).await.unwrap();
-        drop(script);
+        let viewer = app.viewer().unwrap().clone();
+        execute(&viewer, source).await.unwrap();
         let done = |app: &App| {
             app.snapshot
                 .jobs
@@ -964,7 +1200,7 @@ pub(super) mod tests {
     }
     pub(crate) fn job_named(app: &App, tool: &str) -> JobId {
         let mut jobs = app.snapshot.jobs.values();
-        jobs.find(|job| job.tool == tool).unwrap().id
+        jobs.find(|job| job.spec.tool == tool).unwrap().id
     }
     /// Show `message` unsaved in `app`'s root conversation, after its entry `after`.
     pub(crate) fn unsaved_at(app: &mut App, after: Option<u64>, message: &str) {
@@ -985,10 +1221,8 @@ pub(super) mod tests {
     }
     /// Startup warnings are shown once and survive rebuilds.
     async fn assert_startup_warnings_ui_only(app: &mut App) {
-        let session = app.session().unwrap().clone();
-        let warnings = session.warnings().to_vec();
+        let (warnings, root) = (app.snapshot.warnings.clone(), app.root_agent().clone());
         assert!(!warnings.is_empty());
-        let root = session.root_agent().clone();
         for warning in &warnings {
             let status = format!("Startup warning: {warning}");
             assert!(unsaved(app, &root).contains(&status));
@@ -1003,52 +1237,76 @@ pub(super) mod tests {
             }
         }
     }
+    /// A tethered terminal's server starts on its catalog's defaults, so a remembered
+    /// model and mode reach a new session only here, and only where the catalog offers
+    /// them.
+    #[tokio::test]
+    async fn a_draft_starts_on_a_remembered_selection_where_offered() {
+        let root = tempfile::tempdir().unwrap();
+        let modes = "modes:\n  ops:\n    capabilities: [read]\n";
+        let yaml = crate::tests::models(&["second"]) + modes;
+        let sessions = sessions_of(&skyhook::product::Skyhook, root.path(), &yaml);
+        let sessions = sessions.await;
+        let workspace: Rc<Path> = std::fs::canonicalize(root.path()).unwrap().into();
+        for (remembered, started) in [
+            (("test/second", "ops"), ("test/second", "ops")),
+            (("test/removed", "removed"), ("test/first", "general")),
+        ] {
+            let model: ModelRef = remembered.0.parse().unwrap();
+            let mode: ModeName = remembered.1.parse().unwrap();
+            let (prefs, _) = Prefs::load(root.path(), "state.json");
+            let (tx, _) = mpsc::unbounded_channel();
+            let selection = (Some(&model), Some(&mode));
+            let (sessions, workspace) = (sessions.clone(), workspace.clone());
+            let drafts = drafts(&sessions).await;
+            let app = App::new(
+                None,
+                sessions,
+                workspace,
+                selection,
+                Rc::new(prefs),
+                drafts,
+                tx,
+            );
+            let app = (app.model.to_string(), app.mode.to_string());
+            assert_eq!(app, (started.0.to_owned(), started.1.to_owned()));
+        }
+    }
     #[tokio::test]
     async fn startup_warnings_are_ui_only_on_initial_started_and_resumed_sessions() {
         let (_root, mut draft) = draft_fixture().await;
-        let missing_command = draft.launch.workspace().join("missing-mcp-server");
+        let missing_command = draft.workspace.join("missing-mcp-server");
         draft
             .reconfigure(&format!(
                 "{CONFIG}mcp:\n  unavailable:\n    transport: stdio\n    start_command: [{}]\n    startup_timeout_secs: 1",
                 serde_json::to_string(&missing_command.to_string_lossy()).unwrap(),
             ))
             .await;
-        let session = draft
-            .create(skyhook::product::Opening::New(None))
-            .await
-            .unwrap()
-            .session;
-        let id = session.id();
+        let viewer = draft.create().await;
+        let id = viewer.facts().id;
         let (tx, _) = mpsc::unbounded_channel();
-        let observation = prepared(session.clone()).await;
+        let observation = prepared(viewer.clone()).await;
+        let drafts = drafts(&draft.sessions).await;
         let mut initial = App::new(
             Some(observation),
-            draft.launch.clone(),
-            draft.ui.clone(),
-            Some(&"general".parse().unwrap()),
+            draft.sessions.clone(),
+            draft.workspace.clone(),
+            (None, Some(&"general".parse().unwrap())),
             draft.prefs.clone(),
+            drafts,
             tx,
         );
         assert_startup_warnings_ui_only(&mut initial).await;
-        draft.session_started(prepared(session.clone()).await);
+        draft.session_started(prepared(viewer.clone()).await);
         assert_startup_warnings_ui_only(&mut draft).await;
-        session.shutdown().await.unwrap();
-        session.close().await.unwrap();
-        let mut resumed = draft.sibling(
-            None,
-            draft.launch.clone(),
-            draft.ui.clone(),
-            draft.tx.clone(),
-        );
-        drop((initial, draft, session));
+        shutdown(&viewer).await;
+        let mut resumed = draft.sibling(None, draft.sessions.clone(), draft.tx.clone());
+        // Every viewer of the closed session leaves before it is opened again.
+        drop((initial, draft, viewer));
 
-        let session = resumed
-            .create(skyhook::product::Opening::Resume(id))
-            .await
-            .unwrap()
-            .session;
-        attach(&mut resumed, session).await;
+        let viewer = resumed.resume(id).await;
+        attach(&mut resumed, viewer).await;
         assert_startup_warnings_ui_only(&mut resumed).await;
-        resumed.session().unwrap().shutdown().await.unwrap();
+        shut_down(&resumed).await;
     }
 }

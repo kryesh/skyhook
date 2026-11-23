@@ -39,12 +39,12 @@ models:
     hint: Prefer for focused code exploration.
 
 shortlist: high
-live: ask
 ```
 
 The first configured orchestrator model is the companion's default model; an explicit `--model`
 or the remembered model takes precedence. The root agent always runs in the `orchestrate` mode:
-the terminal offers no mode switch; children take their modes from the agent tool.
+the terminal offers no mode switch and the command line takes no `--mode`; children take their
+modes from the agent tool.
 
 `shortlist` is the CVSS 4.0 severity a candidate's review must score it at to go on to a
 verdict; it defaults to `high`.
@@ -52,11 +52,8 @@ CVSS keeps an authenticated-user flaw with limited impact below that line, so se
 for web and other logic-heavy targets where such findings matter. The severity a candidate is
 assessed at is the impact if its unresolved conditions hold, so uncertainty never lowers it.
 `workers` is how many agents the orchestrator's scheduler runs at once (default 6). It
-is the default for a new run; the run keeps what it started with, and a later launch's
-`--workers` can change it. It guides the agents and is not an enforced cap.
-`live` decides whether agents work against a running target, probing it and demonstrating
-findings: `ask`, `yes` or `no`; omitting it asks interactively and defaults to `no` in batch
-mode. See [`security.example.yaml`](https://github.com/kryesh/skyhook/blob/main/security.example.yaml)
+is the default for a new run; the run keeps what it started with. It guides the agents and is
+not an enforced cap. See [`security.example.yaml`](https://github.com/kryesh/skyhook/blob/main/security.example.yaml)
 for the complete shape.
 
 Security settings can also add MCP servers (replacing same-named `config.yaml` entries) and
@@ -64,7 +61,7 @@ override embedded modes. A `modes` entry replaces that named embedded mode **who
 its capabilities, instructions, and delegation hint. A parent must hold every capability its
 child mode needs, which is why `orchestrate` holds `exec` and `network`. Every embedded mode holds
 `read`, `mcp` and `agents`; the table below lists what each adds. All of them stay subject to the
-usual approvals, and `targets` is granted by none. The companion declares five
+usual approvals, and `targets` is granted by none. The companion declares six
 capabilities, which follow the same ceiling and delegation rules as built-ins:
 
 - `security.research` permits recording research: components, states, paths, premises,
@@ -77,30 +74,47 @@ capabilities, which follow the same ceiling and delegation rules as built-ins:
   the modes it launches, and `orchestrate`, which launches them, hold it.
 - `security.coordinate` permits scheduling the run and writing its reports out; only
   `orchestrate` holds it.
+- `security.live` permits [live work](#live-work-and-reporting) against a running target.
+  The modes whose work can need it hold it, with the parents that launch them; blocking it
+  keeps a session from live work.
 
 | Embedded mode | Security capabilities | Additional built-in capabilities |
 | --- | --- | --- |
 | `orchestrate` (root) | every security capability | `write`, `exec`, `network` |
 | `target` | `security.research` | `network` |
-| `settle`, `chain` | `security.research`, `security.scheduled` | `exec`, `network` |
+| `inventory`, `settle`, `chain` | `security.research`, `security.scheduled`, `security.live` | `exec`, `network` |
 | `sweep-part` | `security.research` | none |
-| `paths`, `entries`, `trace` | `security.research` | `exec`, `network` |
+| `entries` | `security.research`, `security.live` | `exec`, `network` |
+| `trace` | `security.research` | `exec`, `network` |
 | `sweep`, `check` | `security.research`, `security.scheduled` | none |
-| `probe` | `security.research`, `security.scheduled` | `write`, `exec`, `network` |
-| `validate` | `security.research`, `security.scheduled`, `security.verdict` | `exec`, `network` |
-| `environment` | `security.research` | `write`, `exec`, `network` |
-| `poc` | `security.research`, `security.scheduled`, `security.test` | `write`, `exec`, `network` |
+| `probe` | `security.research`, `security.scheduled`, `security.live` | `write`, `exec`, `network` |
+| `validate` | `security.research`, `security.scheduled`, `security.verdict`, `security.live` | `exec`, `network` |
+| `environment` | `security.research`, `security.live` | `write`, `exec`, `network` |
+| `poc` | `security.research`, `security.scheduled`, `security.test`, `security.live` | `write`, `exec`, `network` |
 | `report` | `security.research`, `security.scheduled`, `security.verdict` | `write`, `exec`, `network` |
 
-`entries` holds `exec` and `network` for binary images and live enumeration, which most
-`entries` agents, reading one code file, never use; `paths` holds them to launch `entries`. A
+`orchestrate` cannot run without `read`, `agents`, `write`, `security.research`,
+`security.scheduled`, `security.coordinate`, `security.verdict` and `security.test`: blocking any
+of them is refused, and so is a `modes.orchestrate` entry without one, where its capabilities
+are written. What a configured `orchestrate` lacks of the rest (`exec`, `network`, `mcp`,
+`targets`, `security.live`) no mode of the session holds, as a block removes it; unlike a block,
+which the session keeps, this follows the `security.yaml` read each time the session opens. Every
+other mode needs `read` and `security.research`; those the scheduler launches need
+`security.scheduled`, `validate` and `report` need `security.verdict`, and `report` needs
+`write`. `probe` needs `exec`, or `security.live` and `network`; `environment` needs
+`security.live` and one of `exec` and `network`, and `poc` needs those and `security.test`. A
+mode left short of what it needs, by a block or by its own entry, is not offered, and a warning
+says so when the session starts.
+
+`inventory` and `entries` hold `exec` and `network` for binary images and live enumeration,
+which an agent reading code never uses; `inventory` holds them to launch `entries` too. A
 `settle` agent deciding a premise the code alone
-cannot decide may, under a live policy, run a bounded experiment or measurement in a recorded
+cannot decide may, in a session working live, run a bounded experiment or measurement in a recorded
 environment, or have a child run it, and decide the premise from what it observed against its
 control.
 
 How far a child may delegate is set by its launch's depth. The embedded templates launch
-coordinators (`sweep`, `check`, `probe`, `validate`, `poc`) with depth 2 and every other mode with depth
+coordinators (`inventory`, `sweep`, `check`, `probe`, `validate`, `poc`) with depth 2 and every other mode with depth
 1, so any agent can delegate part of its work or a focused check when it is more than it can
 cover well; agents may choose otherwise.
 
@@ -113,17 +127,21 @@ what it cannot read by what its material shows, and records the deployment premi
 request settles, among them one per actor's intended capabilities, per build or configuration
 option and per platform the code branches on, and each interface in scope under a short name;
 when your scope includes dependencies, it records each locked version a published advisory
-affects as a flaw at its manifest entry. Under a live policy, when the map
-records interfaces, the orchestrator arranges an environment serving them before `paths`, under
-`ask` once you approve its scope. `paths` has an `entries` child record the entries of each file
-and of each interface an environment serves as paths, the input states taken in there, and the
-other states its code reads or writes, with each path's accesses. It then merges paths recording
-one entry and states recording one storage, links the input states no child placed, and
-completes each path from the target's first code the input reaches through every stage that
-handles it.
+affects as a flaw at its manifest entry. In a session working live, when the map
+records interfaces, the orchestrator arranges an environment serving them before the scheduler
+starts. `target` says of each component whether it receives external input, and each such
+component gets one `inventory` look, which the scheduler starts like any other work: it records
+the entries an actor can drive in the component's code, and in its interfaces an environment
+serves, as paths from the target's first code the input reaches through every stage that handles
+it, the input states taken in there, and the other states its code reads or writes, with each
+path's accesses. A component too large for one agent is split by its look into groups of files
+it chooses, each recorded by an `entries` child told what is already recorded there. The look
+then merges paths recording one entry and states recording one storage, links the input states
+its children left unlinked, and marks the component `inventoried`.
 
-The components recorded outside scheduled work, by `target` and `paths` with its `entries`
-children, are the run's **scope**. A path is in scope while its entry step lies in one of them,
+The components recorded outside scheduled work, by `target`, are the run's **scope**. A look
+records no component: it names in its reply the files no component owns, and the orchestrator
+has `target` map them, each new component owing a look of its own. A path is in scope while its entry step lies in one of them,
 by the step's component or the component owning its file. `target` records the exclusions in
 your request as failing deployment premises and maps none of the excluded code. Every task
 begins with the scope: the mapped components, their interfaces, and the deployment premises,
@@ -136,9 +154,10 @@ is one. A state an in-scope path
 accesses too is checked as before. The synthesis and the Research page count the paths and
 candidates outside the scope.
 
-After `paths`, one scheduler runs every phase together within `workers`: each subject starts as
+One scheduler runs every phase together within `workers`: each subject starts as
 soon as its own prerequisites are met rather than when a whole phase ends. Ready work starts in
-pipeline order — sweeps, probes and checks, settles and chains, reviews, tests, reports — and
+pipeline order — inventory looks, sweeps, probes and checks, settles and chains, reviews, tests,
+reports — and
 later work waits only on earlier-stage work, ready or running, that touches it;
 unrelated later work fills the remaining slots. Sweeps, checks, settles, chains and reviews go
 out in bundles, one child each: the sweeps of the paths keyed on the same state, a path's key being the handed state it reads
@@ -148,34 +167,43 @@ instance goes together (a path accessing neither is swept alone, and paths shari
 state stay in their own bundles); the checks of a handed state and of the instance states
 written on the paths accessing it, so a value handed back is checked with what its producers
 leave in the instance the next call resumes from (an instance state goes with the handed state
-its writer paths access that the most paths access, and alone when they access none); a path's settles (its own premises, those of the
-flaws on it, and what each rests on) or chains, where work on a stage several paths share goes
-with the lowest-numbered one and a premise goes with the path of the premises resting on it; and
-the reviews of one root flaw's candidates. Work on a node that running
+its writer paths access that the most paths access, and alone when they access none); the settles
+of a premise, the premises resting on it, those sharing a flaw with it, those of the chain of
+each live candidate resting on it and those of the flaws in the same function, binary symbol or
+interface operation as one of its flaws, each with what it rests on; the chains of a flaw, the
+flaws a live candidate holds with it, those sharing a code premise with it and those in the same
+function, binary symbol or interface operation (a site in no named function or symbol joins none
+by place); and the reviews of one root flaw's candidates. Work on a node that running
 work is about
 waits for it, so one agent works a node at a time and the next starts with its findings in view.
+Work on a candidate is about the candidate, its chain's flaws and the premises of its chain still
+open to decision, code premises undecided or owed a settle; running work on the rest (decided
+and owed no settle, or about the deployment) holds none of it back.
 
 | Phase | Subject | Owed while | Mode |
 | --- | --- | --- | --- |
-| Sweep | path | it is unswept and one of its reads of a recorded input or handed state (what its caller supplies, such as an instance handle) sits in code; a path is swept once, and a later correction of its steps owes nothing; marking it unswept offers its sweep again | `sweep` (long paths in `sweep-part` stretches) |
-| Probe | path | it is unswept, it reads a recorded input or handed state but none in code, and the launch does live work and an environment for any candidate serves each interface it reads one on, or it reads them only in binaries; a new environment for any candidate serving one of those interfaces (any one, for binaries only), unless recorded within a probe, gives an unswept probe fresh tries | `probe` |
-| Check | instance or handed state | no check is recorded, its latest was recorded outside a check of it, or an access, edit or merge came after it outside that check, or a premise its checks rest on was decided failing or contradicted since (one decided holding owes nothing); ready once no path recorded before the state's latest access, edit or merge outside its checks owes a pending sweep, whether or not it accesses the state; a path recorded since does not hold it back, as the accesses its sweep records owe the check again | `check` |
-| Settle | code premise | it is undecided, disputed since its decision (by a differing proposal or contradicting evidence), or decided while a premise it rests on has been decided, either way, or disputed since that decision; and a live flaw, unretracted path or recorded state's check relies on it or on a premise resting on it; the review of a candidate whose chain rests on it decides it as its settle does | `settle` |
-| Chain | flaw | it is suspected, or refuted but disputed, or confirmed and something it rests on changed, and no live candidate (one not standing disproved or excluded) holds it or it carries a proposal; or it is not refuted, it leaves a recorded state wrong, and no chain of it began since what its chain rests on last changed, an access of that state included, so a reader recorded since owes it one more look whatever its candidates; ready once no path stepping through its component or reading a state it leaves wrong owes a pending sweep or probe, and no such state a pending check | `chain` |
-| Review | candidate | no assessment stands, or one at or above the shortlist does and no verdict stands, or an assessment or verdict recorded outside its review proposes another; one assessed below the shortlist needs no verdict; ready once no path it performs owes a pending sweep or probe and no premise of its chain is undecided while its settle is pending or the user is asked it | `validate` (each shortlisted candidate traced by a `trace` child) |
-| Test | candidate | it is validated, not noted, untested or reopened, and leads its root group; or it is unproven, untested or reopened, and an undecided code premise of its chain whose settle is exhausted has no more severe unproven candidate resting on it, or as severe and older, whose test is not exhausted; or its latest test is pending | `poc` |
+| Inventory | component | it was mapped outside scheduled work, receives external input and is recorded, and no look of it marked it `inventoried`, or a file or interface was given to it since, outside its looks, or an environment for any candidate serving one of its interfaces was recorded since, or it is merged into or its status changes; an edit of its title or body owes nothing; also while a leftover holds, an input state at one of its files' code or images or on one of its interfaces that no path reads, or an unswept path of one step into it created or edited since its last look other than by its own sweep or probe, until two looks leave it; looks go to the component the most unswept paths step through first, then in map order; a later look is told what re-owed it, and works only that | `inventory` (a large component in `entries` parts) |
+| Sweep | path | it is unswept and one of its reads of a recorded input or handed state (what its caller supplies, such as an instance handle) sits in code; a path is swept once, and a later correction of its steps owes nothing; marking it unswept offers its sweep again; ready once no component it steps through owes a look still to be tried, live or not exhausted | `sweep` (long paths in `sweep-part` stretches) |
+| Probe | path | it is unswept, it reads a recorded input or handed state but none in code, each interface it reads one on is served by an environment for any candidate and the session's `probe` holds `security.live` and `network`, and if it reads one in a binary, `probe` holds `exec`; a new environment for any candidate serving one of those interfaces (any one, for binaries only), unless recorded within a probe, gives an unswept probe fresh tries; ready as a sweep is, once its components' looks are done or exhausted | `probe` |
+| Check | instance or handed state an unretracted path reads or writes | no check is recorded, its latest was recorded outside a check of it, or an access, edit or merge came after it outside that check, or a premise its checks rest on was decided failing or contradicted since (one decided holding owes nothing); ready once no path that reads or writes the state owes a sweep or probe still to be tried, one held for a look included; an access recorded later, by a sweep or anywhere else, owes the check again; an entry a check finds that no path records is recorded at its entry with the access seen, and its component's look completes it | `check` |
+| Settle | code premise | it is undecided, disputed since its decision (by a differing proposal or contradicting evidence), or decided while a premise it rests on has been decided, either way, or disputed since that decision; and a live flaw or unretracted path relies on it or on a premise resting on it, or a recorded state's check does once it is disputed; the review of a candidate whose chain rests on it decides it as its settle does; settles go to the premises the most work waits on first, through them or a premise resting on them: those an owed review waits on, then those a live flaw depends on, then the rest | `settle` |
+| Chain | flaw | it is suspected, or refuted but disputed, or confirmed and something it rests on changed, and no live candidate (one not standing disproved or excluded) holds it or it carries a proposal; or it is not refuted, it leaves a recorded state wrong, and no chain of it began, or a path's read of that state was recorded since its last chain began, a state merged into it bringing its readers, so a new reader owes it one more look whatever its candidates; ready once no path stepping through its component or reading a state it leaves wrong owes a pending sweep or probe, and no such state a pending check | `chain` |
+| Review | candidate | no assessment stands, or one at or above the shortlist does and no verdict stands, or an assessment or verdict recorded outside its review proposes another; one assessed below the shortlist needs no verdict; ready once no path it performs owes a pending sweep or probe and no premise of its chain is undecided while its settle is pending or the user is asked it and has not left it open | `validate` (each shortlisted candidate traced by a `trace` child) |
+| Test | candidate | it is validated, or conditional (unproven only on deployment premises you left open), not noted, untested or reopened, and leads its root group, or it is unproven, untested or reopened, and an undecided code premise of its chain whose settle is exhausted has no more severe unproven candidate resting on it, or as severe and older, whose test is not exhausted | `poc` |
 | Report | root flaw | its group has a reportable scenario its finding does not report as it stands; ready once no member owes a review or test | `report` |
 
-Each child first begins a task on its subjects; a subject with a running task is not offered
-again, and one two tasks left owed while no other agent changed what it rests on is
-**exhausted** (what a task's own agent and its helpers record never counts, save a pending test
-and a merge),
+A phase whose mode the session does not offer owes nothing, and holds nothing back: without
+`poc`, a validated scenario owes no test and its report goes out as empirically untested.
+
+Each child first begins a task on its subjects; a task begun again by the child, or by a helper
+of it on a subject it holds, is that task, so two tries are two children the scheduler launched.
+A subject with a running task is not offered again, and one two tasks left owed while no other agent changed what it rests on is
+**exhausted** (what a task's own agent and its helpers record never counts, save a merge),
 releasing the work it held back, until that changes. A child that ends without beginning its
 task, such as one whose provider fails, counts toward those two within one scheduler run, and
 the orchestrator tells you what is exhausted with the children's replies. The scheduler stops
-once nothing it could start is left, unless you ask it to stop sooner or give a budget; a test
-waiting on an approval or an unblock comes back held, and the orchestrator asks you, then runs
-it again with your answers. Every scheduling fact is in the store, so running the
+once nothing it could start is left, unless you ask it to stop sooner or give a budget. Every
+scheduling fact is in the store, so running the
 scheduler again, after a stop, a crash or a resume, continues where the last run stopped. The
 orchestrator runs one at a time.
 
@@ -184,7 +212,7 @@ previous task in that phase, if any, and while it works, with its next request, 
 agents changed of what its work rests on since it began: each change once, as a digest per
 changed subject, so it can re-read them before deciding. A check marks its state with at least one premise its clearing relies on: a
 recorded one, such as the deployment premise for a documented contract, or a general claim its
-accesses do not show, settled by another agent; a mark naming none is refused. A handed
+accesses do not show, settled by another agent once other work disputes it; a mark naming none is refused. A handed
 state's check also rests, for each value a caller acts on, on a premise naming a condition that
 yields it beyond the one its name suggests, since a write site does not show every condition
 upstream that leads there. A check of a state checked before
@@ -234,6 +262,8 @@ The research graph holds nodes of a few kinds, each with a title and a body:
   the attacker starts. A path may repeat, as in a race with itself. Candidates sharing a root
   flaw are its **group**, tested and reported together; a candidate merged into another adds,
   after the other's own actions, each path it performed as often as it did beyond the other.
+  The agent that records a flaw records its scenario with it, a candidate along the paths whose
+  flow reaches it, which a chain extends or joins to the candidates the flaw continues.
 - A **finding** is a root flaw's report.
 
 A **location** is a code region (file and lines, in its function), an address range of a binary
@@ -252,7 +282,7 @@ nor does one repeating a proposal its owner's work answered, until an edit, a me
 or another change that work rests on asks it again.
 Node views and the Research tab show a pending proposal beside the result, with the event, task
 and agent that recorded it. Contradicting evidence after a premise's decision or a flaw's
-judgement disputes it too, and owes its settle or chain again; an edit of its substance since
+judgement disputes it too, and owes its settle or chain again; a proposal or contradicting evidence disputes nothing when recorded by the work that set the result, or, while none is set, by the work that recorded the node; an edit of its substance since
 reads it as undecided or suspected until it is decided or judged again. Any agent may raise a candidate, a flaw or a premise at any time, left unsettled for the work that
 checks it (except a deployment premise your request settles), and merge
 a duplicate of any kind but a finding into the node it repeats, which takes its edges; restating
@@ -263,7 +293,9 @@ count, and the premises a retracted path relies on stand in no candidate's chain
 of the candidates performing it again.
 
 Candidates are assessed with a CVSS 4.0 base vector (CVSS-B) scored for the impact if every
-premise of its chain holds; the native scorer applies the shortlist threshold. A candidate's
+premise of its chain holds, counting only what the actor's starting access did not already allow:
+an actor affecting only what it already controls scores none; the native scorer applies the
+shortlist threshold. A candidate's
 review scores it first: one scored below the threshold needs no verdict, and one a review moves
 below it keeps its verdict, but no report covers either. The review has a `trace` child, which
 neither begins work nor judges, trace each shortlisted candidate through the source, from the
@@ -295,35 +327,38 @@ location when it names none); an access of any other state, on its paths or anot
 nothing, and neither a decision nor an access re-scores a candidate. A candidate's confidence is **conjectured**
 while a premise of its chain is undecided or contradicts it, **established** otherwise,
 **confirmed** while a positive verdict stands, and **demonstrated** once its settling test (its
-latest test that is not pending, recorded at its standing verdict) is confirmed and its chain
-uncontradicted. A validated candidate no more severe than a demonstrated one of its group is
-**noted** rather than tested.
+latest test recorded at its standing verdict) is confirmed and its chain
+uncontradicted. A candidate unproven only on deployment premises you left open is tested as a
+validated one is, and once demonstrated is **conditional** on them. A validated candidate no
+more severe than a demonstrated one of its group is **noted** rather than tested.
 
 **Deployment premises** stand for what only you can answer. `target` records the ones your
 request settles as holding or failing, among them the obligations the target's documentation
 places on a trusted caller such as an embedding application: a broad request admits what that
 documented contract permits, and anything an untrusted client or peer can send, so breaking a
 trusted caller's documented obligation fails unless you include it, and what the documentation
-leaves unsaid holds. In an interactive run the orchestrator then puts that profile to you as one
+leaves unsaid stays undecided unless you name it. In an interactive run the orchestrator then puts that profile to you as one
 question before research starts and records your answers; while a question to you is open, the
 scheduler starts no reviews, and the rest of the work goes on. Agents rest a deployment
 condition on each recorded premise it combines, raising a new one only for a single condition
 none covers. One raised later and left undecided is never settled by an agent: it holds back the
-reviews resting on it and is listed in the synthesis as asked. A status an agent sets on one within scheduled work
+reviews resting on it and is listed in the synthesis as asked, as is one an unproven verdict stands on. A status an agent sets on one within scheduled work
 only proposes it, and is asked too. When the scheduler returns, the orchestrator puts the asked
-premises, and those an unproven candidate rests on, to you as one question, records each answer as the premise holding or failing, which
-sends their candidates back to review, and runs the scheduler again. A batch run has no one to
-ask: the orchestrator answers its agents' scope questions from your request, and the premises it
-leaves undecided stay asked and are listed in its final summary.
+premises to you as one question and records each answer: holding or failing sends their
+candidates back to review, and one you leave undecided is left open, asked no more, its
+candidates reviewed and tested on it; then it runs the scheduler again. A batch run has no one
+to ask: the orchestrator answers its agents' scope questions from your request, decides each
+asked premise as holding or failing from what is realistic for the project, with its reason,
+and leaves open one it cannot judge either way.
 
 The synthesis a scheduler run ends with lists the work each phase owes and has running, each
 exhausted subject with its last agent's reply, the deployment premises asked of you, the
 candidates left unproven with their undecided premises, the components no path reaches, the
-interfaces paths without code wait on an environment for (under `live: no`, every interface such
-a path enters on), and how many paths and candidates lie outside the scope. After each return the orchestrator also has a `settle` agent review the loose
+interfaces paths without code wait on an environment for (where the session's probes cannot
+work against one, every interface such a path enters on), and how many paths and candidates lie outside the scope. After each return the orchestrator also has a `settle` agent review the loose
 ends it lists, the premises of exhausted settles and those an unproven candidate rests on: each
 gets a proposed status, what would settle it, or what reopens it. Exhausted work is terminal: the orchestrator
-closes the run once a pass changes nothing, with nothing owed or held, every answer you gave
+closes the run once a pass changes nothing, with nothing owed, every answer you gave
 recorded, and that review moving nothing. It then always writes the current reports out and lists
 exhausted work as incomplete and each root flaw without a current report as having none. Every agent that records a conclusion (a premise decided, a flaw
 judged, a verdict, a test result) checks the code around it for flaws or candidates it implies.
@@ -345,31 +380,35 @@ skyhook-security runs SESSION    # the run as the Research tab shows it, every s
 skyhook-security --resume SESSION --prompt "Extend the analysis to the admin interface"
 ```
 
+`runs` lists each run's session, when it was created and how many findings it holds, oldest
+first, then each security session whose run cannot be read, with why. It reads the
+configuration a session in that workspace would run with, so the workspace must exist and a
+model must be configured. On a [tethered command line](tethering.md#reports-and-inspection) it
+asks the server, about the runs this command line rooted in that workspace.
+
 The orchestrator runs the stages your instructions call for: a new session analyzes the
 workspace from target selection onward, and a resumed one continues from its records, whether
 the instructions extend the analysis, prepare an environment,
 validate, test or rewrite reports. Fresh work is always owed; settled or exhausted work is owed
-again only once something it rests on changed. A resumed run keeps its shortlist threshold,
-live policy and workers; a `--workers` flag resizes it once its work resumes, and `--live`
-and `--shortlist` apply only to a new session, so each is refused with `--resume`. A headless resume is refused
-only when the run's own policy is `ask`, whatever the configuration says. Only the root agent knows the
-live policy, and under `no` every agent's instructions leave out live work. The shortlist
-threshold is applied by the store alone; no agent is told it.
+again only once something it rests on changed. A resumed run keeps its shortlist threshold
+and workers; `--shortlist` and `--workers` apply only to a new session, so each is refused with
+`--resume`. The shortlist threshold is applied by the store alone; no agent is told it.
 
 In the terminal, a new session opens with a **scope panel** at the top of the
-root agent's conversation: the shortlist threshold, the live policy, and the workers, prefilled from
+root agent's conversation: the shortlist threshold and the workers, prefilled from
 `security.yaml`, flags, then the defaults. Edit it while writing the
 instructions in the composer: `Shift+Tab` moves between the fields and the composer, `←`/`→`
 change a choice, digits edit the workers. The first message sends the panel's values with it; with
 no instructions the session starts with "Analyze the workspace." Once the run has started the
 panel stays in view, frozen; a session that fails to start leaves it editable for the next try.
-A reopened session shows the panel frozen with the values its run runs under, including a
-`--workers` resize that applies once its work resumes.
+A reopened session shows the panel frozen with the values its run runs under.
 
 The Research tab (`]` from Jobs, or click its header) takes the whole screen below the tab
-strip and views the root agent again, so the status beside it is the session's own. It opens on a dashboard of the run: its threshold, live policy and workers, when this
+strip and views the root agent again, so the status beside it is the session's own. It opens on a dashboard of the run: its threshold and workers, when this
 window opened the session and how long ago (reopening starts it again), the synthesis,
-a pipeline showing where each phase stands (what it owes, has running and has exhausted), and
+a pipeline of the target's mapping and each phase by its name (probes with sweeps), showing where
+each stands (done, at work while a task of it runs, waiting while work is queued and none runs,
+or not reached yet), and
 panels for coverage (states, paths swept and unswept, uncovered interfaces, paths outside the
 scope, components reached or mapped only,
 premises undecided, asked and disputed, flaws by status), candidates by status, and the tasks
@@ -399,7 +438,7 @@ more. The page scrolls as one, updates while agents work, and keeps what you ope
 agents run, they stay in view beside the page on a wide terminal, or below it on a narrow one;
 click one to open its conversation.
 
-The orchestrator receives the run's state with each request: run, live policy, workers, the
+The orchestrator receives the run's state with each request: run, workers, the
 plan's line (such as "owed: 4 sweep, 2 settle; 3 running; exhausted: 1 chain; asked: 1;
 uncovered: 1"), and the
 artifacts directory. The agents it starts receive no run state; their briefs name the IDs of
@@ -408,72 +447,93 @@ under `artifacts/`, so parallel work never collides. A new
 session (`Ctrl+X N`) starts as the command line would, on the model selected
 where it was opened when the command line's configuration offers it, and otherwise on its default.
 
-For automation, `batch` takes the same choices as flags over the `security.yaml` defaults:
+For automation, `batch` takes the same choices as flags over the `security.yaml` defaults, and
+removes capabilities from every security mode with
+[`--block-capabilities`](../reference/cli.md#session-options), as the terminal does:
 
 ```sh
-skyhook-security batch --prompt "Review the HTTP header parser" --live no --shortlist medium
-skyhook-security batch --resume SESSION --prompt "Review the upload paths" --workers 2
+skyhook-security batch --prompt "Review the HTTP header parser" --shortlist medium
+skyhook-security batch --prompt "Review the parser without running it" --block-capabilities exec
+skyhook-security batch --resume SESSION --prompt "Review the upload paths"
 ```
 
-The run's files live in its session's directory under `.skyhook/sessions/`: test artifacts belong
-under `artifacts/`, and the current reports are written under `reports/`. Sessions share `.skyhook/sessions` with `skyhook`, so `skyhook stats`
-covers them; a session created by the other application opens view-only (see
+A batch run does live work unless `security.live` is blocked; see
+[live work](#live-work-and-reporting).
+
+The run's files live with its session in the workspace, under `.skyhook/sessions/<session>/`:
+test artifacts belong under `artifacts/`, and the current reports are written under `reports/`.
+Sessions share `.skyhook/sessions` with `skyhook`, but each application lists, opens and
+reports on only its own: `skyhook-security stats` covers runs, `skyhook stats` does not (see
 [sessions](sessions-and-context.md)).
 
 ## Live work and reporting
 
-Live work is any interaction with a running target: probing it, settling or reviewing what only
-observation decides, and demonstrating findings. It happens only in an **environment**, a
+**Live work is on by default, in every kind of run.** Live work is any interaction with a running
+target: building and running it in a container or a local harness (`exec`), sending requests to
+it (`network`), probing its interfaces, settling or reviewing what only observation decides,
+and demonstrating findings. In the terminal each command and each fetch asks your approval in
+the session's approval mode. **A batch job asks nothing**: it runs in `allow`, so a batch run
+whose request names a deployment sends it requests, fuzzes its fields within a budget and tries
+its findings against it, unattended, and one whose request names none builds and runs the
+target from the workspace. The scope it works in is what your request states, never broader, and
+no deployment without an address.
+
+Turn live work off for a session by blocking it: `--block-capabilities security.live` when you
+start the session, in the terminal or as a batch job, on its own or tethered to a server; or
+block the tools it uses, `exec` and `network`. A front end that opens sessions on a server
+offers the same choice when it opens one. The block is the session's: resuming the session
+keeps it. With live work blocked, interfaces are not probed and validated scenarios are not
+demonstrated: that work is not owed, and the reports go out as empirically untested. To have
+that work done, start a new session without the block. A binary is still analysed by reading its disassembly while `exec` is held.
+
+Live work happens only in an **environment**, a
 running instance an agent prepared (a container started from a binary or image) or a deployment
 you authorised, which records the interfaces it serves and their addresses. A prepared
 environment is a template: each agent copies it into its own working directory and runs its own
 instance there. A deployment cannot be copied, so its instructions say how agents share it, and
 are the rules of engagement: addresses, identities by reference, rate, what live work may change and
-must leave alone, and the window. Under `ask` the orchestrator records an environment for a
-deployment only once you approve its scope; under `yes` it takes the scope from your request,
-never broader. The store schedules around environments and enforces nothing: Skyhook's
-approvals do, `fetch` per origin and `exec` per invocation. `exec` is not a sandbox, and batch
-live work needs `approve_all`; with `live: yes` against production, that is your choice.
+must leave alone, and the window. The store schedules around environments and enforces nothing: Skyhook's
+approvals do, `fetch` per origin and `exec` per invocation. `exec` is not a sandbox, and a batch
+run asks no approval for live work in a session it opens; against production, that is your
+choice.
 
-Under `live: no` no live work is owed: interfaces are never probed, and paths on them are
-listed as uncovered, while a binary is still analysed by reading its disassembly. Under `yes` or
-`ask` a path without source code is probed once an environment serves its interfaces; a probe
+Working live, a path without source code is probed once an environment serves its interfaces; a probe
 that needs what its environment lacks, such as an identity, leaves the path unswept for a later
 environment.
 
-Under `live: no` no demonstration is owed. Under `yes` or `ask` each validated scenario that is
-not noted owes one until a test settles it, its root group's most severe first; with `ask`, an
-interactive run asks after analytical review which findings to demonstrate, and each one
-declined is recorded as such. Declining does **not** reject a finding: its report remains
-confirmed and empirically untested, with the reason. A code premise two settling looks left
+Working live, each validated scenario that is not noted owes a demonstration until a test
+settles it, its root group's most severe first. A code premise two settling looks left
 undecided is tested too, through the most severe unproven scenario resting on it, the others
 waiting on what that test decides: the PoC agent runs the review's demonstration plan or a
 bounded one of its own and proposes the premise's status from what it observes, which its settle
 decides, sending its candidates back to review, or records what it tried as context and the test
 as unavailable, leaving them unproven. Such a test settles premises only: once a review validates its
-candidate, the scenario owes a demonstration of its own. A PoC agent makes an environment change
+candidate, the scenario owes a demonstration of its own. A scenario unproven only on deployment
+premises you left open is demonstrated as a validated one is, in an environment meeting their
+conditions, and once confirmed is reported as conditional on them; your later answer sends it
+back to review, and a validation then owes a demonstration of its own. A PoC agent makes an environment change
 the scenario's premises admit itself, through an environment agent when the change is reusable; an
 environment recorded within its work is prepared for its candidate, without making its test owed
-again. A test waiting on you is recorded as pending and stays owed until you resolve what it
-waits for, which lets it resume; one the environment cannot run is recorded as unavailable and
-reported as untested with its reason. An inconclusive run is not a result: the PoC agent refines
+again. A test the environment cannot run, or one that needs what only you can give, such as
+credentials, is recorded as unavailable, saying what it needs, and reported as untested with its
+reason. An inconclusive run is not a result: the PoC agent refines
 its approach, delegating helpers as it needs, until it confirms or disproves the scenario. A
 test is recorded as failed only with evidence that the scenario does not work as formulated,
 which goes on the chain flaw or premise it bears on: that evidence sends the candidate back to
 review, and the scenario is reported, or withdrawn, by the verdict review then records. A test
-other than a declined one stands only while what it demonstrated is unchanged since its work
+stands only while what it demonstrated is unchanged since its work
 began: a verdict of another value, even one recorded while the test ran, unsettles it, and a
 re-validation after its chain or actions change owes a test of its own; a restated verdict with
 nothing it rests on changed keeps its test. An unavailable or
 failed test is owed again once a later environment is recorded for its candidate or for none in
-particular; a declined one stands, across new verdicts too, until you ask for it. A confirmed
+particular. A confirmed
 test stands while its chain is uncontradicted. A race, a check apart from its use or a measured
 difference such as timing is demonstrated over a fixed number of trials with a control run as
 often, both success rates in the test's note, a measured difference confirmed only beyond a
 threshold stated before the runs; a win that needed the window widened counts only when the
 window exists in the unmodified build, with the rate without widening reported. A confirmed test
 is expected to record an attack artifact and a control run on the same build, each a distinct
-regular file under the run's `artifacts/` directory reached without a symbolic link; the report
+regular file under the run's `artifacts/` directory; the report
 shows a confirmation that lacks one. Execution uses ordinary approvals and capabilities: prefer
 a disposable container or a deliberately configured target, and keep live validation within the
 authorized environment.
@@ -487,14 +547,15 @@ reports, rendered from the run's store; each root flaw with one has a folder,
 `reports/<root>/`:
 
 - `README.md`: front matter, the title, a generated table of the scenarios (candidate, paths,
-  chain, vector, score, severity, status, confidence and test), then the reporter's report;
+  chain, vector, score, severity, status, confidence and test, a conditional scenario's status
+  naming the premises you left open that it is conditional on), then the reporter's report;
 - `finding.json`, the machine-readable record the Markdown is rendered from;
 - `test-<id>/` for each scenario's settling test: its artifacts under `attack/`,
   `control/`, `observation/`, `harness/` and `notes/` by their own names (numbered `-2`, `-3`
   when two share one), with `test.md`, `test.json` and `SHA256SUMS`.
 
 `reports/index.md` and `index.json` list every current report with its severity (the most severe
-of its scenarios) and its headline scenario's own severity, score, vector and confidence,
+of its scenarios) and its headline scenario's own severity, score, vector, status and confidence,
 labelled apart since a demonstrated headline may be less severe than an untested variant.
 `reports/hardening.md`, linked from the index while it has entries, lists the confirmed flaws no
 report covers, with each one's title, location and CWE, in two groups: those no validated
@@ -505,17 +566,19 @@ reason. Every page
 opens with a small front matter its text repeats, and links only by relative path.
 
 The orchestrator writes `reports/` once it closes the run. The directory is the run's own:
-anything else placed there is removed, a root's folder is replaced when what renders has changed,
-and a generation with nothing changed changes nothing. An artifact is copied only while it
-matches the digest its test recorded; one that changed keeps the root out of `reports/` and is
-reported.
+each generation removes what it held, anything else placed there included, and writes the
+current reports again. An artifact is copied as the run's `artifacts/` holds it then, beside
+the checksum its test recorded, so `sha256sum -c SHA256SUMS` in a test's folder shows one that
+changed since. A root whose folder cannot be written, such as one whose artifact is gone, is
+left out of `reports/` and reported.
 
-These files are guarded by path name, not against another program writing in the session
-directory at the same moment. A replaced folder is moved aside before the new one moves in, so a
-reader in between, or after a crash there, finds that root's folder missing until the next
-generation. An artifact, and `reports/` itself, is refused when reached through a symbolic link,
-but a link put in place between that check and the read or write is followed. Keep other
-programs out of a run's session directory while it runs.
+A generation is not atomic: a reader while one runs, or after one that failed, finds
+`reports/` missing or incomplete until the next generation. One generation runs at a time, and
+a cancelled call stops waiting for its generation but not the generation itself, which finishes
+before the next one starts. A `reports/` or a root's
+folder that is a symbolic link is removed, never written through. An artifact that is a
+symbolic link is hashed and copied as the file it leads to, as the file tools read one. Keep
+other programs out of a run's `artifacts/` and `reports/` while it runs.
 
 ## Native research tools
 
@@ -546,7 +609,7 @@ computes the CVSS-B score and severity.
 | `research_verdict` | Record a candidate's verdict. | `security.research`, `security.verdict` |
 | `research_test` | Record a candidate's test. | `security.test` |
 | `research_report` | Record a root's report. | `security.verdict`, `write` |
-| `research_node`, `research_task`, `research_list`, `research_search`, `research_history`, `research_synthesis` | Read a node with its neighbourhood and latest tasks, a task with its child's brief, reply and records, the nodes of a kind (states by scope; or environments and tasks), live nodes by a regex over their own text (not their events' notes) or a code location's file glob, line and function, each with where it matched, the event history of the run or a node, and the synthesis of owed, running and exhausted work, each exhausted subject with the tasks that tried it, and the uncovered interfaces. | `read` |
+| `research_node`, `research_task`, `research_list`, `research_search`, `research_history`, `research_synthesis` | Read a node with its neighbourhood and latest tasks, a task with its child's brief, reply and records, the nodes of a kind (paths by a component they step through, a file a step or access lies in, or status; states by scope or a path accessing them, and the recorded inputs no unretracted path reads; components by a path stepping through them; each path or component with the members of its view a listing names in `fields`; or environments and tasks), live nodes by a regex over their own text (not their events' notes) or a code location's file glob, line and function, each with where it matched, the event history of the run or a node, and the synthesis of owed, running and exhausted work, each exhausted subject with the tasks that tried it, and the uncovered interfaces. | `read` |
 | `research_startable`, `research_generate` | For the orchestrator: what can start next, and writing the reports out. | `security.coordinate` |
 
 ## Building

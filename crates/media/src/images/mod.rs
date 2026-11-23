@@ -9,7 +9,7 @@ use image::{
     metadata::Orientation,
 };
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::MAX_IMAGE_BYTES;
 use skyhook_base::{bounded::Bounded, enums::NamedEnum};
@@ -58,6 +58,16 @@ impl ImageFormat {
             Self::Jpeg => image::ImageFormat::Jpeg,
             Self::Gif => image::ImageFormat::Gif,
             Self::WebP => image::ImageFormat::WebP,
+        }
+    }
+
+    /// The format as a sentence names it.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Gif => "GIF",
+            Self::WebP => "WebP",
         }
     }
 
@@ -116,6 +126,13 @@ pub enum DecodeError {
     Invalid(#[source] image::ImageError),
     #[error(transparent)]
     Fit(#[from] FitError),
+    /// Bytes another process sent as an image, which the session would store as a
+    /// copy: an animation, or any GIF.
+    #[error("image data may animate; only a still image is accepted")]
+    Animated,
+    /// Bytes another process sent as an image of a supported format other than theirs.
+    #[error("image data is not the {} it was sent as", .sent.name())]
+    Mismatched { sent: ImageFormat },
 }
 
 /// Why no copy of an image could be fitted.
@@ -137,11 +154,53 @@ pub enum Prepared {
 
 /// An image kept in its source encoding. Construction proves the bytes decode as
 /// a supported format within [`MAX_IMAGE_BYTES`], so producers never pair bytes
-/// with a separate media type and the session stores whatever they produce.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// with a separate media type and the session stores whatever they produce. It
+/// serializes as its format and its bytes, raw, and deserializes only bytes that
+/// prove the same.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Sent")]
 pub struct Image {
     format: ImageFormat,
+    #[serde(serialize_with = "raw")]
     bytes: Arc<[u8]>,
+}
+
+fn raw<S: Serializer>(bytes: &Arc<[u8]>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
+
+/// An image as another process sent it, before its bytes are proved.
+#[derive(Deserialize)]
+pub(crate) struct Sent {
+    format: ImageFormat,
+    #[serde(with = "serde_bytes")]
+    bytes: Vec<u8>,
+}
+
+impl TryFrom<Sent> for Image {
+    type Error = DecodeError;
+
+    /// Decodes the image whole, on the caller's thread.
+    fn try_from(sent: Sent) -> Result<Self, DecodeError> {
+        let Sent { format, bytes } = sent;
+        if sniffed(&bytes)? != format {
+            return Err(DecodeError::Mismatched { sent: format });
+        }
+        decoding::admit(format, &bytes).map_err(DecodeError::Invalid)?;
+        if !decoding::kept(format, &bytes).map_err(DecodeError::Invalid)? {
+            return Err(DecodeError::Animated);
+        }
+        let bytes = bytes.into();
+        Ok(Self { format, bytes })
+    }
+}
+
+/// The supported format `bytes` name, within [`MAX_IMAGE_BYTES`].
+fn sniffed(bytes: &[u8]) -> Result<ImageFormat, DecodeError> {
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(DecodeError::TooLarge);
+    }
+    ImageFormat::sniff(bytes).ok_or(DecodeError::Unsupported)
 }
 
 impl Image {
@@ -150,10 +209,7 @@ impl Image {
     /// APNG's default image), the only frame decoded, or the JPEG [`Image::fit`] makes of it when that PNG exceeds
     /// [`MAX_IMAGE_BYTES`].
     pub async fn decode(bytes: Vec<u8>) -> Result<Self, DecodeError> {
-        if bytes.len() as u64 > MAX_IMAGE_BYTES {
-            return Err(DecodeError::TooLarge);
-        }
-        let format = ImageFormat::sniff(&bytes).ok_or(DecodeError::Unsupported)?;
+        let format = sniffed(&bytes)?;
         skyhook_base::blocking(move || {
             let (pixels, orientation) =
                 decoding::admit(format, &bytes).map_err(DecodeError::Invalid)?;

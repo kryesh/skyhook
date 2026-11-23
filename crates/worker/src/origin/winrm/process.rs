@@ -352,7 +352,6 @@ mod tests {
             authorization_root: root,
         };
         let (mut peer, served) = connect(settings).await;
-        send(&mut peer, ClientFrame::Hello).await;
         assert_matches!(receive(&mut peer).await, Some(WorkerFrame::Ready(_)));
         let password = crate::secret::Credential::Literal("password".into());
         let auth = super::super::Auth::Basic {

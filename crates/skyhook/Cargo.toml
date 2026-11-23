@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, features = ["clock"] }
 futures-util.workspace = true
 getrandom.workspace = true
 grep-matcher.workspace = true
@@ -22,17 +22,22 @@ jsonschema.workspace = true
 libc.workspace = true
 libsql.workspace = true
 reqwest.workspace = true
+rmp-serde.workspace = true
 rmcp = { version = "3.7", default-features = false, features = [
     "client",
     "transport-async-rw",
-    "transport-streamable-http-client-reqwest",
+    "transport-streamable-http-client",
 ] }
 schemars.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
 serde_json.workspace = true
 serde_json_path = "0.7"
 serde-saphyr.workspace = true
 serde_with.workspace = true
+skyhook-config.workspace = true
+skyhook-display.workspace = true
+skyhook-root.workspace = true
 skyhook-schema.workspace = true
 skyhook-tools.workspace = true
 skyhook-worker.workspace = true
@@ -44,7 +49,7 @@ sse-stream = "0.2"
 struson.workspace = true
 tera.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "net"] }
 tokio-util.workspace = true
 url.workspace = true
 v8 = "152"
@@ -53,4 +58,4 @@ zeroize.workspace = true
 [dev-dependencies]
 image.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["process", "rt-multi-thread", "test-util"] }

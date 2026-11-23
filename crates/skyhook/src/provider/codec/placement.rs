@@ -12,7 +12,7 @@ use skyhook_base::{
 };
 
 use super::Locations;
-use crate::provider::{
+use skyhook_display::provider::{
     ProviderError,
     ProviderErrorKind::InvalidRequest,
     protocol::{Entry, HistoryLifetime, Message, ModelRequest, sent},
@@ -315,7 +315,7 @@ mod tests {
         let error = path("a.child").set(&mut root, json!(2)).unwrap_err();
         assert_eq!(
             error.kind(),
-            crate::provider::ProviderErrorKind::InvalidRequest
+            skyhook_display::provider::ProviderErrorKind::InvalidRequest
         );
         assert_eq!(serde_json::to_value(path("x.y")).unwrap(), "x.y");
         assert!(crate::tests::decode::<BodyPath>(json!("x..y")).is_err());

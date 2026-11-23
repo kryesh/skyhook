@@ -3,13 +3,15 @@
 use std::collections::HashMap;
 
 use super::{decode::*, encode::*, *};
-use crate::target::{
-    Connection, ConnectionKind, Password, SshAuth, SshAuthKind, SshOptions, TargetDefinition,
-    WinrmOptions,
+use crate::target::TargetDefinition;
+use skyhook_config::target::Revisions;
+use skyhook_config::target::{
+    Connection, Endpoint, MachineId, Origin, Password, Remote, SshAuth, SshAuthKind, SshOptions,
+    TargetName, TargetType, WinrmOptions,
 };
-use crate::tool::catalog::ToolDefinition;
-use crate::tool::policy::CapabilitySet;
-use crate::{
+use skyhook_display::tool::ToolDefinition;
+use skyhook_display::tool::policy::CapabilitySet;
+use skyhook_display::{
     config::mode::Edition,
     provider::{
         model::ModelProfile,
@@ -18,7 +20,6 @@ use crate::{
     session::{ModeSelection, ModelContext, ProfileSnapshot, SessionEvent},
     tool::policy::InteractiveListed,
 };
-use skyhook_tools::target::TargetName;
 use skyhook_worker::{
     op::TargetPath,
     origin::{
@@ -50,8 +51,6 @@ impl Encoder {
     pub(super) fn contract(&mut self, db: &Db, entry: Entry, event: &SessionEvent) -> DbResult<()> {
         let seq = entry.seq;
         match event {
-            SessionEvent::SessionStarted { targets, .. }
-            | SessionEvent::TargetsUpserted { targets } => self.targets(db, seq, targets),
             SessionEvent::AgentStarted {
                 profile,
                 mode,
@@ -88,15 +87,25 @@ impl Encoder {
         }
     }
 
-    fn targets(&mut self, db: &Db, entry: u64, targets: &[TargetDefinition]) -> DbResult<()> {
-        for definition in targets {
+    pub(super) fn targets(
+        &mut self,
+        db: &Db,
+        entry: u64,
+        pins: &[(TargetName, u64)],
+        defined: &[TargetDefinition],
+    ) -> DbResult<()> {
+        for pin in pins {
+            let definition = crate::target::pinned(defined, pin)
+                .ok_or_else(|| rejected(format!("{} revision {} is not defined", pin.0, pin.1)))?;
             let target = self.target(db, &definition.name.clone().into())?;
             let mut named = |name: &Option<TargetName>| {
                 (name.as_ref())
                     .map(|name| self.target(db, &name.clone().into()))
                     .transpose()
             };
-            let (via, origin) = (named(&definition.via)?, named(&definition.origin)?);
+            let (via, origin) = (definition.via().cloned(), definition.origin().cloned());
+            let (via, origin) = (named(&via)?, named(&origin)?);
+            let remote = definition.remote();
             let revision = db.insert(
                 "INSERT INTO target_revision (target, entry, revision, source, host, os, \
                  workspace, transport, via, origin) \
@@ -106,20 +115,28 @@ impl Encoder {
                     entry,
                     definition.revision,
                     definition.source,
-                    &definition.host,
+                    remote.map(|remote| remote.host.as_str()),
                     definition.os,
                     definition.workspace.as_str(),
-                    definition.connection.kind(),
+                    definition.kind(),
                     via,
                     origin,
                 ],
             )?;
-            match &definition.connection {
-                Connection::Ssh(ssh) => self::ssh(db, revision, ssh)?,
-                Connection::Winrm(winrm) => self::winrm(db, revision, winrm)?,
-            }
-            if let Some(password) = definition.connection.password() {
-                self::password(db, revision, password)?;
+            match &definition.endpoint {
+                Endpoint::Remote(remote) => {
+                    match &remote.connection {
+                        Connection::Ssh(ssh) => self::ssh(db, revision, ssh)?,
+                        Connection::Winrm(winrm) => self::winrm(db, revision, winrm)?,
+                    }
+                    if let Some(password) = remote.connection.password() {
+                        self::password(db, revision, password)?;
+                    }
+                }
+                Endpoint::Daemon(machine) => drop(db.execute(
+                    "INSERT INTO target_daemon (revision, machine) VALUES (?1, ?2)",
+                    params![revision, machine.0],
+                )?),
             }
         }
         Ok(())
@@ -376,23 +393,33 @@ pub(super) fn profiles(db: &Db) -> DbResult<HashMap<i64, ProfileSnapshot>> {
                     max_output: limit(row.get(6)?)?,
                     supports_images: row.get(7)?,
                     state_mode: enum_column(row, 8)?,
-                    hint: row.get::<Option<String>>(9)?.map(parsed).transpose()?,
+                    hint: parsed_at(row, 9)?,
                 },
             })
         },
     )
 }
 
-/// The target revisions each entry in scope journaled.
-pub(super) fn targets(events: &Events) -> DbResult<HashMap<i64, Vec<TargetDefinition>>> {
-    let db = events.db;
+/// The target revisions each entry in scope pins, in the order it pinned them.
+pub(super) fn pins(events: &Events) -> DbResult<HashMap<i64, Revisions>> {
+    let pins = events.scoped(
+        "SELECT r.entry, t.name, r.revision FROM target_revision r \
+         JOIN target t ON t.id = r.target {scope} ORDER BY r.entry, r.id",
+        "r.entry",
+    )?;
+    grouped(events.db, pins, |row| {
+        Ok((parsed(row.get(1)?)?, u64_of(row.get(2)?)))
+    })
+}
+
+/// Each target's latest definition. A target's revisions count up as they are
+/// journaled, so its newest row is its latest.
+pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>> {
     let options = grouped(
         db,
-        events.scoped(
-            "SELECT revision, key, value FROM target_ssh_option \
-             WHERE revision IN (SELECT id FROM target_revision {scope}) ORDER BY revision, key",
-            "entry",
-        )?,
+        "SELECT revision, key, value FROM target_ssh_option \
+         WHERE revision IN (SELECT max(id) FROM target_revision GROUP BY target) \
+         ORDER BY revision, key",
         |row| {
             let (key, value) = (row.get::<String>(1)?.parse(), row.get::<String>(2)?.parse());
             key.ok()
@@ -402,20 +429,15 @@ pub(super) fn targets(events: &Events) -> DbResult<HashMap<i64, Vec<TargetDefini
     )?;
     let arguments = grouped(
         db,
-        events.scoped(
-            "SELECT revision, value FROM target_password_argument \
-             WHERE revision IN (SELECT id FROM target_revision {scope}) ORDER BY revision, position",
-            "entry",
-        )?,
+        "SELECT revision, value FROM target_password_argument \
+         WHERE revision IN (SELECT max(id) FROM target_revision GROUP BY target) \
+         ORDER BY revision, position",
         |row| Ok(row.get::<String>(1)?),
     )?;
     let passwords = keyed(
         db,
-        events.scoped(
-            "SELECT revision, source, text, file FROM target_password \
-             WHERE revision IN (SELECT id FROM target_revision {scope})",
-            "entry",
-        )?,
+        "SELECT revision, source, text, file FROM target_password \
+         WHERE revision IN (SELECT max(id) FROM target_revision GROUP BY target)",
         |row| {
             let Some(kind) = optional_enum_column(row, 1)? else {
                 return Ok(Password::Configured);
@@ -434,11 +456,8 @@ pub(super) fn targets(events: &Events) -> DbResult<HashMap<i64, Vec<TargetDefini
     };
     let mut ssh = keyed(
         db,
-        events.scoped(
-            "SELECT revision, user, port, auth, key_path, forward_agent FROM target_ssh \
-             WHERE revision IN (SELECT id FROM target_revision {scope})",
-            "entry",
-        )?,
+        "SELECT revision, user, port, auth, key_path, forward_agent FROM target_ssh \
+         WHERE revision IN (SELECT max(id) FROM target_revision GROUP BY target)",
         |row| {
             let revision = row.get::<i64>(0)?;
             let password = passwords.get(&revision).cloned();
@@ -465,17 +484,14 @@ pub(super) fn targets(events: &Events) -> DbResult<HashMap<i64, Vec<TargetDefini
     )?;
     let mut winrm = keyed(
         db,
-        events.scoped(
-            "SELECT revision, user, auth, kdc, tls, ca_path, fingerprint, port FROM target_winrm \
-             WHERE revision IN (SELECT id FROM target_revision {scope})",
-            "entry",
-        )?,
+        "SELECT revision, user, auth, kdc, tls, ca_path, fingerprint, port FROM target_winrm \
+         WHERE revision IN (SELECT max(id) FROM target_revision GROUP BY target)",
         |row| {
             let inconsistent = || corrupt("target authentication is inconsistent");
             let password =
                 (passwords.get(&row.get::<i64>(0)?).cloned()).ok_or_else(inconsistent)?;
             let user = row.get::<String>(1)?;
-            let kdc = row.get::<Option<String>>(3)?.map(parsed).transpose()?;
+            let kdc = parsed_at(row, 3)?;
             let auth = match (enum_column(row, 2)?, kdc) {
                 (AuthKind::Kerberos, kdc) => Auth::Kerberos {
                     principal: parsed(user)?,
@@ -501,69 +517,48 @@ pub(super) fn targets(events: &Events) -> DbResult<HashMap<i64, Vec<TargetDefini
             Ok(WinrmOptions { auth, tls, port })
         },
     )?;
-    let mut targets: HashMap<i64, Vec<TargetDefinition>> = HashMap::new();
-    let Query { sql, params } = events.scoped(
-        "SELECT r.entry, r.id, t.name, r.revision, r.source, r.host, r.workspace, v.name, \
+    let mut daemon = keyed(
+        db,
+        "SELECT revision, machine FROM target_daemon \
+         WHERE revision IN (SELECT max(id) FROM target_revision GROUP BY target)",
+        |row| Ok(MachineId(row.get(1)?)),
+    )?;
+    let latest = "SELECT r.id, t.name, r.revision, r.source, r.host, r.workspace, v.name, \
          o.name, r.os, r.transport \
          FROM target_revision r JOIN target t ON t.id = r.target \
          LEFT JOIN target v ON v.id = r.via LEFT JOIN target o ON o.id = r.origin \
-         {scope} ORDER BY r.entry, r.id",
-        "r.entry",
-    )?;
-    for (entry, target) in db.query(sql, params, |row| {
-        let revision = row.get::<i64>(1)?;
+         WHERE r.id IN (SELECT max(id) FROM target_revision GROUP BY target)";
+    db.query(latest, Vec::new(), |row| {
+        let revision = row.get::<i64>(0)?;
         let (ssh, winrm) = (ssh.remove(&revision), winrm.remove(&revision));
-        let connection = match (enum_column(row, 10)?, ssh, winrm) {
-            (ConnectionKind::Ssh, Some(ssh), None) => Connection::Ssh(ssh),
-            (ConnectionKind::Winrm, None, Some(winrm)) => Connection::Winrm(winrm),
+        let (machine, host) = (daemon.remove(&revision), row.get::<Option<String>>(4)?);
+        let remote = |connection| -> DbResult<_> {
+            let origin = parsed_at(row, 7)?.map_or(Origin::Root, Origin::Target);
+            let host = host.ok_or_else(|| corrupt("a remote target has no host"))?;
+            let via = parsed_at(row, 6)?;
+            let remote = Remote {
+                host,
+                connection,
+                via,
+                origin,
+            };
+            Ok(Endpoint::Remote(Box::new(remote)))
+        };
+        let endpoint = match (enum_column(row, 9)?, ssh, winrm, machine) {
+            (TargetType::Ssh, Some(ssh), None, None) => remote(Connection::Ssh(ssh))?,
+            (TargetType::Winrm, None, Some(winrm), None) => remote(Connection::Winrm(winrm))?,
+            (TargetType::Daemon, None, None, Some(machine)) => Endpoint::Daemon(machine),
             _ => return Err(corrupt("target settings are not its transport's")),
         };
-        Ok((
-            row.get::<i64>(0)?,
-            TargetDefinition {
-                name: parsed(row.get(2)?)?,
-                host: row.get(5)?,
-                os: enum_column(row, 9)?,
-                connection,
-                workspace: row.get::<String>(6)?.into(),
-                via: row.get::<Option<String>>(7)?.map(parsed).transpose()?,
-                origin: row.get::<Option<String>>(8)?.map(parsed).transpose()?,
-                source: enum_column(row, 4)?,
-                revision: row.get(3)?,
-            },
-        ))
-    })? {
-        targets.entry(entry).or_default().push(target);
-    }
-    Ok(targets)
-}
-
-/// The tool definition row `id` holds, decoded once per process by its `digest`: a
-/// content digest, so every session's row of the same digest holds the same definition.
-fn definition(db: &Db, id: i64, digest: Vec<u8>) -> DbResult<std::sync::Arc<ToolDefinition>> {
-    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-    type Decoded = HashMap<Vec<u8>, Arc<ToolDefinition>>;
-    static DECODED: LazyLock<Mutex<Decoded>> = LazyLock::new(Mutex::default);
-    let decoded = || DECODED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(tool) = decoded().get(&digest) {
-        return Ok(tool.clone());
-    }
-    let tool = db.query_row(
-        "SELECT name, description, input_schema FROM tool_definition WHERE id = ?1",
-        params![id],
-        |row| {
-            Ok(ToolDefinition {
-                name: row.get(0)?,
-                description: row.get(1)?,
-                input_schema: parse_json(&row.get::<String>(2)?)?,
-            })
-        },
-    )?;
-    let tool = tool.ok_or_else(|| corrupt("tool definition is missing"))?;
-    Ok(decoded()
-        .entry(digest)
-        .or_insert_with(|| Arc::new(tool))
-        .clone())
+        Ok(TargetDefinition {
+            name: parsed(row.get(1)?)?,
+            os: enum_column(row, 8)?,
+            workspace: row.get::<String>(5)?.into(),
+            endpoint,
+            source: enum_column(row, 3)?,
+            revision: row.get(2)?,
+        })
+    })
 }
 
 /// Agent starts, mode and model changes, and model contexts.
@@ -605,8 +600,8 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
                 .collect::<CapabilitySet>()
                 .try_into()
                 .map_err(|error: InteractiveListed| corrupt(error.to_string()))?,
-            instructions: row.get::<Option<String>>(1)?.map(parsed).transpose()?,
-            hint: row.get::<Option<String>>(2)?.map(parsed).transpose()?,
+            instructions: parsed_at(row, 1)?,
+            hint: parsed_at(row, 2)?,
         })
     })?;
     let modes = events.scoped("SELECT entry, mode_name FROM agent_mode {scope}", "entry")?;
@@ -620,7 +615,7 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
         |row| {
             let entry = row.get(0)?;
             Ok(SessionEvent::AgentStarted {
-                owner_job: row.get::<Option<i64>>(1)?.map(job).transpose()?,
+                owner_job: job_at(row, 1)?,
                 profile: profile(row.get(5)?)?,
                 available_depth: row.get(2)?,
                 mode: (modes.remove(&entry)).map(|name| ModeSelection {
@@ -663,16 +658,29 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
             })
         },
     )?;
+    // Each definition is decoded once, and shared by the contexts this decode reads.
+    let mut decoded = HashMap::new();
     let tools = grouped(
         db,
         events.scoped(
-            "SELECT t.context, t.tool, d.digest FROM model_context_tool t \
-             JOIN tool_definition d ON d.id = t.tool \
+            "SELECT t.context, t.tool, d.name, d.description, d.input_schema \
+             FROM model_context_tool t JOIN tool_definition d ON d.id = t.tool \
              WHERE t.context IN (SELECT c.entry FROM model_context c {scope}) \
              ORDER BY t.context, t.position",
             "c.entry",
         )?,
-        |row| definition(db, row.get(1)?, row.get(2)?),
+        |row| {
+            if let Some(tool) = decoded.get(&row.get::<i64>(1)?) {
+                return Ok(std::sync::Arc::clone(tool));
+            }
+            let tool = std::sync::Arc::new(ToolDefinition {
+                name: row.get(2)?,
+                description: row.get(3)?,
+                input_schema: parse_json(&row.get::<String>(4)?)?,
+            });
+            decoded.insert(row.get::<i64>(1)?, tool.clone());
+            Ok(tool)
+        },
     )?;
     events.load(
         "SELECT c.entry, c.purpose, c.profile, c.system_prompt, c.response_schema_name, \

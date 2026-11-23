@@ -1,6 +1,7 @@
 //! File snapshots, directory listings and images.
 use crate::diagnostic::PartialContext;
 use crate::output::ProducedOutput;
+use crate::schema::Absence;
 use crate::spec::TargetTool;
 use crate::{
     error::CallError,
@@ -31,7 +32,6 @@ impl TargetTool for Read {
     type Input = ReadArgs;
     type Admitted = ReadArgs;
     type Op = op::Read;
-    type Rendering = ReadArgs;
 
     fn result_schema() -> Option<serde_json::Value> {
         Some(crate::schema::result_schema::<ReadOutput>())
@@ -58,10 +58,6 @@ impl TargetTool for Read {
             },
             from: op::ReadFrom::Start,
         })
-    }
-
-    fn rendering(args: ReadArgs) -> ReadArgs {
-        args
     }
 
     async fn render<U: Into<CallError> + Send + 'static>(
@@ -267,8 +263,10 @@ struct DirectoryGroups {
     files: Vec<DirectoryFile>,
     directories: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(transform = Absence::List)]
     symlinks: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(transform = Absence::List)]
     other: Vec<String>,
 }
 

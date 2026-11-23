@@ -1,7 +1,8 @@
 //! The one capability-aware renderer of failure facts, and the sanitizing its text takes.
 
 use super::{Cause, Diagnostic, Effects, FailureSite, RequestEffects, Subject};
-use crate::target::{ExecutionLocation, TargetRef};
+use crate::target::ExecutionLocation;
+use skyhook_config::target::TargetRef;
 use skyhook_worker::diagnostic::{PathFact, PathRole};
 use skyhook_worker::op::TargetPath;
 use skyhook_worker::target::Os;
@@ -125,6 +126,14 @@ impl Diagnostic {
             }
         }
         text.push_str(": ");
+        text.push_str(&self.reason());
+        text
+    }
+
+    /// Why it failed, as [`render`](Self::render) ends once it has said what failed
+    /// and where: its cause, and what it may have done.
+    pub fn reason(&self) -> String {
+        let (mut text, subject) = (String::new(), &self.context.subject);
         // A cause names its tool or job only where the subject has not.
         let named = |tool: &String| matches!(subject, Subject::Tool(named) if named == tool);
         let unless = |named: bool, name: String| if named { String::new() } else { name };

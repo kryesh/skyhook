@@ -16,7 +16,7 @@ use super::bootstrap::{self, INSTALLED};
 use crate::remote::{
     artifact::EmbeddedShimCatalog,
     client::PooledConnection,
-    error::{DeploymentError, RemoteError},
+    error::{DeploymentError, Unnamed},
 };
 use skyhook_worker::origin::Leg;
 
@@ -45,10 +45,11 @@ pub(crate) enum Channel {
     /// WinRM from this machine, over one client the attempt authenticated once.
     Winrm { route: WinrmRoute, client: Client },
     /// SSH or WinRM started on a remote origin, whose shim chooses agents and reads
-    /// the secret for each command it starts.
+    /// the secret for each command it starts; what fails there names `target`.
     Origin {
         leg: Leg,
         origin: std::sync::Arc<PooledConnection>,
+        target: skyhook_config::target::TargetRef,
     },
 }
 
@@ -64,7 +65,7 @@ impl Launcher {
     pub(crate) async fn connect(
         &self,
         catalog: &EmbeddedShimCatalog,
-    ) -> Result<Transport, RemoteError> {
+    ) -> Result<Transport, Unnamed> {
         let (os, root) = (self.os, self.root.as_str());
         let start = bootstrap::start(os, &catalog.installed(os), root);
         let printed = match started(self.open(&start).await?).await? {
@@ -90,7 +91,7 @@ impl Launcher {
         }
     }
 
-    async fn open(&self, command: &str) -> Result<Transport, RemoteError> {
+    async fn open(&self, command: &str) -> Result<Transport, Unnamed> {
         let command = command.to_owned();
         match &self.channel {
             Channel::Ssh {
@@ -100,7 +101,11 @@ impl Launcher {
                 work,
             } => Ok(ssh::open(route, &command, environment, secret, work).await?),
             Channel::Winrm { route, client } => Ok(winrm::open(route, client, &command).await?),
-            Channel::Origin { leg, origin } => origin.open(leg.clone(), command).await,
+            Channel::Origin {
+                leg,
+                origin,
+                target,
+            } => Ok(origin.open(leg.clone(), command, target.clone()).await?),
         }
     }
 }
@@ -108,7 +113,7 @@ impl Launcher {
 /// What the command behind `transport` prints once it has read all of `bytes`. A
 /// command that ends early closes its input, and its output ends with why or shows
 /// that it did not finish: the write it broke is never the failure.
-async fn output(transport: Transport, bytes: &[u8]) -> Result<String, RemoteError> {
+async fn output(transport: Transport, bytes: &[u8]) -> Result<String, Unnamed> {
     let Transport {
         mut input,
         output,
@@ -127,9 +132,9 @@ async fn output(transport: Transport, bytes: &[u8]) -> Result<String, RemoteErro
     Ok(printed?)
 }
 
-/// What a start command's `transport` carries: a shim's stream after the preamble it
+/// What a start command's `transport` carries: a shim's stream from the preamble it
 /// writes first, or all the command printed.
-async fn started(transport: Transport) -> Result<Started, RemoteError> {
+async fn started(transport: Transport) -> Result<Started, Unnamed> {
     let Transport {
         input,
         mut output,
@@ -139,9 +144,7 @@ async fn started(transport: Transport) -> Result<Started, RemoteError> {
     loop {
         let found = (printed.windows(PREAMBLE.len())).position(|bytes| bytes == PREAMBLE);
         if let Some(at) = found {
-            let output = Box::new(
-                std::io::Cursor::new(printed.split_off(at + PREAMBLE.len())).chain(output),
-            );
+            let output = Box::new(std::io::Cursor::new(printed.split_off(at)).chain(output));
             return Ok(Started::Serving(Transport {
                 input,
                 output,
@@ -170,17 +173,17 @@ mod tests {
         }
     }
 
-    /// A start that reaches a shim hands on its stream after the preamble, whatever a
-    /// login script printed before it; one that ends first printed its probe.
+    /// A start that reaches a shim hands on its stream from the preamble, without
+    /// what a login script printed before it; one that ends first printed its probe.
     #[tokio::test]
     async fn a_start_serves_from_the_preamble_or_returns_what_it_printed() {
-        let serving = printing(b"Last login: today\nSKYHOOK\0frames");
+        let serving = printing(b"Last login: today\nSKYHOOK\0handshake");
         let Started::Serving(mut transport) = bounded(started(serving)).await.unwrap() else {
             panic!("expected the shim's stream");
         };
         let mut stream = Vec::new();
         transport.output.read_to_end(&mut stream).await.unwrap();
-        assert_eq!(stream, b"frames");
+        assert_eq!(stream, b"SKYHOOK\0handshake");
         let probed = printing(b"skyhook-probe\nLinux\nx86_64\n");
         let Started::Printed(printed) = bounded(started(probed)).await.unwrap() else {
             panic!("expected the probe");
@@ -215,8 +218,10 @@ mod tests {
         };
         let failed = bounded(output(transport, b"shim")).await.unwrap_err();
         std::assert_matches!(
-            failed.fault,
-            crate::remote::RemoteFault::Transport(TransportError::Ssh(SshError::Exited { .. }))
+            failed,
+            Unnamed::Raised(crate::remote::error::Unreached::Transport(
+                TransportError::Ssh(SshError::Exited { .. })
+            ))
         );
         let transport = Transport {
             input: unread(),

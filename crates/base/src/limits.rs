@@ -1,4 +1,4 @@
-//! Size limits shared across tools, each named by what it protects.
+//! Size limits shared across tools and protocols, each named by what it protects.
 
 /// The most content a model may supply in one argument: text to write, a replacement,
 /// or an MCP tool's arguments. It bounds what one call can make the host hold or send.
@@ -16,6 +16,29 @@ pub const WHOLE_VALUE_BYTES: usize = 64 * 1024 * 1024;
 /// The most bytes of one saved result field a session's database or a tool's result
 /// holds: a larger one is kept in a file, and a larger text file is read where it is.
 pub const SAVED_FIELD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The most bytes one message of a link carries.
+pub const MESSAGE_BYTES: usize = 64 * 1024;
+
+/// What one end of a connection holds of the messages its peer has begun to send in pieces
+/// and not finished, on the display wire and the worker protocol alike. A peer that makes it
+/// hold more breaks its protocol and is disconnected. It bounds messages in flight, never
+/// what is streamed: tool output, file transfers and uploads cross as many messages.
+#[derive(Clone, Copy, Debug)]
+pub struct Unfinished {
+    /// The bytes received of all of them.
+    pub bytes: usize,
+    /// How many there are at once.
+    pub messages: usize,
+}
+
+impl Unfinished {
+    /// What every connection of either protocol may make its peer hold.
+    pub const CONNECTION: Self = Self {
+        bytes: 256 * 1024 * 1024,
+        messages: 64,
+    };
+}
 
 /// Counts the bytes written to it and keeps none of them, refusing any past `limit`:
 /// the size of an encoding, without a copy of it.

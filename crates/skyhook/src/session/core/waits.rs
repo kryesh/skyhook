@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tokio::sync::oneshot::Sender;
 
 use super::CoreState;
-use crate::identity::AgentId;
+use skyhook_display::identity::AgentId;
 use skyhook_worker::job::JobId;
 
 /// What a wait reads: it is decided again once a change touches one of these.
@@ -48,7 +48,7 @@ impl Dirty {
         self.session
     }
 
-    pub(super) fn agents(&self) -> impl Iterator<Item = &AgentId> {
+    pub(crate) fn agents(&self) -> impl Iterator<Item = &AgentId> {
         self.keys.iter().filter_map(|key| match key {
             Key::Agent(agent) => Some(agent),
             Key::Job(_) => None,

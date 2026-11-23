@@ -4,7 +4,7 @@
 //! Local libsql futures complete without suspending, so every operation is
 //! driven to completion in place and callers own their threading.
 
-use std::{cell::RefCell, collections::HashMap, path::Path};
+use std::{cell::RefCell, collections::HashMap, ops::ControlFlow, path::Path};
 
 use futures_util::FutureExt;
 use libsql::{Builder, Connection, OpenFlags, Row, Statement, Value};
@@ -15,7 +15,8 @@ use skyhook_media::BlobDigest;
 #[cfg(test)]
 mod memory;
 mod reads;
-pub(crate) use reads::{Opener, Own, ReadPool, Turn};
+pub(crate) use reads::Own;
+pub use reads::{Opener, ReadPool, Turn};
 
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -27,8 +28,6 @@ pub enum DbError {
     Suspended,
     #[error("database is not a supported Skyhook database (version {0})")]
     Unsupported(i64),
-    #[error("session product data is not this build's (format {0})")]
-    Extension(i64),
     #[error("database dictionary {0} differs from this build's")]
     Dictionary(&'static str),
     #[error("invalid database row: {0}")]
@@ -183,8 +182,8 @@ macro_rules! params {
 pub use params;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OpenMode {
-    #[cfg(test)]
+pub enum OpenMode {
+    /// To read and write a database that is created, empty, when there is none.
     Create,
     Open,
     ReadOnly,
@@ -404,13 +403,12 @@ fn configure_process() {
 
 impl Db {
     /// A connection in `mode`, before any schema work.
-    pub(crate) fn connect(path: &Path, mode: OpenMode) -> DbResult<Self> {
+    pub fn connect(path: &Path, mode: OpenMode) -> DbResult<Self> {
         // Registered before SQLite opens the file, so it never becomes live under a
         // handle another in-process opener holds.
         let held = skyhook_worker::fs::live::Held::new(path, BUSY_TIMEOUT)?;
         let flags = match mode {
             OpenMode::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY,
-            #[cfg(test)]
             OpenMode::Create => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
             OpenMode::Open => OpenFlags::SQLITE_OPEN_READ_WRITE,
         };
@@ -469,7 +467,7 @@ impl Db {
     /// in memory, 64 MiB of log kept after a checkpoint, and commits that sync at checkpoints rather than each
     /// commit. A write-ahead database stays consistent across a power loss under that
     /// setting, though its last commits can be lost.
-    pub(crate) fn configure_writer(&self) -> DbResult<()> {
+    pub fn configure_writer(&self) -> DbResult<()> {
         self.batch(concat!(
             "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; ",
             "PRAGMA journal_size_limit = 67108864;"
@@ -564,6 +562,22 @@ impl Db {
         Ok(values)
     }
 
+    pub fn scan<E: From<DbError>>(
+        &self,
+        sql: impl Into<SqlText>,
+        params: Vec<Value>,
+        mut step: impl FnMut(&Row) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E> {
+        let statement = self.prepare(sql)?;
+        let mut rows = ready(statement.query(params))?;
+        while let Some(row) = ready(rows.next())? {
+            if step(&row)?.is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// [`Db::query_row`] under the caller's error type.
     pub fn query_row_as<T, E: From<DbError>>(
         &self,
@@ -589,10 +603,21 @@ impl Db {
         result
     }
 
-    /// Run `work` in one immediate transaction and commit it.
-    pub fn atomic<T>(&self, work: impl FnOnce() -> DbResult<T>) -> DbResult<T> {
+    /// Run `work` in one immediate transaction and commit it. However it fails, by a
+    /// panic too, the transaction is rolled back, so the connection's next one starts
+    /// clean.
+    pub fn atomic<T, E: From<DbError>>(&self, work: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        struct Unfinished<'a>(&'a Db);
+        impl Drop for Unfinished<'_> {
+            fn drop(&mut self) {
+                if !self.0.is_autocommit() {
+                    let _ = self.0.rollback();
+                }
+            }
+        }
+        let _unfinished = Unfinished(self);
         let value = self.transaction(work)?;
-        self.commit().inspect_err(|_| drop(self.rollback()))?;
+        self.commit()?;
         Ok(value)
     }
 

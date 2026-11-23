@@ -2,12 +2,12 @@
 //! the completed items.
 use super::super::{ReasoningFormat, wire};
 use super::{Block, Decoder};
-use crate::provider::{
+use crate::provider::codec::common::{self, replay};
+use serde_json::json;
+use skyhook_display::provider::{
     ProviderError,
-    codec::common::{self, replay},
     protocol::{AssistantItem, Binding, ItemKind, ReplayFormat, ResponseEvent},
 };
-use serde_json::json;
 
 impl Decoder {
     pub(super) fn delta(&mut self, delta: &wire::Delta, events: &mut Vec<ResponseEvent>) {
@@ -193,8 +193,8 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::super::tests::*;
-    use crate::provider::protocol::{ItemKind, Outcome};
     use serde_json::json;
+    use skyhook_display::provider::protocol::{ItemKind, Outcome};
 
     #[test]
     fn content_refusal_reasoning_and_tools_decode_as_ordered_items() {

@@ -5,11 +5,17 @@ use super::*;
 /// How long a cancelled call may take to stop before it is abandoned.
 pub(crate) const CANCELLATION_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How a cancellation's watchdog stopped waiting for it, short of its grace.
+enum Watched {
+    Settled,
+    Abandoned,
+}
+
 /// Which jobs a cancellation ends.
 #[derive(Clone, Copy)]
 pub(crate) enum CancelScope {
     /// Any whose outcome it changes: running work stops, and an interruption
-    /// is no longer resumable.
+    /// ends cancelled.
     Outcome,
     /// Only work still running. Closing a session leaves an interruption as it
     /// is, resumable when the session reopens; ending it would be new activity.
@@ -29,33 +35,34 @@ impl JobManager {
     /// Request cancellation of this job and its descendants. The returned
     /// metadata is a snapshot, not proof that cancellation has completed; a
     /// previously published terminal result is preserved, and the request is
-    /// recorded of each finished job it stops restarting. A turn an interrupt
-    /// left held on the job runs on with its result.
+    /// recorded at once of each job in the tree input could restart that has not
+    /// ended cancelled, which no continue then restarts, whatever end a running one
+    /// publishes afterwards and even if the process stops before the cancellation
+    /// settles. A turn an interrupt left held on the job runs on with its result.
     pub async fn cancel(&self, id: JobId) -> Result<JobEnvelope, JobError> {
         let manager = self.clone();
         let cancel = move |state: &CoreState| {
             let entry = state.job(id)?;
             let metadata = entry.envelope(id);
+            // Only the last link the holder waits on lets its turn run on.
             let held = entry.child().is_some()
                 && entry.live()
-                && !views::effectively_background(&state.jobs, id);
+                && !views::effectively_background(&state.jobs, id)
+                && !state.jobs.waits_on_another_child(&entry.agent, id);
             let holder = held.then(|| entry.agent.clone());
             let jobs = &state.jobs;
-            // Recording a cancel drops the job's handles, so its token, which a
-            // child's running loop holds, is taken here.
-            let (recorded, tokens): (Vec<_>, Vec<_>) = (jobs.trees(vec![id]).into_iter())
+            let recorded = (jobs.trees(vec![id]).into_iter())
                 .filter_map(|job| Some((job, jobs.get(job)?)))
                 .filter(|(_, entry)| entry.records_cancel())
                 .map(|(job, entry)| {
-                    let event = SessionEvent::JobCancelRequested { job };
-                    let token =
-                        (entry.live.handles.as_ref()).map(|handles| handles.cancellation.clone());
-                    ((entry.agent.clone(), event), token)
+                    (
+                        entry.agent.clone(),
+                        SessionEvent::JobCancelRequested { job },
+                    )
                 })
-                .unzip();
+                .collect();
             Ok(Plan::new(recorded, move |state, _| {
                 manager.cancel_trees(state, vec![id], CancelScope::Outcome);
-                state.defer(move || tokens.iter().flatten().for_each(CancellationToken::cancel));
                 if let Some(holder) = holder {
                     state.agents.run_on(&holder);
                 }
@@ -83,14 +90,10 @@ impl JobManager {
         for job in jobs.trees(roots) {
             let cancelled = jobs.modify(job, |entry, _| {
                 let watch = scope.covers(entry) && !entry.cancelling();
+                let watched = (watch.then_some(entry.invocation)).or(entry.cancel.watched());
                 entry.cancel = match entry.cancel {
-                    CancelState::Recorded => CancelState::Recorded,
-                    CancelState::Requested { watched } if !watch => {
-                        CancelState::Requested { watched }
-                    }
-                    _ => CancelState::Requested {
-                        watched: watch.then_some(entry.invocation),
-                    },
+                    CancelState::Recorded { .. } => CancelState::Recorded { watched },
+                    _ => CancelState::Requested { watched },
                 };
                 let token = entry
                     .live
@@ -114,15 +117,17 @@ impl JobManager {
                 // Scheduling the watchdog must not extend the admitted grace period.
                 let grace = tokio::time::Instant::now() + CANCELLATION_GRACE;
                 // It ends with the cancellation it watches, so a drain does not
-                // outwait its grace.
-                let settled = move |state: &CoreState| {
-                    let entry = state.jobs.get(run.0);
-                    (!entry.is_some_and(JobFacts::cancelling)).then_some(())
+                // outwait its grace, and abandons at once an interruption it still
+                // changes: the worker that could settle it stopped with it.
+                let settled = move |state: &CoreState| match state.jobs.get(run.0) {
+                    Some(entry) if entry.cancelling() => entry.end().map(|_| Watched::Abandoned),
+                    _ => Some(Watched::Settled),
                 };
                 manager.inner.supervisor.spawn(async move {
                     let settled = jobs.inner.store.until(Wait::on([Key::Job(run.0)], settled));
-                    if tokio::time::timeout_at(grace, settled).await.is_err() {
-                        jobs.force_cancel(run).await;
+                    match tokio::time::timeout_at(grace, settled).await {
+                        Err(_) | Ok(Ok(Watched::Abandoned)) => jobs.force_cancel(run).await,
+                        Ok(Ok(Watched::Settled) | Err(_)) => {}
                     }
                 });
             }
@@ -162,6 +167,17 @@ impl JobManager {
             .map(|(id, _)| id)
             .collect();
         self.cancel_trees(state, running, CancelScope::Running);
+    }
+
+    /// Cancel `jobs`, whose calls hold a connection its host is taking back, with their
+    /// descendants, as a closing session cancels its running work: they end cancelled,
+    /// and nothing records that they were asked to.
+    pub(crate) async fn close(&self, jobs: Vec<JobId>) {
+        let manager = self.clone();
+        let close = move |state: &mut CoreState| {
+            manager.cancel_trees(state, jobs, CancelScope::Running);
+        };
+        self.inner.store.live(close).await;
     }
 
     /// Cancel what `cancel_running` does and await its persisted terminal outcome,
@@ -211,11 +227,14 @@ impl JobManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job::tests::{answered, continued, reopen, resumes};
     use crate::tests::{TestRuntime, bounded};
     use crate::tool::catalog::ToolOptions;
-    use crate::tool::policy::Capability;
     use crate::tool::{ToolError, ToolRegistryBuilder};
+    use serde_json::json;
+    use skyhook_display::tool::policy::Capability;
     use skyhook_tools::output::CaptureKind;
+    use std::assert_matches;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use tokio::sync::Notify;
@@ -223,15 +242,26 @@ mod tests {
     #[derive(Deserialize, JsonSchema)]
     struct NoArgs {}
 
-    fn child(parent: JobId, agent: AgentId, tool: &str) -> JobSpec {
+    fn child(parent: JobId, tool: &str) -> JobSpec {
         JobSpec {
             parent: Some(parent),
-            ..JobSpec::test(agent, tool)
+            ..crate::tests::job_spec(tool)
         }
     }
 
     async fn cancelled(jobs: &JobManager, id: JobId) -> JobState {
         bounded(jobs.wait(id, true)).await.unwrap().state
+    }
+
+    /// Drive `future` without letting the runtime idle, which would move a paused
+    /// clock on to the next timer.
+    async fn busy<T>(future: impl Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|context| {
+            context.waker().wake_by_ref();
+            future.as_mut().poll(context)
+        })
+        .await
     }
 
     #[tokio::test]
@@ -242,7 +272,6 @@ mod tests {
             output::StreamEnd,
         };
         use skyhook_worker::diagnostic::{Operation, Subject};
-        use std::io::Write as _;
 
         let (_root, jobs, agent) = crate::job::tests::runtime().await;
         let context = PartialContext::new(Operation::Wait, Subject::Process)
@@ -268,16 +297,16 @@ mod tests {
             (Some(ToolError::interrupted()), StreamEnd::Cut),
         ] {
             let id = jobs
-                .test_create(JobSpec::test(agent.clone(), "finished"))
+                .test_create(&agent, crate::tests::job_spec("finished"))
                 .await;
             let saved = jobs.output(id).await;
             let stdout = "/result/stdout".parse().unwrap();
-            let mut writer = crate::job::output::create_capture(&saved, &stdout, CaptureKind::Text)
-                .unwrap()
-                .open();
-            writer.write_all(text.as_bytes()).unwrap();
+            let kind = CaptureKind::Text;
+            let mut capture =
+                crate::job::output::StoredCapture::reserve(&saved, &stdout, kind).unwrap();
+            capture.append(text.as_bytes()).unwrap();
             let mut output = ToolOutput::new(serde_json::json!({"partial": true}))
-                .with_captures(vec![writer.finish().unwrap()])
+                .with_captures(vec![capture.finish().unwrap()])
                 .with_images(vec![image.clone()]);
             output.streams = streams;
             let outcome = match error {
@@ -336,7 +365,9 @@ mod tests {
     async fn cancellation_drain_settles_running_work_and_leaves_interruptions() {
         let (_root, jobs, agent) = crate::job::tests::runtime().await;
         let interrupted = async || {
-            let id = jobs.test_create(JobSpec::test(agent.clone(), "exec")).await;
+            let id = jobs
+                .test_create(&agent, crate::tests::job_spec("exec"))
+                .await;
             jobs.finish(id, ToolError::interrupted().into())
                 .await
                 .unwrap();
@@ -345,24 +376,31 @@ mod tests {
         let (kept, cancelling) = (interrupted().await, interrupted().await);
         jobs.cancel(cancelling).await.unwrap();
         let parent = jobs
-            .test_running(JobSpec::test(agent.clone(), "script"))
+            .test_running(&agent, crate::tests::job_spec("script"))
             .await;
         let spec = JobSpec {
             accepts_input: true,
             background: true,
-            ..child(parent.id(), agent, "ask")
+            ..child(parent.id(), "ask")
         };
-        let question = jobs.test_running(spec).await;
+        let question = jobs.test_running(&agent, spec).await;
         let prompt = crate::job::tests::asked_by(question.id(), "pending");
         jobs.request_input(question.id(), prompt).await.unwrap();
         assert_eq!(
             jobs.snapshot(question.id()).await.unwrap().state,
             JobState::WaitingInput
         );
-        bounded(jobs.cancel_and_drain()).await.unwrap();
+        let stopped = async {
+            parent.cancellation_token().cancelled().await;
+            question.cancellation_token().cancelled().await;
+            // The store answers once the change that cancelled them armed their watchdogs.
+            jobs.store().live(|_| ()).await;
+        };
+        let drained = crate::tests::expire(jobs.cancel_and_drain(), stopped, CANCELLATION_GRACE);
+        drained.await.0.unwrap();
         let records = jobs.store().records();
         let finished = |id| {
-            let finished = |record: &&Arc<crate::session::EventRecord>| matches!(&record.event, SessionEvent::JobFinished { job, .. } if *job == id);
+            let finished = |record: &&Arc<skyhook_display::session::EventRecord>| matches!(&record.event, SessionEvent::JobFinished { job, .. } if *job == id);
             records.iter().filter(finished).count()
         };
         assert_eq!(
@@ -386,17 +424,18 @@ mod tests {
             root, jobs, agent, ..
         } = TestRuntime::on_disk().await;
         let parent = jobs
-            .test_running(JobSpec::test(agent.clone(), "script"))
+            .test_running(&agent, crate::tests::job_spec("script"))
             .await;
-        let spec = child(parent.id(), agent.clone(), "script");
-        let nested = jobs.test_running(spec).await;
-        let leaf = jobs.test_running(child(nested.id(), agent, "exec")).await;
+        let nested = jobs
+            .test_running(&agent, child(parent.id(), "script"))
+            .await;
+        let leaf = jobs.test_running(&agent, child(nested.id(), "exec")).await;
         let tree = [parent.id(), nested.id(), leaf.id()];
         // Gone the way a process exit leaves them: cancelled, never finalized.
         std::thread::spawn(move || drop((parent, nested, leaf)))
             .join()
             .unwrap();
-        let restored = crate::job::tests::reopen(jobs, root.path()).await;
+        let restored = reopen(jobs, root.path()).await;
         restored.cancel(tree[0]).await.unwrap();
         bounded(restored.cancel_and_drain()).await.unwrap();
         for id in tree {
@@ -411,21 +450,24 @@ mod tests {
     async fn cancelling_completed_parent_cancels_descendants_and_late_starts() {
         let (root, jobs, agent) = crate::job::tests::runtime().await;
         let parent = jobs
-            .test_lease(JobSpec::test(agent.clone(), "script"))
+            .test_lease(&agent, crate::tests::job_spec("script"))
             .await;
         crate::session::tests::start_child(jobs.store(), &agent, 1, None, root.path()).await;
         let child_lease = jobs
-            .test_lease(child(parent.id(), agent.child(1), "agent"))
+            .test_lease(&agent.child(1), child(parent.id(), "agent"))
             .await;
         let grandchild = jobs
-            .test_lease(child(child_lease.id(), agent.child(1), "exec"))
+            .test_lease(&agent.child(1), child(child_lease.id(), "exec"))
             .await;
         jobs.test_finish(parent.id(), serde_json::Value::Null).await;
         jobs.cancel(parent.id()).await.unwrap();
         assert!(child_lease.cancellation_token().is_cancelled());
         assert!(grandchild.cancellation_token().is_cancelled());
-        let late = jobs.test_lease(child(grandchild.id(), agent, "late")).await;
+        let late = jobs
+            .test_lease(&agent, child(grandchild.id(), "late"))
+            .await;
         assert!(late.cancellation_token().is_cancelled());
+        crate::tests::elapse(CANCELLATION_GRACE).await;
         assert_eq!(cancelled(&jobs, late.id()).await, JobState::Cancelled);
     }
 
@@ -438,22 +480,30 @@ mod tests {
         let mut builder = ToolRegistryBuilder::default();
         let options = || ToolOptions::new(vec![Capability::Exec]).background();
         builder
-            .register::<NoArgs, String, _, _>("stubborn", "never completes", options(), |_, _| {
-                std::future::pending::<Result<String, ToolError>>()
-            })
+            .register::<NoArgs>(
+                "stubborn",
+                "never completes",
+                options().result::<String>(),
+                crate::tests::serving(|_, _| std::future::pending::<Result<String, ToolError>>()),
+            )
             .unwrap()
-            .register::<NoArgs, String, _, _>("cooperative", "wait for cancellation", options(), {
-                let (observed, started) = (observed.clone(), started.clone());
-                move |context, _input| {
+            .register::<NoArgs>(
+                "cooperative",
+                "wait for cancellation",
+                options().result::<String>(),
+                crate::tests::serving::<NoArgs, String, _>({
                     let (observed, started) = (observed.clone(), started.clone());
-                    async move {
-                        started.notify_one();
-                        context.cancelled().await;
-                        observed.store(true, Ordering::Relaxed);
-                        Err(ToolError::cancelled())
+                    move |context, _: NoArgs| {
+                        let (observed, started) = (observed.clone(), started.clone());
+                        async move {
+                            started.notify_one();
+                            context.cancelled().await;
+                            observed.store(true, Ordering::Relaxed);
+                            Err(ToolError::cancelled())
+                        }
                     }
-                }
-            })
+                }),
+            )
             .unwrap();
         let executor = runtime.executor(builder);
         // Uncooperative handlers are aborted after the cancellation grace.
@@ -477,5 +527,278 @@ mod tests {
         jobs.cancel(cooperative.job).await.unwrap();
         assert_eq!(cancelled(jobs, cooperative.job).await, JobState::Cancelled);
         assert!(observed.load(Ordering::Relaxed));
+    }
+
+    /// Work that stops of itself once cancelled is given its grace: short of it,
+    /// nothing forces the cancellation, and the work's own outcome stands.
+    #[tokio::test]
+    async fn cancelled_work_stops_of_itself_within_its_grace() {
+        let runtime = TestRuntime::new().await;
+        let (agent, jobs) = (&runtime.agent, &runtime.jobs);
+        let notify = || Arc::new(Notify::new());
+        let (started, stopping, stop) = (notify(), notify(), notify());
+        // Closed once the work is dropped, as forcing its cancellation drops it.
+        let (alive, mut dropped) = tokio::sync::oneshot::channel::<()>();
+        let alive = Arc::new(std::sync::Mutex::new(Some(alive)));
+        let mut builder = ToolRegistryBuilder::default();
+        let options = ToolOptions::new(vec![Capability::Exec]).background();
+        let handler = crate::tests::serving::<NoArgs, String, _>({
+            let (started, stopping, stop) = (started.clone(), stopping.clone(), stop.clone());
+            move |context, _: NoArgs| {
+                let (started, stopping, stop) = (started.clone(), stopping.clone(), stop.clone());
+                let alive = alive.lock().unwrap().take();
+                async move {
+                    let _alive = alive;
+                    started.notify_one();
+                    context.cancelled().await;
+                    stopping.notify_one();
+                    stop.notified().await;
+                    let output = ToolOutput::new(json!("stopped of itself"));
+                    Err(ToolError::cancelled().with_result(output))
+                }
+            }
+        });
+        let options = options.result::<String>();
+        (builder.register::<NoArgs>("graceful", "stops when cancelled", options, handler)).unwrap();
+        let background = json!({crate::tool::catalog::BACKGROUND: true});
+        let executor = runtime.executor(builder);
+        let job = executor
+            .run_host(agent, "graceful", background)
+            .await
+            .unwrap()
+            .job;
+        let watching = || {
+            jobs.store()
+                .read(|state| state.waits_reading(&Key::Job(job)))
+        };
+        bounded(started.notified()).await;
+        let unwatched = watching();
+        // Paused, the clock moves only as the test moves it, or once the runtime idles.
+        tokio::time::pause();
+        busy(jobs.cancel(job)).await.unwrap();
+        // Its watchdog parks, and a change queued behind what it did on parking
+        // has applied: had that forced the cancellation, the work is gone.
+        busy(std::future::poll_fn(|context| {
+            let gone = std::pin::Pin::new(&mut dropped).poll(context).is_ready();
+            assert!(!gone, "forced at once");
+            match watching() > unwatched {
+                true => std::task::Poll::Ready(()),
+                false => std::task::Poll::Pending,
+            }
+        }))
+        .await;
+        busy(jobs.store().live(|_| ())).await;
+        busy(stopping.notified()).await;
+        tokio::time::advance(CANCELLATION_GRACE - std::time::Duration::from_millis(1)).await;
+        let alive = tokio::sync::oneshot::error::TryRecvError::Empty;
+        assert_eq!(dropped.try_recv(), Err(alive), "forced within its grace");
+        stop.notify_one();
+        let ended = busy(jobs.wait(job, true)).await.unwrap();
+        tokio::time::resume();
+        assert_eq!(ended.state, JobState::Cancelled);
+        assert_eq!(ended.output, Some(json!("stopped of itself")));
+    }
+
+    /// An interrupt cancelling a script ends the agent running under it and
+    /// records no cancellation: the finished ones stay as journaled, so observers,
+    /// the core and a reopened session agree, a continue, live or reopened,
+    /// restarts the failed one, and input resumes the completed one.
+    #[tokio::test]
+    async fn an_interrupted_tree_leaves_its_finished_children_restartable() {
+        for reopened in [false, true] {
+            let TestRuntime {
+                root, jobs, agent, ..
+            } = TestRuntime::on_disk().await;
+            let script = jobs
+                .test_running(&agent, crate::tests::job_spec("script"))
+                .await;
+            let script = script.into_test_id();
+            let launch = async || {
+                let spec = child(script, "agent");
+                jobs.test_agent(&agent, spec, resumes())
+                    .await
+                    .0
+                    .into_test_id()
+            };
+            let (failed, completed, running) = (launch().await, launch().await, launch().await);
+            let error = ToolError::failed("the child's model request failed");
+            jobs.finish(failed, error.into()).await.unwrap();
+            jobs.test_reply(completed, "done").await;
+            let mut observation = jobs.store().observe();
+            jobs.cancel_all(&agent, CancelScope::Outcome).await;
+            for id in [script, running] {
+                assert_eq!(cancelled(&jobs, id).await, JobState::Cancelled);
+            }
+            while let Ok(update) = observation.updates.try_recv() {
+                observation.snapshot.apply(update);
+            }
+            let shown = observation.snapshot.jobs[&failed].clone();
+            assert_eq!(shown, jobs.snapshot(failed).await.unwrap());
+            let jobs = match reopened {
+                true => reopen(jobs, root.path()).await,
+                false => jobs,
+            };
+            assert_eq!(jobs.snapshot(failed).await.unwrap(), shown);
+            assert!(shown.retryable());
+            for id in [failed, completed] {
+                jobs.test_resume_with(id, resumes());
+            }
+            assert_eq!(continued(&jobs).await, [failed]);
+            jobs.send(completed, json!("again")).await.unwrap();
+            for id in [failed, completed] {
+                assert_eq!(answered(&jobs, id).await, JobState::Completed);
+            }
+        }
+    }
+
+    /// A cancel by tool call is journaled, so no continue restarts what it
+    /// cancelled, live or reopened, but input still resumes each cancelled agent;
+    /// not a cancelled script. Resumed, an agent is an ordinary one again: once
+    /// interrupted, a continue restarts it, live or reopened.
+    #[tokio::test]
+    async fn a_cancelled_agent_restarts_only_when_sent_input() {
+        for reopened in [false, true] {
+            let TestRuntime {
+                root, jobs, agent, ..
+            } = TestRuntime::on_disk().await;
+            let spec = JobSpec {
+                accepts_input: true,
+                role: JobRole::Script,
+                ..crate::tests::job_spec("script")
+            };
+            let script = jobs.test_running(&agent, spec).await.into_test_id();
+            let launch = async |parent| {
+                let spec = JobSpec {
+                    parent,
+                    ..crate::tests::job_spec("agent")
+                };
+                jobs.test_agent(&agent, spec, resumes())
+                    .await
+                    .0
+                    .into_test_id()
+            };
+            let (running, failed) = (launch(None).await, launch(None).await);
+            let (under, running_under) = (launch(Some(script)).await, launch(Some(script)).await);
+            for id in [failed, under] {
+                jobs.finish(id, ToolError::failed("failed").into())
+                    .await
+                    .unwrap();
+            }
+            for id in [running, failed, script] {
+                jobs.cancel(id).await.unwrap();
+            }
+            for id in [running, script, running_under] {
+                assert_eq!(cancelled(&jobs, id).await, JobState::Cancelled);
+            }
+            let agents = [running, failed, under, running_under];
+            let reopening = async |jobs: JobManager| {
+                if !reopened {
+                    return jobs;
+                }
+                let jobs = reopen(jobs, root.path()).await;
+                for id in agents {
+                    jobs.test_resume_with(id, resumes());
+                }
+                jobs
+            };
+            let jobs = reopening(jobs).await;
+            for id in agents {
+                assert!(!jobs.snapshot(id).await.unwrap().retryable());
+            }
+            assert_eq!(continued(&jobs).await, []);
+            assert_matches!(
+                jobs.send(script, json!("again")).await,
+                Err(JobError::InputUnavailable {
+                    reason: InputUnavailableReason::State(JobState::Cancelled),
+                    ..
+                })
+            );
+            for id in agents {
+                jobs.send(id, json!("again")).await.unwrap();
+                jobs.finish(id, ToolError::interrupted().into())
+                    .await
+                    .unwrap();
+            }
+            let jobs = reopening(jobs).await;
+            assert_eq!(continued(&jobs).await, agents);
+            for id in agents {
+                assert_eq!(answered(&jobs, id).await, JobState::Completed);
+            }
+        }
+    }
+
+    /// A request to cancel reaches a child whose failure is on its way: claimed
+    /// before the request and published after it, the failure stands as published
+    /// and no continue restarts the child, live or reopened, while input still
+    /// resumes it.
+    #[tokio::test]
+    async fn a_failure_published_after_its_cancellation_was_requested_is_not_continued() {
+        for reopened in [false, true] {
+            let TestRuntime {
+                root, jobs, agent, ..
+            } = TestRuntime::on_disk().await;
+            let spec = JobSpec {
+                role: JobRole::Script,
+                ..crate::tests::job_spec("script")
+            };
+            let script = jobs.test_running(&agent, spec).await.into_test_id();
+            let launched = jobs.test_agent(&agent, child(script, "agent"), resumes());
+            let id = launched.await.0.into_test_id();
+            let claim = jobs.claim(jobs.run(id).await, JobEnd::Failed).await;
+            let claim = claim.ok().expect("nothing else finishes it");
+            jobs.cancel(script).await.unwrap();
+            let failure = ToolError::failed("the child's model request failed");
+            jobs.publish_claimed(claim, failure.into()).await;
+            assert_eq!(cancelled(&jobs, script).await, JobState::Cancelled);
+            let jobs = match reopened {
+                true => {
+                    let jobs = reopen(jobs, root.path()).await;
+                    jobs.test_resume_with(id, resumes());
+                    jobs
+                }
+                false => jobs,
+            };
+            let published = jobs.snapshot(id).await.unwrap();
+            assert_eq!(published.state, JobState::Failed);
+            assert!(!published.retryable());
+            assert_eq!(continued(&jobs).await, []);
+            jobs.send(id, json!("again")).await.unwrap();
+            assert_eq!(answered(&jobs, id).await, JobState::Completed);
+        }
+    }
+
+    /// A cancel of an agent, running or interrupted, is recorded at once: a process
+    /// that stops before the cancellation settles leaves a journal whose reopened
+    /// session does not restart the agent on a continue, while input still resumes
+    /// it.
+    #[tokio::test]
+    async fn a_cancelled_agent_stays_cancelled_though_the_process_stops_first() {
+        for interrupted in [false, true] {
+            let TestRuntime {
+                root, jobs, agent, ..
+            } = TestRuntime::on_disk().await;
+            let spec = crate::tests::job_spec("agent");
+            let (lease, child) = jobs.test_agent(&agent, spec, resumes()).await;
+            let id = lease.into_test_id();
+            if interrupted {
+                jobs.finish(id, ToolError::interrupted().into())
+                    .await
+                    .unwrap();
+            }
+            let unsettled =
+                move |state: &mut CoreState| crate::job::tests::hold_finish(state, &child, true);
+            jobs.store().live(unsettled).await;
+            jobs.cancel(id).await.unwrap();
+            // Everything it runs stops where it stands, as a process exit leaves it.
+            jobs.supervisor().stop();
+            let jobs = reopen(jobs, root.path()).await;
+            let reopened = jobs.snapshot(id).await.unwrap();
+            assert_eq!(reopened.state, JobState::Interrupted);
+            assert!(!reopened.retryable());
+            jobs.test_resume_with(id, resumes());
+            assert_eq!(continued(&jobs).await, []);
+            jobs.send(id, json!("again")).await.unwrap();
+            assert_eq!(answered(&jobs, id).await, JobState::Completed);
+        }
     }
 }

@@ -3,9 +3,28 @@
 use std::sync::Arc;
 use thiserror::Error;
 
-use super::{BlobError, RecordSeq, ReplayError, RequestSeq, SessionPhase};
+use super::BlobError;
 use crate::db::DbError;
-use crate::identity::SessionId;
+use skyhook_display::identity::{AgentId, HostName, SessionId};
+use skyhook_display::session::{RecordSeq, SessionPhase};
+
+/// What makes a saved session one this build does not open.
+#[derive(Debug)]
+pub enum Foreign {
+    /// The number its database carries: another product's, or another build's.
+    Version(i64),
+    /// The product that made it, at the same number.
+    Product(HostName),
+}
+
+impl std::fmt::Display for Foreign {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Version(version) => write!(f, "version {version}"),
+            Self::Product(host) => write!(f, "of {host}"),
+        }
+    }
+}
 
 /// What a session stopped by its journal's failure reports.
 pub(crate) const JOURNAL_FAILED: &str = "Skyhook could not write the session journal and stopped the session (a Skyhook bug or a storage problem)";
@@ -16,15 +35,12 @@ pub enum SessionError {
     /// failed.
     #[error("the journal could not confirm an accepted append")]
     Unconfirmed(#[source] Option<DbError>),
+    /// The first writer failure, which stopped the session: every later write reports
+    /// it.
     #[error("{JOURNAL_FAILED}: {0}")]
-    JournalFailed(JournalFailure),
+    JournalFailed(Arc<SessionError>),
     #[error("the session is {0}")]
     Refused(SessionPhase),
-    #[error("cannot reconstruct model request at sequence {sequence}: {reason}")]
-    ModelRequestReplay {
-        sequence: RequestSeq,
-        reason: ReplayError,
-    },
     #[error("session writer was lost before accepting the append")]
     WriterLost,
     #[error("session {0} was not found")]
@@ -37,10 +53,12 @@ pub enum SessionError {
     Random(#[from] getrandom::Error),
     #[error("session {0} is already open")]
     AlreadyOpen(SessionId),
-    #[error("unsupported session version {0}")]
-    UnsupportedVersion(i64),
-    #[error("event belongs to another session")]
-    WrongSession,
+    #[error("unsupported session {0}")]
+    Unsupported(Foreign),
+    /// An entry names an agent the session has not started, nor starts with it: the
+    /// caller's wrong name, refused with nothing journaled, never a journal failure.
+    #[error("the session has started no agent {0}")]
+    NoAgent(AgentId),
     #[error("journal entry {sequence} changes a job's phase illegally")]
     IllegalTransition { sequence: RecordSeq },
     #[error("blob `{digest}` {reason}")]
@@ -50,34 +68,10 @@ pub enum SessionError {
     },
 }
 
-/// The first writer failure, which stopped the session: every later write
-/// reports it.
-#[derive(Clone, Debug)]
-pub struct JournalFailure(pub(super) Arc<SessionError>);
-
-impl JournalFailure {
-    pub fn cause(&self) -> &SessionError {
-        &self.0
-    }
-}
-
-/// The same failure, not merely an equal one.
-impl PartialEq for JournalFailure {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl std::fmt::Display for JournalFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
 impl From<DbError> for SessionError {
     fn from(error: DbError) -> Self {
         match error {
-            DbError::Unsupported(version) => Self::UnsupportedVersion(version),
+            DbError::Unsupported(version) => Self::Unsupported(Foreign::Version(version)),
             error => Self::Database(error),
         }
     }

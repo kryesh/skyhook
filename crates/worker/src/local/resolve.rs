@@ -12,9 +12,15 @@ use crate::op::{
 };
 
 impl crate::op::Operation for Resolve {
+    type On = crate::local::Local;
     type Event = Never;
     type End = Vec<Resolved>;
     type Error = Never;
+
+    fn answers(&self) -> impl Fn(&Vec<Resolved>) -> bool + Send + 'static {
+        let asked = self.paths.len();
+        move |resolved| resolved.len() == asked
+    }
 
     async fn perform(self, local: &super::Local, _: Events<Never>) -> Result<Vec<Resolved>, Never> {
         Ok(self.resolve(local).await)

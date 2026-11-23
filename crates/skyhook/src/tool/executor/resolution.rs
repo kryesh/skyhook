@@ -1,44 +1,45 @@
-//! Where a call's paths resolve, and what the call then needs approved: those on the
-//! session host resolve as the call is planned, the rest once its connections open.
+//! Where a call's paths resolve, and what the call then needs approved: those on a
+//! root in this process resolve as the call is planned, the rest once its connections
+//! open.
 
+use super::planning::Located;
 use super::*;
-use crate::job::output::{HeldFile, Reach};
+use crate::job::output::{HeldFile, Reach as FileReach};
 use crate::remote::{Landed, PreparedConnection};
-use crate::target::Route;
+use crate::target::Reach;
 use crate::tool::admission::{
     PathPreflight, admit_paths, assemble_permissions, preflight, scope_capabilities,
 };
-use crate::tool::target_tools::{ExecutionTarget, read_file};
+use crate::tool::target_tools::read_file;
+use skyhook_config::target::Revisions;
 use skyhook_tools::{
     diagnostic::RequestEffects,
     error::AdmissionError,
     path::{JobWorkspace, PathAccess, PathArgument},
     source::Source,
-    target::TargetName,
 };
 use skyhook_worker::diagnostic::{Effects, PathFact};
-use skyhook_worker::{
-    op::{self, PathKind, TargetPath},
-    target::Target as _,
-};
+use skyhook_worker::op::{self, PathKind, TargetPath};
 
-/// Where a call runs, which resolves the paths its input names: on the session host,
-/// which resolved them as the call was planned, or where a connection reaches.
 pub(super) enum CallSite {
-    Root(PathPreflight),
+    /// In this process, on no machine: a host tool's call, whose input names none.
+    Host,
+    /// On the root, in this process, which resolved them as the call was planned.
+    Here(ExecutionTarget, PathPreflight),
+    /// Where the connection at its index reaches.
     Connection(usize),
 }
 
-/// A connection a call opens: its route, and the workspace it runs in there, the
-/// target joining these segments.
+/// A connection a call opens: how it reaches its machine, and the workspace it runs
+/// in there, the machine joining these segments.
 pub(super) struct PlannedConnection {
-    pub(super) route: Route,
+    pub(super) reach: Reach,
     pub(super) workspace: Vec<TargetPath>,
 }
 
 /// When a call's paths resolve, and so how it is approved.
 pub(super) enum Admission {
-    /// All on the session host, as the call was planned: it is approved once.
+    /// All in this process, as the call was planned: it is approved once.
     Resolved(Resolution),
     /// Some where its connections reach: their routes are approved before any
     /// opens, and the rest of the call once they resolved its paths.
@@ -48,8 +49,6 @@ pub(super) enum Admission {
     },
 }
 
-/// What a call's resolution starts from: where each of its paths resolves, those on
-/// the session host resolved already, and the permissions its input derives.
 pub(super) struct Pending {
     pub(super) call: CallSite,
     pub(super) source: Option<PlannedSource>,
@@ -59,26 +58,29 @@ pub(super) struct Pending {
 
 /// A source argument's read, where the file lives.
 pub(super) enum PlannedSource {
-    /// On the session host, resolved as the call was planned.
-    Root(PendingSource, PathPreflight),
+    /// On the root, resolved as the call was planned.
+    Here(PendingSource, PathPreflight),
     /// Where the connection at its index reaches, resolved once it opens.
     Connection(PendingSource<usize>),
 }
 
-/// A job its call's input places in a workspace of its own.
 pub(super) enum PlacedJob {
-    /// On the session host, its workspace resolved as the call was planned.
-    Root(ResolvedJob, PathPreflight),
+    /// On the root, its workspace resolved as the call was planned.
+    Here(ResolvedJob, PathPreflight),
     /// On the target a connection reaches, in the workspace it resolved as it opened.
     Connection(usize),
+    /// On the root a connection reaches, in this workspace, asked for from the one the
+    /// connection opened in: the root resolves it as a path of the call, which makes a
+    /// missing one, as on a root in this process.
+    Root(usize, TargetPath),
 }
 
 /// A call's paths as the machines holding them resolved them, and what it needs
 /// approved.
 pub(super) struct Resolution {
-    /// The machine the call runs on.
-    pub(super) target: ExecutionTarget,
-    pub(super) job: ResolvedJob,
+    /// The machine the call runs on: none for a host tool's.
+    pub(super) target: Option<ExecutionTarget>,
+    pub(super) job: Option<ResolvedJob>,
     pub(super) source: Option<PendingSource>,
     pub(super) permissions: Vec<PermissionUse>,
     pub(super) path_facts: Vec<PathFact>,
@@ -115,7 +117,6 @@ pub(super) fn stopped(flight: Option<Preapproved>, error: ToolError) -> ToolErro
     }
 }
 
-/// Where a call's job runs.
 pub(super) struct ResolvedJob {
     pub(super) target: ExecutionTarget,
     pub(super) runs_in: ExecutionLocation,
@@ -123,21 +124,17 @@ pub(super) struct ResolvedJob {
     pub(super) creates: JobWorkspace,
 }
 
-/// The machines a call's paths resolve on: the session host and the targets its
-/// connections reach.
-pub(super) struct Targets<'a> {
-    pub(super) root: &'a ExecutionTarget,
-    pub(super) connections: &'a [PreparedConnection],
-}
+/// The targets a call's connections reach, in the order it opened them.
+pub(super) struct Targets<'a>(pub(super) &'a [PreparedConnection]);
 
 impl Targets<'_> {
     fn connection(&self, index: usize) -> ExecutionTarget {
-        ExecutionTarget::Remote(self.connections[index].clone())
+        ExecutionTarget::Remote(self.0[index].clone())
     }
 
     /// The workspace connection `index`'s target resolved as it opened.
     fn workspace(&self, index: usize) -> &TargetPath {
-        self.connections[index].workspace()
+        self.0[index].workspace()
     }
 
     /// Place what `pending` runs or reads over a connection in the workspace its
@@ -152,10 +149,10 @@ impl Targets<'_> {
         }
     }
 
-    /// The revision of each target on the routes the call connected along.
-    pub(super) fn admitted(&self) -> Vec<(TargetName, u64)> {
-        (self.connections.iter())
-            .flat_map(|connection| connection.admitted().iter().cloned())
+    /// The route each of the call's connections was admitted along.
+    pub(super) fn admitted(&self) -> Vec<Revisions> {
+        (self.0.iter())
+            .map(|connection| connection.admitted().clone())
             .collect()
     }
 }
@@ -177,7 +174,7 @@ impl ToolExecutor {
         else {
             return None;
         };
-        let paths = call.admitted.paths();
+        let paths = call.work.paths();
         if paths.is_empty() || !skyhook_tools::path::workspace_scoped(&paths) {
             return None;
         }
@@ -201,13 +198,15 @@ impl ToolExecutor {
     /// Resolve each of `call`'s paths still to resolve on the machine holding it, its
     /// input's in place, then assemble the permissions the call needs: those of its
     /// tool, of its input, and of the paths, which need their own beyond the root. A
-    /// call `preapproved` starts its operation in the flight that resolves its own.
+    /// call `preapproved` starts its operation in the flight that resolves its own,
+    /// with what its process is given where it runs, and is `sent` once that flight is.
     pub(super) async fn resolve(
         &self,
         call: &mut PlannedCall,
         pending: Pending,
         targets: Targets<'_>,
         preapproved: Option<Preapproved>,
+        sent: &mut Option<Preapproved>,
     ) -> Result<Resolution, ToolError> {
         let Pending {
             call: site,
@@ -218,44 +217,65 @@ impl ToolExecutor {
         let (tool, location) = (&call.tool, &call.execution_location);
         let invalid = invalid(tool, location);
         let (target, mut path, performing) = match site {
-            CallSite::Root(path) => (targets.root.clone(), path, None),
+            CallSite::Host => (None, PathPreflight::default(), None),
+            CallSite::Here(here, path) => (Some(here), path, None),
             CallSite::Connection(index) => {
                 let target = targets.connection(index);
-                let connection = &targets.connections[index];
-                let flight = preapproved.and_then(|flown| {
-                    let spills = self.shared.jobs.spills(flown.job);
-                    call.admitted.fly(connection, location, spills)
-                });
-                let (path, performing) = match flight {
-                    None => (
-                        admit_paths(&target, call.admitted.paths(), location).await,
-                        None,
-                    ),
-                    Some(flight) => {
-                        let (resolved, performing) = match flight.await.map_err(&invalid)? {
-                            Landed::Performing(resolved) => (resolved, preapproved),
-                            Landed::Held(resolved) => (resolved, None),
+                let connection = &targets.0[index];
+                let landed = match preapproved {
+                    None => None,
+                    Some(flown) => {
+                        let spills = self.shared.jobs.spills(flown.job);
+                        let environment = match self.agent(tool, location) {
+                            Some(root) => root.agent_environment().await?,
+                            None => Default::default(),
                         };
-                        let path = preflight(call.admitted.paths(), resolved, location);
-                        (path, performing)
+                        let site = (location.clone(), environment, spills);
+                        match call.work.fly(connection, site) {
+                            Some(flight) => {
+                                // Its first poll sends the operation, before it can yield.
+                                *sent = Some(flown);
+                                Some(flight.await.map_err(&invalid)?)
+                            }
+                            None => None,
+                        }
                     }
                 };
-                (target, path.map_err(&invalid)?, performing)
+                let (path, performing) = match landed {
+                    None => (
+                        admit_paths(&target, call.work.paths(), location).await,
+                        None,
+                    ),
+                    Some(Landed::Performing(resolved)) => (
+                        preflight(call.work.paths(), resolved, location),
+                        preapproved,
+                    ),
+                    Some(Landed::Held(resolved)) => {
+                        (preflight(call.work.paths(), resolved, location), None)
+                    }
+                };
+                (Some(target), path.map_err(&invalid)?, performing)
             }
         };
         let (job, placed) = match job {
-            Some(PlacedJob::Root(job, placed)) => (job, placed),
-            None => (
-                ResolvedJob::existing(target.clone(), call.job_location.clone()),
-                PathPreflight::default(),
-            ),
+            None => (None, PathPreflight::default()),
+            Some(PlacedJob::Here(job, placed)) => (Some(job), placed),
             Some(PlacedJob::Connection(index)) => {
                 let runs_in = ExecutionLocation {
                     target: call.job_location.target.clone(),
                     workspace: targets.workspace(index).clone(),
                 };
                 let job = ResolvedJob::existing(targets.connection(index), runs_in);
-                (job, PathPreflight::default())
+                (Some(job), PathPreflight::default())
+            }
+            Some(PlacedJob::Root(index, requested)) => {
+                let from = ExecutionLocation {
+                    target: call.job_location.target.clone(),
+                    workspace: targets.workspace(index).clone(),
+                };
+                let resolving = self.resolve_job(targets.connection(index), from, requested);
+                let (_, job, placed) = resolving.await?;
+                (Some(job), placed)
             }
         };
         path.permissions.extend(placed.permissions);
@@ -267,7 +287,7 @@ impl ToolExecutor {
             None => None,
             Some(source) => {
                 let (source, preflight) = match source {
-                    PlannedSource::Root(source, preflight) => (source, preflight),
+                    PlannedSource::Here(source, preflight) => (source, preflight),
                     PlannedSource::Connection(PendingSource {
                         target: index,
                         location,
@@ -290,26 +310,24 @@ impl ToolExecutor {
         })
     }
 
-    /// Resolve a job's workspace on the session host, `requested` from
-    /// `location`'s: a missing one inside the root is a write the caller must
-    /// hold, which the job's call makes. The job shows the workspace as its target
-    /// spelled it: `..` kept, as resolving would disclose where a link leads before
-    /// approval, and collapsing would claim a location it never means.
+    /// Resolve a job's workspace on `root`, the session's root, `requested` from
+    /// `location`'s: a missing one inside the authorization root is a write the caller
+    /// must hold, which the job's call makes. With it comes the workspace as its
+    /// target spelled it, which a job that does not exist yet shows: `..` kept, as
+    /// resolving would disclose where a link leads before approval, and collapsing
+    /// would claim a location it never means.
     pub(super) async fn resolve_job(
         &self,
+        root: ExecutionTarget,
         location: ExecutionLocation,
         mut requested: TargetPath,
     ) -> Result<(TargetPath, ResolvedJob, PathPreflight), ToolError> {
-        let root = &self.shared.root;
-        let resolve = op::Resolve {
-            workspace: location.workspace.clone(),
-            paths: vec![(requested.clone(), PathKind::Workspace)],
-        };
-        let Ok(resolved) = root.call(resolve).await?;
-        let spelled = resolved.first().map(|resolved| resolved.spelled.clone());
-        let spelled = spelled.expect("a path resolves to one resolution");
+        let paths = [(requested.clone(), PathKind::Workspace)];
+        let workspace = location.workspace.clone();
+        let [resolved] = crate::target::files::resolved_each(&root, workspace, paths).await?;
+        let spelled = resolved.spelled.clone();
         let argument = PathArgument::new(&mut requested, PathAccess::Read, PathKind::Workspace);
-        let mut preflight = preflight(vec![argument], resolved, &location)?;
+        let mut preflight = preflight(vec![argument], vec![resolved], &location)?;
         let creates = preflight.found;
         let runs_in = ExecutionLocation {
             target: location.target,
@@ -327,7 +345,7 @@ impl ToolExecutor {
             preflight.permissions.extend(write);
         }
         let job = ResolvedJob {
-            target: root.clone(),
+            target: root,
             runs_in,
             creates,
         };
@@ -337,7 +355,7 @@ impl ToolExecutor {
 
 impl ResolvedJob {
     /// A job that runs `runs_in`, on `target`, a workspace that exists.
-    fn existing(target: ExecutionTarget, runs_in: ExecutionLocation) -> Self {
+    pub(super) fn existing(target: ExecutionTarget, runs_in: ExecutionLocation) -> Self {
         let creates = JobWorkspace::Exists;
         Self {
             target,
@@ -398,7 +416,10 @@ impl PendingSource {
     /// writes to is copied there, and any other streams to it once.
     pub(super) async fn open(self, context: &ToolContext) -> Result<Source, ToolError> {
         let path = self.path.clone();
-        if self.location.target == context.execution_location().target {
+        // A host tool's call writes on no machine, whichever its location names.
+        let writes_there =
+            context.target().is_ok() && self.location.target == context.execution_location().target;
+        if writes_there {
             return Ok(Source::Copy(path));
         }
         let read = op::Read {
@@ -424,7 +445,7 @@ pub(super) struct CallReach {
     pub(super) subject: AuthorizationSubject,
 }
 
-impl Reach for CallReach {
+impl FileReach for CallReach {
     fn reach<'a>(
         &'a self,
         ran: &'a ExecutionLocation,
@@ -454,29 +475,33 @@ impl CallReach {
                 Some(reads.filter(|_| selects).ok_or_else(unavailable)?)
             }
         };
-        let planning::SelectedLocation { location, route } = executor.locate(explicit)?;
+        let planning::SelectedLocation { location, machine } = executor.locate(explicit)?;
         let refused = |error| dispatch::refusal(self.tool.name(), error);
+        let reach = match &machine {
+            Located::Here(_) => None,
+            Located::Connection(reach) => Some(reach),
+        };
         // The file is on the machine its run reached. A route since redefined reaches
         // another, whose file at the same path is not the one kept.
-        if route.as_ref().map_or_else(Vec::new, Route::identity) != kept {
+        if reach.map_or_else(Vec::new, Reach::identity) != kept {
             return Err(refused(AuthorizationError::TargetRedefined));
         }
         let mut arguments = AuthorizationArguments {
             tool: self.arguments.clone(),
-            route: route.as_ref().map(Route::authorization_arguments),
+            route: reach.and_then(Reach::authorization_arguments),
             source: None,
         };
-        let (target, location, admitted) = match route {
-            None => (services.root.clone(), location, Vec::new()),
-            Some(route) => {
+        let (target, location, admitted) = match machine {
+            Located::Here(here) => (here, location, Vec::new()),
+            Located::Connection(reach) => {
                 let request = (&*self.tool, &arguments);
-                let routes = route.permissions();
+                let routes = reach.permissions();
                 let approved = executor.approve(subject, request, routes, Asking::Allowed, &[]);
                 approved.await.map_err(refused)?;
                 let workspace = vec![location.workspace.clone()];
-                let connection = services.router.prepare(route, workspace, subject).await?;
+                let connection = services.router.prepare(reach, workspace, subject).await?;
                 let workspace = connection.workspace().clone();
-                let (target, admitted) = (location.target, connection.admitted().clone());
+                let (target, admitted) = (location.target, vec![connection.admitted().clone()]);
                 let location = ExecutionLocation { target, workspace };
                 (ExecutionTarget::Remote(connection), location, admitted)
             }

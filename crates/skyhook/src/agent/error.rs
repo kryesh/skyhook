@@ -2,10 +2,11 @@
 
 use thiserror::Error;
 
-use crate::session::{CompactionFault, Failure, TurnFailure};
 use crate::target::TargetError;
 use crate::tool::catalog::RegistryError;
-use crate::{job::JobError, provider::ProviderError, session::SessionError, tool::ToolError};
+use crate::{job::JobError, session::SessionError, tool::ToolError};
+use skyhook_display::provider::ProviderError;
+use skyhook_display::session::{CompactionFault, Failure, TurnFailure};
 
 #[derive(Debug, Error)]
 pub enum HarnessError {
@@ -21,32 +22,29 @@ pub enum HarnessError {
     Provider(#[from] ProviderError),
     #[error(transparent)]
     Execution(ToolError),
+    /// The session's root could not be reached for what the session reads there itself,
+    /// as a person is told it; a model reading it is told it in its own words.
+    #[error("{}", .0.0.clone().told::<()>(crate::remote::Reader::Person))]
+    Unreachable(crate::mcp::RootUnreachable),
     #[error(transparent)]
     Job(JobError),
     #[error("host capability `{0}` has not been declared")]
-    UndeclaredHostCapability(crate::tool::policy::HostCapability),
+    UndeclaredHostCapability(skyhook_display::tool::policy::HostCapability),
     /// Tools name the workspace as text, which this one is not.
     #[error("workspace {} is not valid Unicode", .0.display())]
     UnspelledWorkspace(std::path::PathBuf),
-    #[error("session belongs to host `{session}`, cannot activate as `{host}`")]
-    HostMismatch {
-        session: crate::identity::HostName,
-        host: crate::identity::HostName,
-    },
-    #[error("a default model is required")]
-    MissingDefaultModel,
     #[error("unknown model `{0}`")]
-    UnknownModel(crate::provider::model::ModelRef),
+    UnknownModel(skyhook_display::provider::model::ModelRef),
     #[error("agent `{0}` has no journaled model to resume under")]
-    NoRecordedModel(crate::identity::AgentId),
+    NoRecordedModel(skyhook_display::identity::AgentId),
     #[error("unknown mode `{0}`")]
-    UnknownMode(crate::config::mode::ModeName),
+    UnknownMode(skyhook_display::config::mode::ModeName),
     #[error(transparent)]
     Prompt(#[from] crate::prompts::TemplateError),
     #[error("invalid model `{model}`: {error}")]
     InvalidModel {
-        model: crate::provider::model::ModelRef,
-        error: crate::provider::model::LimitsError,
+        model: skyhook_display::provider::model::ModelRef,
+        error: skyhook_display::provider::model::LimitsError,
     },
     #[error("compaction failed: {0}")]
     Compaction(#[from] CompactionError),
@@ -58,19 +56,20 @@ pub enum HarnessError {
     Refused(String),
     #[error("agent turn was interrupted")]
     Interrupted,
-    /// The harness's [`ResumeHook`](super::ResumeHook) failed; the next work calls it again.
-    #[error("the session could not resume: {0}")]
-    Resume(Box<dyn std::error::Error + Send + Sync>),
-    /// The harness's [`HostState`](super::HostState) could not read an agent's events; the
-    /// request they would ride is not made.
+    /// The session's [extension](crate::product::SessionExtension::events) could not read
+    /// an agent's events; the request they would ride is not made.
     #[error("host events could not be read: {0}")]
     HostEvents(Box<dyn std::error::Error + Send + Sync>),
+    /// The session's [extension](crate::product::SessionExtension::opened) could not set
+    /// up what a reopened session runs with.
+    #[error("{0}")]
+    SetUp(crate::product::Error),
     #[error("child-agent nesting limit reached")]
     ChildDepth,
     #[error("image limits were exceeded")]
     ImageLimit,
     #[error("model `{0}` does not support image inputs")]
-    ImagesUnsupported(crate::provider::protocol::WireModel),
+    ImagesUnsupported(skyhook_display::provider::protocol::WireModel),
 }
 
 impl HarnessError {
@@ -94,6 +93,17 @@ impl From<JobError> for HarnessError {
     }
 }
 
+/// The session's root could not be reached for what the session reads there itself:
+/// a wait that an interrupt or the session's end stopped is that interruption.
+impl From<crate::remote::RemoteError> for HarnessError {
+    fn from(error: crate::remote::RemoteError) -> Self {
+        match error.fault {
+            crate::remote::RemoteFault::Cancelled => Self::Interrupted,
+            _ => Self::Unreachable(error.into()),
+        }
+    }
+}
+
 /// Why a compaction attempt installed no checkpoint.
 #[derive(Debug, Error)]
 pub enum CompactionError {
@@ -112,7 +122,7 @@ pub enum CompactionError {
         source: ToolError,
     },
     #[error(transparent)]
-    Checkpoint(#[from] crate::session::CheckpointError),
+    Checkpoint(#[from] skyhook_display::session::CheckpointError),
 }
 
 impl From<&HarnessError> for CompactionFault {
@@ -120,7 +130,8 @@ impl From<&HarnessError> for CompactionFault {
         match error {
             HarnessError::Interrupted => Self::Interrupted,
             HarnessError::Provider(error)
-                if error.kind() == crate::provider::ProviderErrorKind::ContextWindowExceeded =>
+                if error.kind()
+                    == skyhook_display::provider::ProviderErrorKind::ContextWindowExceeded =>
             {
                 Self::Overflowed
             }
@@ -137,12 +148,6 @@ impl From<&HarnessError> for CompactionFault {
                 failure => Self::Summary(failure.kind()),
             },
         }
-    }
-}
-
-impl From<&ProviderError> for Failure {
-    fn from(error: &ProviderError) -> Self {
-        Self::Provider(error.message.clone(), error.kind())
     }
 }
 
@@ -169,7 +174,7 @@ impl From<&HarnessError> for TurnFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::FailureKind;
+    use skyhook_display::session::FailureKind;
 
     #[test]
     fn only_a_model_failure_is_a_summary_fault() {

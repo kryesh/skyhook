@@ -3,7 +3,7 @@ use std::sync::{OnceLock, Weak};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::tool::catalog::{RegistryError, ToolOptions};
+use crate::tool::catalog::{Admitted, RegistryError, ToolOptions};
 use crate::tool::{ToolError, ToolRegistryBuilder, catalog::Invocation, executor::ToolExecutor};
 use skyhook_worker::diagnostic::{Effects, Operation, Subject};
 
@@ -11,19 +11,18 @@ pub(crate) fn install_script_tool(
     builder: &mut ToolRegistryBuilder,
     executor: Weak<OnceLock<ToolExecutor>>,
 ) -> Result<(), RegistryError> {
-    builder.register_checked(
-        super::names::SCRIPT,
+    builder.register(
+        skyhook_display::tool::names::SCRIPT,
         SCRIPT_DESCRIPTION,
         ToolOptions::default()
-            .job_role(crate::job::JobRole::Script)
+            .job_role(skyhook_display::job::JobRole::Script)
             .background()
             .input()
             .script_unavailable()
             .result::<crate::tool::javascript::ScriptResult>(),
-        Ok,
         move |args: ScriptArgs| {
             let executor = executor.clone();
-            Invocation::new(move |context| async move {
+            Ok(Admitted::host(Invocation::new(move |context| async move {
                 let executor = executor
                     .upgrade()
                     .and_then(|slot| slot.get().cloned())
@@ -37,7 +36,7 @@ pub(crate) fn install_script_tool(
                 let limits = crate::tool::javascript::MemoryLimits::SCRIPT;
                 crate::tool::javascript::evaluate_captured(args.source, executor, context, limits)
                     .await
-            })
+            })))
         },
     )?;
     Ok(())
@@ -51,7 +50,7 @@ struct ScriptArgs {
 
 const SCRIPT_DESCRIPTION: &str = r#"Run an async JavaScript function body with top-level await/return to compute over tool results and files. `value` is the returned JSON (null without return), `console` the captured console.log text/JSON, `failure` a thrown error's other properties (such as cause), when it has any; the envelope's state/error report failure. The host is reached only through `tool`: no imports or host globals, and no global `fetch` (use `tool.fetch(...)`). Returned values convert to JSON: nested promises/builders are awaited and native values take their JSON form. Conversion runs after the body returns, beyond its try/catch: as in JSON.stringify, undefined members are omitted and undefined array elements become null; functions, symbols, cycles and throwing or rejecting members become null and fail the script, listed by path. Arguments omit undefined properties.
 
-Awaiting a tool call yields its JobView; operational failures are `failed` envelopes, not throws. Read `r.result`, or `r.unwrap()`: the native payload itself (`r.unwrap().stdout`; `null` if none) when completed; otherwise it throws, with `.response`, `.output` (possibly `null`), and `.job` and `.code` when present. Absent optional tool-response fields (`x?`) read as `null`. Example: `const file = (await tool.read({path:"README.md"})).unwrap();`. Omitted arguments keep schema defaults. Builders execute once when awaited/returned. Promise.all runs independent calls together.
+Awaiting a tool call yields its JobView; operational failures are `failed` envelopes, not throws. Read `r.result`, or `r.unwrap()`: the native payload itself (`r.unwrap().stdout`; `null` if none) when completed; otherwise it throws, with `.response`, `.output` (possibly `null`), and `.job` and `.code` when present. Absent optional tool-response fields (`x?`) read as `null`, or as the value their absence stands for: `completed` for `state`, and `""`, `[]`, `0` or `false` for empty text, lists, counts and flags. Example: `const file = (await tool.read({path:"README.md"})).unwrap();`. Omitted arguments keep schema defaults. Builders execute once when awaited/returned. Promise.all runs independent calls together.
 
 `await sleep(ms)` waits ms milliseconds, at most 1800000 (30 minutes). Unawaited promises, sleeps and timers do not keep scripts alive; use background jobs for lasting work.
 

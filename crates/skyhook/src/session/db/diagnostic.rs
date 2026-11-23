@@ -6,7 +6,7 @@ use libsql::Row;
 
 use super::{
     Db, DbResult, Encoder, corrupt,
-    decode::{Events, Query, u64_of},
+    decode::{Events, grouped, job_at, keyed, take},
     enum_column, optional_enum_column, params,
 };
 use skyhook_tools::diagnostic::{
@@ -194,17 +194,11 @@ impl Encoder {
     }
 }
 
-fn job(row: &Row, index: i32) -> DbResult<Option<JobId>> {
-    row.get::<Option<i64>>(index)?
-        .map(|job| JobId::new(u64_of(job)).map_err(|error| corrupt(error.to_string())))
-        .transpose()
-}
-
 fn decode(row: &Row, paths: Vec<PathFact>) -> DbResult<Diagnostic> {
     let subject = Columns {
         path: row.get::<Option<String>>(3)?.map(TargetPath::from),
         text: row.get(4)?,
-        job: job(row, 5)?,
+        job: job_at(row, 5)?,
         ..Columns::default()
     }
     .subject(enum_column(row, 2)?)
@@ -222,7 +216,7 @@ fn decode(row: &Row, paths: Vec<PathFact>) -> DbResult<Diagnostic> {
         io_code: row.get(13)?,
         text: row.get(14)?,
         io_detail: row.get(15)?,
-        job: job(row, 16)?,
+        job: job_at(row, 16)?,
         native: row.get(17)?,
         connection: optional_enum_column(row, 18)?,
         ..Columns::default()
@@ -244,24 +238,20 @@ fn decode(row: &Row, paths: Vec<PathFact>) -> DbResult<Diagnostic> {
 
 /// Each job finish's diagnostic, by its entry.
 pub(super) fn load(events: &Events) -> DbResult<HashMap<i64, Diagnostic>> {
-    let db = events.db;
-    let mut paths: HashMap<i64, Vec<PathFact>> = HashMap::new();
-    let Query { sql, params } = events.scoped(
-        "SELECT finish, role, path FROM diagnostic_path {scope} ORDER BY finish, position",
-        "finish",
-    )?;
-    for (key, fact) in db.query(sql, params, |row| {
-        Ok((
-            row.get(0)?,
-            PathFact {
+    let mut paths = grouped(
+        events.db,
+        events.scoped(
+            "SELECT finish, role, path FROM diagnostic_path {scope} ORDER BY finish, position",
+            "finish",
+        )?,
+        |row| {
+            Ok(PathFact {
                 role: enum_column(row, 1)?,
                 path: row.get::<String>(2)?.into(),
-            },
-        ))
-    })? {
-        paths.entry(key).or_default().push(fact);
-    }
-    let Query { sql, params } = events.scoped(
+            })
+        },
+    )?;
+    let query = events.scoped(
         "SELECT d.finish, d.operation, d.subject, d.subject_path, d.subject_text, \
          d.subject_job, d.site, t.name, d.location_workspace, d.effects, d.request, d.cause, \
          d.io_kind, d.io_code, d.cause_text, d.io_detail, d.cause_job, d.cause_native, \
@@ -270,23 +260,16 @@ pub(super) fn load(events: &Events) -> DbResult<HashMap<i64, Diagnostic>> {
          LEFT JOIN target t ON t.id = d.location_target {scope}",
         "d.finish",
     )?;
-    Ok(db
-        .query(sql, params, |row| {
-            let key = row.get(0)?;
-            Ok((key, decode(row, paths.remove(&key).unwrap_or_default())?))
-        })?
-        .into_iter()
-        .collect())
+    keyed(events.db, query, |row| {
+        decode(row, take(&mut paths, row.get(0)?))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::job::JobRole;
-    use crate::{
-        job::JobEnd,
-        session::{SessionEvent, db::tests::Fixture},
-    };
+    use crate::session::db::tests::Fixture;
+    use skyhook_display::{job::JobEnd, session::SessionEvent};
     use skyhook_tools::diagnostic::{PartialContext, RequestEffects};
     use skyhook_worker::diagnostic::{Effects, Operation, PathRole};
     use skyhook_worker::op::IoKind;
@@ -294,22 +277,12 @@ mod tests {
     fn finish(fixture: &mut Fixture, diagnostic: Option<Diagnostic>) {
         let root = fixture.records[0].agent.clone();
         let job = JobId::new(fixture.records.len() as u64).unwrap();
-        fixture.one(
-            root.clone(),
-            SessionEvent::JobCreated {
-                job,
-                parent: None,
-                origin: None,
-                tool: "read".into(),
-                role: JobRole::Tool,
-                name: None,
-                arguments: serde_json::json!({}),
-                output_schema: None,
-                accepts_input: false,
-                background: false,
-                location: ExecutionLocation::root("/workspace".into()),
-            },
-        );
+        let spec = skyhook_display::job::JobSpec {
+            location: ExecutionLocation::root("/workspace".into()),
+            ..crate::tests::job_spec("read")
+        };
+        let spec = std::sync::Arc::new(spec);
+        fixture.one(root.clone(), SessionEvent::JobCreated { job, spec });
         fixture.one(
             root,
             SessionEvent::JobFinished {

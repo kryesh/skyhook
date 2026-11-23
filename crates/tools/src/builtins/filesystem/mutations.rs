@@ -28,7 +28,6 @@ impl TargetTool for WriteFile {
     type Input = WriteArgs;
     type Admitted = Write;
     type Op = op::Write;
-    type Rendering = ();
 
     fn result_schema() -> Option<serde_json::Value> {
         Some(crate::schema::result_schema::<WriteOutput>())
@@ -52,13 +51,15 @@ impl TargetTool for WriteFile {
             WriteData::Source(_) => call.source()?.content()?,
         };
         let path = write.path.clone();
-        Ok(op::Write { path, content })
+        Ok(op::Write {
+            path,
+            content,
+            mode: None,
+        })
     }
 
-    fn rendering(_: Write) {}
-
     async fn render<U: Into<CallError> + Send + 'static>(
-        (): (),
+        _: Write,
         running: op::Running<op::Write, U>,
         _: &Call,
     ) -> Result<ProducedOutput, CallError> {
@@ -80,7 +81,6 @@ impl TargetTool for ReplaceText {
     type Input = op::Replace;
     type Admitted = op::Replace;
     type Op = op::Replace;
-    type Rendering = ();
 
     fn result_schema() -> Option<serde_json::Value> {
         None
@@ -115,10 +115,8 @@ impl TargetTool for ReplaceText {
         })
     }
 
-    fn rendering(_: op::Replace) {}
-
     async fn render<U: Into<CallError> + Send + 'static>(
-        (): (),
+        _: op::Replace,
         running: op::Running<op::Replace, U>,
         _: &Call,
     ) -> Result<ProducedOutput, CallError> {
@@ -136,7 +134,6 @@ impl TargetTool for RemoveEntry {
     type Input = op::Remove;
     type Admitted = op::Remove;
     type Op = op::Remove;
-    type Rendering = ();
 
     fn result_schema() -> Option<serde_json::Value> {
         Some(crate::schema::result_schema::<RemoveOutput>())
@@ -159,10 +156,8 @@ impl TargetTool for RemoveEntry {
         Ok(op::Remove { path, recursive })
     }
 
-    fn rendering(_: op::Remove) {}
-
     async fn render<U: Into<CallError> + Send + 'static>(
-        (): (),
+        _: op::Remove,
         running: op::Running<op::Remove, U>,
         _: &Call,
     ) -> Result<ProducedOutput, CallError> {

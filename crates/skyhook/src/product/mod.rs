@@ -1,51 +1,28 @@
 //! What a product supplies every host: its identity, its configuration edit, and the
 //! extension each of its sessions carries, with the pages and forms that extension shows.
-pub mod form;
-pub mod page;
+mod hosted;
 pub mod text;
 
-use crate::identity::{HostName, SessionId};
-use crate::tool::policy::HostCapabilityDeclaration;
+pub use hosted::{Configuring, Duplicate, Hosted, Launching, Products, Unhosted};
+
 use crate::{
-    agent::{HarnessBuilder, SessionHandle},
-    config::Config,
+    agent::{HarnessConfig, HostSession, HostStateFuture, SessionHandle},
+    config::{Config, Refused},
     session::Schema,
 };
-use form::{ScopeForm, ScopeReply};
-use page::{Disclosed, Page};
+use skyhook_base::decode::{Decode, Fields, Layer};
+use skyhook_display::identity::{AgentId, SessionId};
+use skyhook_display::product::form::{ScopeForm, ScopeReply};
+use skyhook_display::product::page::{Disclosed, Page};
+use skyhook_display::product::{Profile, RootMode, Rooting};
+use skyhook_display::session::{HostCursor, HostEvent};
+use skyhook_display::tool::policy::Requires;
 use std::{future::Future, path::Path, pin::Pin, sync::Arc};
 
 /// A product failure, displayed by the host with terminal controls escaped.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 /// Object-safe asynchronous session work.
 pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
-
-/// What a product is to every host.
-#[derive(Clone, Debug)]
-pub struct Identity {
-    /// Tags the sessions this product creates; other hosts' sessions open view-only.
-    pub host: HostName,
-    /// The schema of every session this product creates, with any tables of its own.
-    /// One of its sessions without them at their format is neither listed nor resumed.
-    pub schema: Schema,
-    pub display_name: &'static str,
-    pub root_mode: RootMode,
-    /// The host capabilities this product's modes grant, declared on every session it
-    /// opens, another host's included.
-    pub capabilities: Vec<HostCapabilityDeclaration>,
-}
-
-impl Identity {
-    /// The command name, as help and diagnostics print it.
-    pub fn name(&self) -> &str {
-        self.host.as_str()
-    }
-
-    /// The host and schema a session this product created must have to be its own.
-    pub fn owner(&self) -> (&HostName, Schema) {
-        (&self.host, self.schema)
-    }
-}
 
 /// What a session is opened as. Only a new session carries scope answers.
 #[derive(Clone, Copy, Debug)]
@@ -59,48 +36,98 @@ pub enum Opening<'a> {
 /// Context available before constructing a harness, including the identity of a resumed session.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionContext<'a> {
-    pub workspace: &'a Path,
+    pub sessions: &'a Path,
     pub opening: Opening<'a>,
-    pub attendance: Attendance,
 }
 
-/// Whether a person attends the session, to answer its approvals and
-/// questions, or it runs as a batch job with nobody to ask.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Attendance {
-    Attended,
-    Batch,
+/// What a host stores for a product: the product's own settings, decoded from the documents
+/// the host keeps them in and layers as it layers the shared configuration's, each
+/// top-level map by the names of its entries.
+pub trait Settings: Decode + Fields + Default + Send + 'static {
+    /// The least trusted layer that writes the settings, where a host layers them: a host
+    /// refuses them written in any layer less trusted.
+    const WRITER: Layer = Layer::User;
+
+    /// What the settings' parts refuse of each other, each by its path from the
+    /// document's root.
+    fn check(&self) -> Vec<Refused> {
+        Vec::new()
+    }
 }
+
+#[derive(Debug, Default, Decode)]
+pub struct NoSettings {}
+impl Settings for NoSettings {}
 
 /// A product resolves its configuration before runtime admission.
 ///
-/// `configure` runs inside the async runtime; `identity` must not write stdout or start
+/// `configure` runs inside the async runtime; `profile` must not write stdout or start
 /// threads, as a host may still be starting up when it asks.
 pub trait Product: Send + Sync + 'static {
-    /// What a launch of the product takes beside the shared configuration: its own options
-    /// and its own parsed configuration, which each host reads in its own way.
-    type Options: Send + 'static;
+    type Settings: Settings;
+    /// What one launch chooses beside the settings.
+    type Launch: Send + 'static;
 
-    fn identity(&self) -> Identity;
+    fn profile(&self) -> Profile;
+
+    /// The schema of every session this product creates, with any tables of its own.
+    /// A session of another schema, another product's or one of another build's, is
+    /// neither listed nor resumed.
+    fn schema(&self) -> Schema {
+        Schema::JOURNAL
+    }
 
     /// Edit resolved configuration before admission; a host's configuration dump shows the
-    /// result and sessions run with it. Returns what the product warns of the configuration
-    /// it was handed, which the host shows, and the factory for actual session openings.
+    /// result and sessions run with it. Returns what the product warns of the settings it
+    /// was handed, which the host shows, and the factory for actual session openings.
     /// Drafts are lazy; their factory is called only when first submitted. Must not read
     /// configuration files, create runs, connect MCP, or write stdout.
     fn configure(
         &self,
         _config: &mut Config,
-        _options: Self::Options,
+        _settings: Self::Settings,
+        _launch: Self::Launch,
         _context: SessionContext<'_>,
     ) -> impl Future<Output = Result<Configured, Error>> + Send {
         async { Ok(Configured::default()) }
+    }
+
+    /// Show what `launch` chooses as the values of `form`, a new session's scope form as
+    /// another host of this product made it from its own settings: a front end that opens
+    /// sessions there chooses with the form's answers what this host's launch chooses.
+    fn fill(&self, _launch: &Self::Launch, _form: &mut ScopeForm) {}
+
+    /// The product's page of the sessions `ids`, kept in `sessions`, read without opening
+    /// any or configuring anything, supplying records and detail only for what `open`
+    /// shows. Like [`SessionExtension::refresh`], the future must be cancellation-safe and
+    /// must not block an executor.
+    fn survey(
+        &self,
+        _sessions: &Path,
+        _ids: Vec<SessionId>,
+        _open: Disclosed,
+    ) -> impl Future<Output = Result<Page, Error>> + Send {
+        async { Err("the product has no page of its sessions".into()) }
+    }
+
+    /// The saved session `session`, kept in `sessions`, as its extension's view `view`
+    /// shows it, read without opening it or configuring anything, supplying what `open`
+    /// shows.
+    fn inspect(
+        &self,
+        _view: usize,
+        _sessions: &Path,
+        _session: SessionId,
+        _open: Disclosed,
+    ) -> impl Future<Output = Result<Page, Error>> + Send {
+        async { Err("view is not available".into()) }
     }
 }
 
 /// What a product's configuration edit produced.
 pub struct Configured {
-    /// What the product warns of its configuration, complete as the host shows it.
+    /// What the product warns of its settings. A host that knows where it read them says
+    /// so with each.
     pub warnings: Vec<String>,
     pub factory: Arc<dyn SessionFactory>,
 }
@@ -114,40 +141,30 @@ impl Default for Configured {
     }
 }
 
-/// The plain coding-agent harness: no product options or session tables.
+/// The plain coding-agent harness: no settings, launch choices or session tables.
+#[derive(Clone, Copy)]
 pub struct Skyhook;
 impl Product for Skyhook {
-    type Options = ();
+    type Settings = NoSettings;
+    type Launch = ();
 
-    fn identity(&self) -> Identity {
-        Identity {
+    fn profile(&self) -> Profile {
+        Profile {
             host: "skyhook".parse().expect("the host name is nonblank"),
-            schema: Schema::JOURNAL,
-            display_name: "Skyhook",
+            display_name: "Skyhook".into(),
             root_mode: RootMode::Switchable,
+            rooting: Rooting::Workspace,
             capabilities: Vec::new(),
+            required: Requires::none(),
         }
     }
-}
-
-/// How a product's root agent takes its mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RootMode {
-    /// The remembered mode, an explicit `--mode`, or the configured default; the
-    /// host can switch between every configured mode.
-    #[default]
-    Switchable,
-    /// Always the configured default: the host offers no mode switch. Children still
-    /// take modes from the agent tool.
-    Fixed,
 }
 
 /// Shared process configuration, preparing a separate extension for each session.
 ///
 /// A resumed session's resources are its own: tables the product keeps in its sessions
-/// (see [`Identity::schema`]) reach tools through their context and the extension through
-/// the session it is handed. The host prepares only this product's own sessions; another
-/// host's session opens view-only with no extension.
+/// (see [`Product::schema`]) reach tools through their context and the extension through
+/// the session it is handed.
 pub trait SessionFactory: Send + Sync + 'static {
     /// The scope a new session's draft is written with: shown above the conversation
     /// and sent with the first message, whose text the form supplies when the draft is
@@ -157,26 +174,17 @@ pub trait SessionFactory: Send + Sync + 'static {
         None
     }
 
+    /// Edit what the session opened runs with: its prompts, tools and extension, the
+    /// session's own resources rather than the process's current run.
     fn prepare<'a>(
         &'a self,
-        builder: HarnessBuilder,
+        _config: &'a mut HarnessConfig,
         _context: SessionContext<'a>,
-    ) -> HookFuture<'a, PreparedSession> {
-        Box::pin(async {
-            Ok(PreparedSession {
-                builder,
-                extension: Arc::new(()),
-            })
-        })
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
     }
 }
 impl SessionFactory for () {}
-
-/// A customized builder and resources belonging to this session, not the process's current run.
-pub struct PreparedSession {
-    pub builder: HarnessBuilder,
-    pub extension: Arc<dyn SessionExtension>,
-}
 
 /// Resources retained with an opened session, including its views and actions.
 /// Hooks always belong to the session that supplied them, even after the user switches sessions.
@@ -203,11 +211,13 @@ pub trait SessionExtension: Send + Sync + 'static {
         Box::pin(async { Err("view is not available".into()) })
     }
 
-    /// Called before first input, after the batch ID is flushed. Set up what a new
-    /// session needs here, and recover what an interrupted setup left undone; a reopened
-    /// session may only be viewed, so change nothing else: what this launch changes about
-    /// its work belongs in a [`crate::agent::ResumeHook`] on the prepared builder. On failure the host shuts the
-    /// session down.
+    /// Set up what the session runs with, and recover what an interrupted setup left
+    /// undone: a new session's as it is begun; a reopened one's as the last step of its
+    /// activation, before the work of any call, which waits for it, while calls through
+    /// `session`, or a clone of it, run at once. A session only viewed never reaches it, and
+    /// its product tables refuse every write. A failure refuses the call that ran it, a
+    /// new session's `Begin` or the call that activated a reopened one, and the next
+    /// such call runs it again.
     fn opened<'a>(
         &'a self,
         _session: &'a SessionHandle,
@@ -216,12 +226,35 @@ pub trait SessionExtension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// The scope `session` runs under in this launch, as the factory's form with those
-    /// values, what this launch changes once the session's work resumes included: shown
+    /// The scope `session` runs under, as the factory's form with those values: shown
     /// frozen above the conversation of a session the host opens that it did not
-    /// start from a draft. Read once, after [`Self::opened`] and before any work resumes.
+    /// start from a draft. Read as a viewer begins the session, after a new session's
+    /// [`Self::opened`].
     fn scope<'a>(&'a self, _session: &'a SessionHandle) -> HookFuture<'a, Option<ScopeForm>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// The product's section of `agent`'s next request in `session`, one with the
+    /// product's tables; `None` adds nothing to that request. It joins every request's
+    /// state block and the compaction summary's, so what it says is never lost to
+    /// compaction. An interrupt drops the future and ends the request it was for.
+    fn state<'a>(&'a self, _session: HostSession<'a>, _agent: &'a AgentId) -> HostStateFuture<'a> {
+        Box::pin(std::future::ready(None))
+    }
+
+    /// What the product's log holds for `agent` after `since`, how far the last event it
+    /// was given went, or from its start when it was given none. Asked only as a
+    /// request is about to be made: the event joins the job events delivered with it,
+    /// in one commit with how far it went, so each is given once and none starts,
+    /// reopens or keeps open the agent's work, or ends a wait. `None` gives nothing; a
+    /// failure fails the request. An interrupt drops the future and commits nothing.
+    fn events<'a>(
+        &'a self,
+        _session: HostSession<'a>,
+        _agent: &'a AgentId,
+        _since: Option<HostCursor>,
+    ) -> HookFuture<'a, Option<HostEvent>> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 }
 impl SessionExtension for () {}

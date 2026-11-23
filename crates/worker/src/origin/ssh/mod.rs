@@ -15,7 +15,7 @@ pub use terminal::ConnectionSecret;
 /// The SSH origin a worker is. Its connections use the agents the worker offers and
 /// read their hop's secret on the worker.
 #[derive(Default)]
-pub(crate) struct Origin(Authentication);
+pub(crate) struct Origin(pub(crate) std::sync::Arc<Authentication>);
 
 impl Origin {
     /// Start SSH along `route`, running `command` at its destination, its process

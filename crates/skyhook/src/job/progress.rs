@@ -3,24 +3,16 @@
 //! Count committed assistant messages, not requests/usage (which include retries and
 //! compaction), and owned job creations, not assistant tool-call blocks (which miss
 //! calls launched inside scripts). Retained resumes keep the same agent identity.
-use serde::{Deserialize, Serialize};
 
-use crate::session::{StateJob, StateJobKind};
+use skyhook_display::session::{StateJob, StateJobKind};
 use skyhook_worker::job::JobId;
-
-/// A child agent's durable progress: committed turns and jobs it created.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct AgentProgress {
-    pub turns: u64,
-    pub tool_calls: u64,
-}
 
 /// Children follow agent ownership, not job parentage: scripts may launch agent
 /// jobs on their owner's behalf. Only active agent jobs appear below the root list.
 pub(super) fn active_job(
     id: JobId,
     jobs: &super::Jobs,
-    capabilities: &crate::tool::policy::CapabilitySet,
+    capabilities: &skyhook_display::tool::policy::CapabilitySet,
     now_millis: i64,
 ) -> StateJob {
     let entry = jobs.get(id).expect("an active job is held");
@@ -43,13 +35,15 @@ pub(super) fn active_job(
                 progress: child.progress,
             },
             None => StateJobKind::Tool {
-                tool: entry.tool.clone(),
+                tool: entry.spec.tool.clone(),
             },
         },
-        name: entry.name.clone(),
+        name: entry.spec.name.clone(),
         state: entry.state().presented(),
-        target: capabilities.visible_target(&entry.location.target).cloned(),
-        workspace: entry.location.workspace.clone(),
+        target: capabilities
+            .visible_target(&entry.spec.location.target)
+            .cloned(),
+        workspace: entry.spec.location.workspace.clone(),
         age_seconds: u64::try_from(now_millis.saturating_sub(entry.created_at_millis)).unwrap_or(0)
             / 1_000,
         children,
@@ -59,9 +53,9 @@ pub(super) fn active_job(
 #[cfg(test)]
 mod tests {
     use crate::job::*;
-    use crate::provider::protocol::AssistantItem;
-    use crate::session::{Message, StateJob, StateJobKind};
-    use crate::tool::policy::Capability;
+    use skyhook_display::provider::protocol::AssistantItem;
+    use skyhook_display::session::{Message, StateJob, StateJobKind};
+    use skyhook_display::tool::policy::Capability;
     use tokio::sync::Notify;
 
     fn progress_of(job: &StateJob) -> Option<AgentProgress> {
@@ -94,12 +88,12 @@ mod tests {
         jobs.active_states(owner, &capabilities, i64::MAX)
     }
 
-    fn agent_spec(agent: &AgentId, parent: Option<JobId>, target: &str) -> JobSpec {
+    fn agent_spec(parent: Option<JobId>, target: &str) -> JobSpec {
         JobSpec {
             parent,
             role: JobRole::Agent,
             location: location(target),
-            ..JobSpec::test(agent.clone(), "delegate")
+            ..crate::tests::job_spec("delegate")
         }
     }
 
@@ -114,8 +108,10 @@ mod tests {
         let child = root.child(1);
         let grandchild = child.child(1);
         let great_grandchild = grandchild.child(1);
-        let delegated = jobs.test_lease(agent_spec(&root, None, "child")).await;
-        let ordinary = jobs.test_lease(JobSpec::test(root.clone(), "agent")).await;
+        let delegated = jobs.test_lease(&root, agent_spec(None, "child")).await;
+        let ordinary = jobs
+            .test_lease(&root, crate::tests::job_spec("agent"))
+            .await;
         // Even queued agents without AgentStarted have zero counters; tools do not.
         let initial = snapshot(&jobs, &root, false);
         assert_eq!(progress_of(&initial[0]), progress(0, 0));
@@ -126,28 +122,28 @@ mod tests {
         committed(&jobs, &child).await;
         committed(&jobs, &root).await; // Not child progress.
         let script = jobs
-            .test_lease(JobSpec::test(child.clone(), "script"))
+            .test_lease(&child, crate::tests::job_spec("script"))
             .await;
         let spec = JobSpec {
             parent: Some(script.id()),
-            ..JobSpec::test(child.clone(), "exec")
+            ..crate::tests::job_spec("exec")
         };
-        let nested = jobs.test_lease(spec).await;
+        let nested = jobs.test_lease(&child, spec).await;
         jobs.test_finish(nested.id(), Value::Null).await;
         let delegated_again = jobs
-            .test_approving(agent_spec(&child, Some(script.id()), "grandchild"))
+            .test_pending(&child, agent_spec(Some(script.id()), "grandchild"))
             .await;
         started(&jobs, &grandchild, delegated_again.id(), "grandchild").await;
         committed(&jobs, &grandchild).await;
         let deepest = jobs
-            .test_lease(agent_spec(&grandchild, None, "deepest"))
+            .test_lease(&grandchild, agent_spec(None, "deepest"))
             .await;
         started(&jobs, &great_grandchild, deepest.id(), "deepest").await;
         committed(&jobs, &great_grandchild).await;
         let _leaf = jobs
-            .test_create(JobSpec::test(great_grandchild.clone(), "read"))
+            .test_create(&great_grandchild, crate::tests::job_spec("read"))
             .await;
-        let terminal = jobs.test_lease(agent_spec(&child, None, "child")).await;
+        let terminal = jobs.test_lease(&child, agent_spec(None, "child")).await;
         jobs.test_finish(terminal.id(), Value::Null).await;
 
         let state = snapshot(&jobs, &root, false);
@@ -181,7 +177,7 @@ mod tests {
                 shown
                     .target
                     .as_ref()
-                    .map(skyhook_tools::target::TargetRef::as_str),
+                    .map(skyhook_config::target::TargetRef::as_str),
                 Some(target)
             );
             visible = shown.children.first();
@@ -197,13 +193,15 @@ mod tests {
         let child = root.child(1);
         let spec = JobSpec {
             accepts_input: true,
-            ..agent_spec(&root, None, "child")
+            ..agent_spec(None, "child")
         };
-        let delegated = jobs.test_lease(spec).await;
+        let delegated = jobs.test_lease(&root, spec).await;
         started(&jobs, &child, delegated.id(), "child").await;
         let turn = async |jobs: JobManager, child: AgentId| {
             committed(&jobs, &child).await;
-            let tool = jobs.test_lease(JobSpec::test(child, "read")).await;
+            let tool = jobs
+                .test_lease(&child, crate::tests::job_spec("read"))
+                .await;
             jobs.test_finish(tool.id(), Value::Null).await;
         };
         turn(jobs.clone(), child.clone()).await;

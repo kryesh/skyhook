@@ -1,11 +1,9 @@
 //! The conventions that vary between Chat Completions servers.
-use crate::provider::{
-    codec::{
-        BodyPath, Cache, CacheControl, Identity, Locations, NonEmpty, SchemaConstraint, StateRole,
-        ToolNames, UnsignedReasoning, path,
-    },
-    protocol::ReplayFormat,
+use crate::provider::codec::{
+    BodyPath, Cache, CacheControl, Identity, Locations, NonEmpty, SchemaConstraint, StateRole,
+    ToolNames, UnsignedReasoning, path,
 };
+use skyhook_display::provider::protocol::ReplayFormat;
 
 /// The role carrying the system prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
