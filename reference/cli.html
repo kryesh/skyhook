@@ -35,10 +35,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fecfc78c.js";
+            window.path_to_searchindex_js = "../searchindex-0c801cba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-26aae551.js"></script>
+        <script src="../toc-37275f6f.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -186,6 +186,7 @@ skyhook batch [OPTIONS] &lt;--prompt TEXT|--script PATH&gt;
 skyhook auth &lt;login|status&gt; &lt;PROVIDER&gt; [OPTIONS]
 skyhook dump [config|skills] [OPTIONS]
 skyhook stats &lt;SESSION_ID|--list&gt; [OPTIONS]
+skyhook register [--config PATH]
 </code></pre>
 <p>Run <code>skyhook --help</code>, <code>skyhook --version</code>, or <code>skyhook &lt;subcommand&gt; --help</code> for the installed
 binary’s command help. <code>skyhook</code> itself requires an interactive terminal; <code>batch</code>, <code>dump</code> and
@@ -198,22 +199,22 @@ binary’s command help. <code>skyhook</code> itself requires an interactive ter
 </thead>
 <tbody>
 <tr><td><code>-c, --config PATH</code></td><td>Use only this file (YAML regardless of suffix); disable user/workspace config searching and merging.</td></tr>
-<tr><td><code>-w, --workspace PATH</code></td><td>Set the workspace base directory (default <code>.</code>).</td></tr>
+<tr><td><code>-w, --workspace PATH</code></td><td>Set the workspace base directory (default <code>.</code>). A directory whose path, once resolved, is not valid UTF-8 is refused before anything starts.</td></tr>
 <tr><td><code>--resume SESSION_ID</code></td><td>Reopen a saved session.</td></tr>
-<tr><td><code>-m, --model PROVIDER/MODEL</code></td><td>Choose a configured model for a new session, named by its provider and model keys. With <code>--resume</code>, the session switches to it before anything runs, including a <code>--prompt</code> or <code>--script</code>. Otherwise a resumed session keeps its recorded model.</td></tr>
+<tr><td><code>-m, --model PROVIDER/MODEL</code></td><td>Choose a configured model for a new session, named by its provider and model keys; one that is not configured stops the command before anything runs. With <code>--resume</code>, the session switches to it before anything runs, including a <code>--prompt</code> or <code>--script</code>. Otherwise a resumed session keeps its recorded model. A session resumed with <code>--model</code> while its root is in the middle of a turn, as a tethered terminal can join one, opens at once and switches with the next work its root takes, not when that turn ends: a <code>--prompt</code> runs on the named model, and a <code>--script</code> is refused while the turn runs.</td></tr>
 <tr><td><code>-p, --prompt TEXT</code></td><td>Submit an initial user message.</td></tr>
 <tr><td><code>-s, --script PATH</code></td><td>Run a JavaScript workflow. Mutually exclusive with <code>--prompt</code>.</td></tr>
 <tr><td><code>--image PATH</code></td><td>Attach an image to the initial prompt; repeat for multiple images. Requires <code>--prompt</code>, conflicts with <code>--script</code>.</td></tr>
-<tr><td><code>--mode NAME</code></td><td>Start the new-session prompt in this configured <a href="../guide/permissions.html#modes">mode</a> instead of the default. With <code>--resume</code>, the next message switches the session to it.</td></tr>
-<tr><td><code>-a, --approve-all</code></td><td>Bypass tool approval prompts, not capability gates.</td></tr>
+<tr><td><code>--block-capabilities LIST</code></td><td>Create the new session blocking these comma-separated capabilities: they are removed from every mode, for its root and every child agent, and no agent of it is granted one. They are the session’s: resuming it, from any front end, keeps them, so the option is not accepted with <code>--resume</code>. It takes the names a mode’s <code>capabilities</code> may list, the product’s own declared ones among them, and never <code>interactive</code> or what the product’s root cannot run without (for <code>skyhook-security</code>, see its <a href="../guide/security.html">guide</a>). <code>--block-capabilities=</code> blocks none.</td></tr>
+<tr><td><code>--mode NAME</code></td><td>Start the new-session prompt in this configured <a href="../guide/permissions.html#modes">mode</a> instead of the default. With <code>--resume</code>, the next message switches the session to it. A mode the session does not offer stops the command before any <code>--prompt</code> or <code>--script</code> runs.</td></tr>
 <tr><td><code>-h, --help</code></td><td>Print command help.</td></tr>
 <tr><td><code>-V, --version</code></td><td>Print the version.</td></tr>
 </tbody>
 </table>
 </div>
 <p>An initial prompt or script runs in the terminal interface, which remains open afterward. If
-the session cannot start, the prompt stays queued for <code>/resume</code>, but the script is not run; run
-the command again to retry it.
+the session cannot start, or you interrupt before it has, the prompt stays queued for <code>/resume</code>,
+but the script is not run; run the command again to retry it.
 Startup without initial input opens an empty draft; no session is created until a message or
 script is submitted. These options belong to session execution only: a subcommand accepts
 just its own options, after its name.</p>
@@ -228,7 +229,6 @@ recorded model is no longer configured needs <code>--model</code> to run either.
 </thead>
 <tbody>
 <tr><td><code>--mode NAME</code></td><td>Run in this configured mode instead of the default. With <code>--resume</code>, the prompt switches the session to it; a script has no prompt, so that combination is an error.</td></tr>
-<tr><td><code>--capabilities LIST</code></td><td>Run with exactly this comma-separated policy allowlist instead of a mode. <code>--capabilities=</code> grants none. Conflicts with <code>--mode</code>.</td></tr>
 </tbody>
 </table>
 </div>
@@ -236,7 +236,8 @@ recorded model is no longer configured needs <code>--model</code> to run either.
 session logs. See the <a href="../guide/headless.html">headless guide</a> for completion, errors, shutdown,
 signals, and interaction restrictions.</p>
 <p>Policy capability names are <code>read</code>, <code>write</code>, <code>exec</code>, <code>network</code>, <code>targets</code>,
-<code>agents</code>, and <code>mcp</code>. The terminal supplies <code>interactive</code>; a batch job never has it. See
+<code>agents</code>, and <code>mcp</code>. The terminal supplies <code>interactive</code>; a session a batch job opens never
+has it. See
 <a href="../guide/permissions.html">permissions</a> for resolution and limitations.</p>
 <h2 id="dump"><a class="header" href="#dump">Dump</a></h2>
 <p><code>skyhook dump</code> defaults to <code>skyhook dump config</code>. The only selectors are <strong><code>config</code></strong> and
@@ -249,30 +250,36 @@ signals, and interaction restrictions.</p>
 <tbody>
 <tr><td><code>-w, --workspace PATH</code></td><td>Workspace whose configuration or skills to inspect (default <code>.</code>).</td></tr>
 <tr><td><code>-c, --config PATH</code></td><td><code>config</code> only: use only this file (YAML regardless of suffix), with no user/workspace merging.</td></tr>
-<tr><td><code>-a, --approve-all</code></td><td><code>config</code> only: apply the approval override.</td></tr>
 </tbody>
 </table>
 </div>
 <pre><code class="language-sh">skyhook dump                          # Resolved effective YAML
 skyhook dump config &gt; effective.yaml
 skyhook dump config --workspace /path/to/project
-skyhook dump config --config ./standalone.yaml --approve-all
+skyhook dump config --config ./standalone.yaml
 skyhook dump skills --workspace /path/to/project
 </code></pre>
 <p>Both modes are inspection-only: they do not start a session, run provider credential commands,
 connect to MCP servers, access the network, or execute skill assets. API credentials are not
-required. <code>dump skills</code> rejects <code>--config</code> and <code>--approve-all</code> as irrelevant.</p>
+required. <code>dump skills</code> rejects <code>--config</code> as irrelevant.</p>
 <h3 id="configuration-dump"><a class="header" href="#configuration-dump">Configuration dump</a></h3>
 <p>The config dump writes the resolved effective configuration as YAML to <strong>stdout</strong>. It follows
 normal <a href="../configuration/overview.html#file-selection-and-layering">file selection and layering</a>,
 including explicit-file-only behavior for <code>--config</code>, and includes defaults (such as the
-built-in <code>general</code> mode) plus any <code>--approve-all</code> override. Source paths and diagnostics go to <strong>stderr</strong>,
+built-in <code>general</code> mode). Source paths and diagnostics go to <strong>stderr</strong>,
 so redirected stdout remains YAML. It exits with status <strong>0</strong> when a valid config can be produced,
 and <strong>nonzero</strong> otherwise; it does not require provider credentials to validate configuration.</p>
 <p>The dump includes literal values stored in configuration, such as a literal <code>api_key</code> or header
 value and MCP environment entries; treat its output as potentially sensitive. Environment-backed
 values are not expanded and credential commands are not executed. Diagnostic control characters
 are escaped for safe terminal display.</p>
+<p>On a <a href="../guide/tethering.html#reports-and-inspection">tethered command line</a> the config dump
+prints, in the same form, the configuration a new session of the product launches with for
+your account on the server, defaults included: each entry or key your account’s layer defines
+in full, and each the system’s layer defines by its name alone, with no value. It takes no
+product option there. The skills dump lists the skills the server holds
+for your account, the system’s and your own over them, each by the layer that holds it rather
+than a path, beneath the workspace’s own.</p>
 <h3 id="skills-dump"><a class="header" href="#skills-dump">Skills dump</a></h3>
 <p>The skills dump uses the same skill discovery as a session, independently of model configuration.
 It works without a model config or API credentials. The output is a tree of
@@ -290,7 +297,8 @@ how its model requests ended, what each agent delegated, and which tools it call
 <code>--resume</code>, it finds the session in the selected workspace’s history
 (<code>&lt;workspace&gt;/.skyhook/sessions</code>). It needs no configuration, credentials, or terminal, and it
 can read a session another process still has open. Sessions from other Skyhook products share
-this history; all report formats identify the creating host, and <code>--list</code> includes a Host column.</p>
+this history; each binary reports only the sessions its own product made, refusing another’s,
+and all report formats identify the creating host.</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -323,14 +331,17 @@ usage, request counts (requested, completed, failed, interrupted, attempts), com
 created by role, and calls, errors, and unanswered calls per tool; plus per-model and
 per-tool totals and the session totals.</li>
 </ul>
-<p><code>--list</code> prints one row per session: id, start time, the initial prompt’s first 60 characters,
-and the same totals as a report’s total row. Sessions written by an earlier session format
-are left out.</p>
+<p><code>--list</code> prints one row per session: id, host, start time, the initial prompt’s first 60 characters,
+and the same totals as a report’s total row. Other products’ sessions, and sessions written by
+an earlier session format, are left out.</p>
 <p>Agent paths are built from names like directories: the root agent is <code>/</code>, and an agent named
 <code>bar</code> spawned by <code>/foo</code> is <code>/foo/bar</code>; a later sibling with the same name is <code>/foo/bar#2</code>.
 Names come from the job that spawned the agent. Model call counts
 cover agent turns only, while token figures include compaction requests. Sessions written by an
 earlier session format are refused with a nonzero exit.</p>
+<p>On a <a href="../guide/tethering.html#reports-and-inspection">tethered command line</a> the server reports,
+on the sessions this command line rooted in the selected workspace, in the same formats; a
+session it did not root there is refused, and <code>--list</code> lists them all, of any product.</p>
 <h2 id="authentication-commands"><a class="header" href="#authentication-commands">Authentication commands</a></h2>
 <pre><code class="language-sh">skyhook auth login codex
 skyhook auth login codex --headless
@@ -346,6 +357,33 @@ provider’s <code>auth_url</code>. <code>auth status</code> checks that provide
 contacting the service; <code>--check</code> also presents them to the service in a request that spends no
 quota, and fails unless the provider is logged in and the service accepts them. To sign out, delete the provider’s credentials file.
 See <a href="../configuration/authentication.html">authentication</a> for credential ownership and storage.</p>
+<p>On a <a href="../guide/tethering.html#provider-logins">tethered command line</a> both commands work on the
+login the server keeps for the entry your account’s configuration there defines: <code>auth login</code>
+signs it in on the server, the browser flow catching the browser’s return on this machine and
+handing it to the server, <code>--headless</code> the device flow; <code>auth status</code> reports the server’s
+login and its sign-in, <code>--check</code> presenting it to the service from the server. To sign a
+server’s entry out, use its <a href="../guide/server.html#provider-logins">API</a>.</p>
+<h2 id="register"><a class="header" href="#register">Register</a></h2>
+<p><code>skyhook register</code> registers the command line with the server the configuration file’s
+<code>server</code> key names, as a client of your account: it asks for a name and for your account’s
+enrolment token, and keeps a new key beside the configuration file. With a key kept there
+already, it first asks the server about that key: it refuses while the server accepts it, and
+registers anew, replacing the key once the server has enrolled the new one, when the server
+revoked it or no longer knows it. <code>--config PATH</code> reads the key from that file. See <a href="../guide/tethering.html">tethered
+command line</a>, which also lists the options not available
+while tethered.</p>
+<h2 id="daemon"><a class="header" href="#daemon">Daemon</a></h2>
+<pre><code class="language-text">skyhook-daemon [-h|--help|-V|--version]
+</code></pre>
+<p>The <a href="../guide/daemon.html">daemon</a> is configured by its environment alone. <code>--help</code> prints its
+usage and <code>--version</code> its version, <code>skyhook-daemon &lt;version&gt;</code>; each then exits.</p>
+<h2 id="server"><a class="header" href="#server">Server</a></h2>
+<pre><code class="language-text">skyhook-server [--json]
+skyhook-server --hash-password
+</code></pre>
+<p>The <a href="../guide/server.html#running-it">server</a> is configured by its environment alone.
+<code>--hash-password</code> prints the hash of a password for its
+<a href="../guide/server.html#the-first-admin">first admin</a>.</p>
 <h2 id="related-settings"><a class="header" href="#related-settings">Related settings</a></h2>
 <p>The <a href="../configuration/overview.html">configuration overview</a> describes configuration paths
 and the full example. <a href="../configuration/authentication.html#environment-files">Authentication</a>

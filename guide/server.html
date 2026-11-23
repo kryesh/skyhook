@@ -1,0 +1,1486 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Server - Skyhook</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../css/chrome-d279d366.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-0c801cba.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-37275f6f.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Skyhook</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/kryesh/skyhook" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/kryesh/skyhook/edit/main/docs/src/src/guide/server.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="server"><a class="header" href="#server">Server</a></h1>
+<p><code>skyhook-server</code> is the central Skyhook server: one process that listens on one plain-HTTP port
+and keeps everything it stores under one data directory. Run it behind a reverse proxy that
+terminates TLS. It keeps accounts and signs their holders in, by password or through an
+<a href="#signing-in-with-oidc">OIDC provider</a>, keeps their <a href="#configuration">configuration</a>, enrols the
+<a href="#machines-and-clients">machines and clients</a> that connect out to it, hosts their
+<a href="#sessions">sessions</a>, and is managed through a JSON API.</p>
+<h2 id="running-it"><a class="header" href="#running-it">Running it</a></h2>
+<pre><code class="language-sh">SKYHOOK_DATA_DIR=/var/lib/skyhook \
+SKYHOOK_PUBLIC_URL=https://skyhook.example \
+SKYHOOK_ADMIN_NAME=root \
+SKYHOOK_ADMIN_PASSWORD='$argon2id$v=19$m=65536,t=3,p=1$&lt;salt&gt;$&lt;hash&gt;' \
+skyhook-server
+</code></pre>
+<p>From a checkout, <code>cargo run -p skyhook-server</code> builds and runs it.</p>
+<p>The server is configured by environment variables alone:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Variable</th><th>Default</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>SKYHOOK_DATA_DIR</code></td><td>required</td><td>The <a href="#the-data-directory">data directory</a>.</td></tr>
+<tr><td><code>SKYHOOK_PUBLIC_URL</code></td><td>required</td><td>The URL its users reach the server at, through the proxy: <code>http</code> or <code>https</code> and a host, with a port and a path if the deployment has them. The server cannot learn it from the requests the proxy hands it, and takes from it whether browsers reach it over TLS and which origin its own pages have. It is also the URL machines and clients connect to, which <a href="#what-crosses-the-link">each must name exactly</a>.</td></tr>
+<tr><td><code>SKYHOOK_HTTP_IP</code></td><td><code>127.0.0.1</code></td><td>The address to listen at. The default is reachable from the server’s own machine only; set <code>0.0.0.0</code> or <code>::</code> where the proxy is on another.</td></tr>
+<tr><td><code>SKYHOOK_HTTP_PORT</code></td><td><code>8080</code></td><td>The port to listen at.</td></tr>
+<tr><td><code>SKYHOOK_ADMIN_NAME</code>, <code>SKYHOOK_ADMIN_PASSWORD</code></td><td>unset</td><td>The <a href="#the-first-admin">first admin</a>’s name and the Argon2id hash of its password, read together at a new data directory’s first start alone.</td></tr>
+<tr><td><code>SKYHOOK_DAEMONS_DIR</code></td><td>unset</td><td>The directory of the <a href="#downloading-the-daemon">daemon binaries</a> the server hands out.</td></tr>
+<tr><td><code>SKYHOOK_SHIMS_DIR</code></td><td>unset</td><td>The directory of the <a href="#shims">shims</a> the SSH and WinRM targets of <a href="#sessions-on-machines">sessions on machines</a> are started with, each named <code>&lt;os&gt;-&lt;arch&gt;</code>, such as <code>linux-x86_64</code>.</td></tr>
+<tr><td><code>SKYHOOK_SEED_CONFIG</code></td><td>unset</td><td>A <code>config.yaml</code> the system configuration is <a href="#the-seed">first set from</a>.</td></tr>
+<tr><td><code>SKYHOOK_OIDC_ISSUER</code></td><td>unset</td><td>The issuer of the <a href="#signing-in-with-oidc">OIDC provider</a> browsers sign in with, exactly as its ID tokens name it: an <code>https</code> URL, or an <code>http</code> one to a loopback address, with no query or fragment.</td></tr>
+<tr><td><code>SKYHOOK_OIDC_CLIENT_ID</code>, <code>SKYHOOK_OIDC_CLIENT_SECRET</code></td><td>unset</td><td>The client the server is registered as at that provider. Set these and the issuer together, or none of them.</td></tr>
+<tr><td><code>SKYHOOK_OIDC_ROLE_SCOPE</code></td><td>unset</td><td>A scope to ask the provider for as well, for the <a href="#admins-by-role">role claim</a>. Only with the issuer, client id and client secret.</td></tr>
+<tr><td><code>SKYHOOK_OIDC_ROLE_CLAIM</code></td><td><code>groups</code></td><td>The ID token claim that carries <a href="#admins-by-role">roles</a>. Only with the issuer, client id and client secret.</td></tr>
+<tr><td><code>SKYHOOK_OIDC_ADMIN_ROLE</code></td><td>unset</td><td>The role in that claim that signs in an <a href="#admins-by-role">admin</a>. Only with the issuer, client id and client secret.</td></tr>
+</tbody>
+</table>
+</div>
+<p>A variable set to nothing counts as unset. The server does not start on a value it cannot use,
+and says which variable it is.</p>
+<p>The server serves its paths from the root: a proxy that publishes it under a path removes that
+path from the requests it passes on. Machines, clients and front ends connect by WebSocket, so
+the proxy must pass WebSocket upgrades through for the paths under <code>/link/</code>, which include a
+command line’s display connection, and for <code>/display</code>.</p>
+<p><code>--json</code> writes the log as JSON lines instead of text; <code>--hash-password</code> prints the hash the
+<a href="#the-first-admin">first admin</a> is given; <code>--help</code> and <code>--version</code> print and exit.</p>
+<p>The log goes to standard output, a line for each event: the address listened at, every request
+with its method, path, status, duration in milliseconds and the account it acted as, every
+sign-in and every refused sign-in, with the reason, every account an OIDC sign-in creates or
+gives another role, every new enrolment token, every machine and client that is enrolled,
+with whose it is, every machine renamed, every peer that connects, disconnects, is revoked or
+is deleted, and every one that is refused, with the reason, every file of the
+<a href="#shims">shims directory</a> skipped, every change to a configuration layer and every
+one refused, with the paths refused, and the seed’s import. A configuration change is logged
+by its account, layer, document and entry, never by what it wrote, which may hold a credential.
+No password, token, cookie, enrolment token, client secret or code from the OIDC provider is
+ever logged, nor the name of a refused sign-in that matched no account, which may be a password
+typed in the wrong field.</p>
+<p><code>GET /healthz</code> answers <code>200</code> once the server is serving. On <code>SIGTERM</code> or <code>SIGINT</code> the server
+accepts nothing new, tells every session’s viewers that the server is stopping, and stops
+each session as a terminal that quits stops its own, while the machine or terminal it runs on
+still answers: a turn under way and the work it started in the background end as a quit ends
+them, and once the session is opened again it waits for a continue. A session’s connection to
+a machine or terminal ends once the machine or terminal has said that what ran on it has
+ended. Then the server tells every display connection that it is stopping, closes every
+connection, ending the requests still in hand rather than
+waiting for them, waits for everything it started to end, and exits, letting go of its data
+directory last. Nothing in this is timed: a machine or terminal that stays connected but never
+says its work has ended holds the stop until its connection is lost, and the server logs what
+it is waiting for. A second stop signal ends the server at once.</p>
+<h2 id="the-image"><a class="header" href="#the-image">The image</a></h2>
+<p><code>just image</code> builds the server as a container image, <code>skyhook-server</code>, tagged with its version,
+such as <code>skyhook-server:0.8.0</code>, and <code>latest</code>, for the platform of the machine that builds it;
+see <a href="../development/setup.html#release-builds">release builds</a>. The image holds the server,
+which is one statically linked program, the <a href="#downloading-the-daemon">daemons</a> and
+<a href="#shims">shims</a> of its own version, and an empty <code>/data</code>. It has no shell and no other program.</p>
+<p>The image sets what its containers have in common, so a container is given the public URL, a
+volume and, on a new volume, the hash of the first admin’s password:</p>
+<pre><code class="language-sh">docker run --detach --name skyhook \
+  --volume skyhook-data:/data \
+  --publish 127.0.0.1:8080:8080 \
+  --env SKYHOOK_PUBLIC_URL=https://skyhook.example \
+  --env SKYHOOK_ADMIN_PASSWORD='$argon2id$v=19$m=65536,t=3,p=1$&lt;salt&gt;$&lt;hash&gt;' \
+  skyhook-server
+</code></pre>
+<p>Stopping the container stops the server as <code>SIGTERM</code> does. A runtime kills a server still
+stopping when the container’s stop timeout ends (<code>docker run --stop-timeout</code>), which ends it at
+once, as a second stop signal does, before every session has stopped in order; the timeout is the
+deployment’s to raise where its machines and terminals take longer to say their work has ended.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Variable</th><th>In the image</th></tr>
+</thead>
+<tbody>
+<tr><td><code>SKYHOOK_DATA_DIR</code></td><td><code>/data</code>. Everything the server keeps is there, so mount a volume at it: without one, all of it goes with the container.</td></tr>
+<tr><td><code>SKYHOOK_DAEMONS_DIR</code></td><td><code>/daemons</code>, which holds the daemon for every platform.</td></tr>
+<tr><td><code>SKYHOOK_SHIMS_DIR</code></td><td><code>/shims</code>, which holds the shim for every platform.</td></tr>
+<tr><td><code>SKYHOOK_HTTP_IP</code></td><td><code>0.0.0.0</code>, every address of the container: nothing outside a container reaches its loopback.</td></tr>
+<tr><td><code>SKYHOOK_HTTP_PORT</code></td><td><code>8080</code>, the port the image exposes.</td></tr>
+<tr><td><code>SKYHOOK_ADMIN_NAME</code></td><td><code>admin</code>, the name of the <a href="#the-first-admin">first admin</a>. The image sets no password: a container on a new volume is given <code>SKYHOOK_ADMIN_PASSWORD</code>, the <a href="#signing-in-with-oidc">OIDC</a> variables, or both.</td></tr>
+</tbody>
+</table>
+</div>
+<p>The server runs as the container’s root user, with <code>--json</code>, so the container’s log is JSON
+lines; started with <code>--entrypoint /bin/skyhook-server</code>, which drops the image’s <code>--json</code>, it
+writes text lines.</p>
+<p>A file the server is to read is mounted into its container, the <a href="#the-seed">seed</a> among them,
+at the path <code>SKYHOOK_SEED_CONFIG</code> names. The image holds no certificate store, so the server
+checks an <a href="#signing-in-with-oidc">OIDC provider</a>’s certificate against the Mozilla root list it
+carries. For a provider whose certificate another authority signed, mount that authority’s
+certificate and name the file in <code>SSL_CERT_FILE</code>.</p>
+<p>A container serves plain HTTP as any <code>skyhook-server</code> does. Publish its port where the proxy
+reaches it and nothing else does, as the example does for a proxy on the container’s host, or
+put the two on a network of their own and publish nothing.</p>
+<h2 id="the-data-directory"><a class="header" href="#the-data-directory">The data directory</a></h2>
+<p>The server creates the directory if it is missing, for its own user only, and keeps in it the
+following; <code>lock</code> and <code>system.db</code> are made as it first starts, the rest as each is first needed:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>File</th><th>Holds</th></tr>
+</thead>
+<tbody>
+<tr><td><code>system.db</code></td><td>Accounts, the hashes of their passwords and of their sign-in tokens, the OIDC identity each was made for; the machines and clients enrolled, with their public keys; which accounts each machine is granted to; the hashes of the enrolment tokens; the system layer and each account’s layer: its <a href="#configuration">configuration</a>, <a href="#skills-and-instruction-text">instruction text</a> and provider logins; which account each <a href="#sessions">session</a> is of, its product and its place, and for a session on a machine, the machine and the workspace there, or that the machine was deleted.</td></tr>
+<tr><td><code>lock</code></td><td>Nothing: a running server holds a lock on it.</td></tr>
+<tr><td><code>skills/</code></td><td>The system layer’s <a href="#skills-and-instruction-text">skills</a>, a directory each.</td></tr>
+<tr><td><code>staging/</code></td><td>Files the API is receiving for a skill, each until it lands in its skill; emptied when the server starts.</td></tr>
+<tr><td><code>users/&lt;id&gt;/</code></td><td>One account’s files, in a directory named by the account’s number, which no other account is ever given: its layer’s skills in <code>skills/</code>, its <a href="#where-sessions-are-kept">sessions</a> in <code>sessions/</code>, and output of their tools too large for their journals in <code>spill/</code>. It is removed once the account’s deletion is done; a server that stopped between the two removes it as it next starts.</td></tr>
+</tbody>
+</table>
+</div>
+<p>One server at a time uses a data directory. A second server started on a directory another
+holds does not start, and names the directory. The lock ends with the process that holds it,
+however it ends, so there is never a stale lock to clear.</p>
+<p>While the server runs, SQLite keeps a <code>-wal</code> and a <code>-shm</code> file beside each database,
+<code>system.db</code> and each session’s, and what was last written may be in those alone. A copy of
+the directory made while the server runs is no backup to rely on: the databases and their
+<code>-wal</code> files change while they are copied, so the copy can hold parts of different moments
+that do not fit together. Stop the server and copy the directory, or copy it from an atomic
+snapshot of the filesystem it is on, which holds every file as it was at one moment, as a
+crash then would have left them; leave out the <code>-shm</code> files, which SQLite makes again.
+Keep the directory from other users: a password hash can be guessed against offline, and a
+configuration can hold credentials.</p>
+<p>A store is written in the format of the build that created it. A server finding one in another
+format does not start, and names the file and both formats: stores are never converted. Run
+the build that wrote it, or start from an empty directory.</p>
+<h2 id="accounts"><a class="header" href="#accounts">Accounts</a></h2>
+<p>An account has a name, a role, and a kind, which it keeps for good and which says how it is
+signed in to: a <strong>local</strong> account with its password, once it has one, and an <strong>OIDC</strong> account
+through the OIDC identity it was made for, never with a password.</p>
+<ul>
+<li>A <strong>name</strong> is 1 to 254 lowercase ASCII letters, digits, <code>.</code>, <code>_</code>, <code>-</code>, <code>+</code> and <code>@</code>, the first
+a letter or a digit, so an email address is a name: <code>root</code>, <code>alice@corp.example</code> and
+<code>first.last+tag@sub.example.org</code> all are. It never changes.</li>
+<li>A <strong>role</strong> is <code>admin</code> or <code>user</code>. An admin manages every account; a user manages its own
+password and sign-ins. A request from a sign-in that has ended, or one only an admin makes
+from an account that is no longer an admin, changes nothing, even if it was already on its
+way when that happened.</li>
+<li>A <strong>password</strong> is any text but none. The server keeps only its Argon2id hash. Checking one
+takes about a tenth of a second of one processor and 64 MiB of memory, and the server
+checks one at a time.</li>
+</ul>
+<h3 id="the-first-admin"><a class="header" href="#the-first-admin">The first admin</a></h3>
+<p>When <code>SKYHOOK_ADMIN_NAME</code> and <code>SKYHOOK_ADMIN_PASSWORD</code> are both set, the server creates that
+account as an admin at its first start on a new data directory, in the one write that imports
+the <a href="#the-seed">seed</a>; one set alone is not read. A later start reads neither: an admin’s
+password is changed through <a href="#the-account-api">the account API</a>.</p>
+<p><code>SKYHOOK_ADMIN_PASSWORD</code> is the Argon2id hash of the admin’s password, never the password,
+which the admin signs in with as any account does. <code>skyhook-server --hash-password</code> prints the
+hash of the password on its standard input, all of it but one final line ending; with the image:</p>
+<pre><code class="language-sh">podman run --rm -i skyhook-server --hash-password &lt; password.txt
+</code></pre>
+<p>Quote the hash in a shell, as the examples here do, and double every <code>$</code> in it in a compose
+file, which otherwise reads <code>$argon2id</code> as a variable. A value that is not such a hash, the
+password itself above all, does not start the server:</p>
+<pre><code class="language-text">SKYHOOK_ADMIN_PASSWORD must be an Argon2id hash, as `skyhook-server --hash-password` prints one
+</code></pre>
+<p>A new data directory given no first admin and no <a href="#signing-in-with-oidc">OIDC provider</a>, which
+nobody could sign in to, does not start either:</p>
+<pre><code class="language-text">/var/lib/skyhook is new and nobody could sign in to it: set SKYHOOK_ADMIN_NAME and SKYHOOK_ADMIN_PASSWORD, or the SKYHOOK_OIDC_* variables
+</code></pre>
+<p>Nothing of the directory is used up then, and its next start is still its first. A server none
+of whose admins can sign in is entered again by an OIDC account given <a href="#admins-by-role">the admin
+role</a>, where a provider and an admin role are configured, and otherwise only
+by starting on a new data directory.</p>
+<h3 id="signing-in"><a class="header" href="#signing-in">Signing in</a></h3>
+<pre><code class="language-sh">curl -X POST https://skyhook.example/api/v1/sign-in \
+  -H 'Content-Type: application/json' \
+  -d '{"name": "root", "password": "correct horse battery staple"}'
+</code></pre>
+<pre><code class="language-json">{
+  "token": "9bed738da6571e40dfa2dc1cf5461dc3e741ed8542a034b3771ffd63ac39a373",
+  "account": {"name": "root", "role": "admin", "created": "2026-11-13T08:03:41.313Z", "nickname": null, "kind": "local", "password": true}
+}
+</code></pre>
+<p>The token is the sign-in. Send it with every request as <code>Authorization: Bearer</code>:</p>
+<pre><code class="language-sh">curl https://skyhook.example/api/v1/account -H "Authorization: Bearer $TOKEN"
+</code></pre>
+<p>The server keeps only a hash of the token, so it is shown this once. A wrong password, a name
+with no account and an account with no password get the same answer, after the same work.</p>
+<p>A sign-in lasts until it has gone unused for 30 days, or is ended: by <code>sign-out</code>, by its
+account’s holder from the list of sign-ins, by a change of the account’s password, or by the
+account’s deletion. Every request made with it uses it, and so does a display connection it
+opened, for as long as the connection stays open. The time of a sign-in’s last use is kept to
+within the hour, and to within the day while a display connection holds it.</p>
+<p>A change of an account’s password, by its holder or by an admin, ends every sign-in to the
+account but the one that made the change, and the account’s
+<a href="#enrolment-tokens">enrolment token</a>. The clients and machines already enrolled stay enrolled:
+whoever held the password could have asked for the account’s token and enrolled one with it.
+After changing a password that may have been stolen, list your clients (<code>GET /clients</code>) and
+machines (<code>GET /machines</code>) and revoke any you did not register (<a href="#clients">clients</a>,
+<a href="#machines">machines</a>).</p>
+<p>The answer to <code>sign-in</code> also sets the token as a cookie, for browsers: <code>skyhook_sign_in</code>,
+<code>HttpOnly</code> and <code>SameSite=Strict</code>; when the public URL is <code>https</code> it is <code>Secure</code> as well and
+named <code>__Host-skyhook_sign_in</code>. A request that presents the cookie, not a bearer token, and
+changes anything (any method but <code>GET</code>, <code>HEAD</code>, <code>OPTIONS</code> and <code>TRACE</code>) must carry an <code>Origin</code> header equal to the
+public URL’s origin, as a browser sends from the server’s own pages; otherwise it is refused
+as <code>cross_origin</code>. A request with an <code>Authorization: Bearer</code> header is judged by that header
+alone, whatever cookie comes with it.</p>
+<h3 id="signing-in-with-oidc"><a class="header" href="#signing-in-with-oidc">Signing in with OIDC</a></h3>
+<p>With <code>SKYHOOK_OIDC_ISSUER</code>, <code>SKYHOOK_OIDC_CLIENT_ID</code> and <code>SKYHOOK_OIDC_CLIENT_SECRET</code> set,
+browsers can sign in through that OpenID Connect provider. Register the server there as a
+confidential client using the authorization-code flow, with this redirect URI, the public URL
+followed by the callback’s path:</p>
+<pre><code class="language-text">https://skyhook.example/sign-in/oidc/callback
+</code></pre>
+<p>A browser signs in by opening <code>/sign-in/oidc</code>. The server sends it to the provider, asking for
+the scopes <code>openid email profile</code>, and the one <code>SKYHOOK_OIDC_ROLE_SCOPE</code> names when it is set,
+and the provider sends it back to the redirect URI. If the provider vouches for someone, the
+server sets the same sign-in cookie a password sign-in sets and sends the browser to the root of
+the public URL. If not, it answers with a <a href="#refusals">refusal</a>. A sign-in must be finished
+within ten minutes, in the browser that began it, and its answer counts once.</p>
+<p>The server asks the provider for its discovery document at the first sign-in, and keeps what
+it says until it restarts; the provider’s keys it fetches again when those it has do not
+verify an ID token. The provider must name itself in that document exactly as
+<code>SKYHOOK_OIDC_ISSUER</code> does, reach its endpoints over <code>https</code> (or <code>http</code> on a loopback address,
+when the issuer is there too), take the client secret by HTTP Basic or in the request’s form,
+and sign ID tokens with RSA, ECDSA or EdDSA: RS256, RS384, RS512, PS256, PS384, PS512, ES256,
+ES384 or EdDSA. Register the server’s client for <code>client_secret_basic</code>, the default: the
+secret is posted in the request’s form only where the provider takes nothing else.</p>
+<p>OIDC needs no local account: a server with only the OIDC variables set starts with no accounts
+at all, and <a href="#admins-by-role">the admin role</a>, where it is set, decides who is an admin. Local
+accounts and the first admin work beside it.</p>
+<p>An OIDC account is found by its identity at the provider, the issuer and the subject the
+provider knows its holder by, never by its name. The first sign-in of an identity creates an
+account for it, which no password signs in to:</p>
+<ul>
+<li>Its <strong>name</strong> is the provider’s <code>email</code> claim, provided the provider has verified the address
+(<code>email_verified</code> is <code>true</code> or <code>"true"</code>), or if there is none or it makes no account name, its
+<code>preferred_username</code>. A user can usually edit their <code>preferred_username</code> but not choose
+their verified address, so nobody can take another’s name by it. Only ASCII letters are
+lowercased: a claim with any other character outside the name rule makes no name. With
+neither, the sign-in is refused as <code>oidc_unnamed</code>. The name is taken once and kept: later
+sign-ins do not rename the account.</li>
+<li>Its <strong>nickname</strong> is the <code>nickname</code> claim, or else the <code>name</code> claim, as display text: its
+first 64 printable characters, without the spaces around them. Control, format (such as
+bidirectional overrides and zero-width spaces), line and paragraph separator, private-use
+and unassigned characters are left out. It is updated at each sign-in.</li>
+</ul>
+<p>A naming or display claim of the wrong type, such as a <code>nickname</code> that is a list, counts as
+absent and refuses nothing; an <code>email_verified</code> of anything but <code>true</code> or exactly <code>"true"</code>
+leaves the email unverified.</p>
+<p>If another account already has that name, a local account or one made for another identity,
+the sign-in is refused as <code>name_taken</code> and nothing is created or changed: an account is never
+joined to an identity by its name. To let the identity in, an admin deletes the other account,
+and the next sign-in creates the identity’s own.</p>
+<p>An OIDC account is signed in to through OIDC alone. Neither an admin nor its holder can give it
+a password: either request is refused as <code>oidc_account</code>.</p>
+<h4 id="admins-by-role"><a class="header" href="#admins-by-role">Admins by role</a></h4>
+<p>With <code>SKYHOOK_OIDC_ADMIN_ROLE</code> set, such as to <code>skyhook-admins</code>, an ID token whose role claim,
+<code>groups</code> unless <code>SKYHOOK_OIDC_ROLE_CLAIM</code> names another, is that string, or a list of strings
+that holds it, signs in an admin, and any other signs in a user. The role claim must be in the
+ID token: where the provider sends it only when a scope is asked for, that scope is named in
+<code>SKYHOOK_OIDC_ROLE_SCOPE</code>. The role follows the claim at every sign-in: an account the claim no
+longer gives the admin role becomes a user at its next sign-in, unless it is the last admin,
+which stays one and is logged. A role an admin gives an OIDC account therefore lasts only until
+its next sign-in. Without an admin role, OIDC sign-ins create users and never change a role.</p>
+<h3 id="the-account-api"><a class="header" href="#the-account-api">The account API</a></h3>
+<p>Every path is under <code>/api/v1</code>. Bodies are JSON, sent with <code>Content-Type: application/json</code>,
+of at most 64 KiB, and a field a request does not take is refused.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Request</th><th>Who</th><th>Body</th><th>Answer</th></tr>
+</thead>
+<tbody>
+<tr><td><code>POST /sign-in</code></td><td>anyone</td><td><code>{"name", "password"}</code></td><td><code>200</code>, the token and the account</td></tr>
+<tr><td><code>POST /sign-out</code></td><td>signed in</td><td></td><td><code>204</code>; the sign-in has ended</td></tr>
+<tr><td><code>GET /account</code></td><td>signed in</td><td></td><td><code>200</code>, the caller’s account</td></tr>
+<tr><td><code>PUT /account/password</code></td><td>signed in</td><td><code>{"current", "password"}</code></td><td><code>204</code></td></tr>
+<tr><td><code>GET /sign-ins</code></td><td>signed in</td><td></td><td><code>200</code>, the sign-ins to the caller’s account</td></tr>
+<tr><td><code>DELETE /sign-ins/{id}</code></td><td>signed in</td><td></td><td><code>204</code>; that sign-in to the caller’s account has ended</td></tr>
+<tr><td><code>GET /accounts</code></td><td>admin</td><td></td><td><code>200</code>, every account, by name</td></tr>
+<tr><td><code>POST /accounts</code></td><td>admin</td><td><code>{"name", "role"}</code>, and <code>"password"</code> if it is to have one</td><td><code>201</code>, the account, a local one</td></tr>
+<tr><td><code>DELETE /accounts/{name}</code></td><td>admin</td><td></td><td><code>204</code>; the account is gone, with its password, its sign-ins, its enrolment token, its clients, its own machines, its grants and its configuration layer</td></tr>
+<tr><td><code>PUT /accounts/{name}/role</code></td><td>admin</td><td><code>{"role"}</code></td><td><code>200</code>, the account</td></tr>
+<tr><td><code>PUT /accounts/{name}/password</code></td><td>admin</td><td><code>{"password"}</code></td><td><code>204</code>; a local account</td></tr>
+</tbody>
+</table>
+</div>
+<p>An account is <code>{"name", "role", "created", "nickname", "kind"}</code>, where <code>nickname</code> is <code>null</code>
+unless an OIDC provider gave one and <code>kind</code> is <code>"local"</code> or <code>"oidc"</code>; a local account also has
+<code>"password"</code>, <code>true</code> or <code>false</code> as it has one or not. A sign-in is
+<code>{"id", "created", "used", "current"}</code>, where <code>current</code> marks the one that asked. Times are
+RFC 3339 in UTC.</p>
+<p>An admin cannot delete its own account, and the last admin can be neither deleted nor made a
+user. A local account created without a password cannot sign in until an admin sets one.</p>
+<h2 id="machines-and-clients"><a class="header" href="#machines-and-clients">Machines and clients</a></h2>
+<p>Two kinds of peer connect out to the server and stay connected, so neither needs an open port:</p>
+<ul>
+<li>A <strong>machine</strong> is a computer that runs the <a href="daemon.html">daemon</a>. A <strong>system machine</strong> belongs
+to the system: an admin grants accounts the use of it, and a grant covers the whole machine.
+An account’s <strong>own machine</strong> belongs to that account, which alone uses it; nobody is granted
+it.</li>
+<li>A <strong>client</strong> is a program enrolled for one account. It belongs to that account and acts as
+it.</li>
+</ul>
+<p>A peer does not sign in. It has a key pair of its own, and the server knows it by the public
+key. A key the server does not know is enrolled when its peer presents an
+<a href="#enrolment-tokens">enrolment token</a> that enrols it; from then on the key alone admits it. A
+key is one peer of one kind and one owner until the peer is deleted: a machine’s key is refused
+as a client’s and a client’s as a machine’s, a machine that presents another owner’s token
+stays the machine it is, and a revoked key is refused whatever token comes with it.</p>
+<p>A revoked peer can be deleted, by whoever may revoke it; an enrolled one is refused as
+<code>enrolled</code>, so revoke it first. Its key is forgotten: presented again with a current
+enrolment token, it enrols a new peer, with a new <code>id</code>. The sessions rooted on a deleted
+machine, or in the directory of a deleted client’s terminal, stay in their accounts’ lists. A
+signed-in front end of the account opens one to read its conversation, jobs and pages, but it
+cannot run again: a prompt, a queued prompt or a continue is refused, saying that the machine or
+command line it is rooted on was deleted, and nothing is recorded. A terminal opens none.</p>
+<p>A peer is <code>{"id", "name", "key", "platform", "status", "enrolled", "online", "out_of_date"}</code>:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>id</code></td><td>The number the API names the peer by. No two peers are ever given the same.</td></tr>
+<tr><td><code>name</code></td><td>The name the peer asked for as it enrolled, such as its host name: 1 to 128 ASCII letters, digits, <code>_</code>, <code>.</code> and <code>-</code>, and never <code>root</code>, as a target’s name. Two clients may share a name; two enrolled machines of one owner never do (see <a href="#machine-names">machine names</a>).</td></tr>
+<tr><td><code>key</code></td><td>Its public key, as the daemon prints it when it starts.</td></tr>
+<tr><td><code>platform</code></td><td><code>{"os", "arch"}</code>, as the peer reported them: <code>linux</code> or <code>windows</code>, <code>x86_64</code> or <code>aarch64</code>.</td></tr>
+<tr><td><code>status</code></td><td><code>enrolled</code> or <code>revoked</code>.</td></tr>
+<tr><td><code>enrolled</code></td><td>When it was enrolled.</td></tr>
+<tr><td><code>online</code></td><td>Whether it is connected now.</td></tr>
+<tr><td><code>out_of_date</code></td><td><code>null</code>, or <code>{"speaks", "server"}</code> while the peer is not connected because the server last refused it for its version: the versions it stated and the server’s own, each <code>{"link", "protocol"}</code>. The server admits only a peer of its own version, so install that version on the peer.</td></tr>
+</tbody>
+</table>
+</div>
+<p>A machine has three fields more: <code>owner</code>, <code>"system"</code> or <code>{"account": "&lt;name&gt;"}</code> for an account’s
+own machine; <code>workspace</code>, the directory its calls as a <a href="#machines-as-targets">target</a> run in, a
+path or <code>null</code> for its daemon user’s home directory; and <code>target</code>, <code>"visible"</code> or <code>"hidden"</code>,
+whether it is a target at all. A client has an <code>account</code> field, the name of the account it acts
+as.</p>
+<h3 id="what-crosses-the-link"><a class="header" href="#what-crosses-the-link">What crosses the link</a></h3>
+<p>A daemon and a tethered command line connect to the server’s public URL, the one
+<code>SKYHOOK_PUBLIC_URL</code> sets, and must name it exactly: each proves itself to the URL it was
+given, so one given another spelling of the same server, such as <code>http://localhost:8080</code> for
+<code>http://127.0.0.1:8080</code>, is refused as a signature the server could not verify. The public URL
+must therefore be one that every machine and command line resolves to the server, a container
+on the server’s own host among them, whose loopback is not the host’s: a name in DNS, or a
+proxy’s. Their key pair proves who they are; it encrypts nothing. Only an
+<code>https</code> URL protects what they send: the connection is then TLS, with the server’s certificate
+checked. Over an <code>http</code> URL all of it crosses the network in the clear, and the server warns
+of that as it starts, unless the URL is to its own machine.</p>
+<p>Never sent over the link:</p>
+<ul>
+<li>a peer’s private key;</li>
+<li>SSH private keys: a target’s <code>key</code> is a path on the machine that starts its connections, and
+an SSH agent stays on its own machine;</li>
+<li>provider logins, and the credentials of the system layer’s providers, which stay on the
+server;</li>
+<li>the value of a credential written as <code>env</code>, <code>file</code> or <code>command</code>: only the variable, file or
+command crosses, and the machine that starts the connection reads the value there.</li>
+</ul>
+<p>Sent as the values themselves:</p>
+<ul>
+<li>a password or key passphrase written as its value, to the machine that starts the
+connection, each time it connects: from the server’s layers to a session’s machine, or to the
+machine a target names as its origin (an account’s layer takes credentials only as values);</li>
+<li>a value written in a machine’s own configuration file, which the machine hands to its
+session on the server and is sent back each time it connects;</li>
+<li>a credential given to <code>target_add</code>, which the session’s journal also keeps;</li>
+<li>an account’s own credentials written as values, to that account’s own command line when it
+reads its configuration, as <code>dump config</code> does;</li>
+<li>an MCP server’s header written as its value, to the session’s machine;</li>
+<li>the enrolment token, once, to the server, which keeps only its hash; it enrols peers until it
+is replaced.</li>
+</ul>
+<p>Besides credentials, everything a session reads, writes and runs on a machine crosses, and so
+does everything a tethered command line shows of its sessions. So write a credential as <code>env</code>,
+<code>file</code> or <code>command</code> where its value should not leave its machine, and give the server an
+<code>https</code> URL. The <a href="../development/trust-model.html#credentials">trust model</a> says where each
+credential is read and what enforces it.</p>
+<h3 id="enrolment-tokens"><a class="header" href="#enrolment-tokens">Enrolment tokens</a></h3>
+<p>There is one enrolment token for the system, and one for each account. None exists until it is
+first asked for:</p>
+<pre><code class="language-sh">curl -X POST https://skyhook.example/api/v1/machines/enrolment-token \
+  -H "Authorization: Bearer $TOKEN"
+</code></pre>
+<pre><code class="language-json">{"token": "0d6d1f8a3c0f4f0e9a5b7c2d4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091"}
+</code></pre>
+<p>Each such request makes a new token, shows it this once, and keeps only its hash. The token
+before it enrols nothing from then on; the peers it enrolled stay enrolled. An admin asks for
+the system’s token and for any account’s, and an account for its own. A change of an account’s
+password ends its token too, so ask for a new one after it.</p>
+<ul>
+<li>The <strong>system’s token</strong> enrols system machines, presented by a daemon. It enrols no client.
+Whoever holds it can add a system machine, which no account can use until an admin grants
+it.</li>
+<li>An <strong>account’s token</strong> enrols peers of that account: presented by a command line it enrols
+a client that acts as the account, and presented by a daemon a machine of the account’s own.
+Keep it as you keep the account’s password.</li>
+</ul>
+<h3 id="machines"><a class="header" href="#machines">Machines</a></h3>
+<p>To add a system machine, an admin asks for the system’s token and starts the daemon on the
+machine with it, as the <a href="daemon.html#enrolment">daemon’s guide</a> describes. To add a machine of
+your own, ask for your account’s token and start the daemon with that instead. The machine then
+shows in <code>GET /machines</code>. Check that its <code>key</code> is the one its daemon printed. A system machine
+is used by the accounts an admin grants it to:</p>
+<pre><code class="language-sh">curl -X PUT https://skyhook.example/api/v1/machines/1/grants/alice \
+  -H "Authorization: Bearer $TOKEN"
+</code></pre>
+<p>Only system machines are granted; an account’s own machine is refused as <code>no_machine</code>.</p>
+<p>Who may do what with a machine:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th>System machine</th><th>Your own machine</th><th>Another account’s machine</th></tr>
+</thead>
+<tbody>
+<tr><td>A user</td><td>is listed it and uses it once granted it</td><td>lists, uses, renames, revokes and deletes it</td><td>is told nothing of it</td></tr>
+<tr><td>An admin</td><td>lists, renames, revokes, deletes and grants it, and uses it once granted it</td><td>lists, uses, renames, revokes and deletes it</td><td>lists it, with its owner, renames, revokes and deletes it</td></tr>
+</tbody>
+</table>
+</div>
+<p>An admin is listed every machine, the system’s first, then each account’s by its owner. A
+user is listed the system machines granted to it and its own. Being an admin lets an account
+use no machine it would not use otherwise: it uses the system machines granted to it and its
+own.</p>
+<p>Revoking a machine refuses its key from then on and starts nothing more on it. Its sessions
+stop, as a terminal’s quit stops its own, their viewers told “This session stopped: its
+machine was revoked”, and what other sessions run on it through their targets is cancelled;
+once all of that has ended while the machine still answers, its connection is dropped and its
+daemon stops, saying so. The request answers once the revocation is recorded, without
+waiting for that. The machine stays listed as <code>revoked</code> until it is deleted,
+<code>DELETE /machines/{id}</code>. To use the computer again, enrol it as a new machine: under a new key,
+or under its old one once the revoked machine is deleted. Deleting an account removes its own
+machines, stops its sessions the same way, and then drops their connections; their daemons
+stop, told the server does not know them.</p>
+<p>A grant hands over the machine’s identity too. A session on the machine runs as the daemon’s
+user, who can read <a href="daemon.html#the-machines-key">the daemon’s key</a>, so anyone granted the
+machine can keep a copy of the key. With it, after their grant is withdrawn, they can connect
+as the machine, and be sent the sessions other accounts open there and their calls on it as a
+target, until the machine is revoked. When you withdraw a grant from someone you
+no longer trust, re-key the machine:</p>
+<ol>
+<li>Revoke the machine, <code>POST /machines/{id}/revoke</code>.</li>
+<li>On the machine, stop the daemon, remove <code>daemon.key</code> from its state directory, and start it
+again with a current enrolment token: the system’s for a system machine. It enrols as a new
+machine under a new key.</li>
+<li>If the new machine was not enrolled under the old one’s name, give it that name, as
+<a href="#machine-names">machine names</a> shows, so the targets that name it follow it at each
+session’s next opening. A revoked
+machine’s name is free, so a daemon that asks for the old name is enrolled under it.</li>
+<li>Grant the new machine to the accounts that are to use it.</li>
+</ol>
+<p>Sessions opened on the old machine stay bound to it; open new ones on the new machine.</p>
+<p>One daemon runs for each machine. If a second connects with the same key while the first still
+answers the server, the second is <a href="daemon.html#what-the-daemon-reports">refused</a> and the first
+keeps the machine; a connection that has stopped answering is replaced.</p>
+<h4 id="machine-names"><a class="header" href="#machine-names">Machine names</a></h4>
+<p>Each owner’s machines have names of their own: no two enrolled system machines share a name,
+nor do two enrolled machines of one account, while a system machine and an account’s may. A
+machine is enrolled under the name its daemon asks for, <code>SKYHOOK_NAME</code> or its host name; a host
+name is cut to the letters, digits, <code>_</code>, <code>.</code> and <code>-</code> it holds, the first 128 of them. A
+daemon that asks for a name another enrolled machine of its owner has is refused: it is not
+enrolled, and it stops, saying the name is taken and to set <code>SKYHOOK_NAME</code> to another.</p>
+<p>From then on its name is changed with <code>PATCH /machines/{id}</code>, by its owner for an account’s
+own machine, and by an admin for any machine. A name another enrolled machine of the same owner
+has is refused as <code>name_taken</code>. The same change sets its <code>workspace</code>, which is never empty, and
+<code>target</code>; each field it leaves out stays as it is:</p>
+<pre><code class="language-sh">curl -X PATCH https://skyhook.example/api/v1/machines/2 \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"workspace": "/srv/build", "target": "hidden"}'
+</code></pre>
+<p>A hidden machine is no target from that change on: a session’s next call on it is refused, a
+call already running there finishes, no session opened or resumed after the change lists it,
+and a target routed through it is left out. A session already running still lists it. Sessions
+are still rooted on it, and those rooted there go on: in such a session its name still means
+the root, so a target whose <code>origin</code> is that machine is part of the session, though the
+configuration API marks the entry with a <a href="#the-configuration-api"><code>fault</code></a>.</p>
+<p>A revoked machine’s name is free. To replace a machine with a remade one, such as a new
+computer or a daemon whose state directory was lost, revoke the old one and enrol the new one
+under the old name. Or, to keep the old one working until the new one is ready, enrol the new
+one under another name, then revoke the old one and give the new one the old name:</p>
+<pre><code class="language-sh">curl -X POST https://skyhook.example/api/v1/machines/1/revoke \
+  -H "Authorization: Bearer $TOKEN"
+curl -X PATCH https://skyhook.example/api/v1/machines/2 \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "build-7"}'
+</code></pre>
+<p>The listing keeps the revoked machine, under the name it had, with <code>status</code> <code>revoked</code> and its
+own <code>id</code> and <code>key</code>, until it is deleted.</p>
+<h3 id="clients"><a class="header" href="#clients">Clients</a></h3>
+<p>An account is listed its own clients, and an admin every account’s. A client is a
+<a href="tethering.html">tethered command line</a>: each terminal running with its key holds two
+connections, a control connection on which the server opens streams to the terminal’s
+directory, and a display connection to the account’s sessions, and a client may run several
+terminals at once. A client is revoked by its account or by an admin, which stops the sessions
+its terminals root as each terminal’s quit would, their viewers told “This session stopped:
+the command line running it was revoked”, and once those have ended tells each terminal it was
+revoked and drops every connection the client has. A turn it started in another open
+session of its account, one it had joined, runs on, as any viewer’s turn does once the viewer
+leaves. A revoked client is deleted by its account or by an admin, <code>DELETE /clients/{id}</code>.
+Deleting an account removes its clients and drops their connections.</p>
+<h3 id="downloading-the-daemon"><a class="header" href="#downloading-the-daemon">Downloading the daemon</a></h3>
+<pre><code class="language-sh">curl -fLo skyhook-daemon https://skyhook.example/download/daemon/linux-x86_64 \
+  -H "Authorization: Bearer $SKYHOOK_ENROLMENT_TOKEN"
+chmod +x skyhook-daemon
+</code></pre>
+<p><code>GET /download/daemon/&lt;os&gt;-&lt;arch&gt;</code> answers with the daemon for that platform to a caller that
+presents either a sign-in, as the API takes one, by bearer token or by cookie, or a current
+<a href="#enrolment-tokens">enrolment token</a>, the system’s or an account’s, as its bearer token, so a
+machine being set up needs nothing but the token it enrols with. Any other caller, one with a
+token since replaced among them, is refused as <code>signed_out</code>. The request
+changes nothing, so a cookie’s request for it is not held to the server’s origin. The server
+reads the daemon from the file of that name in <code>SKYHOOK_DAEMONS_DIR</code>, where each file is the
+<code>skyhook-daemon</code> executable for one platform: <code>linux-x86_64</code>, <code>linux-aarch64</code> or
+<code>windows-x86_64</code>. Put there the daemons of the server’s own version, since a daemon of another
+is refused. A platform the directory has no file for answers <code>404</code>, as every platform does
+while the variable is unset, and a name that is none of the three is refused as
+<a href="#refusals"><code>request</code></a>. The
+<a href="#the-image">image</a> carries all three.</p>
+<h3 id="the-machine-and-client-api"><a class="header" href="#the-machine-and-client-api">The machine and client API</a></h3>
+<p>These paths are under <code>/api/v1</code> like the account API’s, and take and answer JSON the same way.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Request</th><th>Who</th><th>Body</th><th>Answer</th></tr>
+</thead>
+<tbody>
+<tr><td><code>POST /machines/enrolment-token</code></td><td>admin</td><td></td><td><code>200</code>, <code>{"token"}</code>: the system’s new token</td></tr>
+<tr><td><code>POST /account/enrolment-token</code></td><td>signed in</td><td></td><td><code>200</code>, <code>{"token"}</code>: the caller’s account’s new token</td></tr>
+<tr><td><code>POST /accounts/{name}/enrolment-token</code></td><td>admin</td><td></td><td><code>200</code>, <code>{"token"}</code>: that account’s new token</td></tr>
+<tr><td><code>GET /machines</code></td><td>signed in</td><td></td><td><code>200</code>, the machines the caller may see</td></tr>
+<tr><td><code>PATCH /machines/{id}</code></td><td>signed in</td><td>any of <code>{"name", "workspace", "target"}</code></td><td><code>204</code>; a machine of the caller’s own, or for an admin any, has those settings</td></tr>
+<tr><td><code>POST /machines/{id}/revoke</code></td><td>signed in</td><td></td><td><code>204</code>; a machine of the caller’s own, or for an admin any</td></tr>
+<tr><td><code>DELETE /machines/{id}</code></td><td>signed in</td><td></td><td><code>204</code>; a revoked machine of the caller’s own, or for an admin any revoked machine, is gone</td></tr>
+<tr><td><code>GET /machines/{id}/grants</code></td><td>admin</td><td></td><td><code>200</code>, the names of the accounts the system machine is granted to</td></tr>
+<tr><td><code>PUT /machines/{id}/grants/{account}</code></td><td>admin</td><td></td><td><code>204</code>; the system machine is granted to the account</td></tr>
+<tr><td><code>DELETE /machines/{id}/grants/{account}</code></td><td>admin</td><td></td><td><code>204</code>; the system machine is granted to the account no more</td></tr>
+<tr><td><code>GET /clients</code></td><td>signed in</td><td></td><td><code>200</code>, the caller’s clients, or for an admin everyone’s</td></tr>
+<tr><td><code>POST /clients/{id}/revoke</code></td><td>signed in</td><td></td><td><code>204</code>; a client of the caller’s, or for an admin anyone’s</td></tr>
+<tr><td><code>DELETE /clients/{id}</code></td><td>signed in</td><td></td><td><code>204</code>; a revoked client of the caller’s, or for an admin anyone’s, is gone</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="configuration"><a class="header" href="#configuration">Configuration</a></h2>
+<p>The server keeps Skyhook’s configuration itself, in two layers: the <strong>system</strong> layer, which an
+admin sets, and each account’s own <strong>user</strong> layer over it. Where both set the same entry, the
+account’s wins for that account, exactly as a workspace’s <code>config.yaml</code> is laid over the user’s
+on the command line. The server reads no configuration file but the <a href="#the-seed">seed</a>.</p>
+<p>Each layer holds documents: <code>config</code>, the <a href="../configuration/overview.html">configuration</a> every
+product shares, and one for each product the server hosts, with that product’s own settings
+(the <code>skyhook-security</code> product’s are what its <code>security.yaml</code> holds on the command line; the
+<code>skyhook-chat</code> product’s <a href="#chat-sessions">settings</a> are the system layer’s alone). A document
+is kept as rows:</p>
+<ul>
+<li>An <strong>entry</strong>: one named entry of a section of them, such as the provider <code>local</code> of
+<code>providers</code>, or a mode, a target or an MCP server. An account’s entry replaces the system’s of
+the same name whole, in its place; the system’s other entries stay.</li>
+<li>A <strong>value</strong>: any other top-level key, such as <code>default_model</code>, <code>default_approvals</code> or
+<code>max_child_depth</code>, which an account’s value replaces.</li>
+</ul>
+<p>A row is YAML text: the entry’s or the value’s own, without its key. The server keeps it as it
+was written and answers it so, and says where in it anything is refused. A section, an entry’s
+name and a key are 1 to 200 printable characters with no space at either end, in a request’s
+path and in the <a href="#the-seed">seed</a> alike.</p>
+<h3 id="what-each-layer-may-hold"><a class="header" href="#what-each-layer-may-hold">What each layer may hold</a></h3>
+<p>Every change is checked before it is kept: a change to the system layer must leave that layer
+decoding on its own; a change to an account’s layer must leave that layer, and the system layer
+under it, decoding as that account’s configuration. Either way <code>default_mode</code> and
+<code>default_model</code> must still name a configured mode and model, as a launch requires, whether the
+change sets them or takes away what they name. A change that does not is refused, with what is
+refused and where, and changes nothing. A change is judged by the row it writes: deleting or
+changing a target that another is routed through is not refused, in either layer, and the
+target it leaves unusable is marked with a <a href="#the-configuration-api"><code>fault</code></a> and left out of
+sessions.</p>
+<p>A target’s <code>origin</code> may name a target of the layers or a <a href="#machines-as-targets">machine</a> the
+writer may name as it is written: in the system layer a system machine, and in an account’s
+layer a machine the account may use; its <code>via</code> names an SSH target of the layers. A target
+written naming anything else is refused, such as
+<code>targets.lab-db.origin: no target or machine named `buld-1` </code> or, for a <code>via</code> naming a
+machine, <code>targets.db.via: target `db`: `via` must name a target of type `ssh`; `build-1` is `daemon` </code>. A machine renamed, revoked or
+withdrawn later leaves the layer as it is: no launch and no change is refused for it, the target
+is no part of the account’s sessions, and reading the layer marks the entry with a <code>fault</code>.</p>
+<p>A credential in an account’s layer must be written as its value. One that names an environment
+variable (<code>env</code>), a file (<code>file</code>) or a command (<code>command</code>) is refused there, as
+<code>providers.mine.api_key.env: only a literal value is admitted here, not `env` </code>, since one entry
+serves all of the account’s sessions: a credential is read where its connection starts, which
+for a provider, and for anything of a session in the scratch place, is the server process,
+holding the server’s own environment and every account’s data. (For a session on a machine or
+in a terminal’s directory, a target’s or MCP server’s credential would be read on the machine
+that starts the connection.) The system layer may use any of them.</p>
+<p>An admin reads and changes the system layer, and only its own user layer: no account reads
+another’s, and only an admin reads the system’s rows. An account’s sessions run with the
+system’s providers, models, modes and targets, so their names are not kept from it: a refusal
+of its change can name a system entry, its section and name and where within it, and can list
+the names of the system’s entries that a setting could take. Nothing else of a system row’s
+text, and no credential, is in any refusal. An account’s layer is kept in <code>system.db</code> and
+deleted with the account.</p>
+<p>A target’s credential goes to the root of each session that uses it: a root that connects to
+the target is handed the credential to connect with. A target in the system layer therefore
+shares its credential with every account whose sessions use it, on the machines those sessions
+are rooted on. A session’s record of a configured target says that it has a password without
+holding it. A target added during a session with a credential of its own is recorded as it was
+given, in the session’s own database. No viewer of a session receives a configured target’s
+definition or credential: what viewers are sent names a session’s targets and nothing more. A
+<code>target_add</code> call’s arguments, a literal password among them, are shown as every call’s are: in
+its approval prompt, its job and the session’s transcript. Where sharing a credential with
+roots is not acceptable, give the target no credential of its own and authenticate it with an
+SSH agent, forwarded with
+<a href="execution-targets.html#agents"><code>forward_agent</code></a>, or have accounts define their own targets in
+their layers. The <a href="../development/trust-model.html#configuration-layers">trust model</a> lists what
+each layer may make a session do and what enforces it.</p>
+<h3 id="mcp-servers-per-session"><a class="header" href="#mcp-servers-per-session">MCP servers per session</a></h3>
+<p>Of the <a href="../configuration/mcp.html">MCP servers</a> an account’s configuration holds, each new
+session gets those its front end names as it opens it; a front end offers the ones on for the
+account, which the person may change. Two keys, valid in the server’s layers alone, say which
+are on:</p>
+<pre><code class="language-yaml"># An entry of `mcp`, in either layer: off for every account unless its choice says otherwise.
+mcp:
+  search:
+    transport: streamable_http
+    url: https://search.example/mcp
+    default: false
+
+# A value, set whole: this account's choice, by server name, of the system's servers, its own and a product's.
+mcp_defaults:
+  search: true
+  files: false
+</code></pre>
+<p>A server is on for an account by its entry in the account’s <code>mcp_defaults</code> if it has one, else
+by its own <code>default</code>, else on. An entry still replaces the system’s of its name whole, so an
+account turns a system server on or off with <code>mcp_defaults</code>, never by redefining it, and a
+server a product defines the same way. A name in <code>mcp_defaults</code> that no server has is left alone. A configuration file, on the command line, a
+tethered terminal or a daemon, that sets either key is refused at load.</p>
+<p>A session opened naming a server the account does not have, or, in the
+<a href="#the-scratch-place">scratch place</a>, one whose process the server would start, is refused. A
+server the session does not get is not started, and nothing of it reaches the model. Resumed,
+a session gets again the servers it was opened with, of those still configured, and none the
+account has configured or turned on since.</p>
+<h3 id="the-seed"><a class="header" href="#the-seed">The seed</a></h3>
+<p>With <code>SKYHOOK_SEED_CONFIG</code> naming a <code>config.yaml</code>, the server imports it into the system layer
+at its first start on a new data directory; each product’s settings come from the file beside
+it named after the product, such as <code>skyhook-security.yaml</code>, if there is one. Each entry and
+value of the files becomes a row, written out again as YAML, without the files’ comments. The
+files are checked as any change is, and each target’s route among the seed’s targets too: a
+route the seed breaks is refused wherever it is, but for a name the seed does not define, which
+may be a machine linked later and is <a href="#the-configuration-api">marked</a> until one is. The seed is
+imported at the data directory’s first start, with the <a href="#the-first-admin">first admin</a>: a server
+whose seed is refused does not start, saying where, and creates no admin either, so its next
+start is still the first. From then on the files are never read again, however the system
+layer is changed later, and a start that names a seed says in its log that it is not read:
+change the configuration through the API. A seed need hold no credential: a provider entry is
+accepted without its key, a key written as <code>env</code> is read only when a session uses the provider,
+and a seed may be the empty mapping <code>{}</code>, so its entries can be completed through the API later.
+An empty file is no mapping, and is refused.</p>
+<h3 id="the-configuration-api"><a class="header" href="#the-configuration-api">The configuration API</a></h3>
+<p>These paths are under <code>/api/v1</code> like the others. <code>{layer}</code> is <code>system</code> or <code>user</code>, the caller’s
+own; <code>{product}</code> is a hosted product’s name. A product’s settings are at
+<code>/products/{product}/{layer}</code> where the shared configuration is at <code>/config/{layer}</code>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Request</th><th>Who</th><th>Body</th><th>Answer</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET /config/{layer}</code></td><td>admin for <code>system</code></td><td></td><td><code>200</code>, <code>{"entries": [{"section", "name", "body", "fault"?}], "values": [{"key", "body"}]}</code></td></tr>
+<tr><td><code>PUT /config/{layer}/{section}/{name}</code></td><td>admin for <code>system</code></td><td><code>{"body"}</code></td><td><code>204</code>; the entry has the text</td></tr>
+<tr><td><code>DELETE /config/{layer}/{section}/{name}</code></td><td>admin for <code>system</code></td><td></td><td><code>204</code>; the layer has the entry no more</td></tr>
+<tr><td><code>PUT /config/{layer}/{key}</code></td><td>admin for <code>system</code></td><td><code>{"body"}</code></td><td><code>204</code>; the value has the text</td></tr>
+<tr><td><code>DELETE /config/{layer}/{key}</code></td><td>admin for <code>system</code></td><td></td><td><code>204</code></td></tr>
+<tr><td><code>GET</code>, <code>PUT</code>, <code>DELETE /products/{product}/{layer}/…</code></td><td>admin for <code>system</code></td><td>as above</td><td>as above, for the product’s settings</td></tr>
+<tr><td><code>POST /config/{layer}/providers/{name}/login</code></td><td>admin for <code>system</code></td><td></td><td><code>200</code>, <code>{"url", "code", "attempt"}</code>: a <a href="#provider-logins">sign-in</a> of the entry has begun</td></tr>
+<tr><td><code>GET /config/{layer}/providers/{name}/login</code></td><td>admin for <code>system</code></td><td></td><td><code>200</code>, the entry’s <a href="#provider-logins">login</a> and its sign-in</td></tr>
+<tr><td><code>DELETE /config/{layer}/providers/{name}/login</code></td><td>admin for <code>system</code></td><td></td><td><code>204</code>; the entry is <a href="#provider-logins">signed out</a></td></tr>
+<tr><td><code>POST /config/{layer}/providers/{name}/login/check</code></td><td>admin for <code>system</code></td><td></td><td><code>200</code>, what the service made of the entry’s <a href="#provider-logins">login</a></td></tr>
+</tbody>
+</table>
+</div>
+<pre><code class="language-sh">curl -X PUT https://skyhook.example/api/v1/config/user/providers/local \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"body": "dialect: compatible\ncodec: chat_completions\nbase_url: http://gpu:8000/v1\nmodels:\n  qwen: {model: qwen, max_context: 131072, max_output: 8192}\n"}'
+</code></pre>
+<p>A target entry that a session would leave out for its route carries a <code>fault</code>, absent
+otherwise, naming the link of its route that is at fault:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Fault</th><th>When</th></tr>
+</thead>
+<tbody>
+<tr><td><code>{"unknown_origin": "ci-1"}</code></td><td>Its <code>origin</code> names neither a target of the layers nor a machine the layer may name now.</td></tr>
+<tr><td><code>{"unknown_via": "jump-2"}</code></td><td>Its <code>via</code> names neither a target of the layers nor a machine the layer may name now.</td></tr>
+<tr><td><code>{"unjumpable_via": "gpu"}</code></td><td>Its <code>via</code> names a machine, or a target no SSH connection jumps through, such as a WinRM target.</td></tr>
+<tr><td><code>{"unroutable_origin": "loop-b"}</code></td><td>Its <code>origin</code> leads back to the entry: the route is a cycle.</td></tr>
+<tr><td><code>{"unroutable_via": "jump"}</code></td><td>Its <code>via</code> names a jump the route cannot pass through: the route leads back to the entry through it, the jump starts from another origin than the entry, or the jump and the entry each need a secret in one SSH connection, where only one can be typed.</td></tr>
+<tr><td><code>{"unusable_origin": "lab-db"}</code></td><td>Its <code>origin</code> names a target that is itself left out of sessions.</td></tr>
+<tr><td><code>{"unusable_via": "deep"}</code></td><td>Its <code>via</code> names a target that is itself left out of sessions.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Following each name leads to the cause. The system layer is judged against the system’s targets
+and machines, and an account’s against its layer over the system’s and the machines the
+account may use.</p>
+<p>A refused change answers <code>422</code> <code>invalid_config</code> with <code>diagnostics</code>, one for each refusal:
+<code>{"layer", "section", "name", "line", "column", "path", "message"}</code>, or <code>"key"</code> in place of
+<code>"section"</code> and <code>"name"</code> for a value, and neither for what is refused of a document as a whole. The line and column are within that row’s text, and the
+layer is the one whose row is refused, which for a change to an account’s layer can be the
+system’s when the two do not fit together.</p>
+<h2 id="skills-and-instruction-text"><a class="header" href="#skills-and-instruction-text">Skills and instruction text</a></h2>
+<p>The server keeps what the command line reads from a user’s home beside its configuration: the
+<a href="instructions-and-skills.html">skills</a> of <code>~/.agents/skills</code> and the instruction text of the user’s
+<code>AGENTS.md</code>, in the same two layers. An account’s instruction text follows the system’s, as a
+workspace’s <code>AGENTS.md</code> follows the user’s on the command line, and is left out when it says the
+same.</p>
+<p>A layer’s skills are ordinary directories in the data directory, one per skill, named after it:</p>
+<pre><code class="language-text">&lt;data&gt;/skills/                  the system's
+  review/SKILL.md
+  review/checklist.png
+&lt;data&gt;/users/&lt;id&gt;/skills/       the account's
+  review/SKILL.md               replaces the system's review for this account
+</code></pre>
+<p>They are read exactly as the command line reads <code>~/.agents/skills</code>: a skill’s name is its
+directory’s, ASCII letters, digits, <code>-</code>, <code>_</code> and <code>.</code>; its <code>SKILL.md</code> is UTF-8 text of at most
+1 MiB whose front matter, if any, is a mapping, with a <code>description</code> or prose to describe the
+skill by; anything else in its directory is a file of the skill, of any size. Where both layers
+have a skill of one name, an account has its own; it has the system’s others as well. A
+directory that is not a skill is skipped: a listing of a layer tells a caller who may change
+that layer, an admin for the system’s and an account for its own, which directory or file it
+skipped, by its path within the layer’s <code>skills/</code>, and why, and the server’s log records each in
+full. Each listing reads the directories as they are then, so a change made by any means shows
+at once.</p>
+<p>An admin may manage the system’s skills as files: put directories under <code>&lt;data&gt;/skills</code> by
+hand. The server only reads them, and nothing depends on a skill having been made through the
+API. Keep them on the data directory’s own volume: a file put through the API is staged in the
+data directory and committed into its skill by a rename, so a server whose <code>&lt;data&gt;/skills</code> is
+on another filesystem stops as it starts, saying so. A file left by an upload a crash interrupted is removed when
+the server next starts.</p>
+<p>Every account reads the system’s skills and instruction text, which only an admin changes, and
+its own, which no other account reads, an admin’s included. They are kept as they were put and
+never run by the server.</p>
+<h3 id="the-skills-api"><a class="header" href="#the-skills-api">The skills API</a></h3>
+<p>These paths are under <code>/api/v1</code> like the others. <code>{layer}</code> is <code>system</code> or <code>user</code>, the caller’s
+own. <code>{path}</code> is a file’s path within its skill: relative, without <code>..</code>, and leading nowhere
+outside the skill’s directory, through a link either. A skill’s files are its regular files;
+a link is not one of them, wherever it leads, so it is not listed, as a skill’s copy on a
+machine holds no link. A <code>SKILL.md</code> that is a link is the file it leads to: a <code>PUT</code> to either is
+checked as a <code>SKILL.md</code>, and neither the link, nor that file, nor a directory holding it is
+deleted alone. A file’s bytes are the whole body of its
+<code>PUT</code>, of any length, and of the answer to its <code>GET</code>; an instruction text travels as the
+configuration’s rows do, as <code>{"body"}</code>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Request</th><th>Who</th><th>Body</th><th>Answer</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET /skills</code></td><td>signed in</td><td></td><td><code>200</code>, the caller’s skills from both layers: <code>{"skills": [{"name", "description"}]}</code></td></tr>
+<tr><td><code>GET /skills/{layer}</code></td><td>signed in</td><td></td><td><code>200</code>, the layer’s skills, the same way; to a caller who may change the layer, also what was skipped there: <code>"skipped": [{"path", "reason"}]</code></td></tr>
+<tr><td><code>GET /skills/{layer}/{skill}</code></td><td>signed in</td><td></td><td><code>200</code>, <code>{"name", "description", "files": [{"path", "bytes"}]}</code>: each of its files by the <code>{path}</code> its routes take, <code>SKILL.md</code> first and the rest in path order</td></tr>
+<tr><td><code>DELETE /skills/{layer}/{skill}</code></td><td>admin for <code>system</code></td><td></td><td><code>204</code>; the skill’s directory and all it holds are gone</td></tr>
+<tr><td><code>GET /skills/{layer}/{skill}/{path}</code></td><td>signed in</td><td></td><td><code>200</code>, the file’s bytes</td></tr>
+<tr><td><code>PUT /skills/{layer}/{skill}/{path}</code></td><td>admin for <code>system</code></td><td>the file’s bytes</td><td><code>204</code>; the file has them, in the directories the path names, made if missing</td></tr>
+<tr><td><code>DELETE /skills/{layer}/{skill}/{path}</code></td><td>admin for <code>system</code></td><td></td><td><code>204</code>; the file or directory is gone, unless it is or holds the skill’s <code>SKILL.md</code></td></tr>
+<tr><td><code>GET /instructions</code></td><td>signed in</td><td></td><td><code>200</code>, the caller’s instruction texts in order: <code>[{"layer", "body"}]</code></td></tr>
+<tr><td><code>GET /instructions/{layer}</code></td><td>signed in</td><td></td><td><code>200</code>, <code>{"body"}</code></td></tr>
+<tr><td><code>PUT /instructions/{layer}</code></td><td>admin for <code>system</code></td><td><code>{"body"}</code></td><td><code>204</code></td></tr>
+<tr><td><code>DELETE /instructions/{layer}</code></td><td>admin for <code>system</code></td><td></td><td><code>204</code>; the layer has none</td></tr>
+</tbody>
+</table>
+</div>
+<p>A <code>SKILL.md</code> that would not be read as one is refused, and leaves the skill as it was. A file is
+either all there or as it was before: a reader never sees part of an upload, the skill holds
+no file of it until it lands, so neither its listing nor a session loading it meanwhile sees
+it, and an upload abandoned before it ends leaves nothing. What the API writes is readable by the server’s user
+alone.</p>
+<pre><code class="language-sh">curl -X PUT https://skyhook.example/api/v1/skills/user/review/SKILL.md \
+  -H "Authorization: Bearer $TOKEN" --data-binary @review/SKILL.md
+</code></pre>
+<p>An instruction text is at most 1 MiB, the most the command line reads of an <code>AGENTS.md</code>, counted
+as the text itself however its JSON escapes it.</p>
+<h2 id="sessions"><a class="header" href="#sessions">Sessions</a></h2>
+<p>The server hosts each account’s sessions of the products it was built with, <code>skyhook</code>,
+<code>skyhook-security</code> and <code>skyhook-chat</code>, launched from the account’s
+<a href="#configuration">configuration</a> as it stands when the session opens. A front end, a browser
+page or a terminal, reaches them through the <a href="#the-display-endpoint">display endpoint</a>.
+Sessions are private to their account: an account lists, opens and resumes its own alone, and
+another account’s session, an admin’s included, is refused exactly as one nobody has.</p>
+<p>A session is opened in a place, which decides where its root works: the server’s
+<a href="#the-scratch-place">scratch place</a>, a <a href="#sessions-on-machines">machine</a>, or a tethered command
+line’s <a href="#own-sessions">own</a> directory. Each product says where it can be rooted, and is
+offered and opened only there: <code>skyhook</code> and <code>skyhook-security</code> work in a workspace, on a
+machine or in a command line’s directory; <a href="#chat-sessions"><code>skyhook-chat</code></a> needs none, and is
+opened in the scratch place alone. A front end opens a new session by naming a product, a
+place, a model, one of the modes the catalog of that product in that place offers, the
+<a href="#approval-modes">approval mode</a> it starts in where that catalog offers one, and the
+<a href="#mcp-servers-per-session">MCP servers</a> it gets; a machine place also names the machine and the
+workspace. The server checks each against what it
+offers the account as the session opens, and a session resumed is opened in the place it was
+kept with.</p>
+<h3 id="the-scratch-place"><a class="header" href="#the-scratch-place">The scratch place</a></h3>
+<p>In the scratch place, the session’s root is the server’s own process, working in a scratch
+directory of the session’s own. Whatever product is rooted there, a session in the scratch
+place</p>
+<ul>
+<li>reads, writes and fetches to files inside its scratch directory, and reads the skills it is
+offered; any other path, however it is spelled, through a link or with <code>..</code>, is refused,
+whatever the session’s mode says;</li>
+<li>fetches from the web and runs scripts without asking anyone: what the place admits runs
+unasked, and the session has no <a href="permissions.html#approval-policy">approval mode</a> a viewer
+could switch. A fetch starts from the server’s process, so it reaches every address the
+server’s network reaches, internal ones included, and what the model reads on one page can
+steer what it fetches next: run the server where that reach is acceptable;</li>
+<li>runs no command and reaches no target: the products rooted there offer neither, and no
+target of either layer is handed to the session;</li>
+<li>is handed no MCP server whose process the server would start, of either layer: a <code>stdio</code>
+server, or an HTTP one with a command to start while it is unreachable. Those servers are
+left out of the session, not shown to it as failed. An HTTP MCP server is handed to it, and
+is reached from the server’s process: at an address an account’s own layer names, that is
+whatever the server’s network reaches, as with the session’s own fetches.</li>
+</ul>
+<p>The <a href="../development/trust-model.html#capabilities-and-approvals">trust model</a> says what enforces
+each of these.</p>
+<p>Its skills are the system’s and its account’s, as the <a href="#skills-and-instruction-text">skills</a>
+section says, offered at their directories on the server, so a session copies a skill’s file
+into its scratch directory with <code>write</code> and a <code>source</code>. Its agents are given the instruction
+text of both layers.</p>
+<p>A session in the scratch place has no owner. A viewer leaving, or its connection ending, stops
+nothing: a session no viewer is left on finishes the turn it is in, and then closes once
+nothing of it runs. A question it asks while nobody views it waits, with no time limit, for a
+viewer to connect and answer it. Resuming it opens it again.</p>
+<h3 id="chat-sessions"><a class="header" href="#chat-sessions">Chat sessions</a></h3>
+<p><code>skyhook-chat</code>, shown as Skyhook Chat, is the product for conversations that need no
+workspace: its sessions are opened in the <a href="#the-scratch-place">scratch place</a> by a signed-in
+front end, never on a machine or from a command line. They run in its one mode, <code>chat</code>, the
+default, which reads, writes, fetches, starts agents and uses MCP servers. The configuration’s
+modes are not the chat product’s: they are not offered to its sessions, and the <code>chat</code> mode is
+offered to no other product’s.</p>
+<p>Its settings are the <code>skyhook-chat</code> product document (<code>/products/skyhook-chat/system/…</code> in the
+<a href="#the-configuration-api">configuration API</a>), which only the system layer sets: a change to it
+in an account’s layer is refused.</p>
+<pre><code class="language-yaml"># What the chat mode may do, of read, write, network, agents and mcp; all five when left out.
+capabilities: [read, write, network]
+# Added to the system prompt of every agent in the chat mode.
+instructions: Answer in the language the user writes in.
+# How deep a chat session's agents may delegate; 1 when left out.
+max_child_depth: 2
+</code></pre>
+<p>Naming any other capability, such as <code>exec</code>, is refused where it is written.</p>
+<p>A chat session’s agents delegate one deep unless the product’s <code>max_child_depth</code> says
+otherwise: the session’s own agent starts children, which start none. The configuration’s
+<code>max_child_depth</code>, the system’s or an account’s, is not the chat product’s.</p>
+<h3 id="sessions-on-machines"><a class="header" href="#sessions-on-machines">Sessions on machines</a></h3>
+<p>A session on a machine is rooted on a <a href="#machines">machine</a> the account may use, in a workspace
+directory the account names there: an absolute path as the machine writes it, or a relative
+one, which the machine resolves under the home directory of the user its daemon runs as
+(<code>%USERPROFILE%</code> on Windows), <code>..</code> included, as it would resolve any path. The session is kept
+at the absolute path the machine resolved, so it goes on naming that directory whatever later
+changes on the machine. Its tools run on
+the machine, as the daemon’s user, as they would on a computer of the account’s own: it runs
+commands, reaches the targets its configuration names, which connect from the machine or from
+their <a href="#machines-as-targets">origin</a>, and starts its MCP servers there,
+each as its mode allows and as its <a href="#approval-modes">approval mode</a> says. It is offered the configuration’s own
+modes, <code>general</code> included, as a terminal is. Its provider logins, skills and instruction text
+come from the server’s layers, as for a session in the scratch place. A skill the session loads is copied onto
+the machine first, into the session’s own directory in the daemon’s user’s cache directory, so
+its location is on the machine
+(<a href="instructions-and-skills.html#host-owned-skills">where skills live</a>). The sessions of every
+account that uses the machine run as that same user, so a skill an account loads on a system
+machine can be read by other accounts’ sessions there.</p>
+<p>The machines an account may use are the system machines granted to it and its own; being an
+admin adds none. On the display connection, a front end is listed them, each with its id, name,
+owner, platform and whether it is online; a revoked machine is not listed, an offline one is.
+A new session on a machine that is offline is refused at once, with
+<code>The machine `&lt;name&gt;` is offline: open a session on it once its daemon is connected</code>, and one on
+a machine that was revoked, or whose daemon is out of date, with <code>the machine `&lt;name&gt;` was revoked</code> or with the versions as below; a session already rooted there resumes, and its work
+waits for the machine or fails as below. Opening or resuming a
+session on any other machine, such as another account’s own machine, an ungranted system
+machine or one that does not exist, is refused alike, with <code>You may use no machine &lt;id&gt;</code>,
+which tells nothing of the machine.</p>
+<p>A session is bound to its machine by the machine’s id: renaming the machine, or another taking
+its name, does not move it. Every time the session connects to its machine, the server checks
+the machine afresh:</p>
+<ul>
+<li><strong>Offline</strong>: the session’s work waits for the machine’s daemon, with no time limit, and goes
+on once it connects; interrupting the session stops the waiting.</li>
+<li><strong>Revoked</strong>: an open session stops, its viewers told “This session stopped: its machine was
+revoked”. Opened again it rests interrupted, and its work fails at once, saying the machine
+was revoked.</li>
+<li><strong>Out of date</strong>: its work fails at once. A viewer’s prompt is refused naming the link and
+protocol versions its daemon speaks and the server’s; a call its model makes fails saying
+only that the machine is no longer available to the session. Update the daemon.</li>
+<li><strong>Not usable by the account</strong>, its grant withdrawn: an open session stops, its viewers told
+“This session stopped: its account may no longer use its machine”. It is not opened again
+until an admin grants the machine again; then it rests interrupted until a continue.</li>
+<li><strong>Its daemon stopped in order</strong>: an open session stops, its viewers told “This session
+stopped: its machine’s daemon stopped; continue it once the machine is back”. Opened again it
+rests interrupted, and its work waits for the daemon as for an offline machine.</li>
+<li><strong>Deleted</strong>: an open session stops, its viewers told “This session stopped: its machine was
+deleted; it can be read but not run again”. The session stays listed and opens to be read; whatever would run it is refused,
+saying the machine was deleted.</li>
+</ul>
+<p>Losing a machine starts nothing more there from the moment of the change: a call a session
+makes on it from then on fails with the reason. What already runs there ends as a quit ends
+it, while the machine still answers: a call running there reads as cancelled, and a child
+agent is interrupted, to run again on a continue. Only then do the session’s connections to the
+machine end.</p>
+<p>A session reaches its machine over a stream of its own, which the server asks the daemon for
+on the daemon’s control connection and which then stands apart from it:</p>
+<ul>
+<li><strong>The control connection is lost</strong>: the machine is offline. A session whose stream is open
+runs on over it, and what runs there goes on. A session that needs a new stream finds the
+machine offline: one rooted there waits for the daemon, as above, and a call on the machine
+as a <a href="#machines-as-targets">target</a> fails at once.</li>
+<li><strong>A session’s stream is lost</strong>, as when the daemon is killed or the network drops: the calls
+running on it fail, as an SSH connection that drops fails a terminal session’s, and the
+session’s next call opens a new stream.</li>
+</ul>
+<p>Like a session in the scratch place, a session on a machine has no owner: a viewer leaving stops nothing, and
+the session closes once no viewer is left and nothing of it runs. A question or approval it asks
+while nobody views it waits, with no time limit, for a viewer to connect and answer it.</p>
+<p>What a session on a machine reaches of the server’s own files is the skills it is offered,
+through the <code>skill</code> tool, inside each skill’s directory, and the copies of those it loads,
+which hold a skill’s regular files and none of its links: none of the server’s stores, its
+own journal, or another account’s skills, whatever a skill’s links say, a mode grants or a
+viewer answers. Its other tools name paths on the machine.</p>
+<h4 id="machines-as-targets"><a class="header" href="#machines-as-targets">Machines as targets</a></h4>
+<p>Every machine the session’s account may use, the system’s granted to it and its own, is a
+<a href="execution-targets.html#machines">target</a> of each of its sessions whose mode grants targets,
+named as the machine, wherever the session is rooted but the scratch place; the machine the
+session is rooted on is its <code>root</code>, and is listed no second time, unless a machine of the
+account’s own has its name, which is then the target of that name. Its agents see each one as
+<code>{"name": "build-1", "type": "daemon", "os": "linux", "source": "server", "workspace": "."}</code>:
+nothing of how it is reached. A call on one runs on the machine as its daemon’s user, in its
+user’s home directory unless the machine sets another workspace, and the machine serves only what any
+target is sent. The built-in <code>general</code> mode does not grant
+<a href="permissions.html#capabilities"><code>targets</code></a>: a session is given machines as targets only in a mode
+of the layers that grants it.</p>
+<p>One name is one machine in a session. A target that any layer, the file of the machine the
+session is rooted on, or the session itself defines takes a machine’s name in its place, and an
+account’s own machine comes before a system machine of the same name. A target names a machine
+as its <code>origin</code>, and the machine is handed the target’s settings and passwords, as an origin
+is. Another account’s own machine is never a target and never named.</p>
+<p>The machines are read as a session opens and as it is resumed. A session reaches a machine by
+its id, so a renamed machine is reached under its old name until the session next opens, and a
+machine given that name meanwhile is not reached by it. Every call reaches the machine afresh:</p>
+<ul>
+<li><strong>Offline</strong>: the call fails at once, saying the machine is offline, and so does a call on a
+target whose <code>origin</code> it is. A session’s own root waits for its daemon instead.</li>
+<li><strong>Out of date</strong>: the machine is not connected, so calls fail as on an offline machine; the
+versions it speaks and the server’s are in the machine’s listing (<code>out_of_date</code>). It is no
+target of a session opened or resumed while it is out of date, nor is a target routed
+through it, as for a hidden one.</li>
+<li><strong>Revoked, or its grant withdrawn</strong>: nothing more starts on the machine from that change on; a
+call running there ends cancelled, and then the connections end. Later calls fail, saying no
+machine of the name is available to the session.</li>
+<li><strong>Its daemon stopping in order</strong>: as when it is revoked, but later calls fail as on an offline
+machine.</li>
+<li><strong>Hidden</strong>: later calls fail, saying the machine is not available as a target; a call
+running there finishes.</li>
+</ul>
+<h4 id="targets-routed-through-an-accounts-own"><a class="header" href="#targets-routed-through-an-accounts-own">Targets routed through an account’s own</a></h4>
+<p>Every target a connection passes through is handed what follows it: the target named as
+<code>origin</code> starts the next connection and is handed that connection’s settings and passwords, and
+a <code>via</code> target carries the connection to the target beyond it. So a target of the system’s
+layer is part of an account’s sessions only while every target it is routed through is the
+system’s too: its <code>origin</code>, every <code>origin</code> along that chain, and every <code>via</code> target, a system
+machine among them. Where the account’s own layer, or the configuration file of the machine the
+session is rooted on, redefines one of them, or the account’s own machine has the name of a
+system machine among them, the system’s target is left out of the session, with every target
+routed through it. Nothing is said of it in the session: it is simply not there.</p>
+<p>The account’s own <code>bastion</code> is part of the session, for the account’s own use. It may be
+anything a target of the account’s own may be, a WinRM target or one with a password of its own
+among them, though the system’s route through it would then not hold: the account’s layer is
+refused only for what is wrong with its own entries, never for a system target it leaves out,
+whichever was written first. A session that
+redefines such a target itself, with <code>target_add</code>, leaves the system’s target out from then on,
+with every target routed through it: the session no longer lists, connects to or names any of
+them.</p>
+<p>The other way round is allowed: an account’s own target may start from, or jump through, a
+system target, such as a shared bastion, and reaches it as the system target is reached.</p>
+<p>A system target with no <code>origin</code> or <code>via</code> connects from the session’s root, which is handed
+its credential, wherever the session is rooted: on a system machine, on a machine of the
+account’s own or in a tethered terminal’s directory. To keep a system target’s credential on
+system machines, give it a system machine as its <code>origin</code>, and route it only through system
+targets.</p>
+<h4 id="shims"><a class="header" href="#shims">Shims</a></h4>
+<p>The SSH and WinRM targets of a session on a machine are started with the shims in
+<code>SKYHOOK_SHIMS_DIR</code>, sent from the server through the machine, as a terminal starts its targets
+with the shims it carries. Every file there named <code>&lt;os&gt;-&lt;arch&gt;</code> is a shim; hidden files are
+passed over, and any other file is skipped with a warning in the server’s log. With the variable unset the server
+offers no shims, and a target that needs one fails saying none is available.</p>
+<h3 id="own-sessions"><a class="header" href="#own-sessions">Own sessions</a></h3>
+<p>A <a href="tethering.html">tethered command line</a> opens its product’s sessions in the own place: the
+session’s root is the directory its terminal serves, on the user’s machine, reached over that
+terminal’s control connection. Since nothing of it runs in the server’s process, the account’s
+configuration is handed to it whole: its commands, targets and MCP servers, process-backed ones
+included, run on that machine, and its calls are approved as its
+<a href="#approval-modes">approval mode</a> says, as in a terminal. Its providers and their logins are the server’s, as in the scratch place. Its skills and
+instruction text are the server’s layers’, with the workspace’s skills and <code>AGENTS.md</code> read
+through the root; of the server’s files, the session reads only the skills it is offered,
+through the <code>skill</code> tool, which reads nothing outside them. A skill the session loads is
+copied onto the user’s machine first, into their Skyhook cache directory, and its location is
+the copy’s (<a href="instructions-and-skills.html#host-owned-skills">where skills live</a>).</p>
+<p>The terminal that opens or resumes an own session is its root. No viewer holds it: what it asks
+while nobody views it waits for a viewer to answer. When the terminal’s control connection is
+lost, the terminal ends the streams it serves and the session stops at once, whoever else views
+it and though the terminal’s display connection stands, its viewers told “This session stopped:
+the command line running it left”. A stream of the session lost while the control connection
+stands fails the calls running on it, and the session’s next call opens a new one. A stopped
+session resumes only from a terminal of
+the same client and product serving the same directory: another client, another product’s
+command line, or another directory, does not list or resume it. A signed-in front end of the account lists such a session, joins it while it runs
+and drives it as a guest, and does not open one or resume one that has stopped. Once the client
+is deleted, its own sessions stay listed to signed-in front ends, which open them to be read,
+and they run no more, as a deleted machine’s do; one open then stops, its viewers told why.</p>
+<h3 id="approval-modes"><a class="header" href="#approval-modes">Approval modes</a></h3>
+<p>A session on a machine or in a command line’s directory starts in the
+<a href="permissions.html#approval-policy">approval mode</a> its opening names, or else in the one
+<code>default_approvals</code> sets in the account’s configuration, the account’s value over the
+system’s, and <code>ask</code> when neither sets it; the terminal’s own configuration file plays no part.
+The catalog of each product in those places tells a front end that mode, so it can show and
+choose one before the session exists. A session starts in <code>default_approvals</code> again each time
+it is loaded, after closing for want of viewers too. While it is loaded, any viewer of it, a connection of
+its account or its command line, switches the mode for every viewer, and every viewer is shown
+the mode it is in; in <code>allow</code> its calls run without anyone being asked, an approval already
+pending included. A session in the scratch place has no approval mode: its catalog offers
+none, and an opening that names one is refused.</p>
+<h3 id="where-sessions-are-kept"><a class="header" href="#where-sessions-are-kept">Where sessions are kept</a></h3>
+<p>A session is kept in its account’s directory, <code>users/&lt;id&gt;/sessions/&lt;session&gt;/</code>: its journal,
+<code>session.db</code>, and for a session in the scratch place its scratch directory, <code>scratch/</code>. A session on a machine
+keeps its files in its workspace there. Deleting an account
+stops its open sessions and removes its sessions with its directory.</p>
+<h3 id="deleting-a-session"><a class="header" href="#deleting-a-session">Deleting a session</a></h3>
+<p><code>DELETE /api/v1/sessions/{id}</code> deletes one of the caller’s own sessions and answers <code>204</code>. Only
+the account the session belongs to deletes it, an admin no other account’s; another account’s
+session is refused as one nobody has, <code>404</code> <code>no_session</code>. A session whose machine or client
+was deleted is deleted alike.</p>
+<p>A session that is open is ended first: its work stops as a shutdown stops it, and each viewer’s
+stream of it ends, its next call refused with <code>This session was deleted</code>. From the moment the
+deletion is accepted it is not listed, and opening it is refused as opening a session nobody
+has. The deletion then runs to its end even if the request is abandoned, and a server that
+stops first finishes it when it next starts. Deleting it again meanwhile does what is left
+again and answers <code>204</code> once that is done. Where its files cannot all be removed, the request
+is answered <code>500</code> <code>internal</code>; the session is still neither listed nor opened, and its record
+is kept until a deletion asked again, or the server’s next start, removes the rest. Deleting
+removes:</p>
+<ul>
+<li>the server’s record of the session;</li>
+<li>its directory, <code>users/&lt;id&gt;/sessions/&lt;session&gt;/</code>: its journal and, for a session in the scratch place, its scratch
+directory;</li>
+<li>the output the server saved for it in <code>users/&lt;id&gt;/spill/&lt;session&gt;/</code>.</li>
+</ul>
+<p>Nothing on the machine or command line it was rooted on is touched: a product’s reports and
+other files in its workspace stay, and so do the output saved there for it and its copies of
+skills, under the Skyhook cache directory of the user its daemon or terminal runs as.</p>
+<h3 id="provider-logins"><a class="header" href="#provider-logins">Provider logins</a></h3>
+<p>A provider whose dialect signs in, such as <code>codex</code>, keeps its login in the layer whose entry
+defines it: the system’s entry’s login in the system store, an account’s entry’s in the
+account’s. An account’s entry of the same name as a system entry is its own entry with its own
+login, so the system’s login is never sent to an address the account chose. A session’s
+provider reads its login there and refreshes it there, and never reads the server user’s own
+Skyhook directory or environment. A session on a provider with no login fails, saying who signs
+it in: <code>"`work` is not logged in; sign it in on the server: `auth login work` from a tethered command line"</code> for an account’s own entry, and that an admin signs it in for the system’s.</p>
+<p>The server signs an entry in itself and keeps the login in the entry’s layer, with either of
+the provider’s flows. In the device flow, whoever begins the sign-in is told where to go and
+the code to enter there, and the server waits for the service to accept the code. In the
+browser flow, begun from a <a href="tethering.html#provider-logins">tethered command line</a>, the server
+makes the authorization and the command line opens it in a browser and catches the browser’s
+return on its own machine; the server accepts that return only from the account
+that began the sign-in, and only if it is the return of the authorization it made, and then
+exchanges it with the service itself. A front end signed in at the <a href="#the-display-endpoint">display
+endpoint</a> is refused the browser flow, as the browser’s return could
+never reach it, and signs in with the device flow. Either way the tokens never leave the server. An admin
+signs in the system’s entries, and the login then serves every account’s sessions on that
+provider, which all spend the quota of the one service account that signed in. An account
+signs in its own entries. A sign-in is begun from a tethered command line with <code>auth login</code>,
+or through the API, with the device flow:</p>
+<pre><code class="language-sh">curl -X POST https://skyhook.example/api/v1/config/user/providers/work/login \
+  -H "Authorization: Bearer $TOKEN"
+# {"url":"https://auth.openai.com/codex/device","code":"ABCD-1234","attempt":7}
+curl https://skyhook.example/api/v1/config/user/providers/work/login \
+  -H "Authorization: Bearer $TOKEN"
+</code></pre>
+<p>The second request answers the entry’s login and its sign-in:
+<code>{"kept": {"logged_in": {"expires_at": 1767225600}}, "attempt": null}</code> once it is signed in,
+where <code>expires_at</code> is the Unix time its access token expires, which the server refreshes when
+it needs to; <code>{"required": "logged_out"}</code> while it has no login, or <code>"other_issuer"</code> when the
+login it has is of another <code>auth_url</code>. <code>attempt</code> is <code>{"pending": {"url", "code", "attempt"}}</code>
+while a sign-in waits for its code, where <code>attempt</code> names the sign-in, as the answer that began
+it did, so a sign-in begun elsewhere since is told apart from one’s own; <code>"browser"</code> while a browser sign-in waits for its return,
+<code>{"failed": "reason"}</code> once one has ended without a login, until another begins or the entry
+changes, <code>"replaced"</code> where the answer is of one sign-in, named by its <code>attempt</code>, that another
+sign-in of the entry has replaced, and <code>null</code> otherwise.</p>
+<p>A check presents the entry’s login to its service, from the server, in a request that spends
+no quota, as an untethered <code>auth status --check</code> does, and answers what the service made of
+it: <code>{"accepted": {"plan", "windows": [{"used_percent", "length"}]}}</code> with what the service
+reported of the account, where it omits nothing; <code>{"required": "logged_out"}</code>,
+<code>"other_issuer"</code> or <code>"rejected"</code> when there is no login the service accepts; or
+<code>{"failed": "reason"}</code> when the service could not be asked or failed to answer.</p>
+<pre><code class="language-sh">curl -X POST https://skyhook.example/api/v1/config/user/providers/work/login/check \
+  -H "Authorization: Bearer $TOKEN"
+# {"accepted":{"plan":"plus","windows":[{"used_percent":41.0,"length":{"secs":18000,"nanos":0}}]}}
+curl -X DELETE https://skyhook.example/api/v1/config/user/providers/work/login \
+  -H "Authorization: Bearer $TOKEN"
+</code></pre>
+<p>Signing an entry out forgets the login the server keeps for it and ends its sign-in under way;
+the entry stays. Its sessions find no login at their next request and fail as any session on a
+provider with no login does. Whoever may sign an entry in may sign it out, and check it.</p>
+<p>One sign-in of an entry is under way at a time: beginning another replaces it. One whose code
+is never entered, or whose browser never returns, ends at the sign-in’s time limit, fifteen
+minutes for <code>codex</code>, and the server then holds nothing of it but that it failed. A sign-in lasts only while its entry stands as it
+was when the sign-in began: changing or deleting the entry ends the sign-in under way, which
+keeps nothing, and forgets a failed one’s reason. One begun in the instant its entry changed
+ends without a login once its code is accepted. A sign-in under way when the server stops ends
+with it and keeps nothing; a command line waiting for it loses its connection. A command line
+waiting for its sign-in is told the outcome of that sign-in, never another’s: when it was
+replaced, or ended so, whatever another sign-in did since. A sign-in, its code and its outcome are seen only by the account that began it, and
+for a system entry by admins. The login is kept only if whoever began the sign-in may still
+sign the entry in when the service accepts the code: a sign-in that has ended, an admin no
+longer one, or a revoked command line keeps nothing. The entry must be one the layer defines,
+of a dialect that signs in; any other is refused. The server talks to the entry’s <code>auth_url</code>
+from its own network, as its sessions talk to its <code>base_url</code>. The server logs each sign-in
+begun and how it ended, with the account’s number, the layer and the provider, and never a
+token or a code.</p>
+<h3 id="the-display-endpoint"><a class="header" href="#the-display-endpoint">The display endpoint</a></h3>
+<p><code>GET /display</code> is switched to a WebSocket, which carries the display protocol a terminal’s
+sessions speak, in binary messages. It is served only to a sign-in, presented as a browser’s
+<a href="#signing-in">cookie</a> or an <code>Authorization: Bearer</code> header: never in the URL. A request with
+the cookie must come from the server’s own origin, as a change by cookie must, since a browser
+sends its cookie with a WebSocket opened from any page. A request without a sign-in, with the
+cookie from another origin, or that asks for no WebSocket is refused as the
+<a href="#refusals">API</a> refuses it, and nothing it sends is read.</p>
+<p>A tethered command line’s display connection is <code>/link/display</code>, which its key admits by the
+link’s handshake, as its control connection is, with no sign-in. It carries the same protocol,
+and says first which of the client’s terminals it is and which directory that terminal serves.
+Each of its calls is admitted only while the client is enrolled, and revoking the client or
+deleting its account drops it. A command line’s own sessions are those its client
+rooted in that directory.</p>
+<p>On the connection the account’s front end is offered each product in the kind of place it
+may open it (of those it can be rooted in, the scratch place and machines for a signed-in
+front end; for a command line, its own product in its own place), with that product’s
+profile. What a new session would be offered it asks as the session is drafted, naming the
+product, the place, whether anyone attends the session and the capabilities it blocks: the
+product’s modes and what each grants, its MCP server names and which of them are on for the
+account, and its models: each one’s provider and name, the model its provider is asked for,
+its context size and whether it takes images, and the API address and codec only of a provider
+the account’s own layer defines. It is given none of the system layer’s bodies, and no
+credentials. A product the configuration cannot launch is offered like any other, and asking
+what a session of it would be offered is refused as opening it would be, with the
+configuration’s diagnostics. A session’s viewers are told what that session itself is offered,
+as it was when the session was opened, whether anyone attends it, and, beside its own
+warnings, what its product warned of the settings it was configured with. The connection is
+told when the account’s sessions, its machines or its configuration change, by kind and with
+nothing of what changed, and the front end asks again for what it shows. The front end lists the
+account’s sessions, each with its product and where it is rooted: the scratch place; a
+machine, by id and by name while the account may use it, and the workspace there; a command
+line, by id and name, and the directory its terminal served; or a machine or command line
+that was deleted. It opens a new one, and resumes
+or joins one of its own: two connections of one account viewing one session are two viewers
+of it, each shown what the session asks, and the first answer to arrive is the session’s.</p>
+<p>Of the sessions it lists, and of no other, a front end also reads, without opening them: each
+one’s accounting, as <code>stats</code> reports it; a product’s page of its sessions among them, such as
+the security product’s runs; and one session’s page, such as a run’s Research page. A command
+line’s listing is its own sessions in its directory, so it reads nothing of a session another
+client, or the same client in another directory, rooted. A front end also reads the
+configuration its account’s sessions of a product run with, as one YAML document in which each
+entry and value the system’s layer defines is named with no value, which is all a user may
+read of the system’s layer.</p>
+<p>The server sends messages in frames of at most 64 KiB, within the message limits of common
+reverse proxies, whatever size a message is: a prompt carries several files and images, each of
+the size a session admits. A connection holds at most 256 MiB of messages still arriving, in at
+most 64 of them, and a client that sends more is disconnected. One message is at most 256 MiB,
+and a client that sends a larger one is disconnected. The command line refuses a prompt whose
+attachments come to more before sending it, saying so, and its connection and other sessions
+carry on; send fewer or smaller attachments. It reads frames of at most
+1 MiB, and pings the client every 15 seconds; a connection on which it hears nothing for 40
+seconds, or that takes nothing it is sent for as long, is taken for lost.</p>
+<p>A connection that reaches the server after its sign-in ended, its client was revoked or its
+account was deleted is refused. A connection ends as its sign-in ends: at once by signing out,
+from the list of sign-ins or by a new password, and within a day of its going unused for 30
+days; as its account is deleted; and as the server stops. In each of these, and where the
+server fails to record the connection’s daily use, its last message tells its client why, and
+its calls awaited then, and every later one, are refused saying so. A connection that is lost, or that
+breaks the display protocol, ends with no reason told, and so does one whose sign-in ends, or
+whose server begins to stop, between its upgrade and its greeting. A client of another display
+protocol version is told the server’s, and the connection ends.
+The server logs each connection’s start and end, with the account and why it ended, each session
+opened, resumed and closed, with the account, product, place and session, and each refused
+upgrade with why.</p>
+<h2 id="refusals"><a class="header" href="#refusals">Refusals</a></h2>
+<p>A request that is not served answers <code>{"error", "message"}</code>, where <code>error</code> is one of the
+following; a refused configuration change also carries
+<a href="#the-configuration-api"><code>diagnostics</code></a>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Status</th><th><code>error</code></th><th>When</th></tr>
+</thead>
+<tbody>
+<tr><td><code>401</code></td><td><code>signed_out</code></td><td>No sign-in was presented, or it has ended.</td></tr>
+<tr><td><code>401</code></td><td><code>credentials</code></td><td><code>sign-in</code> with a wrong name or password.</td></tr>
+<tr><td><code>401</code></td><td><code>oidc_unverified</code></td><td>The provider’s ID token did not verify: another issuer’s or client’s, expired, of another sign-in, or not signed by the provider.</td></tr>
+<tr><td><code>403</code></td><td><code>cross_origin</code></td><td>A cookie’s request that changes something, or its display connection, from another origin.</td></tr>
+<tr><td><code>403</code></td><td><code>not_admin</code></td><td>Only an admin does this.</td></tr>
+<tr><td><code>403</code></td><td><code>current_password</code></td><td><code>current</code> is not the account’s password.</td></tr>
+<tr><td><code>403</code></td><td><code>oidc_flow</code></td><td>The provider’s answer is to no sign-in in progress in this browser: it was answered already, began over ten minutes ago, or began in another browser.</td></tr>
+<tr><td><code>403</code></td><td><code>oidc_denied</code></td><td>The provider did not sign anybody in; the message gives its error code.</td></tr>
+<tr><td><code>403</code></td><td><code>oidc_unnamed</code></td><td>The provider’s claims give no name an account can have.</td></tr>
+<tr><td><code>403</code></td><td><code>name_taken</code></td><td>An OIDC sign-in’s name is another account’s; the message names it.</td></tr>
+<tr><td><code>404</code></td><td><code>no_route</code></td><td>The server serves nothing at the path.</td></tr>
+<tr><td><code>404</code></td><td><code>no_oidc</code></td><td>The server has no OIDC provider.</td></tr>
+<tr><td><code>404</code></td><td><code>no_account</code>, <code>no_sign_in</code>, <code>no_machine</code>, <code>no_client</code>, <code>no_session</code></td><td>The path names none, or none that the caller may act on.</td></tr>
+<tr><td><code>404</code></td><td><code>no_daemon</code></td><td>The server has no daemon binary for the platform.</td></tr>
+<tr><td><code>404</code></td><td><code>unhosted</code></td><td>The server hosts no product of that name; the message names those it does.</td></tr>
+<tr><td><code>404</code></td><td><code>no_entry</code></td><td>The layer has no such entry or value to delete, or no such provider to sign in.</td></tr>
+<tr><td><code>404</code></td><td><code>no_skill</code>, <code>no_skill_file</code>, <code>no_instructions</code></td><td>The layer has no such skill, the skill no such file, or the layer no instruction text.</td></tr>
+<tr><td><code>405</code></td><td><code>no_method</code></td><td>The server serves the path, but not by the request’s method; <code>Allow</code> names those it does.</td></tr>
+<tr><td><code>409</code></td><td><code>name_taken</code>, <code>oneself</code>, <code>last_admin</code></td><td>The account exists already, or another enrolled machine of the machine’s owner has the name; it is the caller’s own; it is the last admin.</td></tr>
+<tr><td><code>409</code></td><td><code>enrolled</code></td><td>The machine or client to delete is enrolled; revoke it first.</td></tr>
+<tr><td><code>409</code></td><td><code>oidc_account</code></td><td>A password for an OIDC account, which is signed in to through OIDC alone.</td></tr>
+<tr><td><code>409</code></td><td><code>keyed_provider</code></td><td>The provider’s dialect takes an <code>api_key</code> and signs nothing in.</td></tr>
+<tr><td><code>409</code></td><td><code>login_replaced</code></td><td>Another sign-in of the entry began, or the entry changed, before this one showed its code.</td></tr>
+<tr><td><code>400</code>, <code>413</code>, <code>415</code>, <code>422</code></td><td><code>request</code></td><td>The path or the body cannot be read as what the request takes, is larger than the route takes, names a value as an entry or a section of entries as a value, or sets in an account’s layer settings only the system layer sets; a skill’s path leads outside it, or names a directory or nothing a file can be put at; a WebSocket endpoint is asked for no WebSocket.</td></tr>
+<tr><td><code>413</code></td><td><code>too_large</code></td><td>The instruction text would be larger than 1 MiB.</td></tr>
+<tr><td><code>422</code></td><td><code>invalid_config</code></td><td>The configuration the change would make is refused, or the provider entry to sign in is not one a session could use.</td></tr>
+<tr><td><code>422</code></td><td><code>invalid_skill</code></td><td>The <code>SKILL.md</code> would not be read as one, or is the skill’s own to delete; the message says why.</td></tr>
+<tr><td><code>500</code></td><td><code>internal</code></td><td>The server failed; its log says how.</td></tr>
+<tr><td><code>502</code></td><td><code>oidc_provider</code></td><td>The OIDC provider could not be asked, or answered with something unusable; the message says which.</td></tr>
+<tr><td><code>502</code></td><td><code>login_failed</code></td><td>The provider’s service refused to begin a sign-in, or could not be asked; the message says why.</td></tr>
+</tbody>
+</table>
+</div>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../guide/security.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../guide/tethering.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../guide/security.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../guide/tethering.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>

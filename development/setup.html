@@ -35,10 +35,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fecfc78c.js";
+            window.path_to_searchindex_js = "../searchindex-0c801cba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-26aae551.js"></script>
+        <script src="../toc-37275f6f.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -183,43 +183,79 @@
                         <h1 id="development-setup"><a class="header" href="#development-setup">Development setup</a></h1>
 <h2 id="prerequisites"><a class="header" href="#prerequisites">Prerequisites</a></h2>
 <ul>
-<li>Rust 1.99 or newer via rustup, and <a href="https://just.systems/">just</a> on <code>PATH</code>.</li>
-<li><a href="https://ziglang.org/download/">Zig</a> 0.15 or newer on <code>PATH</code> (or <code>CARGO_ZIGBUILD_ZIG_PATH</code>) for release
-builds and the remote shims; debug builds and tests do not need it.</li>
+<li>Rust 1.100 or newer via rustup, and <a href="https://just.systems/">just</a> on <code>PATH</code>.</li>
+<li><a href="https://ziglang.org/download/">Zig</a> on <code>PATH</code> (or <code>CARGO_ZIGBUILD_ZIG_PATH</code>) for the debug
+shims and daemons; debug builds of the applications and tests do not need it.</li>
 <li><code>python3</code> on <code>PATH</code> for the test suite, whose MCP tests run a scripted server.</li>
+<li>Docker or Podman for <a href="#release-builds">release builds</a>, which need nothing else on this list
+but just.</li>
 </ul>
 <pre><code class="language-sh">git clone https://github.com/kryesh/skyhook.git
 cd skyhook
 just setup
 </code></pre>
-<p><code>just setup</code> adds the <code>rustfmt</code> and <code>clippy</code> components and every shim target, and installs
-<code>cargo-zigbuild</code>, <code>cargo-nextest</code>, and mdBook with <code>cargo install</code>. It then checks for Zig and what
-<a href="#release-builds">release builds</a> need, and names whatever is missing. See
-<a href="remote-transport-and-shims.html">remote transport and shims</a> for shim profiles and artifacts.</p>
+<p><code>just setup</code> adds the <code>rustfmt</code> and <code>clippy</code> components, every target the shims and the
+daemons are built for and <code>wasm32-unknown-unknown</code>, which <code>just lint</code> checks the crates a
+browser links against, and installs <code>cargo-zigbuild</code>, <code>cargo-nextest</code>, and mdBook with
+<code>cargo install</code>. It then names whichever of Zig, <code>python3</code> and the container tool is missing. See
+<a href="remote-transport-and-shims.html">remote transport and shims</a> for their profiles and artifacts.</p>
 <h2 id="release-builds"><a class="header" href="#release-builds">Release builds</a></h2>
-<p><code>just build-release [target]</code> builds both applications into <code>target/&lt;target&gt;/release</code> on a Linux
-host; only x86_64 hosts have been tested.</p>
+<p>Release builds run in a container image build on a Linux host; only x86_64 hosts have been
+tested. The <code>Dockerfile</code> installs a pinned toolchain, so the host needs only just and Docker or
+Podman.</p>
 <ul>
-<li>Without <code>target</code>, it builds for this machine’s own target (<code>just --evaluate native_target</code>
-prints it), using the host’s C library and name resolution.</li>
-<li><code>just build-release x86_64-unknown-linux-musl</code> or <code>aarch64-unknown-linux-musl</code> builds a static
-binary with musl’s own resolver.</li>
+<li><code>just build-release</code> leaves <code>bin/skyhook</code> and <code>bin/skyhook-security</code>, which embed release shims
+compiled in the same image build.</li>
+<li><code>just build-shims-release</code> stages the release shims into <code>target/shims</code>, where debug builds
+read them.</li>
+<li><code>just build-daemons-release</code> stages the release daemons into <code>target/daemons</code>, where a server
+run from the checkout can <a href="../guide/server.html#downloading-the-daemon">hand them out</a> from.</li>
+<li><code>just install</code> runs <code>just build-release</code> and installs both applications into <code>~/.local/bin</code>.</li>
+<li><code>just image</code> builds the <a href="../guide/server.html#the-image">server image</a> and the
+<a href="../guide/daemon.html#running-it-in-a-container">daemon image</a> and tags them <code>skyhook-server</code>
+and <code>skyhook-daemon</code> in the machine’s image store, each with the workspace’s version from
+<code>Cargo.toml</code>, such as <code>skyhook-server:0.8.0</code>, and with <code>latest</code>. It passes <code>--load</code>, so the
+images reach the image store whichever Buildx builder makes them; Podman, which always
+stores what it builds, accepts the option from 3.4. No recipe pushes an image anywhere.</li>
 </ul>
-<p>Targets of other architectures fail before building.</p>
-<p>The first build for a <code>v8</code> version and target compiles V8 from source, taking several CPU-hours
-and a few gigabytes under <code>target/v8</code>; later builds reuse it. To build offline, keep <code>target/v8</code>
-and the cargo registry from an earlier build. The build needs, on <code>PATH</code>:</p>
-<ul>
-<li><code>clang</code> and <code>clang++</code> at least as new as the clang major that V8 version’s Chromium build pins,
-with their compiler-rt builtins; the build stops with the required version if the installed one
-is older;</li>
-<li>from the same LLVM, <code>ld.lld</code>, <code>llvm-ar</code>, <code>llvm-nm</code>, <code>llvm-readelf</code> and <code>llvm-objcopy</code>, and
-<code>llvm-config</code> for its <code>libclang.so</code>;</li>
-<li><code>gn</code>, <code>ninja</code>, <code>git</code>, <code>python3</code>, and <code>unshare</code> (util-linux); <code>ccache</code> is used when present;</li>
-<li>a nightly Rust toolchain as this repository’s active toolchain.</li>
-</ul>
-<p>To upgrade V8, bump <code>v8</code> in <code>crates/skyhook/Cargo.toml</code>, run <code>cargo update -p v8</code>, and run
-<code>just build-release</code> as usual.</p>
+<p>The applications are linked dynamically against the image’s C library, Debian 13’s glibc, so they
+use the name resolution of the machine they run on. That machine needs glibc 2.38 or newer and no
+other library: the unwinder is linked into the applications, and their build fails if they would
+need more than the C library. The server is linked statically with that C library inside, and its
+build fails unless it is. The shims and the daemons are static musl builds for Linux and
+<code>windows-gnu</code> builds for Windows.</p>
+<p>The applications and the server image are built for the build machine’s platform alone, and
+the build stops if it is asked for them on another. The daemon image is built for <code>linux/amd64</code>
+or <code>linux/arm64</code> on a machine of either, since every daemon is cross-compiled on the build
+machine: <code>just image</code> builds the build machine’s, and the other is built by naming its platform
+and a tag of its own.</p>
+<pre><code class="language-sh">docker buildx build --load --platform linux/arm64 --target daemon --tag skyhook-daemon:arm64 .
+</code></pre>
+<p>Podman keeps the layers it builds for each platform apart, so with it a build for another
+platform installs the toolchain and compiles the daemons again.</p>
+<p>The first build compiles V8 from source, taking several CPU-hours. The image build keeps the
+result until the <code>v8</code> version in <code>Cargo.lock</code>, the <code>Dockerfile</code>’s V8 steps or the pinned
+toolchain changes, so a source change rebuilds only what is compiled from this repository. To
+upgrade V8, bump <code>v8</code> in <code>crates/skyhook/Cargo.toml</code> and run <code>cargo update -p v8</code>; the build
+stops with the clang version that V8 needs if the pinned toolchain’s is older.</p>
+<p>What the image build keeps is its intermediate layers, about 25 GB, which stay in the image
+store after the images are made; removing them makes the next build compile everything again, V8
+among it. Docker keeps them in its build cache, which <code>docker builder prune</code> empties. Podman keeps
+them as unnamed images: <code>podman image prune</code> removes them, along with every other unnamed image
+on the machine.</p>
+<p>The recipes run <code>docker buildx build</code>. Set <code>image_build</code> to use another command or to pass it
+options:</p>
+<pre><code class="language-sh">just image_build='podman build' install
+just image_build='docker buildx build --memory 24g' build-release
+</code></pre>
+<p>The image build runs the <code>compile-*</code> recipes. <code>just compile-shims-release</code> and
+<code>just compile-daemons-release</code> cross-compile the shims and the daemons with Zig, and also run on
+any machine that has what the <code>Dockerfile</code> installs for them. <code>just compile-release</code> builds the
+applications and <code>just compile-server-release</code> the statically linked server, each for the
+machine’s own target, and each links the V8 that <code>RUSTY_V8_ARCHIVE</code> and
+<code>RUSTY_V8_SRC_BINDING_PATH</code> name, which the image sets to the one it compiled. Where nothing sets
+them, the <code>v8</code> crate downloads its prebuilt V8 as it does for a debug build, which is not the
+build the image makes.</p>
 <h2 id="common-tasks"><a class="header" href="#common-tasks">Common tasks</a></h2>
 <p>Run these commands from the repository root:</p>
 <div class="table-wrapper">
@@ -228,16 +264,19 @@ is older;</li>
 <tr><th>Command</th><th>Purpose</th></tr>
 </thead>
 <tbody>
-<tr><td><code>just setup</code></td><td>Install the Rust-side tooling and shim targets, and check for the other build tools.</td></tr>
-<tr><td><code>just build-shims</code></td><td>Cross-compile debug shims for every Linux and Windows shim target into <code>target/shims</code>; requires Zig.</td></tr>
-<tr><td><code>just build-shims-release</code></td><td>Cross-compile size-optimised shims into <code>target/shims</code>; requires Zig.</td></tr>
+<tr><td><code>just setup</code></td><td>Install the Rust-side tooling and the shims’, the daemons’ and the browser’s targets for debug work, and name the other tools that are missing.</td></tr>
 <tr><td><code>just build</code></td><td>Debug builds of both applications; they read <code>target/shims</code> live at runtime.</td></tr>
-<tr><td><code>just build-release [target]</code></td><td>Release builds of both applications in <code>target/&lt;target&gt;/release</code>, embedding the current contents of <code>target/shims</code>; see <a href="#release-builds">release builds</a> for <code>target</code>.</td></tr>
-<tr><td><code>just build-full [target]</code></td><td>Release shims, then release applications for <code>target</code> that embed them.</td></tr>
-<tr><td><code>just install [target]</code></td><td><code>build-full</code> for <code>target</code>, then install both applications into <code>~/.local/bin</code>.</td></tr>
+<tr><td><code>just build-shims</code></td><td>Cross-compile debug shims for every Linux and Windows target into <code>target/shims</code>; requires Zig.</td></tr>
+<tr><td><code>just build-daemons</code></td><td>Cross-compile debug daemons for every Linux and Windows target into <code>target/daemons</code>; requires Zig.</td></tr>
 <tr><td><code>just run [args]</code>, <code>just run-security [args]</code></td><td>Run a debug application.</td></tr>
+<tr><td><code>just build-release</code></td><td>Release builds of both applications in <code>bin/</code>, embedding release shims; runs the image build.</td></tr>
+<tr><td><code>just build-shims-release</code></td><td>Size-optimised shims staged into <code>target/shims</code>; runs the image build.</td></tr>
+<tr><td><code>just build-daemons-release</code></td><td>Release daemons staged into <code>target/daemons</code>; runs the image build.</td></tr>
+<tr><td><code>just install</code></td><td><code>build-release</code>, then install both applications into <code>~/.local/bin</code>.</td></tr>
+<tr><td><code>just image</code></td><td>The server image and the daemon image for this machine’s platform, in its image store; runs the image build.</td></tr>
+<tr><td><code>just compile-release</code>, <code>just compile-server-release</code>, <code>just compile-shims-release</code>, <code>just compile-daemons-release</code></td><td>The image build’s own steps; see <a href="#release-builds">release builds</a>.</td></tr>
 <tr><td><code>just test</code></td><td>Nextest suite over the workspace and all targets.</td></tr>
-<tr><td><code>just lint</code></td><td>Clippy over the workspace and all targets with warnings denied.</td></tr>
+<tr><td><code>just lint</code></td><td>Clippy over the workspace and all targets, and over the crates a browser links for its target, with warnings denied.</td></tr>
 <tr><td><code>just fmt</code></td><td>Format Rust code.</td></tr>
 <tr><td><code>just docs</code></td><td>Build the mdBook into <code>docs/book</code>.</td></tr>
 <tr><td><code>just docs-serve</code></td><td>Serve and watch the book locally.</td></tr>
@@ -247,7 +286,7 @@ is older;</li>
 </table>
 </div>
 <p>A plain <code>cargo build</code> builds the two applications; pass <code>-p skyhook-shim</code> to build the shim.
-Shims are only ever built by the <code>build-shims*</code> recipes; an application built without them reports
+Shims are only ever built by the shim recipes; an application built without them reports
 an explicit missing-shim error when asked to connect to a remote target.</p>
 <h2 id="verification"><a class="header" href="#verification">Verification</a></h2>
 <p>Follow the repository policy in <a href="https://github.com/kryesh/skyhook/blob/main/AGENTS.md">AGENTS.md</a>.
@@ -266,7 +305,8 @@ when changing Rust documentation examples. For book changes, run <code>just docs
 rendered pages and links. <code>AGENTS.md</code> also covers test policy, including stress runs for tests
 that coordinate gated provider steps.</p>
 <p>These checks compile and test for the build machine only. Windows code is compiled by
-<code>just build-shims</code> alone, so run it after changing anything under <code>cfg(windows)</code>.</p>
+<code>just build-shims</code> and <code>just build-daemons</code> alone, so run them after changing anything under
+<code>cfg(windows)</code>.</p>
 <p>See <a href="architecture.html#crate-layout">architecture</a> for the crates and
 <a href="documentation.html">documentation and publishing</a> for local preview and manual GitHub Pages
 publishing.</p>

@@ -35,10 +35,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fecfc78c.js";
+            window.path_to_searchindex_js = "../searchindex-0c801cba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-26aae551.js"></script>
+        <script src="../toc-37275f6f.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -182,13 +182,24 @@
                     <main>
                         <h1 id="permissions-and-capabilities"><a class="header" href="#permissions-and-capabilities">Permissions and capabilities</a></h1>
 <h2 id="approval-policy"><a class="header" href="#approval-policy">Approval policy</a></h2>
-<p><code>--approve-all</code> or <code>approve_all: true</code> bypasses approval prompts. Subject to the granted
-capabilities, the default CLI auto-allows reads and agent operations, as well as writes inside the
-root workspace and inside the workspace of a remote target, whose connection is approved before
-anything reaches it. Execution, HTTP requests, remote connections, target changes, and writes
-outside those workspaces require approval. When the <code>interactive</code> capability is granted, questions appear in the
-interface. Otherwise operations needing human input fail immediately; <code>approve_all</code> bypasses tool
-approvals but never restores questions. A command’s password prompt (from <code>ssh</code> or <code>sudo</code>)
+<p>A session is in one of two approval modes. In <code>ask</code>, subject to the granted capabilities, reads
+and agent operations run unasked, as do writes inside the root workspace and inside the workspace
+of a remote target, whose connection is approved before anything reaches it; execution, HTTP
+requests, remote connections, target changes, and writes outside those workspaces wait for a
+viewer’s approval, however long nobody views the session. In <code>allow</code> every operation the
+capabilities grant runs unasked: approval modes never bypass capabilities. A new session starts
+in the mode its front end chose, which in the terminal starts at the configuration’s
+<code>default_approvals</code> (<code>ask</code> when it is absent) and lasts for the terminal’s run; a session starts
+in <code>default_approvals</code> each time it is resumed or loaded again. Any viewer of a session switches
+its mode while it runs, with <code>Ctrl+X V</code> (<code>/approvals</code>) in the terminal; the mode lasts only while
+the session is loaded and is never saved. Switching to
+<code>allow</code> also allows every approval already pending. A session a batch job opens always runs in
+<code>allow</code>, since nobody could answer: every tool call its capabilities grant runs unasked, so grant
+a batch job only the capabilities you would approve unseen. A session joined where it is open
+runs as it was opened: a terminal that joins a batch job’s session runs its prompts unasked, with
+no approval mode to switch, and a batch job that joins a terminal’s session is asked through that
+terminal. When the <code>interactive</code> capability is granted,
+questions appear in the interface; otherwise questions fail immediately, in either mode. A command’s password prompt (from <code>ssh</code> or <code>sudo</code>)
 fails unless the environment Skyhook was started with names an askpass helper (<code>SSH_ASKPASS</code>,
 <code>SUDO_ASKPASS</code>), which commands inherit unchanged. Skyhook’s own SSH connections type the
 <a href="execution-targets.html#passwords">target passwords</a> their targets configure.</p>
@@ -204,17 +215,21 @@ name, and a session does not start in a workspace whose path is not valid Unicod
 passes through an outside directory or symbolic link on the way, even if it ends back inside. Whether such a path exists is revealed only once its operation is approved. When it
 does not exist, the operation is refused without a prompt, exactly as if the user had denied it,
 unless the approval policy would allow the operation without asking; then it fails as not found.
-A missing path inside the workspace fails before approval. On the session host, a child agent’s
+A missing path inside the workspace fails before approval. On the root, a child agent’s
 <code>workspace</code> is checked like a path when the child starts: outside the workspace, it follows the
 rules above; inside, a missing one is created before the child starts, which needs the
 launching agent’s <code>write</code> capability and is authorized as a write to it. On another target the workspace must already exist, and resolves there when the child starts. The child works in the directory its
-<code>workspace</code> resolves to, and its relative paths resolve from there. On the session host, its job
+<code>workspace</code> resolves to, and its relative paths resolve from there. On the root, its job
 shows the <code>workspace</code> joined to the agent’s workspace, with any <code>..</code> and a trailing separator
 kept. <code>remove</code> refuses the root workspace, the agent’s workspace, and any directory
 containing either.</p>
-<p>Choose <strong>Allow once</strong> to approve only the current operation. When offered, <strong>Allow proposed
-scope</strong> saves the displayed grant for later operations while the session stays open; reopening
-the session asks again. Inspect <strong>Details</strong> before granting it. Path grants apply only to the
+<p>An approval prompt names each permission it asks for on a line of its own, such as
+<code>Run commands: in /work on build-1</code>. A call on a target is asked first for the route to it,
+<code>Use remote targets: connect to build-1</code>, and once connected for what it does there that needs
+approval. Choose <strong>Allow once</strong> to
+approve only the current operation. When offered, <strong>Allow proposed scope</strong> saves the displayed
+grant for later operations while the session stays open; reopening the session asks again.
+Inspect <strong>Details</strong>, which says what the proposed scope covers, before granting it. Path grants apply only to the
 approved target and access mode. Directory grants cover descendants; read and write grants remain
 separate. A session reads back the output it kept in
 <a href="../reference/job-output.html#spill-files">spill files</a> as it reads its own database, the file a
@@ -229,8 +244,7 @@ containing script already performed.
 Agents must not circumvent a denial through another tool or route. For programmatic failure
 handling, see the <a href="../reference/javascript.html#responseunwrap-and-native-results">JavaScript response contract</a>.</p>
 <h2 id="capabilities"><a class="header" href="#capabilities">Capabilities</a></h2>
-<p>Capabilities are granted by the active <a href="#modes">mode</a>, or by a batch job’s
-<code>--capabilities</code> list.</p>
+<p>Capabilities are granted only by the active <a href="#modes">mode</a>.</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -243,7 +257,7 @@ handling, see the <a href="../reference/javascript.html#responseunwrap-and-nativ
 <tr><td><code>network</code></td><td>HTTP(S) <code>fetch</code></td><td>Enabled</td></tr>
 <tr><td><code>targets</code></td><td>Target-management tools and target-selection inputs</td><td>Disabled</td></tr>
 <tr><td><code>agents</code></td><td>Child-agent creation, also limited by available delegation depth</td><td>Enabled</td></tr>
-<tr><td><code>interactive</code> (runtime only)</td><td>Human-facing root questions and approval prompts</td><td>Enabled by the terminal host; never in a batch job</td></tr>
+<tr><td><code>interactive</code> (runtime only)</td><td>Human-facing root questions and approval prompts</td><td>Enabled by the terminal host; never in a session a batch job opens</td></tr>
 <tr><td><code>mcp</code></td><td>MCP server startup and MCP tool availability</td><td>Enabled</td></tr>
 </tbody>
 </table>
@@ -254,12 +268,14 @@ built-ins. Only names declared by the application may be granted; ordinary Skyho
 none. A host capability name is <code>&lt;namespace&gt;.&lt;name&gt;</code> (lowercase ASCII letters, digits and
 underscores, each component starting with a letter).</p>
 <p>A capability list is exact; <code>[]</code> grants no policy capabilities. Undeclared names are errors in
-a mode, an MCP server’s <code>capabilities</code> and <code>--capabilities</code>, and <code>interactive</code> in a mode. A
+a mode or an MCP server’s <code>capabilities</code>, and so is <code>interactive</code> in a mode. A
 configuration naming a host capability the running application does not declare is refused
 when it loads, with every capability that application accepts. The host supplies <code>interactive</code>
-independently of the list: the terminal always has it and <code>skyhook batch</code> never does, so an
+independently of the list: the terminal always has it and a session <code>skyhook batch</code> opens
+never does, so an
 empty list does not disable the terminal interface or root questions. Per-agent depth
-restrictions narrow the result. Enable target support by including <code>"targets"</code> in a mode.</p>
+restrictions narrow the result: <code>max_child_depth</code> bounds how deep agents delegate, and at <code>0</code>
+withdraws <code>agents</code> from every agent. Enable target support by including <code>"targets"</code> in a mode.</p>
 <h2 id="modes"><a class="header" href="#modes">Modes</a></h2>
 <p>A mode is a named permission preset. The root agent runs in one mode at a time:</p>
 <pre><code class="language-yaml"># The mode a new session starts in; "general" when omitted.
@@ -283,14 +299,22 @@ cannot be given to a child. A workspace
 config that declares a mode replaces the whole definition of a user-config mode with that name;
 modes it does not name are kept, in declaration order.</p>
 <p><code>--mode NAME</code> selects the starting mode; without it the terminal starts in the mode last used in
-that workspace, and a batch job in <code>default_mode</code>. In the terminal, <code>Tab</code>/<code>Shift+Tab</code> in the
+that workspace, and a batch job in <code>default_mode</code>. A session may also block capabilities, which
+<code>--block-capabilities</code> chooses as the terminal or a batch job creates it: they are removed from
+every mode, as though the configuration defined its modes without them, and no agent of the
+session is granted one. They are chosen when the session is created and are the session’s, so a
+resume keeps them, from any front end; the modes are what a session switches between. A block
+names what a mode may list, and an undeclared name or <code>interactive</code> is refused as it is in a
+mode. In the terminal, <code>Tab</code>/<code>Shift+Tab</code> in the
 composer (or <code>/mode</code>) choose the mode the next message is sent in; the footer shows it. Cycling
 modes only makes that choice: it never changes the session. A change takes effect with that message
 and forfeits the provider’s prompt cache for the next request. Child agents keep what they start
 with: the capabilities and instructions of the mode their parent chose for them, or otherwise the
 capabilities their parent holds and no mode instructions. Background jobs and scripts already
-running keep their capabilities too. A session can only hold capabilities that some configured mode
-grants, and MCP servers start under that union, so switching modes never starts or stops a server.
+running keep their capabilities too. A session can only hold capabilities that a mode its root
+agent can run in grants: in the terminal and a resumed batch job, the modes it can switch
+between, and in a new batch job, the one mode it runs in. MCP servers start under that union, so
+switching modes never starts or stops a server.
 Approvals granted earlier stay granted but cannot be used while the mode lacks their capability.</p>
 <p>A resumed session continues in the mode it was last in, as the current configuration defines it:
 the configuration decides what a reopened session’s modes grant, more or less than before, and a

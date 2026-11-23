@@ -35,10 +35,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fecfc78c.js";
+            window.path_to_searchindex_js = "../searchindex-0c801cba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-26aae551.js"></script>
+        <script src="../toc-37275f6f.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -181,8 +181,8 @@
                 <div id="mdbook-content" class="content">
                     <main>
                         <h1 id="execution-targets"><a class="header" href="#execution-targets">Execution targets</a></h1>
-<p>Include <code>"targets"</code> in a <a href="permissions.html#modes">mode</a>’s <code>capabilities</code> (or a batch job’s
-<code>--capabilities</code> allowlist) to grant the target capability. It is not enabled by default.
+<p>Include <code>"targets"</code> in a <a href="permissions.html#modes">mode</a>’s <code>capabilities</code> to grant the target
+capability. It is not enabled by default.
 Without it, agents cannot use target-management tools or select another target, including from
 JavaScript.</p>
 <p>Targets are named entries in the top-level <code>targets</code> mapping, and session tools can add or replace
@@ -225,9 +225,9 @@ required settings in the replacement entry.</p>
         # Reach the host through a gateway using the deploy user's own SSH key on build.
         options: { ProxyCommand: "sudo -n -u deploy ssh -W %h:%p gateway.internal" }
 </code></pre>
-<p>The built-in <code>root</code> is the session host—the machine running the main Skyhook process. It is not
-configured as a target and always identifies that machine, including when an agent’s current
-target is remote. Named targets give their transport and its settings under <code>transport</code>: <code>ssh</code>, or
+<p>The built-in <code>root</code> is the machine the session is rooted on: the one running Skyhook, unless a
+server hosts the session and roots it elsewhere. It is not configured as a target and always
+identifies that machine, including when an agent’s current target is remote. Named targets give their transport and its settings under <code>transport</code>: <code>ssh</code>, or
 <code>winrm</code> (see <a href="#winrm-targets">WinRM targets</a>); an SSH target with no settings is written
 <code>transport: {ssh: {}}</code>. A target’s
 <code>os</code> declares its operating system, <code>"linux"</code> or <code>"windows"</code>, by default <code>"linux"</code> for <code>ssh</code> and
@@ -251,11 +251,83 @@ target is configured or added. Use <code>origin</code> instead of <code>via</cod
 target between them: every target can be an origin, and each origin starts SSH connections of
 its own.</li>
 <li>A configured <code>origin</code> or <code>via</code> names another configured target, from any configuration file
-merged into the effective configuration; one naming no configured target is refused when the
-configuration loads, with the names it could take instead.</li>
+merged into the effective configuration, or on a <a href="server.html">server</a> one of its
+<a href="#machines">machines</a>; one naming neither is refused when the configuration loads, with the
+names it could take instead, or where it is written on a server.</li>
 </ul>
 <p>Both may be set: <code>origin: "build"</code> with <code>via: "gateway"</code> makes <code>build</code> run SSH through <code>gateway</code>,
 where <code>gateway</code> also has <code>origin: "build"</code>.</p>
+<h3 id="machines"><a class="header" href="#machines">Machines</a></h3>
+<p>In a session a <a href="server.html">server</a> hosts, every machine whose <a href="daemon.html">daemon</a> links it to
+the server and that the session’s account may use is a target, named as the machine, of type
+<code>daemon</code>, with nothing to configure, unless whoever administers it hides it or its daemon is out
+of date, of another version than the server’s. Its tools run on the
+machine as the daemon’s user, in the workspace the machine sets on the server, the user’s home
+directory unless it sets one. A
+tethered command line’s terminal is never a target.</p>
+<pre><code class="language-yaml">targets:
+  lab-db:
+    host: "db.lab.internal"
+    origin: "lab-gateway"
+    transport:
+      ssh:
+        key: "~/.ssh/lab"
+</code></pre>
+<ul>
+<li>A target names a machine as its <code>origin</code> like any other target: the worker there starts its
+connection, and key paths, password sources and agents are that machine’s. A machine is no
+SSH target, so a <code>via</code> naming one is refused, as one naming a WinRM target is.</li>
+<li>A target defined anywhere of a machine’s name, in a layer, the file of the machine the session
+is rooted on, or by <code>target_add</code>, takes the name in its place. An account’s own machine of a
+name comes before a system machine of that name.</li>
+<li>The machine the session is rooted on is <code>root</code>, and is not listed again; in that session a
+target whose <code>origin</code> is that machine’s name starts from the root while no target of the
+session has the name, one it adds included. Where an account’s own
+machine has the name of the system machine a session is rooted on, the name is the own
+machine’s: it is listed, and an <code>origin</code> of that name means it.</li>
+<li>The machines are read as the session opens and as it is resumed: a machine granted
+meanwhile is a target from the next opening, and a renamed one is the target of its new name
+from then on.</li>
+<li>A call on a machine whose daemon is offline fails at once, as does one on a target whose
+<code>origin</code> it is, and so does one on a machine whose daemon has become out of date since the
+session opened; the session’s own root still waits for its daemon. A machine the account may
+no longer use ends the calls that run on it.</li>
+<li>Connecting needs the same target approval as any other route; the approval shows the machine
+as a daemon.</li>
+</ul>
+<h2 id="targets-of-the-machine-a-session-is-rooted-on"><a class="header" href="#targets-of-the-machine-a-session-is-rooted-on">Targets of the machine a session is rooted on</a></h2>
+<p>A session that a server roots on another machine, a daemon’s or a tethered terminal’s, also gets
+the <code>targets</code> of that machine’s own configuration file: the file the tethered terminal was
+started with, or the <code>config.yaml</code> of the daemon user’s <a href="../configuration/overview.html">configuration
+directory</a>. Only the file’s <code>targets</code> are read; its other settings
+are neither applied nor checked. Those targets:</p>
+<ul>
+<li>connect from that machine, like any target with no <code>origin</code>, and may use every credential
+form, which is read there;</li>
+<li>replace a server-configured target of the same name whole, as a later configuration layer
+does;</li>
+<li>may route through the server’s targets and its machines.</li>
+</ul>
+<p>A target of a server’s system layer stays part of a session only while every target it is
+routed through, as <code>origin</code> or <code>via</code>, is the system’s too, a system machine among them. A
+redefinition in an account’s own layer or in the file of the machine the session is rooted on,
+or an account’s own machine of the name, leaves it out of the session; one a session adds with
+<code>target_add</code> leaves it out from then on. The server’s guide <a href="server.html#targets-routed-through-an-accounts-own">describes the
+rule</a>.</p>
+<p>A target that cannot be used, because a target its route passes through is missing, is
+another than its layer allows, or no longer fits the route, such as a jump redefined as a WinRM
+target, is not part of the session, nor is any target routed through it:
+it is not listed, and naming it fails as naming an unknown target does. The session says
+nothing of it; on a server, <a href="server.html#configuration">the configuration API</a> marks such an
+entry.</p>
+<p>The machine reads the file once, as the daemon starts or the terminal tethers, and hands every
+session the targets it decoded then; an edit takes effect once the daemon is restarted or the
+terminal tethers again. A missing file gives no targets. A file that is not valid YAML,
+defines a target that does not hold by itself, or defines targets whose routes fail between
+them, such as a cycle or a WinRM target used as a jump, stops the daemon or the terminal with
+each refusal, the file and the place in it first. A route that reaches a target the file does
+not define is judged per session, as a server layer’s is: a target whose route does not hold
+beside the server’s targets is left out of the session, as is any target routed through it.</p>
 <p>Registering targets never connects to them; registrations are session-wide.</p>
 <pre><code class="language-javascript">await tool.target_add({name: "database", host: "db.internal", origin: "build",
   transport: {ssh: {key: "~/.ssh/database"}}});
@@ -302,16 +374,23 @@ literal, <code>{env: NAME}</code>, <code>{command: "..."}</code> or <code>{comma
 <p>The source is read on the target’s origin, the machine that starts its SSH connection: an
 environment variable is that machine’s, and a command runs, or a file is read, there, exactly as
 key paths are interpreted there. It is read again for every connection and never kept.</p>
-<p>A password is never included in tool results. A resumed session reads a configured target’s
-password from the configuration again, and warns of a target the configuration no longer defines
-as the session started with it, whose connections fail until it does. A target added with
-<code>target_add</code> is saved in the session log with its password as given, so a literal one is stored
-there in plain text; prefer another form.</p>
+<p>What a password’s form says by itself is checked where the target is defined: a blank
+literal, a variable name that is no name, or an empty command is refused there. Whether a file
+path is absolute is the origin’s to judge, by its own rules, as it reads it: a path it does
+not take, relative or another system’s, fails the target’s first connection before anything is
+read, wherever the target was defined, as in <code>target `prod` password file must be an absolute path or start with ~/</code>.</p>
+<p>A password is never included in tool results. A resumed session takes its configured targets as
+the configuration gives them then, with their passwords, judged as a new session’s are: a target
+the configuration redefined is taken as it is now, one it no longer defines is no part of the
+session, and one it now leaves out is left out as a new session’s is. Targets the
+session added with <code>target_add</code> stay, unless a route passes through one that is gone. A target
+added with <code>target_add</code> is saved in the session log with its password as given, so a literal one
+is stored there in plain text; prefer another form.</p>
 <p>A connection’s password is given once, to OpenSSH on the origin, which never asks about a host
 key, so it reaches no server but the target’s. A rejected password fails the connection with
 OpenSSH’s own reason, and any later prompt fails it, reporting the prompt that was answered. A
 password that cannot be read fails the connection with an error naming the
-target and the source’s problem, never the password. On a Windows origin with OpenSSH for
+target alone, never the password or its source. On a Windows origin with OpenSSH for
 Windows 8.1, a password or passphrase with non-ASCII characters may not be typed reliably.</p>
 <p>Tools run as the same user as Skyhook, so they can read a password file or run a password
 command too. Keep password files out of workspaces, and give them mode 600: Skyhook refuses a file
@@ -402,7 +481,9 @@ profile; an argument list runs its program directly.</p>
 Only an origin without one gets a private agent that Skyhook starts there when a connection needs
 it, and keys from <code>key</code> targets are loaded into that private agent as they are used. An inherited
 or forwarded agent is never modified: a key is offered directly and not added to it. On root,
-<code>exec</code> receives the private agent’s <code>SSH_AUTH_SOCK</code> only when Skyhook inherited none. Private
+<code>exec</code> receives the private agent’s <code>SSH_AUTH_SOCK</code> only when Skyhook inherited none; where
+<code>ssh-agent</code> is not installed, commands run with no agent, and <code>ssh-add</code> there has none to load
+into. Private
 agent state is discarded when its origin’s session or connection ends and is not restored when
 resuming a session.</p>
 <p>A Windows origin uses the agent in its <code>SSH_AUTH_SOCK</code>, or else the OpenSSH Authentication Agent
@@ -429,13 +510,13 @@ connection with OpenSSH’s reason, such as <code>Host key verification failed.<
 <code>StrictHostKeyChecking: ask</code>, OpenSSH’s default, acts as <code>yes</code>, and <code>UpdateHostKeys: ask</code> as
 <code>no</code>.</p>
 <h2 id="using-targets"><a class="header" href="#using-targets">Using targets</a></h2>
-<p>Use <code>targets</code> to list each target’s host, type, <code>os</code>, <code>via</code>, <code>origin</code> and how it authenticates
-without connecting.
+<p>Use <code>targets</code> to list each target’s type, <code>os</code> and workspace, and for an SSH or WinRM target its
+host, <code>via</code>, <code>origin</code> and how it authenticates, without connecting.
 Registering a target does not change the agent’s location.</p>
 <p>Target-aware tools, including <code>agent</code>, use these rules:</p>
 <ul>
 <li>Omitting <code>target</code> uses the calling agent’s target and current workspace.</li>
-<li>Setting <code>target: "root"</code> uses the session host and its configured session workspace.</li>
+<li>Setting <code>target: "root"</code> uses the session’s root and its configured session workspace.</li>
 <li>Setting another named target uses its configured workspace, except that explicitly selecting the
 calling agent’s current named target retains that agent’s workspace override.</li>
 </ul>
@@ -448,13 +529,13 @@ operations. An explicit <code>agent.workspace</code> takes precedence over the s
 overrides resolve against that base.</p>
 <p>Diagnostics identify the operation and its subject, with the execution target when applicable.
 A working-directory override is separate from the target’s configured workspace: an absolute
-<code>cwd</code> must exist on the selected machine, not on the session host. A connection, session-storage,
+<code>cwd</code> must exist on the selected machine, not on the root. A connection, session-storage,
 or saved-output inspection failure is not necessarily a failure of the command on the remote
 machine.</p>
 <p>Prefer these named targets to manually running <code>ssh</code>. A tool that needs a route requests
 approval before any probe, authentication, or shim deployment. The request shows every target
-the connection passes through, origins and jumps first, each with its host and the user it logs
-in as. A
+the connection passes through, origins and jumps first, each SSH or WinRM target with its host
+and the user it logs in as, and each machine as a daemon. A
 <a href="permissions.html#approval-policy">route grant</a> applies across tools and workspaces, so
 reconnecting an unchanged route needs no new approval. Changing a target or any hop in its route
 invalidates every grant naming it: an operation still waiting for approval or a connection asks
@@ -467,6 +548,18 @@ connection to each target, shared by every call there.</p>
 <p>JavaScript orchestration and the session log stay on the host; nested tool calls use the
 selected target and workspace. For remote execution internals and shim builds, see
 <a href="../development/remote-transport-and-shims.html">remote transport and shims</a>.</p>
+<h2 id="troubleshooting"><a class="header" href="#troubleshooting">Troubleshooting</a></h2>
+<ul>
+<li><code>target `X` offers only SSH agent keys, but no agent is available where its SSH connection starts</code>: the target sets neither <code>ssh.key</code> nor <code>ssh.password</code>, and its origin has no
+<a href="#agents">agent</a>. Set <code>ssh.key</code> or <code>ssh.password</code>, or provide an agent in <code>SSH_AUTH_SOCK</code>
+where the connection starts.</li>
+<li><code>target `X` forwards an SSH agent, but no agent is available where its SSH connection starts</code>: the target sets <code>forward_agent</code>, and its origin has no agent to forward. Provide one
+in <code>SSH_AUTH_SOCK</code> where the connection starts.</li>
+<li><code>target `X`: its credential could not be read</code>: the password of <code>X</code>, the target connected
+to or a hop on its route, could not be read where its connection starts. Check that
+<a href="../configuration/authentication.html#credentials">credential</a> there: its variable is set, its
+command succeeds and prints the password, or its file meets the file rules.</li>
+</ul>
 
                     </main>
 
@@ -476,7 +569,7 @@ selected target and workspace. For remote execution internals and shim builds, s
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="../guide/instructions-and-skills.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="../guide/daemon.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -490,7 +583,7 @@ selected target and workspace. For remote execution internals and shim builds, s
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="../guide/instructions-and-skills.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="../guide/daemon.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

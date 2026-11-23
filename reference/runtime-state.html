@@ -35,10 +35,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fecfc78c.js";
+            window.path_to_searchindex_js = "../searchindex-0c801cba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-26aae551.js"></script>
+        <script src="../toc-37275f6f.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -220,8 +220,8 @@ recorded statuses. For Rust host observation, see
 <h2 id="prompt-context"><a class="header" href="#prompt-context">Prompt context</a></h2>
 <p>Each agent’s system prompt ends with a <code>&lt;context&gt;</code> block of <code>key:value</code> lines: its <code>workspace</code>;
 its <code>target</code>, with that machine’s <code>host</code> and any <code>via</code> and <code>origin</code>, when it may choose targets;
-<code>os</code>, the operating system of the machine its target names, with the <code>shell</code> its shell commands
-run in, <code>os:linux shell=sh</code> or <code>os:windows shell=powershell-5.1</code>; and <code>tz</code>, that machine’s time
+<code>os</code>, the operating system of the machine its target names, with, for an agent that may run
+commands, the <code>shell</code> they run in, <code>os:linux shell=sh</code> or <code>os:windows shell=powershell-5.1</code>; and <code>tz</code>, that machine’s time
 zone, with the zone’s offset from UTC when the prompt was built, such as <code>tz:Europe/Berlin +01:00</code>. The zone is the one that machine’s clock
 follows: the zone its <code>TZ</code> names, else its system zone; a <code>TZ</code> that gives a rule rather than a
 zone name shows only the offset, such as <code>tz:+09:00</code>.</p>

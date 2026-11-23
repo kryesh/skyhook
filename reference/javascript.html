@@ -35,10 +35,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fecfc78c.js";
+            window.path_to_searchindex_js = "../searchindex-0c801cba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-26aae551.js"></script>
+        <script src="../toc-37275f6f.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -276,9 +276,13 @@ meta?: JobMetadata
 presentation?: Presentation
 </code></pre>
 <p>Tool results omit absent fields and empty lists at every level. Scripts read a field the
-response’s schema declares but it lacks as <code>null</code>: <code>r.id</code>, <code>r.state</code> and <code>r.meta</code> are <code>null</code> on an
-ordinary completed call, and an absent <code>stdout</code> is <code>null</code>. The model’s views stay sparse. Fields
-inside a paged <code>jobs({job})</code> result are not filled, since a page may omit them.</p>
+response’s schema declares but it lacks as <code>null</code>: <code>r.id</code> and <code>r.meta</code> are <code>null</code> on an ordinary
+completed call. A field whose absence stands for a value reads as that value: an absent <code>state</code>
+reads as <code>"completed"</code>, and empty text, an empty list, a zero count or a false flag left out of a
+result reads as <code>""</code>, <code>[]</code>, <code>0</code> or <code>false</code>, so <code>r.result.stdout</code> is <code>""</code> for a command that
+printed nothing. Such a field stays out of the view’s own keys and JSON: <code>Object.keys(r)</code>,
+<code>JSON.stringify(r)</code>, a copy such as <code>{...r}</code> and a returned <code>r</code> leave it out. The model’s views
+stay sparse. Fields inside a paged <code>jobs({job})</code> result are not filled, since a page may omit them.</p>
 <p>A completed call with nothing more to read or resume (no truncation, page, capture, question,
 notice, or retained child that input resumes) omits <code>id</code> and <code>state</code>. <code>result</code> is the native tool payload. It is present exactly when the job
 has a result, and a loaded literal <code>null</code> result stays <code>result: null</code>. A tool with nothing to

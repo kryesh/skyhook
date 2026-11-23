@@ -1,0 +1,521 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Machine daemon - Skyhook</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../css/chrome-d279d366.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-0c801cba.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-37275f6f.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Skyhook</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/kryesh/skyhook" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/kryesh/skyhook/edit/main/docs/src/src/guide/daemon.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="machine-daemon"><a class="header" href="#machine-daemon">Machine daemon</a></h1>
+<p><code>skyhook-daemon</code> makes a machine one that a Skyhook server can run sessions on. It is a small
+program that connects out to the server and stays connected, so the machine needs no open port
+and no SSH access, only a route to the server’s URL. Only an <code>https</code> URL protects what crosses
+that connection (<a href="server.html#what-crosses-the-link">what crosses the link</a>).</p>
+<p>The server opens a stream to the daemon for each <a href="server.html#sessions-on-machines">session on the
+machine</a>, serving the workspace directory the session was
+opened in, and the daemon serves each stream with a process of its own. That process runs the
+session’s tools there (commands, file reads and writes, searches, fetches, MCP servers, and
+connections to further <a href="execution-targets.html">targets</a>) as the user the daemon runs as, with
+that user’s access. The server also opens a stream for a session that uses the
+machine as a <a href="server.html#machines-as-targets">target</a>, serving the target’s workspace, the user’s
+home directory unless the machine sets another. When a session’s stream ends, its process ends and the commands it started
+are stopped; other sessions on the machine are not affected. The server ends a session’s stream
+when the session closes, and when the session’s account may no longer use the machine: its
+grant withdrawn, the machine revoked, or the account deleted. Nothing more starts on the
+stream from that change on, the commands running there are stopped as an interrupt stops them,
+and the stream ends once they have. On Linux each session’s
+process runs the program the daemon itself is running, so an upgraded <code>skyhook-daemon</code> file is
+used once the daemon restarts, never by a running daemon’s sessions. On Windows a session’s
+process is started from the file the daemon was started from. Windows refuses to replace or
+delete that file while the daemon runs, but it can be renamed, and the sessions opened after
+that run whatever file is then at its path.</p>
+<p>A session’s stream stands apart from the daemon’s control connection, on which the server asks
+for it. While the control connection is lost the machine is offline: a session whose stream is
+open runs on over it, a session rooted on the machine that needs a new stream waits for the
+daemon and goes on once it connects again, and a call on the machine as a target fails at once.
+A session whose stream is lost, as when the daemon is killed or the network drops, has the
+calls running on it fail, as they do when an SSH connection drops; its next call opens a new
+stream.</p>
+<p>Sessions keep files in the cache directory of the daemon’s user, <code>~/.cache/skyhook</code>, or under
+<code>$XDG_CACHE_HOME</code> when that is set (on Windows, <code>%LOCALAPPDATA%\skyhook</code>): in <code>spill</code>, output
+of their tools too large for their journals
+(<a href="../reference/job-output.html#spill-files">spill files</a>), and in <code>skills</code>, a copy of each of the
+server’s skills a session loaded (<a href="instructions-and-skills.html#host-owned-skills">where skills live</a>).
+Each session has a directory of its own in each, readable by the daemon’s user alone: one that
+others can enter is refused, failing what needed it. That user may clear them.</p>
+<p>The daemon runs on Linux (x86_64 and aarch64) and Windows (x86_64).</p>
+<h2 id="configuration"><a class="header" href="#configuration">Configuration</a></h2>
+<p>The daemon takes no arguments but <a href="../reference/cli.html#daemon"><code>--help</code> and <code>--version</code></a>. Its
+environment configures it:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Variable</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>SKYHOOK_SERVER</code></td><td>Required. The server’s URL, <code>http://</code> or <code>https://</code>, as the server knows itself: its <a href="server.html#running-it"><code>SKYHOOK_PUBLIC_URL</code></a>. The daemon proves who it is for this URL, so a server reached under another name refuses it.</td></tr>
+<tr><td><code>SKYHOOK_ENROLMENT_TOKEN</code></td><td>An enrolment token: the server’s system token, or your account’s. Needed only until the server has enrolled this machine; see <a href="#enrolment">enrolment</a>.</td></tr>
+<tr><td><code>SKYHOOK_NAME</code></td><td>The name the machine asks to be listed by: 1 to 128 ASCII letters, digits, <code>_</code>, <code>.</code> and <code>-</code>, never <code>root</code>; the daemon refuses to start with another. Default: the machine’s host name, cut to the characters a name may hold. If another enrolled machine of its owner has that name, the server <a href="server.html#machine-names">refuses</a> to enrol it.</td></tr>
+<tr><td><code>SKYHOOK_STATE_DIR</code></td><td>The directory the daemon keeps its key in. Default: <code>$XDG_STATE_HOME/skyhook</code>, which is <code>~/.local/state/skyhook</code> unless <code>XDG_STATE_HOME</code> is set; on Windows, <code>%LOCALAPPDATA%\skyhook</code>.</td></tr>
+</tbody>
+</table>
+</div>
+<p>A variable set to nothing counts as not set.</p>
+<p>A session rooted on the machine also gets the <code>targets</code> of the daemon user’s <code>config.yaml</code>, in
+the same configuration directory the <code>skyhook</code> command reads: <code>$XDG_CONFIG_HOME/skyhook</code>, else
+<code>~/.config/skyhook</code>, the first that has the file. The daemon reads the file once, as it starts,
+before it connects to the server, and decodes its <code>targets</code> alone; the file’s other settings
+are neither applied nor checked. A missing file gives no targets. A file that cannot be read,
+is not a mapping of settings, or defines targets that do not hold by themselves or <a href="execution-targets.html#targets-of-the-machine-a-session-is-rooted-on">on their
+routes between them</a>
+stops the daemon with each refusal, the file, line and column first:</p>
+<pre><code class="language-text">skyhook-daemon: the configuration file its sessions would be given is refused:
+  /home/build/.config/skyhook/config.yaml:3:11: `targets.db.host`: invalid target hostname `a b`
+</code></pre>
+<p>Every session is handed the targets as the daemon decoded them then: an edit to the file takes
+effect once the daemon is restarted. A target may route through targets only the server
+defines; whether such a route holds is judged per session. See <a href="execution-targets.html#targets-of-the-machine-a-session-is-rooted-on">targets of the machine a
+session is rooted on</a>.</p>
+<p>The daemon reaches the server through an HTTP proxy when its environment names one for the
+server’s URL: <code>HTTPS_PROXY</code>, <code>HTTP_PROXY</code>, <code>ALL_PROXY</code> and <code>NO_PROXY</code> are read as curl reads
+them. The proxy must be an HTTP proxy (<code>http://</code>, with <code>user:password@</code> if it asks for them);
+the daemon asks it for a tunnel to the server. An <code>https</code> server’s certificate is checked
+against the Mozilla root list and the machine’s own certificate store.</p>
+<h2 id="the-machines-key"><a class="header" href="#the-machines-key">The machine’s key</a></h2>
+<p>The server knows a machine by a key pair. The daemon generates one the first time it starts,
+keeps it in <code>daemon.key</code> in its state directory, and uses it again at every later start: the
+key is the machine. Keep the state directory across restarts and upgrades, or the daemon
+returns as a machine the server does not know.</p>
+<p>The file holds the private key, so whoever can read it can be the machine. The daemon creates
+it readable by its own user only, in a state directory it creates the same way, and refuses to
+start with a key file that other users could read or replace, or to write one into a state
+directory that others can enter (<code>not a directory only its user can use</code>). The rule is the one for
+<a href="../configuration/authentication.html#credentials">credential files</a>: on Linux the file is owned
+by the daemon’s user and gives no access to group or others (<code>chmod 600</code>); on Windows its owner
+and everyone its access list allows are that user, SYSTEM, Administrators or TrustedInstaller.
+On Windows the file takes its access from its directory, which under <code>%LOCALAPPDATA%</code> is the
+user’s alone; a state directory elsewhere must be as private.</p>
+<p>Sessions on the machine run as the daemon’s user too, so they can read the key: anyone whose
+sessions the machine runs can keep a copy, connect as the machine with it, and be sent the
+sessions other accounts open there, until the machine is revoked. Grant a machine only to
+accounts you would give a shell as the daemon’s user. Withdrawing a grant does not
+take the copy away. After withdrawing a grant from someone you no longer trust, re-key the
+machine: revoke it on the server, stop the daemon, remove <code>daemon.key</code>, start the daemon again
+with a current enrolment token so it enrols as a new machine, and give the new machine the old
+one’s name if it did not take it, so the targets that name it follow it, and grant it to the
+accounts that are to use it. The server’s guide
+<a href="server.html#machines">lists the steps</a>, and the
+<a href="../development/trust-model.html#known-limits">trust model</a> what else a machine’s sessions share.</p>
+<h2 id="enrolment"><a class="header" href="#enrolment">Enrolment</a></h2>
+<p>A server admits a machine whose key it knows, and enrols one it does not know when its daemon
+presents an enrolment token. The token decides whose the machine is:</p>
+<ul>
+<li>The server’s <strong>system token</strong> enrols a system machine, which an admin grants to the accounts
+that are to use it. An admin asks for it with <code>POST /api/v1/machines/enrolment-token</code>.</li>
+<li>Your <strong>account’s token</strong>, the one that also registers your command lines, enrols a machine
+of your own, which you alone use and nobody is granted. Ask for it with
+<code>POST /api/v1/account/enrolment-token</code>.</li>
+</ul>
+<p>To add a machine to a <a href="server.html#machines">server</a>:</p>
+<ol>
+<li>
+<p>Ask the server for the token, as an admin for the system’s or as yourself for your
+account’s. It is shown once.</p>
+<pre><code class="language-sh">curl -X POST https://skyhook.example/api/v1/account/enrolment-token \
+  -H "Authorization: Bearer $TOKEN"
+</code></pre>
+</li>
+<li>
+<p>On the machine, take the daemon from the server with the token, which
+<a href="server.html#downloading-the-daemon">hands out</a> the one of its own version, and start it with
+the server’s URL and the token.</p>
+<pre><code class="language-sh">export SKYHOOK_SERVER=https://skyhook.example SKYHOOK_ENROLMENT_TOKEN=...
+curl -fLo skyhook-daemon "$SKYHOOK_SERVER/download/daemon/linux-x86_64" \
+  -H "Authorization: Bearer $SKYHOOK_ENROLMENT_TOKEN"
+chmod +x skyhook-daemon
+./skyhook-daemon
+</code></pre>
+<p>The daemon prints the machine’s key, and <code>connected as &lt;name&gt;</code> once the server has enrolled
+it and holds its connection, with the name the server lists the machine by.</p>
+</li>
+<li>
+<p>The machine is now among the server’s machines, <code>GET /api/v1/machines</code>, with the key the
+daemon printed, under the name it asked for; if another enrolled machine of its owner has
+that name, the daemon is <a href="server.html#machine-names">refused</a> instead. A machine of your own is yours to use
+from now on. A system machine no account can use yet; an admin grants it to those that are
+to.</p>
+<pre><code class="language-sh">curl -X PUT https://skyhook.example/api/v1/machines/1/grants/alice \
+  -H "Authorization: Bearer $TOKEN"
+</code></pre>
+</li>
+</ol>
+<p>From then on the key alone admits the machine, so remove the token from the daemon’s
+environment. Asking the server for a new token leaves enrolled machines as they are, and the
+token before it enrols nothing more; a change of an account’s password ends that account’s
+token too. The daemon presents the token only until the server first admits it, and does not
+pass it on to the commands sessions run.</p>
+<h2 id="what-the-daemon-reports"><a class="header" href="#what-the-daemon-reports">What the daemon reports</a></h2>
+<p>The daemon writes plain lines to standard error when something changes:</p>
+<pre><code class="language-text">skyhook-daemon: this machine's key is 5b308be66d95dec6707ef9ff90ed8de8823de03c176176194893c5c0d1c768ea
+skyhook-daemon: connecting to https://skyhook.example/
+skyhook-daemon: not connected: Connection refused (os error 111); trying again
+skyhook-daemon: connected as build-7
+</code></pre>
+<p>While it is not connected it keeps trying, waiting up to 30 seconds between attempts. It names
+each reason once, not once for each attempt. Sessions it is already serving go on meanwhile.</p>
+<p>It stops with exit status 1 when it cannot go on until someone acts: its environment or its key
+file cannot be used, or the server refuses it. Its last line says which:</p>
+<ul>
+<li><strong>Not enrolled.</strong> The server does not know the machine’s key, and the daemon presented no
+enrolment token or one the server does not accept. Set <code>SKYHOOK_ENROLMENT_TOKEN</code> to a
+current token, the system’s or your account’s, and start the daemon again.</li>
+<li><strong>Name taken.</strong> Another enrolled machine of the same owner on the server has the name the
+daemon asked for, so it was not enrolled. Set <code>SKYHOOK_NAME</code> to a name none of them has, or
+have that machine revoked or renamed, and start the daemon again.</li>
+<li><strong>Revoked.</strong> The machine was revoked on the server, by an admin or, for a machine of an
+account’s own, by that account, which told the daemon so, dropped its connection and refuses
+its key from then on. No token enrols a revoked key again until the revoked machine is deleted. To
+bring the machine back as a new one, remove <code>daemon.key</code> and enrol; a revoked machine’s
+<a href="server.html#machine-names">name</a> is free, so it can ask for the old one.</li>
+<li><strong>Already connected.</strong> Another daemon with the machine’s key is connected to the server and
+answers it, so the machine is served and this daemon is not wanted. A daemon whose connection
+has stopped answering, as one on a machine whose network is gone, is taken for lost instead,
+and the new one comes in. A daemon that is stopping still answers until it has exited, so
+start the daemon that replaces it only once it has.</li>
+<li><strong>Out of date.</strong> The daemon and the server are of different versions, and the line names
+both, as the server’s list of machines does. A server refuses a daemon of another version
+than its own, so nothing runs on the machine, and it is no target of a session, until the
+<code>skyhook-daemon</code> of the server’s version is installed, which the server hands out. The
+machine keeps its key and its enrolment.</li>
+<li><strong>Signature not verified.</strong> <code>SKYHOOK_SERVER</code> is not the URL the server knows itself by.</li>
+</ul>
+<p>On SIGTERM or SIGINT, or Ctrl-C on Windows, the daemon tells the server it is
+stopping; a second one ends it at once, as killing it would. The
+server starts nothing more on the machine, stops the sessions rooted there as their quit would,
+their viewers told “This session stopped: its machine’s daemon stopped; continue it once the
+machine is back”, and stops what other sessions run there through their targets; each session’s
+stream ends once what ran on it has, and the server then closes the daemon’s connection. The
+daemon exits with status 0 once that is done and every session’s process is gone. Asked to
+stop while it is not connected, it connects again at once to tell the server, as long as a
+session’s stream is still served, and exits as soon as none is. The sessions it stopped wait, interrupted, until someone
+continues them once the daemon is back. A session’s process does not depend on that: if the
+daemon is killed instead, each process stops the commands it started and exits.</p>
+<h2 id="running-it-under-systemd"><a class="header" href="#running-it-under-systemd">Running it under systemd</a></h2>
+<p>Sessions’ tools run as the unit’s <code>User</code>. Exit status 1 means the daemon needs someone to act,
+so the unit does not restart it then.</p>
+<pre><code class="language-ini">[Unit]
+Description=Skyhook daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=skyhook
+Environment=SKYHOOK_SERVER=https://skyhook.example
+Environment=SKYHOOK_STATE_DIR=/var/lib/skyhook
+# Holds SKYHOOK_ENROLMENT_TOKEN=... until the machine is enrolled; readable by root only.
+EnvironmentFile=-/etc/skyhook/daemon.env
+StateDirectory=skyhook
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/skyhook-daemon
+KillMode=mixed
+Restart=on-failure
+RestartPreventExitStatus=1
+
+[Install]
+WantedBy=multi-user.target
+</code></pre>
+<p><code>KillMode=mixed</code> sends the stop signal to the daemon alone, which then ends its sessions in
+order. A service manager or container runtime kills a daemon still stopping when its stop
+timeout ends, here the unit’s <code>TimeoutStopSec</code>, which it inherits from the manager unless it
+sets one. That ends the daemon, its sessions and their commands at once, and the server finds
+the machine offline rather than stopped in order. The timeout is the deployment’s to raise
+where sessions take longer to stop.</p>
+<h2 id="running-it-in-a-container"><a class="header" href="#running-it-in-a-container">Running it in a container</a></h2>
+<p><code>just image</code> builds the daemon as a container image, <code>skyhook-daemon</code>, tagged with its version,
+such as <code>skyhook-daemon:0.8.0</code>, and <code>latest</code>; see
+<a href="../development/setup.html#release-builds">release builds</a>. The image is built for <code>linux/amd64</code>
+or <code>linux/arm64</code>. It holds <code>/bin/skyhook-daemon</code>, statically linked, and an empty <code>/state</code> that
+its user alone can use, and nothing else, and sets <code>SKYHOOK_STATE_DIR</code> to <code>/state</code>.</p>
+<p>Sessions’ tools run inside the daemon’s container: they work on its files and run its programs.
+The image has no program but the daemon, so a session on a container of it works on the
+directories mounted there and has no command to run. For sessions that are to build or test,
+copy the daemon into an image that carries the toolchain:</p>
+<pre><code class="language-dockerfile">FROM docker.io/library/debian:trixie-slim
+RUN apt-get update \
+    &amp;&amp; apt-get install --yes --no-install-recommends build-essential ca-certificates git \
+    &amp;&amp; rm -rf /var/lib/apt/lists/*
+COPY --from=skyhook-daemon /bin/skyhook-daemon /usr/local/bin/skyhook-daemon
+RUN install -d -m 700 /state
+ENV SKYHOOK_STATE_DIR=/state
+ENTRYPOINT ["/usr/local/bin/skyhook-daemon"]
+</code></pre>
+<p>A container of either image is started alike:</p>
+<pre><code class="language-sh">docker run --detach --init --name build-7 --hostname build-7 \
+  --volume build-7-state:/state \
+  --volume /srv/build-7:/work \
+  --env SKYHOOK_SERVER=https://skyhook.example \
+  --env SKYHOOK_ENROLMENT_TOKEN=... \
+  skyhook-daemon
+</code></pre>
+<p><code>--init</code> starts the runtime’s init as the container’s first process, with the daemon under it: a
+container’s first process must reap the processes left to it, such as a command’s background
+child once its shell exits, and the daemon does not.</p>
+<p>The volume at <code>/state</code> keeps <a href="#the-machines-key">the machine’s key</a>, so a container that
+replaces this one is the same machine to the server. Without the volume, every new container is
+a machine the server does not know. A new volume takes the image’s <code>/state</code> as it is first
+mounted, private to the container’s user; one made elsewhere must be as private. Sessions run
+as the container’s user, so they can read <code>/state/daemon.key</code>, as <a href="#the-machines-key">the machine’s
+key</a> says of every machine. The container’s host name is the name the server lists the
+machine by unless <code>SKYHOOK_NAME</code> gives another. Once the server has enrolled the machine, start
+its containers without <code>SKYHOOK_ENROLMENT_TOKEN</code>.</p>
+<p>What the daemon <a href="#what-the-daemon-reports">reports</a> is the container’s log, and stopping the
+container stops the daemon as SIGTERM does, within the container’s stop timeout (<code>docker run --stop-timeout</code>), as <a href="#running-it-under-systemd">under systemd</a>.</p>
+<h2 id="running-it-on-windows"><a class="header" href="#running-it-on-windows">Running it on Windows</a></h2>
+<p>The daemon is an ordinary console program, not a Windows service. Run it as the user whose
+access sessions should have:</p>
+<pre><code class="language-powershell">$env:SKYHOOK_SERVER = "https://skyhook.example"
+$env:SKYHOOK_ENROLMENT_TOKEN = "..."   # only until the machine is enrolled
+&amp; "C:\Program Files\Skyhook\skyhook-daemon.exe"
+</code></pre>
+<p>To have it start with the user’s logon, store its configuration in the user’s environment and
+register a scheduled task with no time limit:</p>
+<pre><code class="language-powershell">[Environment]::SetEnvironmentVariable("SKYHOOK_SERVER", "https://skyhook.example", "User")
+$action = New-ScheduledTaskAction -Execute "C:\Program Files\Skyhook\skyhook-daemon.exe"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero)
+Register-ScheduledTask -TaskName "Skyhook daemon" -Action $action -Trigger $trigger -Settings $settings
+</code></pre>
+<p>However the daemon ends on Windows, Ctrl-C or the task being ended, every session’s process and
+the commands it started end with it.</p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../guide/execution-targets.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../guide/instructions-and-skills.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../guide/execution-targets.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../guide/instructions-and-skills.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>

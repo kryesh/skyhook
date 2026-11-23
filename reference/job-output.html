@@ -35,10 +35,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fecfc78c.js";
+            window.path_to_searchindex_js = "../searchindex-0c801cba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-26aae551.js"></script>
+        <script src="../toc-37275f6f.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -430,7 +430,8 @@ enter, or one whose path is not Unicode, is refused rather than used. <strong>Sp
 of a session and Skyhook never
 removes them</strong>, neither when a session ends nor later: delete the directory when its contents
 are no longer wanted. A session opens, resumes and replays without them.</p>
-<p>The TUI’s job card shows each field kept in a file, as <code>&lt;field&gt; · file on &lt;target&gt; · &lt;bytes&gt; bytes</code> with the file’s path under it, to open there.</p>
+<p>The TUI’s job card shows each field kept in a file, as <code>&lt;field&gt; · file on &lt;machine&gt; · &lt;bytes&gt; bytes</code> with the file’s path under it, to open there. The machine is <code>the session host</code>, or the
+name of the target holding the file.</p>
 <p>When the directory cannot be created or written, the call that needed the file fails, and the
 session goes on: a <code>fetch</code> fails; a command’s call fails with the
 output it had sent; a stream to the session host fails its call with the 4 MiB it had, marked
@@ -478,9 +479,9 @@ the caller would ask, so a grant held for the file answers it and a resumed sess
 none, asks again. Any other <code>read</code> that names a file in a spill directory is an ordinary read of
 a path outside the workspace.</p>
 <p>A file on a target is on the machine the call reached: the target, and every target its
-connection passed through, as the session defined them then. Those definitions are the
-session’s own, kept through a resume whatever the configuration says since. Once <code>target_add</code>
-redefines one of them the same name may reach another machine, so a field kept in a file there
+connection passed through, as the session defined them then. Once <code>target_add</code>, or the
+configuration a session resumes under, redefines one of them the same name may reach another
+machine, so a field kept in a file there
 reads as <code>saved output for &lt;field&gt; is no longer available</code>, and a <code>fetch</code> body’s path there is
 a path like any other.</p>
 <p>Saved bytes that cannot be read, because a file is gone, cannot be opened or read, is no longer
@@ -489,7 +490,8 @@ a regular file, holds less than was saved, or its target cannot be reached, fail
 shows a command’s stream or a referenced file from what the session holds, and a session-host
 field as empty, listed in <code>presentation.captures</code> as incomplete. The job card shows why a
 session-host file cannot be read (<code>not found</code>, <code>permission denied</code>, <code>not a regular file</code>,
-<code>shorter than was saved</code>).</p>
+<code>shorter than was saved</code>). A session-host file that fails while a read is under way fails that
+read, preview included, the same way; the next read shows the field as empty.</p>
 <h2 id="persistence-and-live-output"><a class="header" href="#persistence-and-live-output">Persistence and live output</a></h2>
 <p>Reads are repeatable and survive session resume, except where a <a href="#spill-files">spill file</a> was
 changed or removed since. Finished jobs with retained partial output have

@@ -35,10 +35,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fecfc78c.js";
+            window.path_to_searchindex_js = "../searchindex-0c801cba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-26aae551.js"></script>
+        <script src="../toc-37275f6f.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -213,23 +213,27 @@ unreachable—not on authentication, protocol, or other server errors. <code>cwd
 resolved against the directory of the source configuration file that defines the value, not the
 agent workspace. Each server entry comes whole from one file, so a user server’s <code>cwd</code> is relative to
 the user file’s directory and a workspace server’s to <code>&lt;workspace&gt;/.skyhook</code>. Without <code>cwd</code>, the
-command runs in the session workspace, whichever file defines the server; MCP commands always run on
-the session host, never on a remote target. Timeouts must be positive
+command runs in the session workspace, whichever file defines the server. Timeouts must be positive
 whole seconds. Unknown settings and invalid transport combinations are rejected. Environment
 values must be strings; quote numeric-looking values such as <code>WORKERS: "4"</code>.</p>
+<p>A server runs where the session’s root agent works, never on another
+<a href="../guide/execution-targets.html">execution target</a>: its command starts on that machine, and its
+endpoint is reached from it, on its network, with its proxy settings and the certificates it
+trusts, so a <code>url</code> naming <code>localhost</code> means that machine. For a session the terminal
+applications run themselves, that is the machine they run on.</p>
 <p>HTTP <code>headers</code> maps header names to <a href="authentication.html#credentials">credentials</a>: a literal,
 <code>{env: NAME}</code>, <code>{command: "..."}</code> or <code>{command: ["program", "arg"]}</code>, or <code>{file: path}</code>. The
 complete value is sent as the header (for example, <code>MY_MCP_AUTHORIZATION</code> can contain
 <code>Bearer ...</code>). Invalid or repeated header names, blank values and invalid literals are refused with
-the configuration. An environment value is read, a command run and a file read when the connection
-starts; a missing, blank or invalid value, or a failed command or unreadable file, prevents that
-server’s connection from starting. Prefer <code>env</code>, <code>command</code> or <code>file</code> for secrets, and do not put
+the configuration. An environment value is read, a command run and a file read where the server
+runs, once, when the connection starts; a missing, blank or invalid value, or a failed command or
+unreadable file, prevents that server’s connection from starting. Prefer <code>env</code>, <code>command</code> or <code>file</code> for secrets, and do not put
 them in <code>start_command</code> arguments or literal <code>env</code> values.</p>
 <h2 id="trust-and-permissions"><a class="header" href="#trust-and-permissions">Trust and permissions</a></h2>
 <p><strong>Trust boundary:</strong> configured startup commands are trusted configuration, including commands
 from a workspace <code>.skyhook/config.yaml</code> overlay. Review workspace config before use. They run during
-session startup without a model tool-approval prompt, only on the local root/session host—not on
-selected remote targets. Only configure commands and endpoints you trust. Child agents share the
+session startup without a model tool-approval prompt, only where the session’s root agent
+works—not on selected remote targets. Only configure commands and endpoints you trust. Child agents share the
 session’s MCP connections rather than starting their own servers.</p>
 <p>The session must hold the global <strong><code>mcp</code> capability</strong> before any MCP server is launched or contacted,
 and before any MCP tool can be exposed or invoked. Each server’s <code>capabilities</code> sequence defaults to
@@ -241,10 +245,18 @@ JavaScript access. Servers whose requirements exceed the session’s capabilitie
 or launched at all.
 Nonempty lists also request those permissions through the normal approval policy, scoped to the
 MCP server/tool rather than a filesystem workspace. The implicit global <code>mcp</code> requirement is
-availability-only and introduces no approval prompt. <code>approve_all</code> never bypasses missing
+availability-only and introduces no approval prompt. The <code>allow</code> approval mode never bypasses missing
 capabilities. <strong>An omitted or empty per-server list requires only global <code>mcp</code> and produces no
 permission prompt.</strong> MCP transports do not implicitly require <code>exec</code> or <code>network</code>; startup
 commands and endpoints remain trusted host configuration.</p>
+<h2 id="servers-a-session-gets"><a class="header" href="#servers-a-session-gets">Servers a session gets</a></h2>
+<p>A session the terminal applications run themselves gets every configured server. On a
+<a href="../guide/server.html#mcp-servers-per-session">server</a>, each new session gets the servers its
+front end names, starting from those on for the account, and keeps them when it is resumed.
+A server a session does not get is no part of it: its tools, and its name, are never shown to
+the model. The keys that turn a server off for an account, <code>default</code> on a server entry and
+<code>mcp_defaults</code>, belong to the server’s layers alone; a configuration file that sets either is
+refused where it does.</p>
 <h2 id="using-imported-tools"><a class="header" href="#using-imported-tools">Using imported tools</a></h2>
 <p>Skyhook imports <strong>tools only</strong>, not MCP prompts or resources. At startup it initializes each server
 and discovers its tools, then freezes that catalog for the session lifetime; later catalog-change

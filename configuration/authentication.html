@@ -35,10 +35,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fecfc78c.js";
+            window.path_to_searchindex_js = "../searchindex-0c801cba.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-26aae551.js"></script>
+        <script src="../toc-37275f6f.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -208,10 +208,12 @@ drive root such as <code>C:\</code>, or a <code>\\server\share</code> path, on W
 directory); the file must be a regular file of at most 4 KiB, owned by you and accessible to
 nobody else (<code>chmod 600</code>), and hold UTF-8 text that is not blank. On Windows, as OpenSSH for
 Windows requires of private keys, the file’s owner and everyone its access list allows must be
-you, SYSTEM, Administrators or TrustedInstaller. Errors name the setting, the kind of source
-(and an environment variable’s name) and its problem, such as
-<code>api_key from env PROXY_TOKEN: not set</code>, never the value, a command’s text or output, or a file’s
-contents.</p>
+you, SYSTEM, Administrators or TrustedInstaller.</p>
+<p>A credential that cannot be read, or whose value no header can carry, fails naming only the
+entry it belongs to, such as <code>provider `work` could not be initialized: its credential could not be read</code>, whoever reads the failure: never its source (a variable’s name, a file’s path or a
+command), what a command printed, or the value. To find out why, check that entry’s credentials
+where they are read: that each variable is set, each command succeeds and prints the value, and
+each file meets the rules above.</p>
 <pre><code class="language-yaml">providers:
   anthropic:
     codec: "messages"
