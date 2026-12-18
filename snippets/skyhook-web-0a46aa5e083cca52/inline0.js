@@ -1,0 +1,1 @@
+export function highlighter() { return import(new URL('../../editor/highlight.js', import.meta.url).href); }

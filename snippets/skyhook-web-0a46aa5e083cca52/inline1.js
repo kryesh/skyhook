@@ -1,0 +1,1 @@
+export function editor() { return import(new URL('../../editor/editor.js', import.meta.url).href); }
