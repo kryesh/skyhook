@@ -1,12 +1,13 @@
 //! Configuration documents layered: each a node tree that remembers where it was written,
 //! merged by the named entries of the schema the result is decoded as
 //! ([`named_keys`](skyhook_base::decode::named_keys)). A host layers whatever it keeps its
-//! documents in by this one rule, and every value it decodes knows the layer that wrote
-//! it.
+//! documents in by the one rule every configuration file is laid over another by
+//! ([`lay`]), and every value it decodes knows the layer that wrote it.
 
 use skyhook_base::decode::{
-    Context, Decode, Diagnostics, Entry, Layer, Map, Node, Reach, Source, Value,
+    Bound, Context, Decode, Diagnostics, Entry, Layer, Map, Node, Reach, Source, Value,
 };
+use skyhook_config::file::lay;
 
 use super::{Refused, check::process_in};
 
@@ -20,11 +21,12 @@ pub struct Written {
 
 /// The layers overlaid so far: each value still knows the document and the layer that
 /// wrote it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Merged {
     entries: Map,
     /// Where the last layer starts, which a refusal of the whole document names.
     at: Option<Source>,
+    bound: Vec<Bound>,
 }
 
 impl Merged {
@@ -33,31 +35,51 @@ impl Merged {
     /// place, and entries of other names are retained. Any other top-level value, a map
     /// included, replaces the value before it.
     pub fn overlay(&mut self, written: Written, named: &[&str]) {
-        let Written {
-            entries,
-            mut at,
-            layer,
-        } = written;
-        at.layer = layer;
+        let mut at = written.at.clone();
+        at.layer = written.layer;
         self.at = Some(at);
-        for (key, mut entry) in entries {
-            entry.at.layer = layer;
-            entry.value.place(&mut |at| at.layer = layer);
-            let named = named.contains(&key.as_str());
-            let held = self.entries.get_mut(&key).map(|held| &mut held.value);
-            match (held, entry.value.value) {
-                (Some(Value::Map(held)), Value::Map(overlay)) if named => {
-                    overlay
-                        .into_iter()
-                        .for_each(|(name, named)| held.insert(name, named));
-                }
-                (_, value) => {
-                    let at = entry.value.at;
-                    let value = Node { value, at };
-                    self.entries.insert(key, Entry { value, ..entry });
-                }
+        lay(&mut self.entries, written.entries, written.layer, named);
+    }
+
+    /// Overlay `written` as the document the keys `within` lead to within this one, by
+    /// the rule [`overlay`](Self::overlay) lays a document over another: each of its
+    /// layers sets the document's settings one at a time, as it sets the outer
+    /// document's, rather than replacing the document whole.
+    pub fn overlay_within(&mut self, within: &[&str], written: Written, named: &[&str]) {
+        let mut entries = &mut self.entries;
+        for key in within {
+            if !matches!(
+                entries.get(key),
+                Some(Node {
+                    value: Value::Map(_),
+                    ..
+                })
+            ) {
+                let at = Source {
+                    layer: written.layer,
+                    ..written.at.clone()
+                };
+                let value = Node {
+                    value: Value::Map(Map::default()),
+                    at: at.clone(),
+                };
+                entries.insert((*key).to_owned(), Entry { at, value });
             }
+            let Some(Node {
+                value: Value::Map(inner),
+                ..
+            }) = entries.get_mut(key)
+            else {
+                unreachable!("the key was just given a mapping");
+            };
+            entries = inner;
         }
+        lay(entries, written.entries, written.layer, named);
+    }
+
+    /// Read what `bound` leads to on its machine alone, as the decode reads it.
+    pub fn bind(&mut self, bound: Bound) {
+        self.bound.push(bound);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -66,7 +88,8 @@ impl Merged {
 
     /// The merged document as `T`, refusing what `check` refuses of it, each where it is
     /// written, and whatever a value its user's layer writes has the decoding process
-    /// consult beyond `reach`. Defaults apply here, to what the layers left unset.
+    /// consult beyond `reach` but where it is [bound](Self::bind). Defaults apply here, to
+    /// what the layers left unset.
     pub fn decode<T: Decode>(
         &self,
         reach: Reach,
@@ -76,7 +99,7 @@ impl Merged {
             value: Value::Map(self.entries.clone()),
             at: self.at.clone().unwrap_or(Source::START),
         };
-        process_in(&root, Context::reaching(reach), check)
+        process_in(&root, Context::reaching(reach, self.bound.clone()), check)
     }
 }
 
@@ -86,7 +109,7 @@ mod tests {
     use indexmap::IndexMap;
     use std::path::Path;
 
-    #[derive(Debug, Decode)]
+    #[derive(Debug, serde::Serialize, Decode)]
     #[serde(default)]
     struct Example {
         models: IndexMap<String, Named>,
@@ -106,10 +129,11 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Decode)]
+    #[derive(Debug, serde::Serialize, Decode)]
     struct Named {
         value: usize,
         note: Option<String>,
+        #[serde(skip)]
         #[decode(source)]
         source: Source,
     }
@@ -184,6 +208,32 @@ providers:
         assert_eq!(names(&config.providers), ["replacement"]);
         let replacement = &config.providers["replacement"];
         assert_eq!(&*written(replacement), Path::new("workspace"));
+    }
+
+    /// A document within another, by its name, is laid over the one before it a setting
+    /// at a time as the outer document is, and the others of its kind are kept.
+    #[test]
+    fn a_document_within_is_laid_over_one_setting_at_a_time() {
+        #[derive(Debug, Default, Decode)]
+        #[serde(default)]
+        struct Outer {
+            within: IndexMap<String, Example>,
+        }
+        let named = ["models"];
+        let mut merged = Merged::default();
+        let first = "limit: 2\nmodels:\n  retained: {value: 1}\n  changed: {value: 2}\n";
+        merged.overlay_within(&["within", "a"], layer("user", first), &named);
+        let second = "models:\n  changed: {value: 20}\n";
+        merged.overlay_within(&["within", "a"], layer("workspace", second), &named);
+        merged.overlay_within(&["within", "b"], layer("workspace", "limit: 3\n"), &named);
+        let outer: Outer = merged.decode(Reach::Process, |_| Vec::new()).unwrap();
+        let a = &outer.within["a"];
+        assert_eq!(
+            (a.limit, names(&a.models)),
+            (2, vec!["retained", "changed"])
+        );
+        assert_eq!(a.models["changed"].value, 20);
+        assert_eq!(outer.within["b"].limit, 3);
     }
 
     /// Each provider is of the layer that wrote it.

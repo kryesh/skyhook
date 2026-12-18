@@ -10,7 +10,10 @@ use super::{
     Document, IndexEntry, TestFolder,
     prose::{block as authored, flat, label, line},
 };
-use crate::store::{ArtifactRole, Hardening, HardeningReason, ReportedTest, TestResult};
+use crate::store::{
+    ArtifactRole, Hardening, HardeningReason, PremiseRef, PremiseScope, ReportedTest, Reporting,
+    Status, TestResult,
+};
 
 /// Flat YAML front matter of scalar `fields`.
 fn front_matter(fields: &[(&str, String)]) -> String {
@@ -71,6 +74,18 @@ fn result(test: &ReportedTest) -> String {
     }
 }
 
+/// `premises` by id and title, a deployment premise marked as one where `marked`.
+fn premises(premises: &[PremiseRef], marked: bool) -> String {
+    let named: Vec<_> = (premises.iter())
+        .map(|premise| {
+            let deployment = marked && premise.scope == PremiseScope::Deployment;
+            let mark = if deployment { " (deployment)" } else { "" };
+            format!("{} {}{mark}", premise.id, line(&premise.title))
+        })
+        .collect();
+    named.join("; ")
+}
+
 pub(super) fn readme(document: &Document) -> String {
     let headline = document.headline;
     let mut fields = vec![
@@ -79,15 +94,23 @@ pub(super) fn readme(document: &Document) -> String {
         ("finding", document.finding.to_string()),
         ("severity", document.severity.to_string()),
         ("headline", headline.candidate.to_string()),
+        ("status", headline.state.to_string()),
         ("confidence", headline.confidence.to_string()),
     ];
     if let Some(cwe) = document.cwe {
         fields.push(("cwe", format!("CWE-{cwe}")));
     }
     let mut text = front_matter(&fields);
+    let unestablished = match headline.unproven() {
+        true => {
+            " No scenario of this root flaw is established: every one stands unproven, and \
+             the severity and score are the impact if the premises their rows name hold."
+        }
+        false => "",
+    };
     let _ = write!(
         text,
-        "# {}\n\nRoot flaw {}, severity {}. Headline: candidate {}, {} ({:.1}), {}. \
+        "# {}\n\nRoot flaw {}, severity {}. Headline: candidate {}, {} ({:.1}), {}, {}.{} \
          Machine-readable: [finding.json](finding.json); all reports: \
          [index](../index.md).\n\n## Scenarios\n\n",
         line(document.title),
@@ -96,7 +119,9 @@ pub(super) fn readme(document: &Document) -> String {
         headline.candidate,
         headline.severity,
         headline.score,
+        headline.state,
         headline.confidence,
+        unestablished,
     );
     let header = &[
         "Candidate",
@@ -115,15 +140,17 @@ pub(super) fn readme(document: &Document) -> String {
             let actions: Vec<_> = (scenario.actions.iter())
                 .map(|action| format!("{} {}", action.path, line(&action.title)))
                 .collect();
-            let state = match scenario.conditions.is_empty() {
-                true => scenario.state.to_string(),
-                false => {
-                    let premises: Vec<_> = (scenario.conditions.iter())
-                        .map(|premise| format!("{} {}", premise.id, line(&premise.title)))
-                        .collect();
-                    format!("{} on {}", scenario.state, premises.join("; "))
+            let (unsettled, conditions) = (&scenario.unsettled, &scenario.conditions);
+            let mut state = match scenario.state {
+                Status::Unproven if !unsettled.is_empty() => {
+                    vec![format!("unproven on {}", premises(unsettled, true))]
                 }
+                Status::Conditional if !conditions.is_empty() => Vec::new(),
+                state => vec![state.to_string()],
             };
+            if !conditions.is_empty() {
+                state.push(format!("conditional on {}", premises(conditions, false)));
+            }
             let test = match &scenario.test {
                 Some(test) => format!(
                     "[test {}](test-{}/test.md) {}",
@@ -140,7 +167,7 @@ pub(super) fn readme(document: &Document) -> String {
                 code(&scenario.vector.to_string()),
                 format!("{:.1}", scenario.vector.score()),
                 scenario.severity.to_string(),
-                state,
+                state.join("; "),
                 scenario.confidence.to_string(),
                 test,
             ]
@@ -216,59 +243,172 @@ pub(super) fn test(document: &Document, folder: &TestFolder) -> String {
     text
 }
 
-pub(super) fn index(entries: &[IndexEntry], hardening: usize) -> String {
+pub(super) fn index(entries: &[IndexEntry], snapshot: &Reporting) -> String {
+    let limits = &snapshot.limits;
+    let hardening = snapshot.hardening.len();
+    let (unproven, findings): (Vec<&IndexEntry>, Vec<_>) =
+        (entries.iter()).partition(|entry| entry.headline.unproven());
     let mut text = front_matter(&[
         ("type", "index".to_owned()),
-        ("reports", entries.len().to_string()),
+        ("findings", findings.len().to_string()),
+        ("unproven", unproven.len().to_string()),
+        ("pending", snapshot.pending.len().to_string()),
+        ("stale", snapshot.stale.len().to_string()),
         ("hardening", hardening.to_string()),
     ]);
     let _ = write!(
         text,
-        "# Reports\n\n{} current reports, one per root flaw. Machine-readable: \
+        "# Reports\n\n{} findings and {} unproven reports, one per root flaw. Machine-readable: \
          [index.json](index.json).\n\n",
-        entries.len()
+        findings.len(),
+        unproven.len()
     );
+    if !snapshot.pending.is_empty() || !snapshot.stale.is_empty() {
+        let _ = write!(
+            text,
+            "Root flaws without a current report: {} pending, {} stale. These have no report \
+             folder and are not counted above.\n\n",
+            snapshot.pending.len(),
+            snapshot.stale.len()
+        );
+    }
     if hardening > 0 {
         let _ = write!(
             text,
-            "[Hardening](hardening.md): {hardening} confirmed flaws no report covers, with no \
+            "[Hardening](hardening.md): {hardening} confirmed flaws no finding covers, with no \
              chain found or chains validated below the reporting threshold.\n\n"
         );
     }
-    if entries.is_empty() {
-        return text;
-    }
-    let header = &[
-        "Root flaw",
-        "Report",
-        "Severity",
-        "Headline",
-        "Headline severity",
-        "Headline score",
-        "Headline status",
-        "Confidence",
-    ];
-    let rows = (entries.iter())
-        .map(|entry| {
-            let headline = entry.headline;
-            vec![
-                entry.root.to_string(),
-                format!("[{}]({})", label(entry.title), entry.report),
-                entry.severity.to_string(),
-                format!("candidate {}", headline.candidate),
-                headline.severity.to_string(),
-                format!("{:.1}", headline.score),
-                headline.state.to_string(),
-                headline.confidence.to_string(),
-            ]
-        })
-        .collect();
-    let table = skyhook::product::text::Table {
-        header,
-        numeric_from: header.len(),
-        rows,
+    let table = |text: &mut String, header: &[&str], rows| {
+        let table = skyhook::product::text::Table {
+            header,
+            numeric_from: header.len(),
+            rows,
+        };
+        table.markdown(text);
+        text.push('\n');
     };
-    table.markdown(&mut text);
+    let report = |entry: &IndexEntry| format!("[{}]({})", label(entry.title), entry.report);
+    if !findings.is_empty() {
+        text.push_str("## Findings\n\n");
+        let rows = (findings.iter())
+            .map(|entry| {
+                let headline = entry.headline;
+                vec![
+                    entry.root.to_string(),
+                    report(entry),
+                    entry.severity.to_string(),
+                    format!("candidate {}", headline.candidate),
+                    headline.severity.to_string(),
+                    format!("{:.1}", headline.score),
+                    headline.state.to_string(),
+                    headline.confidence.to_string(),
+                ]
+            })
+            .collect();
+        let header = [
+            "Root flaw",
+            "Report",
+            "Severity",
+            "Headline",
+            "Headline severity",
+            "Headline score",
+            "Headline status",
+            "Confidence",
+        ];
+        table(&mut text, &header, rows);
+    }
+    if !unproven.is_empty() {
+        text.push_str(
+            "## Unproven\n\nRoot flaws whose scenarios all stand unproven, each resting on an \
+             undecided premise its report names. None is a finding: the severity and score are \
+             the impact if those premises hold.\n\n",
+        );
+        let rows = (unproven.iter())
+            .map(|entry| {
+                vec![
+                    entry.root.to_string(),
+                    report(entry),
+                    entry.severity.to_string(),
+                    format!("candidate {}", entry.headline.candidate),
+                    format!("{:.1}", entry.headline.score),
+                ]
+            })
+            .collect();
+        let header = [
+            "Root flaw",
+            "Report",
+            "Severity",
+            "Headline",
+            "Headline score",
+        ];
+        table(&mut text, &header, rows);
+    }
+    for (heading, about, roots) in [
+        (
+            "Pending",
+            "No report has been written for these roots.",
+            &snapshot.pending,
+        ),
+        (
+            "Stale",
+            "The recorded reports no longer match these roots' scenarios.",
+            &snapshot.stale,
+        ),
+    ] {
+        if roots.is_empty() {
+            continue;
+        }
+        let _ = write!(text, "## {heading}\n\n{about}\n\n");
+        let rows = roots
+            .iter()
+            .map(|entry| {
+                let others: Vec<_> = entry.other_flaws.iter().map(ToString::to_string).collect();
+                vec![
+                    entry.root.to_string(),
+                    line(&entry.title),
+                    others.join(", "),
+                    if entry.unproven { "yes" } else { "no" }.to_owned(),
+                    entry.finding.map_or_else(String::new, |id| id.to_string()),
+                ]
+            })
+            .collect();
+        let header = [
+            "Root flaw",
+            "Title",
+            "Other flaws",
+            "All unproven",
+            "Finding ID",
+        ];
+        table(&mut text, &header, rows);
+    }
+    let _ = writeln!(text, "## Limits\n\n- Work: {}.", limits.summary.line());
+    if !limits.unworkable.is_empty() {
+        let phases: Vec<_> = limits.unworkable.iter().map(ToString::to_string).collect();
+        let _ = writeln!(
+            text,
+            "- This session's modes cannot work: {}. Work of a phase they cannot work is not \
+             owed, and without `test` no scenario is demonstrated.",
+            phases.join(", ")
+        );
+    }
+    if !limits.summary.asked.is_empty() {
+        let asked: Vec<_> = (limits.summary.asked.iter())
+            .map(|asked| format!("{} {}", asked.premise, line(&asked.title)))
+            .collect();
+        let _ = writeln!(
+            text,
+            "- Deployment premises still asked: {}.",
+            asked.join("; ")
+        );
+    }
+    if !limits.left_open.is_empty() {
+        let _ = writeln!(
+            text,
+            "- Deployment premises left open: {}.",
+            premises(&limits.left_open, false)
+        );
+    }
     text
 }
 
@@ -279,8 +419,8 @@ pub(super) fn hardening(flaws: &[Hardening]) -> String {
     ]);
     let _ = write!(
         text,
-        "# Hardening\n\n{} confirmed flaws no report covers: verified defects that are not \
-         reported. All reports: [index](index.md).\n",
+        "# Hardening\n\n{} confirmed flaws no finding covers: verified defects no validated, \
+         noted or conditional scenario reports. All reports: [index](index.md).\n",
         flaws.len()
     );
     let (unchained, below): (Vec<_>, Vec<_>) =
@@ -320,7 +460,7 @@ pub(super) fn hardening(flaws: &[Hardening]) -> String {
         &mut text,
         "No chain found",
         "confirmed flaws no validated candidate holds: no chain to an observable consequence \
-         was found, so they are not scored or tested.",
+         was established.",
         &["Flaw", "Title", "Location", "CWE", "Why no chain"],
         &unchained,
     );

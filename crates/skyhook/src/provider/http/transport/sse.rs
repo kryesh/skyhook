@@ -1,12 +1,10 @@
 //! SSE body streaming and byte framing, independent of HTTP retry policy.
 use super::{http_error, timeout_error};
-use futures_util::{
-    StreamExt,
-    stream::{self, BoxStream},
-};
+use bytes::{Buf, Bytes};
+use futures_util::stream::{self, BoxStream};
 use reqwest::Response;
 use skyhook_display::provider::{ProviderError, ProviderErrorKind::Protocol};
-use std::{collections::VecDeque, time::Duration};
+use std::time::Duration;
 
 const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) type SseStream = BoxStream<'static, Result<SseEvent, ProviderError>>;
@@ -17,94 +15,57 @@ pub(crate) struct SseEvent {
     pub data: String,
 }
 
-/// A stateful reader: each input, and the end of input, yields a batch of outputs.
-pub(crate) trait Batches: Send + 'static {
-    type Input: Send + 'static;
-    type Output: Send + 'static;
-
-    fn push(&mut self, input: Self::Input) -> Result<Vec<Self::Output>, ProviderError>;
-
-    fn finish(&mut self) -> Result<Vec<Self::Output>, ProviderError>;
-
-    /// Whether nothing more is read after `output`.
-    fn ends(_output: &Self::Output) -> bool {
-        false
-    }
-}
-
-/// `reader`'s outputs over `input`, in order. The stream ends after the first
-/// error, the input's or the reader's, or once an output ends it.
-pub(crate) fn flatten<B: Batches>(
-    input: BoxStream<'static, Result<B::Input, ProviderError>>,
-    reader: B,
-) -> BoxStream<'static, Result<B::Output, ProviderError>> {
-    let state = (input, reader, VecDeque::new(), false);
-    Box::pin(stream::unfold(
-        state,
-        |(mut input, mut reader, mut pending, mut done)| async move {
-            loop {
-                if let Some(output) = pending.pop_front() {
-                    done |= B::ends(&output);
-                    return Some((Ok(output), (input, reader, pending, done)));
-                }
-                if done {
-                    return None;
-                }
-                let batch = match input.next().await {
-                    Some(Ok(item)) => reader.push(item),
-                    Some(Err(error)) => Err(error),
-                    None => {
-                        done = true;
-                        reader.finish()
-                    }
-                };
-                match batch {
-                    Ok(outputs) => pending.extend(outputs),
-                    Err(error) => return Some((Err(error), (input, reader, pending, true))),
-                }
-            }
-        },
-    ))
-}
-
 pub(super) fn response_stream(response: Response, read_idle: Duration) -> SseStream {
-    let chunks = stream::unfold(response, move |mut response| async move {
-        let chunk = match tokio::time::timeout(read_idle, response.chunk()).await {
-            Err(_) => Err(timeout_error("read")),
-            Ok(Err(error)) => Err(http_error(error)),
-            Ok(Ok(Some(bytes))) => Ok(bytes),
-            Ok(Ok(None)) => return None,
+    let state = Some((response, SseParser::default(), Bytes::new()));
+    Box::pin(stream::try_unfold(state, move |state| async move {
+        let Some((mut response, mut parser, mut chunk)) = state else {
+            return Ok(None);
         };
-        Some((chunk, response))
-    });
-    flatten(Box::pin(chunks), SseParser::default())
+        loop {
+            // Yield before reading the next frame: it may be invalid, or this
+            // one may already end the response, even within a single chunk.
+            if let Some(event) = parser.next(&mut chunk)? {
+                return Ok(Some((event, Some((response, parser, chunk)))));
+            }
+            let next = tokio::time::timeout(read_idle, response.chunk())
+                .await
+                .map_err(|_| timeout_error("read"))?
+                .map_err(http_error)?;
+            match next {
+                Some(bytes) => chunk = bytes,
+                None => return Ok(parser.finish()?.map(|event| (event, None))),
+            }
+        }
+    }))
 }
 
 /// Byte framing before UTF-8 decoding supports codepoints and CRLF split across
 /// arbitrary network chunks. Comments and unknown SSE metadata are harmless.
 #[derive(Default)]
-pub(crate) struct SseParser {
+struct SseParser {
     line: Vec<u8>,
     event: Option<String>,
-    data: Vec<String>,
+    data: Option<String>,
     size: usize,
     skip_lf: bool,
     started: bool,
 }
+
 impl SseParser {
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, ProviderError> {
-        let mut events = Vec::new();
-        for &byte in bytes {
-            if self.skip_lf {
-                self.skip_lf = false;
-                if byte == b'\n' {
-                    continue;
-                }
+    fn next(&mut self, chunk: &mut Bytes) -> Result<Option<SseEvent>, ProviderError> {
+        while chunk.has_remaining() {
+            let byte = chunk.get_u8();
+            if std::mem::take(&mut self.skip_lf) && byte == b'\n' {
+                continue;
             }
             match byte {
                 b'\r' | b'\n' => {
-                    self.consume_line(&mut events)?;
                     self.skip_lf = byte == b'\r';
+                    let event = self.consume_line()?;
+                    self.line.clear();
+                    if event.is_some() {
+                        return Ok(event);
+                    }
                 }
                 _ => {
                     self.line.push(byte);
@@ -114,11 +75,11 @@ impl SseParser {
                 }
             }
         }
-        Ok(events)
+        Ok(None)
     }
-    fn consume_line(&mut self, events: &mut Vec<SseEvent>) -> Result<(), ProviderError> {
-        let bytes = std::mem::take(&mut self.line);
-        let line = std::str::from_utf8(&bytes)
+
+    fn consume_line(&mut self) -> Result<Option<SseEvent>, ProviderError> {
+        let line = std::str::from_utf8(&self.line)
             .map_err(|_| Protocol.error("invalid UTF-8 in SSE stream"))?;
         let line = if !self.started {
             self.started = true;
@@ -127,57 +88,45 @@ impl SseParser {
             line
         };
         if line.is_empty() {
-            self.dispatch(events);
-            return Ok(());
+            return Ok(self.dispatch());
         }
         if line.starts_with(':') {
-            return Ok(());
+            return Ok(None);
         }
         let (field, value) = line.split_once(':').unwrap_or((line, ""));
         let value = value.strip_prefix(' ').unwrap_or(value);
-        // Count framing too: an attacker must not bypass the memory bound with
-        // millions of empty data fields (each still allocates a vector entry).
+        // Count framing too, including empty data fields.
         self.size += line.len() + 1;
         if self.size > MAX_EVENT_BYTES {
             return Err(Protocol.error("SSE event exceeds size limit"));
         }
         match field {
             "event" => self.event = Some(value.to_owned()),
-            "data" => self.data.push(value.to_owned()),
+            "data" => match &mut self.data {
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
+                None => self.data = Some(value.to_owned()),
+            },
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
-    fn dispatch(&mut self, events: &mut Vec<SseEvent>) {
-        if !self.data.is_empty() {
-            events.push(SseEvent {
-                event: self.event.take(),
-                data: self.data.join("\n"),
-            });
-        }
-        self.event = None;
-        self.data.clear();
+
+    fn dispatch(&mut self) -> Option<SseEvent> {
         self.size = 0;
-    }
-}
-
-impl Batches for SseParser {
-    type Input = bytes::Bytes;
-    type Output = SseEvent;
-
-    fn push(&mut self, bytes: bytes::Bytes) -> Result<Vec<SseEvent>, ProviderError> {
-        SseParser::push(self, &bytes)
+        let event = self.event.take();
+        self.data.take().map(|data| SseEvent { event, data })
     }
 
-    fn finish(&mut self) -> Result<Vec<SseEvent>, ProviderError> {
-        let mut events = Vec::new();
+    // Providers sometimes omit the terminal blank line. Preserve the final
+    // payload; protocol decoders still require their own terminal event.
+    fn finish(mut self) -> Result<Option<SseEvent>, ProviderError> {
         if !self.line.is_empty() {
-            self.consume_line(&mut events)?;
+            self.consume_line()?;
         }
-        // Providers sometimes omit the terminal blank line. Preserve the final
-        // payload; protocol decoders still require their own terminal event.
-        self.dispatch(&mut events);
-        Ok(events)
+        Ok(self.dispatch())
     }
 }
 
@@ -193,29 +142,36 @@ mod tests {
     use reqwest::header::HeaderMap;
     use skyhook_display::provider::ProviderErrorKind;
 
-    #[test]
-    fn all_boundaries_multiline_utf8_crlf_bom_and_eof() {
-        let wire = "\u{feff}:comment\r\nevent: update\r\ndata: hé\r\ndata: world\r\n\r\ndata: tail";
-        let wire = wire.as_bytes();
-        for split in 0..=wire.len() {
-            let mut parser = SseParser::default();
-            let mut out = parser.push(&wire[..split]).unwrap();
-            out.extend(parser.push(&wire[split..]).unwrap());
-            out.extend(parser.finish().unwrap());
-            let out: Vec<_> = out
-                .into_iter()
-                .map(|event| (event.event, event.data))
-                .collect();
-            let update = (Some("update".to_owned()), "hé\nworld".to_owned());
-            assert_eq!(out, [update, (None, "tail".to_owned())]);
+    #[tokio::test]
+    async fn frames_before_eof_or_a_bad_frame_survive_every_chunk_boundary() {
+        let prefix =
+            "\u{feff}:comment\r\nevent: update\r\ndata: hé\r\ndata: world\r\n\r\ndata: tail";
+        for suffix in [&b""[..], b"\n\n\xff\n"] {
+            let wire = Bytes::from([prefix.as_bytes(), suffix].concat());
+            for split in 0..=wire.len() {
+                let chunks = [wire.slice(..split), wire.slice(split..)];
+                let body =
+                    reqwest::Body::wrap_stream(stream::iter(chunks.map(Ok::<_, std::io::Error>)));
+                let mut events =
+                    response_stream(http::Response::new(body).into(), Duration::from_secs(1));
+                let update = events.next().await.unwrap().unwrap();
+                assert_eq!(update.event.as_deref(), Some("update"));
+                assert_eq!(update.data, "hé\nworld");
+                let tail = events.next().await.unwrap().unwrap();
+                assert_eq!(tail.event, None);
+                assert_eq!(tail.data, "tail");
+                if !suffix.is_empty() {
+                    assert_eq!(events.next().await.unwrap().unwrap_err().kind(), Protocol);
+                }
+                assert!(events.next().await.is_none());
+            }
         }
     }
 
     #[test]
-    fn bad_utf8_and_oversize_are_errors() {
-        assert!(SseParser::default().push(&[255, b'\n']).is_err());
-        let oversized = vec![b'x'; MAX_EVENT_BYTES + 1];
-        assert!(SseParser::default().push(&oversized).is_err());
+    fn oversize_is_an_error() {
+        let mut oversized = Bytes::from(vec![b'x'; MAX_EVENT_BYTES + 1]);
+        assert!(SseParser::default().next(&mut oversized).is_err());
     }
 
     #[tokio::test]

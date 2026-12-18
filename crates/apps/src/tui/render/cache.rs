@@ -120,16 +120,23 @@ pub enum Top {
 /// loaded past an end is held by the entry it borders, so what loads there lands
 /// beyond the view.
 pub(crate) fn anchor(app: &App, row: usize) -> Option<model::Anchor> {
+    use model::{EntryKey, Gap};
     let rows = &app.render.rows;
-    let (entry, offset) = rows.locate(row)?;
     // The key as laid out: the entries may have moved on since.
-    let key = (*rows.get(row)?.entry_key).clone();
-    match key {
-        model::EntryKey::Gap(model::Gap::Earlier) if row + 1 < rows.len() => {
-            return anchor(app, row + 1);
-        }
-        model::EntryKey::Gap(model::Gap::Later) if row > 0 => return anchor(app, row - 1),
-        _ => {}
+    let locate = |row| {
+        let (entry, offset) = rows.locate(row)?;
+        let key = rows.entry_rows(entry).get(offset)?.entry_key.as_ref();
+        Some((entry, offset, key))
+    };
+    // Step past the whole loading entry, including its spacer. A page with no
+    // visible records can put the two ends together: neither anchors the other.
+    let (entry, offset, key) = match locate(row)? {
+        (i, _, EntryKey::Gap(Gap::Earlier)) => locate(rows.entry_start(i + 1)?)?,
+        (i, _, EntryKey::Gap(Gap::Later)) => locate(rows.entry_start(i)?.checked_sub(1)?)?,
+        here => here,
+    };
+    if matches!(key, EntryKey::Gap(Gap::Earlier | Gap::Later)) {
+        return None;
     }
     let history = app.content_cache.history();
     let placed = history.place_of(entry).and_then(|focus| {
@@ -143,7 +150,7 @@ pub(crate) fn anchor(app: &App, row: usize) -> Option<model::Anchor> {
         None => model::Edge::Start,
     };
     Some(model::Anchor {
-        key: Some(key),
+        key: Some(key.clone()),
         offset,
         place,
     })
@@ -183,7 +190,11 @@ fn resolve(app: &App, anchor: &model::Anchor) -> Option<Top> {
     if let Some(row) = shown.clone().find(keyed).and_then(at) {
         return Some(Top::Row(row));
     }
-    let start = rows.entry_start(shown.start).unwrap_or(rows.len());
+    // A trailing record with no rows falls on the last row, if any. A loading
+    // marker alone still cannot hold the anchor.
+    let start = rows
+        .entry_start(shown.start)
+        .unwrap_or_else(|| rows.len().saturating_sub(1));
     let end = rows.entry_start(shown.end).unwrap_or(rows.len());
     let row = start + into.min(end.saturating_sub(start + 1));
     let loading = |entry: usize| matches!(entries[entry].key(), model::EntryKey::Gap(_));
@@ -296,22 +307,14 @@ pub(super) fn prepare_rows(app: &mut App, width: u16, prompt: Option<&Document>)
 /// what it found there. One not found yet is kept and the view waits near it, or at
 /// the top; one the view no longer lists gives way to the newest entries.
 fn follow(app: &mut App) {
-    let Some(top) = app.viewed().and_then(|view| view.top.clone()) else {
+    let Some(top) = app.viewed().and_then(|view| view.top.as_ref()) else {
         app.render.top = Top::Latest;
         return;
     };
-    match resolve(app, &top) {
-        Some(Top::Row(row)) => {
-            app.render.top = Top::Row(row);
-            if let Some(found) = anchor(app, row) {
-                app.view().top = Some(found);
-            }
-        }
+    match resolve(app, top) {
+        Some(Top::Row(row)) => app.scroll_to(Some(row)),
         Some(top) => app.render.top = top,
-        None => {
-            app.render.top = Top::Latest;
-            app.view().top = None;
-        }
+        None => app.scroll_to(None),
     }
 }
 
@@ -404,24 +407,23 @@ fn edge(app: &App, row: usize, up: bool) -> model::Edge {
 pub(super) mod tests {
     use super::super::super::app::{
         Work,
-        played::{
-            answered, ask, call, count, exchange, observe_record, observe_until, played_fixture,
-        },
+        tests::{answered, ask, call, count, exchange, observe_record, played_fixture},
         tests::{
-            capture_work, draw, draw_sized, fixture, record_status, recv, viewing, viewing_within,
+            capture_work, draw, draw_sized, fixture, fixture_within, record_status, recv,
+            settle_at, viewing,
         },
     };
     use super::*;
     use crate::tests::bounded;
+    use crate::tui::app::tests::observe_seen_until;
     use crate::tui::render::row::Row;
     use serde_json::json;
-    use skyhook::display::Viewer;
     use skyhook_display::Rename;
     use skyhook_display::provider::protocol::AssistantItem;
     use skyhook_display::session::SessionEvent;
 
     /// A session whose root journaled `count` statuses, one line each.
-    pub(crate) async fn statuses(count: usize) -> (tempfile::TempDir, App, Viewer) {
+    pub(crate) async fn statuses(count: usize) -> (tempfile::TempDir, App) {
         let (root, app) = fixture().await;
         let viewer = app.viewer().unwrap().clone();
         let agent = viewer.facts().root.clone();
@@ -431,7 +433,7 @@ pub(super) mod tests {
                 .await
                 .unwrap();
         }
-        (root, app, viewer)
+        (root, viewing(&app, Tab::Conversation).await)
     }
 
     /// A session whose root journaled statuses of mixed heights, more than a window of
@@ -439,8 +441,8 @@ pub(super) mod tests {
     /// beside the view, after the first of them.
     pub(in crate::tui::render) async fn mixed_history(
         budget: model::Budget,
-    ) -> (tempfile::TempDir, App, Viewer) {
-        let (root, app) = fixture().await;
+    ) -> (tempfile::TempDir, App) {
+        let (root, app) = fixture_within(budget).await;
         let viewer = app.viewer().unwrap().clone();
         let agent = viewer.facts().root.clone();
         let long = "word ".repeat(60);
@@ -457,26 +459,13 @@ pub(super) mod tests {
                 .await
                 .unwrap();
             if status == budget.kept / 2 {
-                for title in 0..budget.kept / 2 + budget.page {
+                for title in 0..budget.kept + budget.page {
                     let title = Some(format!("title {title}"));
                     viewer.call(Rename { title }).await.unwrap();
                 }
             }
         }
-        (root, app, viewer)
-    }
-
-    /// Draw until the window has nothing in flight, landing what it reads.
-    pub(in crate::tui::render) async fn settle(
-        app: &mut App,
-        work: &mut tokio::sync::mpsc::UnboundedReceiver<Work>,
-    ) {
-        draw(app);
-        while app.window.as_ref().is_some_and(model::Window::loading) {
-            let landed = recv(work).await;
-            app.work(landed);
-            draw(app);
-        }
+        (root, app)
     }
 
     /// The first row in view, as text.
@@ -488,6 +477,62 @@ pub(super) mod tests {
             .map_or_else(String::new, Row::text)
     }
 
+    /// Jumping into a run of records with no rows of their own (such as a script's
+    /// child calls) keeps the requested ordinal with one or both ends still loading.
+    #[tokio::test]
+    async fn a_jump_into_a_page_with_no_visible_records_keeps_its_place() {
+        use crate::tui::app::tests::draft_fixture;
+        use skyhook_base::job::JobId;
+        use skyhook_display::session::{EventRecord, Page, RecordSeq, TranscriptPage};
+        use skyhook_display::{Loaded, Read};
+
+        let (_root, mut app) = draft_fixture().await;
+        let first = 100;
+        let at = |ordinal| model::Edge::At(model::Focus::Ordinal(ordinal));
+        for count in [app.budget.page, 2] {
+            let records = (first..)
+                .take(count)
+                .map(|n| {
+                    EventRecord {
+                        sequence: RecordSeq::new(n),
+                        timestamp_millis: 0,
+                        agent: app.selected.clone(),
+                        event: SessionEvent::JobClaimed {
+                            job: JobId::new(n).unwrap(),
+                        },
+                    }
+                    .into()
+                })
+                .collect();
+            let page = TranscriptPage {
+                first,
+                records,
+                facts: Default::default(),
+            };
+            let loaded = Loaded {
+                read: Read::Transcript(Page::After(first - 1), Box::new(page)),
+                jobs: Vec::new(),
+                children: Vec::new(),
+            };
+            app.view().top = Some(model::Anchor::ordinal(first));
+            app.ensure_window();
+            let window = app.window.as_mut().unwrap();
+            let _ = window.loaded(model::Direction::Down, loaded);
+            draw(&mut app);
+            assert_eq!(app.focus_of_view(), at(first));
+            // Another click in the same page still addresses records, not loading rows.
+            app.scroll_to_span(Some((first + 1) as f64));
+            assert_eq!(app.focus_of_view(), at(first + 1));
+            draw(&mut app);
+            // Selecting text pins the current viewport, not the latest entries.
+            app.scroll_to(Some(app.scroll_offset()));
+            assert_eq!(app.focus_of_view(), at(first + 1));
+            app.scroll_to(None);
+            assert_eq!(app.focus_of_view(), model::Edge::End);
+            app.release();
+        }
+    }
+
     /// A fling stops at what is not loaded, which is read off the event loop; the
     /// drawing never waits on it. Each page lands above the view, which keeps its
     /// entry, and the fling goes on through it to the start.
@@ -495,8 +540,7 @@ pub(super) mod tests {
     async fn a_fling_stops_at_what_is_not_loaded() {
         const PAGE: usize = model::Budget::DEFAULT.page;
         const STATUSES: usize = 5 * PAGE / 2;
-        let (_root, _app, viewer) = statuses(STATUSES).await;
-        let (_viewer, mut app) = viewing(&viewer, Tab::Conversation).await;
+        let (_root, mut app) = statuses(STATUSES).await;
         let mut work = capture_work(&mut app);
         let anchored = |app: &App| match app.focus_of_view() {
             model::Edge::At(model::Focus::Ordinal(ordinal)) => ordinal,
@@ -531,57 +575,6 @@ pub(super) mod tests {
         assert_eq!(pages, (STATUSES - PAGE).div_ceil(PAGE));
     }
 
-    /// A run of records that show nothing, longer than a window keeps, is read across
-    /// a page at a time and never held: the view pages across it to the far side and
-    /// back to the newest entries, the window keeping no more than its budget.
-    #[tokio::test]
-    async fn the_view_crosses_records_that_show_nothing_holding_none() {
-        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-        let (_root, app) = fixture().await;
-        let viewer = app.viewer().unwrap().clone();
-        let agent = viewer.facts().root.clone();
-        let budget = model::Budget::SMALL;
-        for side in 0..2 {
-            for status in 0..20 {
-                let message = format!("side {side} status {status}");
-                record_status(&viewer, agent.clone(), message)
-                    .await
-                    .unwrap();
-            }
-            for title in (side == 0)
-                .then_some(0..budget.kept + budget.page)
-                .into_iter()
-                .flatten()
-            {
-                let title = Some(format!("title {title}"));
-                viewer.call(Rename { title }).await.unwrap();
-            }
-        }
-        let (_viewer, mut app) = viewing_within(&viewer, Tab::Conversation, budget).await;
-        let mut work = capture_work(&mut app);
-        let kept = |app: &App| {
-            let transcript = app.window.as_ref().and_then(model::Window::transcript);
-            transcript.map_or(0, |transcript| transcript.run.kept().len())
-        };
-        for (code, end) in [
-            (KeyCode::PageUp, "side 0 status 0"),
-            (KeyCode::PageDown, "side 1 status 19"),
-        ] {
-            bounded(async {
-                loop {
-                    app.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
-                    settle(&mut app, &mut work).await;
-                    assert!(kept(&app) <= budget.kept, "{}", kept(&app));
-                    if draw(&mut app).contains(end) {
-                        break;
-                    }
-                }
-            })
-            .await;
-        }
-        assert_eq!(app.render.top, Top::Latest);
-    }
-
     /// A frame with no rows for the conversation, a tall draft and a notice taking
     /// them, draws a view scrolled to its top.
     #[tokio::test]
@@ -608,32 +601,17 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_scrolled_view_keeps_its_entry_across_layouts() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let (_root, _app, viewer) = statuses(400).await;
-        let (_viewer, mut app) = viewing(&viewer, Tab::Conversation).await;
+        let (_root, mut app) = statuses(400).await;
         let mut work = capture_work(&mut app);
-        let fill =
-            async |app: &mut App, work: &mut tokio::sync::mpsc::UnboundedReceiver<Work>, width| {
-                bounded(async {
-                    loop {
-                        draw_sized(app, width, 24);
-                        if !app.window.as_ref().is_some_and(model::Window::loading) {
-                            break;
-                        }
-                        let landed = recv(work).await;
-                        app.work(landed);
-                    }
-                })
-                .await;
-            };
         let anchored = |app: &App| {
             let (entry, offset) = app.render.rows.locate(app.render.scroll()?)?;
             Some((app.entries()[entry].text().to_owned(), offset))
         };
         app.scroll_to(Some(app.render.rows.len() / 2));
-        fill(&mut app, &mut work, 80).await;
+        settle_at(&mut app, &mut work, 80).await;
         let shown = anchored(&app).unwrap();
         assert!(shown.0.starts_with("Status · status"), "{shown:?}");
-        fill(&mut app, &mut work, 50).await;
+        settle_at(&mut app, &mut work, 50).await;
         assert_eq!(anchored(&app).as_ref(), Some(&shown));
         app.resubscribe();
         app.release();
@@ -641,20 +619,17 @@ pub(super) mod tests {
         assert!(matches!(observed, Work::Observed { result: Ok(_), .. }));
         app.work(observed);
         assert!(app.window.is_none());
-        fill(&mut app, &mut work, 50).await;
+        settle_at(&mut app, &mut work, 50).await;
         assert_eq!(anchored(&app), Some(shown));
         // A view on entries a page read before the updates reported them keeps them,
         // and pages on past what the updates reported while it reads them.
+        let viewer = app.viewer().unwrap();
         let ahead = app.entry_count() + 10;
         for status in 0..60 {
             let agent = viewer.facts().root.clone();
-            bounded(record_status(
-                &viewer,
-                agent,
-                format!("unobserved {status}"),
-            ))
-            .await
-            .unwrap();
+            bounded(record_status(viewer, agent, format!("unobserved {status}")))
+                .await
+                .unwrap();
         }
         app.view().top = Some(model::Anchor::ordinal(ahead));
         app.release();
@@ -662,7 +637,7 @@ pub(super) mod tests {
         let page = u64::from(app.render.content_rect.height);
         let key = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
         app.event(crossterm::event::Event::Key(key));
-        fill(&mut app, &mut work, 50).await;
+        settle_at(&mut app, &mut work, 50).await;
         let paged = ahead + page;
         assert_eq!(
             app.focus_of_view(),
@@ -683,7 +658,7 @@ pub(super) mod tests {
         model.turn().await.end(vec![script]);
         model.turn().await.answer("first answer");
         bounded(asked).await.unwrap().unwrap();
-        observe_until(&mut app, |app| count(&app.journal, answered) == 1).await;
+        observe_seen_until(&mut app, |_, seen| count(seen, answered) == 1).await;
         let later = vec![AssistantItem::text("text", 0, "later answer")];
         exchange(&mut app, &mut model, "more", later).await;
         let parent = app

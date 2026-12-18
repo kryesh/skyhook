@@ -5,16 +5,16 @@ use std::{
 };
 
 use serde::Serialize;
-use skyhook_base::decode::{Context, Decode, Expected, Layer, Node};
+use skyhook_base::decode::{Context, Decode, Expected, Layer, Node, Reach, Shape};
 use skyhook_config::target::{
-    Connection, Endpoint, Password, RouteError, SshAuth, TargetConfig, TargetEdge, TargetName,
-    TargetRef,
+    Endpoint, Password, RouteError, TargetConfig, TargetEdge, TargetName, TargetRef,
 };
-use skyhook_worker::secret::Credential;
+use skyhook_worker::secret::{Credential, CredentialKind};
 
-use super::{Source, TargetDefinition};
+use super::{Source, Start, TargetDefinition, registry};
 use crate::config::Refused;
 use crate::target::TargetError;
+use skyhook_base::machine::MachineId;
 
 /// Named targets. A later configuration layer replaces a same-named target whole.
 #[derive(Clone, Debug, Default, Serialize, Decode)]
@@ -61,9 +61,10 @@ impl TargetsConfig {
         refusals
     }
 
-    pub(crate) fn definitions(&self) -> Result<Vec<TargetDefinition>, TargetError> {
+    /// Each target as a session holds it, beside what may read its password.
+    pub(crate) fn definitions(&self) -> Result<Vec<(TargetDefinition, Reader)>, TargetError> {
         (self.entries.iter())
-            .map(|(name, entry)| entry.definition(name.clone()))
+            .map(|(name, entry)| Ok((entry.definition(name.clone())?, entry.reader)))
             .collect()
     }
 }
@@ -76,6 +77,18 @@ pub struct TargetEntry {
     pub target: TargetConfig,
     #[serde(skip)]
     pub layer: Layer,
+    #[serde(skip)]
+    pub reader: Reader,
+}
+
+/// What may read a configured target's password: whatever starts the target's
+/// connection, or, where it is written as where it is read from in an entry bound to a
+/// machine its writer owns, that machine alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reader {
+    #[default]
+    Origin,
+    Machine(MachineId),
 }
 
 impl From<TargetConfig> for TargetEntry {
@@ -83,6 +96,7 @@ impl From<TargetConfig> for TargetEntry {
         Self {
             target,
             layer: Layer::default(),
+            reader: Reader::default(),
         }
     }
 }
@@ -90,11 +104,16 @@ impl From<TargetConfig> for TargetEntry {
 impl Decode for TargetEntry {
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         let target = TargetConfig::decode(node, cx)?;
-        let layer = node.at.layer;
+        let reader = cx.bound().map_or(Reader::Origin, Reader::Machine);
         Some(Self {
-            layer,
+            layer: node.at.layer,
+            reader,
             ..target.into()
         })
+    }
+
+    fn describe(reach: Reach) -> Shape {
+        TargetConfig::describe(reach)
     }
 }
 
@@ -106,81 +125,84 @@ impl TargetEntry {
 
 /// The configuration's targets, split once: each as a session holds it, beside the
 /// password the configuration gives it.
-#[derive(Clone)]
-pub(crate) struct ConfiguredTargets(Vec<(TargetDefinition, Option<Credential>)>);
+#[derive(Default)]
+pub(crate) struct ConfiguredTargets {
+    pub(crate) targets: registry::Entries,
+    held: BTreeMap<TargetName, Held>,
+}
+
+/// A password the configuration gives, and what may read it.
+struct Held {
+    credential: Credential,
+    reader: Reader,
+}
+
+impl Held {
+    /// Whether a connection started on the machine `start`, where it starts on one, is
+    /// handed the password: one written as its value anywhere, and one written as where
+    /// it is read from wherever its reader is.
+    fn readable(&self, start: Option<MachineId>) -> bool {
+        match self.reader {
+            Reader::Origin => true,
+            Reader::Machine(machine) => {
+                self.credential.kind() == CredentialKind::Literal || start == Some(machine)
+            }
+        }
+    }
+}
 
 impl ConfiguredTargets {
     pub(crate) fn of(configured: Vec<TargetDefinition>) -> Self {
-        Self(configured.into_iter().map(split).collect())
+        Self::default().overlaid(
+            configured
+                .into_iter()
+                .map(|target| (target, Reader::Origin)),
+        )
     }
 
-    /// These targets with `later`, a later layer's, each replacing a same-named one whole.
-    pub(super) fn overlaid(&self, later: Vec<TargetDefinition>) -> Self {
-        let later = later.into_iter().map(split);
-        let targets: BTreeMap<_, _> = (self.0.iter().cloned())
-            .chain(later)
-            .map(|split| (split.0.name.clone(), split))
-            .collect();
-        Self(targets.into_values().collect())
-    }
-
-    pub(crate) fn without<T>(&self, left_out: &BTreeMap<TargetName, T>) -> Self {
-        let kept = (self.0.iter()).filter(|(target, _)| !left_out.contains_key(&target.name));
-        Self(kept.cloned().collect())
-    }
-
-    pub(crate) fn definitions(&self) -> Vec<TargetDefinition> {
-        (self.0.iter().map(|(target, _)| target.clone())).collect()
-    }
-
-    fn read(&self) -> BTreeMap<TargetName, Credential> {
-        let read = |(target, password): &(TargetDefinition, Option<Credential>)| {
-            Some((target.name.clone(), password.clone()?))
-        };
-        self.0.iter().filter_map(read).collect()
-    }
-}
-
-/// `target` as a session holds it, beside the password its configuration gives it.
-fn split(mut target: TargetDefinition) -> (TargetDefinition, Option<Credential>) {
-    let Endpoint::Remote(remote) = &mut target.endpoint else {
-        return (target, None);
-    };
-    let password = remote.connection.password().and_then(Password::given);
-    let password = password.cloned();
-    remote.connection = configured(remote.connection.clone());
-    (target, password)
-}
-
-/// `connection` as a session holds a configured target's: its password is the
-/// configuration's, named and not copied.
-fn configured(connection: Connection) -> Connection {
-    let configured = Password::Configured;
-    match connection {
-        Connection::Ssh(mut ssh) => {
-            ssh.auth = match ssh.auth {
-                SshAuth::Agent => SshAuth::Agent,
-                SshAuth::Key { path, password } => SshAuth::Key {
-                    path,
-                    password: password.map(|_| configured),
-                },
-                SshAuth::Password { .. } => SshAuth::Password {
-                    password: configured,
-                },
-            };
-            Connection::Ssh(ssh)
+    /// A later layer replaces a same-named target whole, including its password.
+    pub(super) fn overlaid(
+        mut self,
+        later: impl IntoIterator<Item = (TargetDefinition, Reader)>,
+    ) -> Self {
+        for (mut target, reader) in later {
+            let name = &target.name;
+            self.held.remove(name);
+            if let Endpoint::Remote(remote) = &mut target.endpoint
+                && let Some(credential) = remote.connection.take_password()
+            {
+                self.held.insert(name.clone(), Held { credential, reader });
+            }
+            self.targets.insert(name.clone(), target);
         }
-        Connection::Winrm(mut winrm) => {
-            winrm.auth = winrm.auth.with_password(configured);
-            Connection::Winrm(winrm)
-        }
+        self
+    }
+
+    /// Judge routes without targets whose passwords their origins may not read.
+    pub(super) fn readable(
+        mut self,
+        registry: &registry::TargetRegistry,
+        root: Option<MachineId>,
+    ) -> (Self, registry::Excluded) {
+        let excluded = registry.prepare(&mut self.targets, root, |name, start| {
+            self.held.get(name).is_none_or(|held| held.readable(start))
+        });
+        self.held.retain(|name, _| self.targets.contains_key(name));
+        (self, excluded)
     }
 }
 
 /// The passwords a session reads from its configuration, by target: those of its latest
 /// reading of what configures its targets, which a root its host connects adds to.
 #[derive(Clone, Default)]
-pub(crate) struct ConfiguredPasswords(Arc<RwLock<BTreeMap<TargetName, Credential>>>);
+pub(crate) struct ConfiguredPasswords(Arc<RwLock<Read>>);
+
+/// The passwords of a reading, and the machine the session's root is, where it is one.
+#[derive(Default)]
+struct Read {
+    held: BTreeMap<TargetName, Held>,
+    root: Option<MachineId>,
+}
 
 /// A configured password the configuration no longer gives its target as the
 /// session holds it.
@@ -189,23 +211,39 @@ pub(crate) struct ConfiguredPasswords(Arc<RwLock<BTreeMap<TargetName, Credential
 pub(crate) struct PasswordUnconfigured;
 
 impl ConfiguredPasswords {
-    /// Hold the passwords `configured` gives in place of any read before. The session
-    /// holds each configured target as `configured` defines it, so each is its own.
-    pub(crate) fn read(&self, configured: &ConfiguredTargets) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = configured.read();
+    /// Hold the passwords `configured` gives in place of any read before, for a session
+    /// whose root is the machine `root` where it is one. The session holds each
+    /// configured target as `configured` defines it, so each is its own.
+    pub(crate) fn read(
+        &self,
+        configured: ConfiguredTargets,
+        root: Option<MachineId>,
+    ) -> registry::Entries {
+        let ConfiguredTargets { targets, held } = configured;
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Read { held, root };
+        targets
     }
 
-    /// The credential `target`'s `password` is.
+    /// The credential `target`'s `password` is, for a connection that `start` starts:
+    /// every configured password is handed here alone, and one its reader may not be
+    /// handed from there is none.
     pub(crate) fn credential(
         &self,
         target: &TargetName,
         password: &Password,
+        start: &Start,
     ) -> Result<Credential, PasswordUnconfigured> {
         match password {
             Password::Given(credential) => Ok(credential.clone()),
             Password::Configured => {
                 let read = self.0.read().unwrap_or_else(PoisonError::into_inner);
-                read.get(target).cloned().ok_or(PasswordUnconfigured)
+                let start = match start {
+                    Start::Root => read.root,
+                    Start::Target(origin) => origin.destination.machine(),
+                };
+                let held = read.held.get(target).filter(|held| held.readable(start));
+                held.map(|held| held.credential.clone())
+                    .ok_or(PasswordUnconfigured)
             }
         }
     }
@@ -300,5 +338,59 @@ mod tests {
             missing.to_string(),
             "2:3: `w`: missing required fields `host`, `transport`"
         );
+    }
+
+    /// A configured password written as where it is read from, which one machine alone
+    /// may read, is handed only to a connection that machine starts, from the target it
+    /// is or from the session's root where the root is that machine; never from another
+    /// machine, from a target, as a session's own of the machine's name, or from a root
+    /// that is no machine. A password written as its value, and one any origin may read,
+    /// are handed wherever the route starts.
+    #[test]
+    fn a_password_bound_to_a_machine_is_handed_only_to_a_connection_it_starts() {
+        use crate::target::tests::{daemon, definition};
+        let (own, other) = (MachineId(1), MachineId(2));
+        let lab = |password: serde_json::Value| {
+            let config = serde_json::json!({
+                "host": "h", "origin": "mine",
+                "transport": {"winrm":
+                    {"user": "u", "password": password, "auth": "negotiate", "tls": "system"}},
+            });
+            let config: TargetConfig = serde_json::from_value(config).unwrap();
+            config
+                .check("lab".into(), Source::Host(Layer::User))
+                .unwrap()
+        };
+        let from = |origin: TargetDefinition| {
+            Start::Target(Box::new(super::super::Route {
+                origin: Start::Root,
+                jumps: Vec::new(),
+                destination: origin,
+            }))
+        };
+        let starts = [
+            (from(daemon("mine", 1)), None, true),
+            (from(daemon("mine", 2)), None, false),
+            (from(definition("mine", "/", None)), None, false),
+            (Start::Root, Some(own), true),
+            (Start::Root, Some(other), false),
+            (Start::Root, None, false),
+        ];
+        let configured = Password::Configured;
+        let handed = |password: serde_json::Value, reader, start: &Start, root| {
+            let targets = ConfiguredTargets::default().overlaid([(lab(password), reader)]);
+            let passwords = ConfiguredPasswords::default();
+            passwords.read(targets, root);
+            passwords
+                .credential(&"lab".parse().unwrap(), &configured, start)
+                .is_ok()
+        };
+        let sourced = || serde_json::json!({"env": "PW"});
+        for (start, root, from_own) in &starts {
+            let bound = handed(sourced(), Reader::Machine(own), start, *root);
+            assert_eq!(bound, *from_own, "{start:?} {root:?}");
+            assert!(handed("pw".into(), Reader::Machine(own), start, *root));
+            assert!(handed(sourced(), Reader::Origin, start, *root));
+        }
     }
 }

@@ -1,0 +1,2 @@
+/* An image drawn from the page's memory or from data. */
+.image { max-width: min(100%, 480px); height: auto; vertical-align: bottom; border-radius: var(--sk-radius-control); }

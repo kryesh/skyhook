@@ -518,12 +518,11 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{draft_fixture, draw_sized, key, shut_down, viewing};
+    use super::super::tests::{draft_fixture, draw_sized, key, shut_down};
     use super::*;
     use crate::tests::{CONFIG, Fixture};
     use crate::tui::app::events::Hit;
     use crate::tui::app::observation::PreparedObservation;
-    use crate::tui::app::queue::Paused;
     use crate::tui::commands::Command;
     use crate::tui::render::tests::statuses;
     use crossterm::event::{KeyCode, KeyModifiers as M};
@@ -646,8 +645,9 @@ mod tests {
             "{fields:?}"
         );
 
+        // Hold delivery so the queued row can be read after correction.
+        app.queue_stopped = true;
         // Out of range: the submission is refused and the field is pointed at.
-        app.paused = Some(Paused::Stopped);
         key(&mut app, KeyCode::Enter, M::NONE);
         assert!(app.queue.is_empty() && app.focus == Pane::Scope);
         let panel = app.scope.as_ref().unwrap();
@@ -656,8 +656,6 @@ mod tests {
         key(&mut app, KeyCode::Backspace, M::NONE);
         key(&mut app, KeyCode::Char('4'), M::NONE);
         key(&mut app, KeyCode::Esc, M::NONE);
-        // Hold delivery so the queued row can be read.
-        app.paused = Some(Paused::Editing { stopped: false });
         app.submit(Submission {
             text: String::new(),
             attachments: Vec::new(),
@@ -714,8 +712,7 @@ mod tests {
     /// has none.
     #[tokio::test]
     async fn the_scope_panel_scrolls_with_the_root_conversation_and_stays_out_of_child_views() {
-        let (_root, _app, viewer) = statuses(60).await;
-        let (_viewer, mut app) = viewing(&viewer, Tab::Conversation).await;
+        let (_root, mut app) = statuses(60).await;
         scoped(&mut app, 0).await;
         app.open_scope_panel();
         app.invalidate_content();
@@ -735,7 +732,7 @@ mod tests {
             "{screen}"
         );
         // A child's conversation shows no panel and takes no scope keys.
-        app.select(viewer.facts().root.child(1));
+        app.select(app.root_agent().child(1));
         let screen = draw_sized(&mut app, 100, 24);
         assert!(!screen.contains("level"), "{screen}");
         assert!(!app.scope_editable());

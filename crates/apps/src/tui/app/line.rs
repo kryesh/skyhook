@@ -10,17 +10,16 @@
 //! which answers once the session has it, not run to its end: until the line reaches
 //! it the app may take it back, and an interrupt asked after it stops it.
 use super::events::{Operation, Work};
-use super::queue::Then;
 use super::{App, Phase};
 use crate::OperationError;
 use skyhook::display::Viewer;
 use skyhook_display::agent::RowId;
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::identity::AgentId;
 use skyhook_display::interaction::ApprovalMode;
-use skyhook_display::provider::model::ModelRef;
 use skyhook_display::{
-    Activate, Continue, Continued, Enqueue, Interrupt, Note, Noted, Queued, Refusal, SetApprovals,
-    StartScript, Withdraw,
+    Activate, Continue, Continued, EditRow, Enqueue, FinishEdit, Interrupt, Note, Noted, Queued,
+    Refusal, SetApprovals, StartScript, Withdraw,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -57,14 +56,12 @@ pub(super) enum Ask {
     },
     /// Answered once everything asked before it is.
     Flush(oneshot::Sender<()>),
-    /// Queue `prompts`, written having `seen` what the app had of the session.
-    Send {
-        prompts: Vec<Queued>,
-        seen: skyhook_display::agent::Seen,
-    },
-    Withdraw {
+    Send(Enqueue),
+    Withdraw(RowId),
+    Edit(RowId),
+    FinishEdit {
         row: RowId,
-        then: Then,
+        replacement: Option<Queued>,
     },
     /// Stop the session's work, the app having taken back a start of its own or not:
     /// a press that took one back stopped something whatever the session counts.
@@ -77,11 +74,13 @@ pub(super) enum Ask {
         request: Continue,
         operation: Operation,
     },
-    /// Run the session's root on `model`. `activating` keeps the session open until the
+    /// Run the session's root on `choice`. `activating` keeps the session open until the
     /// session answers.
     Activate {
-        model: ModelRef,
+        choice: ModelChoice,
         activating: Arc<()>,
+        /// Only replacing a missing model releases the stopped local queue.
+        resume_queue: bool,
     },
     Approvals(ApprovalMode),
 }
@@ -130,14 +129,30 @@ async fn perform(viewer: &Viewer, tx: &mpsc::UnboundedSender<Work>, ask: Ask) {
             let _ = flushed.send(());
             return;
         }
-        Ask::Send { prompts, seen } => match viewer.call(Enqueue { prompts, seen }).await {
+        Ask::Send(enqueue) => match viewer.call(enqueue).await {
             Ok(enqueued) => Work::QueueSent(enqueued),
             Err(refusal) => Work::QueueRefused { refusal },
         },
-        // One that goes unanswered took nothing back.
-        Ask::Withdraw { row, then } => {
-            let row = viewer.call(Withdraw { row }).await.ok().flatten();
-            Work::QueueWithdrawn { row, then }
+        Ask::Withdraw(row) => match viewer.call(Withdraw { row }).await {
+            Ok(Some(_)) => return,
+            Ok(None) => Work::Toast("This message is no longer available".into()),
+            Err(refusal) => Work::Toast(refusal.to_string()),
+        },
+        Ask::Edit(row) => Work::QueueEdit {
+            row,
+            result: viewer.call(EditRow { row }).await,
+        },
+        Ask::FinishEdit { row, replacement } => {
+            let result = viewer
+                .call(FinishEdit {
+                    row,
+                    replacement: replacement.clone(),
+                })
+                .await;
+            Work::EditFinished {
+                row,
+                failed: result.err().map(|error| (error, replacement)),
+            }
         }
         // Recorded from the resolved count, so a press that stopped nothing leaves
         // no journal entry claiming otherwise.
@@ -168,9 +183,16 @@ async fn perform(viewer: &Viewer, tx: &mpsc::UnboundedSender<Work>, ask: Ask) {
             operation,
             result: continued(viewer, tx, request).await,
         },
-        Ask::Activate { model, activating } => {
-            let activated = viewer.call(Activate { model }).await;
+        Ask::Activate {
+            choice,
+            activating,
+            resume_queue,
+        } => {
+            let activated = viewer.call(Activate { choice }).await;
             drop(activating);
+            if activated.is_ok() && !resume_queue {
+                return;
+            }
             Work::Activated(activated)
         }
         Ask::Approvals(mode) => match viewer.call(SetApprovals { mode }).await {

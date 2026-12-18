@@ -24,12 +24,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use skyhook_base::{
-    decode::{self, Context, Decode, Node},
+    decode::{self, Choice, Context, Decode, Named, Node, Reach, Shape},
     enums::{Kinds, NamedEnum},
     hex::Sha256,
 };
 
-use crate::op::TargetPath;
+use skyhook_base::path::TargetPath;
 use thiserror::Error;
 
 /// The most of a CA file read.
@@ -43,7 +43,7 @@ pub enum Tls {
     /// HTTPS trusting the Mozilla roots and the store of the machine connecting
     System,
     /// HTTPS trusting the Mozilla roots and the PEM certificates in this file on the machine connecting; ~/ is the home directory
-    Ca(crate::op::TargetPath),
+    Ca(skyhook_base::path::TargetPath),
     /// HTTPS trusting exactly the certificate with this SHA-256 fingerprint, whoever issued it
     Fingerprint(Fingerprint),
     /// HTTPS accepting any certificate, whoever issued it and whatever it names
@@ -184,9 +184,9 @@ fn roots(roots: RootCertStore) -> Arc<dyn ServerCertVerifier> {
 }
 
 async fn certificates(
-    path: &crate::op::TargetPath,
+    path: &skyhook_base::path::TargetPath,
 ) -> Result<Vec<CertificateDer<'static>>, CaError> {
-    let path = crate::secret::expand_home(path).ok_or(CaError::NoHome)?;
+    let path = crate::fs::expand_home(path).ok_or(CaError::NoHome)?;
     let pem = match crate::fs::read_regular(&path, MAX_CA_BYTES).await {
         Ok(pem) => pem,
         Err(error) => {
@@ -411,6 +411,20 @@ impl Decode for Tls {
             }
         }
     }
+
+    fn describe(reach: Reach) -> Shape {
+        let named = [TlsKind::System, TlsKind::Insecure, TlsKind::Off];
+        let valued = [
+            Choice::new(
+                TlsKind::Ca.as_str(),
+                "CA certificates",
+                TargetPath::describe(reach),
+            ),
+            Choice::new(TlsKind::Fingerprint.as_str(), "Fingerprint", Shape::Text),
+        ];
+        let named = named.map(|kind| Named::new(kind.as_str()));
+        Shape::Either(vec![Shape::Enum(named.into()), Shape::OneOf(valued.into())])
+    }
 }
 
 #[cfg(test)]
@@ -436,6 +450,36 @@ mod tests {
     /// The binding hashes with the certificate's signature hash, SHA-256 for SHA-1 and
     /// for the PSS default, after a header naming only the application data; a
     /// signature without one supported hash has none.
+    /// Trust is described as the kinds a name gives alone, or a file of CA certificates or
+    /// a fingerprint by its kind, and each decodes.
+    #[test]
+    fn tls_is_described_as_each_kind_it_decodes() {
+        use serde_json::json;
+        let named = ["system", "insecure", "off"].map(Named::new);
+        let valued = [
+            Choice::new("ca", "CA certificates", Shape::Text),
+            Choice::new("fingerprint", "Fingerprint", Shape::Text),
+        ];
+        let described = Shape::Either(vec![Shape::Enum(named.into()), Shape::OneOf(valued.into())]);
+        assert_eq!(Tls::describe(Reach::Process), described);
+        let fingerprint = "ab".repeat(32);
+        for written in [
+            json!("system"),
+            json!("insecure"),
+            json!("off"),
+            json!({"ca": "~/ca.pem"}),
+            json!({"fingerprint": fingerprint}),
+        ] {
+            assert!(
+                crate::tests::decodes::<Tls>(
+                    written.clone(),
+                    Context::reaching(Reach::Process, Vec::new())
+                ),
+                "{written}"
+            );
+        }
+    }
+
     #[test]
     fn channel_bindings_hash_with_the_signatures_function() {
         let pss = |hash| AlgorithmIdentifier::new_rsassa_pss(RsassaPssParams::new(hash));

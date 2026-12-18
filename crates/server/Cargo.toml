@@ -33,6 +33,7 @@ axum = { version = "0.8", default-features = false, features = [
 ] }
 base64.workspace = true
 chrono = { workspace = true, features = ["clock"] }
+flate2 = "1"
 futures-util.workspace = true
 getrandom.workspace = true
 # The versions axum serves with: a link's WebSocket is what a request's connection is
@@ -44,9 +45,17 @@ jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_r
 libsql.workspace = true
 mimalloc.workspace = true
 reqwest.workspace = true
+# The web client's files, embedded in a release build and read from where they are staged
+# in a debug one.
+rust-embed = { version = "8", features = [
+    "deterministic-timestamps",
+    "include-exclude",
+    "interpolate-folder-path",
+] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "rt-multi-thread"] }
 # The version the link dials with, which the one axum's own WebSocket support builds is not.

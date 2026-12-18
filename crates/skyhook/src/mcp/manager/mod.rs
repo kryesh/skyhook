@@ -19,11 +19,15 @@ use rmcp::{
     service::{PeerRequestOptions, RequestHandle, ServiceError},
 };
 use serde_json::{Map, Value};
+use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_display::mcp::McpServerStatus;
 use skyhook_display::tool::policy::{Capability, CapabilitySet};
 use skyhook_tools::diagnostic::{PartialContext, RequestEffects};
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 const CANCEL_TIMEOUT: Duration = Duration::from_millis(100);
@@ -100,6 +104,9 @@ pub enum StartupError {
     Discovery(McpError),
     #[error("MCP tools/list discovery rejected: {0}")]
     Limit(#[from] DiscoveryLimit),
+    /// The root's configuration file defines the server as no session reads it.
+    #[error("its entry in the root's configuration file could not be read")]
+    Undecoded,
 }
 
 #[derive(Debug, Clone)]
@@ -115,7 +122,7 @@ impl StartupError {
         match self {
             Self::Mcp(McpError::Root(RootUnreachable(error)))
             | Self::Discovery(McpError::Root(RootUnreachable(error))) => Some(error),
-            Self::Mcp(_) | Self::Discovery(_) | Self::Limit(_) => None,
+            Self::Mcp(_) | Self::Discovery(_) | Self::Limit(_) | Self::Undecoded => None,
         }
     }
 }
@@ -129,7 +136,11 @@ impl DiscoveredTool {
 
 /// One configured server: its live session, or why it has none.
 enum ServerEntry {
-    Connected { server: Server, tools: usize },
+    Connected {
+        server: Box<Server>,
+        tools: usize,
+        oversized: Vec<String>,
+    },
     Failed(Arc<StartupError>),
     Skipped,
 }
@@ -176,69 +187,72 @@ impl McpManager {
         statuses.collect()
     }
 
-    /// Start every server `capabilities` permit on `root`, where its command runs,
-    /// in the session's workspace unless its config names a directory, and its
-    /// endpoint is reached. Filter before creating startup futures: even secret
-    /// lookup or a failed connection for an ineligible server would cross the
-    /// capability boundary. An individual eligible server failure is a warning, not
+    /// Start every server `capabilities` permit where it is called from: a root's on
+    /// `root`, where its command runs, in the session's workspace unless its config
+    /// names a directory, and its endpoint is reached, and a central one from this
+    /// process; each of `undecoded` failed as it stands. Filter before creating startup
+    /// futures: even secret lookup or a failed connection for an ineligible server would
+    /// cross the capability boundary. An individual eligible server failure is a warning, not
     /// fatal; a root that cannot be reached is no server's failure, and starts none.
     pub(crate) async fn connect(
         configs: &BTreeMap<String, McpServerConfig>,
+        undecoded: BTreeSet<String>,
         capabilities: &CapabilitySet,
         root: &RootMachine,
         cancel: CancellationToken,
     ) -> Result<Self, RemoteError> {
+        let failed = Arc::new(StartupError::Undecoded);
+        let failed = undecoded
+            .into_iter()
+            .map(|name| (name, ServerEntry::Failed(failed.clone())));
         let mut manager = Self {
             catalog: Vec::new(),
             servers: configs
                 .keys()
                 .map(|name| (name.clone(), ServerEntry::Skipped))
+                .chain(failed)
                 .collect(),
             closed: CancellationToken::new(),
         };
-        // Own entries before creating futures: no borrowed iterator/closure
-        // lifetime leaks into the public Send future (including cross-crate use).
-        let entries: Vec<_> = configs
-            .iter()
-            .filter(|(_, config)| config.permitted_by(capabilities))
-            .map(|(name, config)| (name.clone(), config.clone()))
-            .collect();
-        // Each boxed: a server's startup nests deeper than its caller's future may.
-        let futures: Vec<_> = entries
-            .into_iter()
-            .map(|(name, config)| {
-                let cancel = cancel.clone();
-                let startup = async move {
-                    let policy = config.capabilities().to_vec();
-                    let deadline = tokio::time::sleep(config.startup_timeout());
-                    let result = connect_one(config, root, cancel, deadline).await?;
-                    Some((name, policy, result))
-                };
-                startup.boxed()
-            })
-            .collect();
-        let mut pending = stream::iter(futures)
-            .buffer_unordered(STARTUP_CONCURRENCY)
-            .filter_map(std::future::ready);
-        while let Some((name, policy, result)) = pending.next().await {
+        // Box each startup: a server's startup nests deeper than its caller's
+        // future may. Start its deadline only when it gets a concurrency slot.
+        let mut futures = Vec::new();
+        for (name, config) in configs {
+            if !config.permitted_by(capabilities) {
+                continue;
+            }
+            let cancel = cancel.clone();
+            let startup = async move {
+                let deadline = tokio::time::sleep(config.startup_timeout());
+                let result = connect_one(config, root, cancel, deadline).await?;
+                Some((name, config.capabilities(), result))
+            };
+            futures.push(startup.boxed());
+        }
+        let mut pending = stream::iter(futures).buffer_unordered(STARTUP_CONCURRENCY);
+        while let Some(started) = pending.next().await {
+            let Some((name, policy, result)) = started else {
+                continue;
+            };
             let entry = match result {
-                Ok((tools, server)) => {
+                Ok((catalog::Discovery { tools, oversized }, server)) => {
                     let entry = ServerEntry::Connected {
-                        server,
+                        server: Box::new(server),
                         tools: tools.len(),
+                        oversized,
                     };
                     manager
                         .catalog
                         .extend(tools.into_iter().map(|tool| DiscoveredTool {
                             server: name.clone(),
                             tool,
-                            capabilities: policy.clone(),
+                            capabilities: policy.to_vec(),
                         }));
                     entry
                 }
                 Err(error) => ServerEntry::Failed(Arc::new(error)),
             };
-            manager.servers.insert(name, entry);
+            manager.servers.insert(name.clone(), entry);
         }
         let unreachable = |entry: &ServerEntry| match entry {
             ServerEntry::Failed(error) => error.unreachable().cloned(),
@@ -256,17 +270,25 @@ impl McpManager {
     pub fn catalog(&self) -> &[DiscoveredTool] {
         &self.catalog
     }
-    /// One line per server whose startup failed.
+    /// One line per failed server or tool skipped during discovery.
     pub fn warnings(&self) -> Vec<String> {
-        self.servers
-            .iter()
-            .filter_map(|(name, entry)| match entry {
+        let mut warnings = Vec::new();
+        for (name, entry) in &self.servers {
+            match entry {
                 ServerEntry::Failed(error) => {
-                    Some(format!("MCP server {name:?} unavailable: {error}"))
+                    warnings.push(format!("MCP server {name:?} unavailable: {error}"));
                 }
-                ServerEntry::Connected { .. } | ServerEntry::Skipped => None,
-            })
-            .collect()
+                ServerEntry::Connected { oversized, .. } => {
+                    for tool in oversized {
+                        warnings.push(format!(
+                            "MCP tool {name}/{tool} skipped: tool schema/metadata exceeds size limit"
+                        ));
+                    }
+                }
+                ServerEntry::Skipped => {}
+            }
+        }
+        warnings
     }
     /// Every configured server, including those that failed or were skipped.
     pub fn servers(&self) -> BTreeMap<String, McpServerStatus> {
@@ -477,6 +499,8 @@ def handle(request):
         cursor = params.get('cursor')
         if cursor is None:
             result = {'tools': [tool('echo')], 'nextCursor': 'second-page'}
+            if os.environ.get('MCP_TEST_DISCOVERY') == 'oversized':
+                result['tools'].append(dict(tool('huge'), description='x' * (256 * 1024)))
         elif cursor == 'second-page':
             result = {'tools': [tool('tool_error'), tool('rpc_error'), tool('slow')]}
         else:
@@ -596,7 +620,7 @@ for line in sys.stdin:
         cancel: CancellationToken,
     ) -> McpManager {
         let root = root(workspace);
-        let started = McpManager::connect(configs, capabilities, &root, cancel);
+        let started = McpManager::connect(configs, Default::default(), capabilities, &root, cancel);
         started.await.expect("a root in this process is at hand")
     }
 
@@ -694,6 +718,7 @@ for line in sys.stdin:
         let configured = std::fs::canonicalize(fixture.directory.path()).unwrap();
         let mut omitted = fixture.config();
         omitted.as_object_mut().unwrap().remove("cwd");
+        omitted["env"]["MCP_TEST_DISCOVERY"] = "oversized".into();
         // A loaded config's origin is gone by now: an omitted cwd from either
         // layer is `None` and must not inherit Skyhook's own directory.
         // One failed server does not hide a healthy server's tools.
@@ -721,7 +746,12 @@ for line in sys.stdin:
                     StartupError::Mcp(McpError::Io(_))
                 );
             } else {
-                assert!(manager.warnings().is_empty(), "{:?}", manager.warnings());
+                // An oversized first-page entry hides neither its neighbor nor later pages.
+                let warnings = manager.warnings();
+                assert_matches!(
+                    warnings.as_slice(),
+                    [warning] if warning.contains("fixture/huge") && warning.contains("size limit")
+                );
             }
             assert_matches!(
                 manager.servers()["fixture"],

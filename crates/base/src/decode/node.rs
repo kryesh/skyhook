@@ -4,9 +4,10 @@
 use std::{fmt, path::Path, sync::Arc};
 
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 
 /// Where a value is written.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Source {
     /// The file it was read from, absent for a document a host held as text.
     pub file: Option<Arc<Path>>,
@@ -41,13 +42,13 @@ impl fmt::Display for Source {
 }
 
 /// A written value and where it is written.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Node {
     pub value: Value,
     pub at: Source,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum Value {
     Null,
     Bool(bool),
@@ -57,7 +58,7 @@ pub enum Value {
     Map(Map),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 pub enum Number {
     Unsigned(u64),
     Signed(i64),
@@ -65,10 +66,11 @@ pub enum Number {
 }
 
 /// A mapping's entries by key, in the order they were written.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(transparent)]
 pub struct Map(IndexMap<String, Entry>);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Entry {
     /// Where the key is written.
     pub at: Source,

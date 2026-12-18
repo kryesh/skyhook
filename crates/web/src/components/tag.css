@@ -1,0 +1,11 @@
+/* Tag: an edge and a word in one tone; warning draws its edge in the dim edge step. */
+.tag {
+  flex: none; display: inline-flex; align-items: center; box-sizing: border-box; height: 20px; padding: 0 5px;
+  border: 1px solid; border-radius: var(--sk-radius-tag);
+  font-family: var(--sk-font-body); font-size: var(--sk-text-caption); font-weight: 500; line-height: 1; white-space: nowrap;
+}
+.tag-mono { font-family: var(--sk-font-mono); }
+.tag-neutral { border-color: var(--sk-edge); color: var(--sk-ink-2); }
+.tag-good { border-color: var(--sk-good); color: var(--sk-good); }
+.tag-warn { border-color: var(--sk-warn-edge); color: var(--sk-warn); }
+.tag-caution { border-color: var(--sk-caution); color: var(--sk-caution); }

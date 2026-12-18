@@ -119,7 +119,8 @@ impl From<Failure> for FailureReport {
 
 /// Why an agent turn ended without an answer. Carried by agent activity, so an
 /// owner recognises an interrupt or refusal without reading rendered messages.
-#[derive(Clone, Debug, PartialEq, Eq, Error, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Error, serde::Serialize, serde::Deserialize, Kinds)]
+#[kinds(name = TurnFailureKind, serde(rename_all = "snake_case"))]
 pub enum TurnFailure {
     #[error("agent turn was interrupted")]
     Interrupted,
@@ -130,6 +131,22 @@ pub enum TurnFailure {
 }
 
 impl TurnFailure {
+    /// Whether a turn that stopped so calls a person: any stop but an interruption, which is
+    /// a person's own doing or its session closing.
+    pub fn calls_person(&self) -> bool {
+        !matches!(self, Self::Interrupted)
+    }
+
+    /// How the turn ended, as the job that ran it would have.
+    pub fn ended(&self) -> crate::job::JobState {
+        use crate::job::JobState;
+        match self {
+            Self::Interrupted => JobState::Interrupted,
+            Self::Cancelled => JobState::Cancelled,
+            Self::Failed(_) => JobState::Failed,
+        }
+    }
+
     /// This failure as the parent's model is told it. Nothing a provider says reaches a
     /// model: its failure is told by class alone, and the journal keeps the message.
     pub fn told_parent(&self) -> String {

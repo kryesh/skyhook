@@ -1,12 +1,11 @@
 use super::line::Ask;
+use super::prompts::PromptKey;
 use super::{App, Phase};
 use crate::tui::model;
 use crate::tui::model::{Entry, View};
 use skyhook_display::identity::AgentId;
-use skyhook_display::interaction::Asked;
-use skyhook_display::session::{Message, RuntimeEvent, SessionEvent};
+use skyhook_display::session::RuntimeEvent;
 use skyhook_display::{Streamed, Update};
-use skyhook_worker::job::JobId;
 use std::time::Instant;
 
 impl App {
@@ -41,10 +40,7 @@ impl App {
     /// the session's history and live slice. Returns whether it folded a record.
     pub fn observe(&mut self, update: Update) -> bool {
         let event = match update {
-            Update::Event(event) => {
-                self.observe_prompt(&event.event);
-                event
-            }
+            Update::Event(event) => event,
             // The response replaces the live one, or a settled one at its journal
             // position.
             Update::Response(streamed) => {
@@ -56,60 +52,48 @@ impl App {
                 return false;
             }
         };
-        if let RuntimeEvent::Record(record) = &event.event {
-            let retitles = match &record.event {
-                SessionEvent::TitleSet { .. } | SessionEvent::TitleCleared => true,
-                // An untitled session is named after its root's first prompt.
-                SessionEvent::MessageCommitted {
-                    message: Message::User(_),
-                } => self.title.is_none() && record.agent.parent().is_none(),
-                _ => false,
-            };
-            if retitles {
-                self.load_title();
+        let mut record = None;
+        let mut shown = None;
+        match &event.event {
+            RuntimeEvent::Record(entry) => {
+                if entry.retitles(self.title.is_none()) {
+                    self.load_title();
+                }
+                record = Some(entry.clone());
+                self.content_dirty = true;
+                self.dirty = true;
             }
-        }
-        // A settlement replaces the live response; records reach history through the
-        // projection.
-        self.content_cache.observe(&event.event);
-        let job = match &event.event {
-            RuntimeEvent::Job(job) => Some(job.id),
-            _ => None,
-        };
-        let record = match &event.event {
-            RuntimeEvent::Record(record) => Some(record.clone()),
-            _ => None,
-        };
-        // A failure replaces the session's state with what reopening shows, which no
-        // update carries: it is observed again.
-        let replaced = matches!(
-            &event.event,
-            RuntimeEvent::Phase(skyhook_display::session::SessionPhase::Failed(_))
-        );
-        let (records, repaint, content) = match &event.event {
-            RuntimeEvent::Record(_) => (true, true, true),
             // The record that follows redraws the job's entries.
-            RuntimeEvent::Job(_) => (false, false, false),
-            // The views it lets go of are kept where they show.
-            RuntimeEvent::JobsUnheld(_) => (false, false, false),
-            // The stream yields the response in its place.
-            RuntimeEvent::ResponseChanged { .. } => (false, false, false),
-            RuntimeEvent::ResponseSettled { agent, .. } => {
-                (false, agent == &self.selected, agent == &self.selected)
+            RuntimeEvent::Job(job) => self.projection.observe_job(job.id),
+            RuntimeEvent::ResponseSettled { agent, request, .. } => {
+                self.content_cache.streamed(agent, *request);
+                self.dirty |= agent == &self.selected;
+                self.content_dirty |= agent == &self.selected;
             }
-            RuntimeEvent::Activity { agent, .. } => (false, true, agent == &self.selected),
-            RuntimeEvent::TurnCompleted { .. } => (false, true, false),
-            RuntimeEvent::OutputChanged { job, .. } => (false, self.outputs.changed(*job), false),
-            RuntimeEvent::Phase(_) => (false, true, true),
-            // What it asks shows beside the conversation, and on its agent's row.
-            RuntimeEvent::Asked { .. } | RuntimeEvent::Unasked(_) => (false, true, false),
-            // The footer shows it.
-            RuntimeEvent::Approvals(_) => (false, true, false),
-            // The sidebar shows the servers.
-            RuntimeEvent::Prepared { .. } => (false, true, false),
-        };
-        let prepared = matches!(&event.event, RuntimeEvent::Prepared { .. });
-        let shown = prepared.then(|| self.snapshot.warnings.clone());
+            RuntimeEvent::Activity { agent, .. } => {
+                self.dirty = true;
+                self.content_dirty |= agent == &self.selected;
+            }
+            RuntimeEvent::Phase(_) => {
+                self.dirty = true;
+                self.content_dirty = true;
+            }
+            RuntimeEvent::Asked { prompt, asked } => self.asked(*prompt, asked.clone()),
+            RuntimeEvent::Unasked(id) => {
+                self.remove_prompts(|prompt| prompt.key() == PromptKey::Session(*id));
+                self.dirty = true;
+            }
+            RuntimeEvent::Prepared { .. } => {
+                shown = Some(self.snapshot.warnings.clone());
+                self.dirty = true;
+            }
+            RuntimeEvent::TurnCompleted { .. } | RuntimeEvent::Approvals(_) => self.dirty = true,
+            RuntimeEvent::JobsUnheld(_)
+            | RuntimeEvent::ResponseChanged { .. }
+            | RuntimeEvent::Viewers(_)
+            | RuntimeEvent::Granted(_)
+            | RuntimeEvent::Lapsed(_) => {}
+        }
         let applied = self.snapshot.apply(event);
         if let Some(shown) = shown {
             self.show_warnings(&shown);
@@ -119,26 +103,16 @@ impl App {
         {
             self.observe_record(ordinal, &record, applied.fact);
         }
-        self.projection.observe_requests(&applied.requests);
         if let Some((request, superseded)) = &applied.superseded
             && let Some(window) = &mut self.window
             && window.agent == superseded.agent
         {
             window.superseded(*request, superseded);
         }
+        let stopped = self.projection.changed(applied.requests, applied.stopped);
         let released = self.projection.release(applied.unheld);
         self.prune(released);
-        // A stopped reading interrupts jobs without a job view of its own.
-        for &job in job.iter().chain(&applied.stopped.jobs) {
-            self.job_changed(job);
-        }
-        let records = self.projection.observe_stopped(applied.stopped) || records;
-        self.dirty |= repaint;
-        self.content_dirty |= content;
-        if replaced {
-            self.resubscribe();
-        }
-        records
+        applied.entry.is_some() || stopped
     }
     /// Whether the viewed agent's streamed responses are on screen: it is viewed on the
     /// Conversation tab of the transcript rather than a view, and the session is in the
@@ -177,8 +151,6 @@ impl App {
         {
             window.observe(ordinal, record, fact, turn);
         }
-        #[cfg(test)]
-        self.journal.push(record.clone());
     }
     /// Let go of what is kept beside the window for jobs it no longer shows, once it
     /// changed or more was `released`, or for a view at all while none shows: one
@@ -188,7 +160,7 @@ impl App {
             Some(window) => window.take_pruned(released),
             None => {
                 self.projection.take_changes();
-                Some(Default::default())
+                released.then(Default::default)
             }
         };
         let Some(shown) = shown else {
@@ -198,11 +170,6 @@ impl App {
         let held = &self.snapshot.jobs;
         self.outputs
             .retain(|job| shown.contains(job) || held.contains_key(job));
-    }
-
-    fn job_changed(&mut self, job: JobId) {
-        self.dirty |= self.outputs.changed(job);
-        self.projection.observe_job(job);
     }
 
     /// Act once on what a burst of observed updates changed: bring the agents in
@@ -261,15 +228,14 @@ impl App {
         activity.is_some_and(|activity| activity.held)
     }
 
-    /// The root's turn ended, or is held, interrupted, or the session being created for
-    /// a draft was for its first action, which an interrupt took back: nothing more to
-    /// interrupt.
+    /// The root's turn ended, or is held, interrupted, or an interrupt already stopped
+    /// what the session being created for a draft was for: nothing more to interrupt.
     pub(super) fn root_interrupted(&self) -> bool {
         use super::lifecycle::Creation;
         matches!(
             self.phase,
             Phase::Draft {
-                creation: Creation::Queue,
+                creation: Creation::Interrupted(_),
                 ..
             }
         ) || (self.snapshot.activity.get(self.root_agent()))
@@ -294,19 +260,11 @@ impl App {
         self.busy() || self.snapshot.open_jobs() || std::sync::Arc::strong_count(&self.tasks) > 1
     }
     pub fn agent_status(&self, agent: &model::AgentInfo) -> model::AgentDisplayState {
-        let mut asked = self.prompts.iter().filter_map(|prompt| prompt.asked());
-        let pending = asked.find(|asked| match asked {
-            Asked::Approval(request) => request.agent == agent.id,
-            Asked::Questions { agent: owner, .. } => owner == &agent.id,
-        });
-        match pending {
-            Some(Asked::Approval(_)) => {
-                model::AgentDisplayState::Waiting(model::WaitReason::Permission)
-            }
-            Some(Asked::Questions { .. }) => {
-                model::AgentDisplayState::Waiting(model::WaitReason::Input)
-            }
-            None => self.projection.status(agent, &self.snapshot),
-        }
+        let owner = self.projection.owner_state(agent, &self.snapshot);
+        let prompts = self
+            .prompts
+            .iter()
+            .filter_map(|prompt| self.snapshot.views.prompts.get(&prompt.asked()?));
+        self.snapshot.agent_status(&agent.id, owner, prompts)
     }
 }

@@ -48,7 +48,10 @@ const development = (await tool.fetch({url: "https://localhost:8443/health", ins
 
 Only `url` is required. `method` defaults to `GET` and accepts standard methods and valid custom
 HTTP method tokens. `query` is an ordered array of string pairs, appended to any existing URL query.
-The default `User-Agent` is `Skyhook/<version>`; an explicit `User-Agent` header overrides it.
+Every HTTP request Skyhook makes, here and to a provider, an MCP server, a sign-in service, a WinRM
+target or a Skyhook server, says `User-Agent: Skyhook/<version>` unless it names its own: an
+explicit `User-Agent` header here, or one among a provider's or an MCP server's `headers`,
+replaces it.
 Header values can be strings or arrays of strings. `auth` accepts `{kind:"bearer",token:"..."}` or
 `{kind:"basic",username:"...",password:"..."}`; arbitrary authentication schemes can use headers.
 Do not combine `auth` with an `Authorization` header or embed credentials in URLs.
@@ -87,22 +90,28 @@ header values. This option does not affect the `headers` request-header map.
 - `base64`: the response entity bytes.
 
 HTTP decompression is automatic; these are not raw wire bytes. Character decoding honors BOMs, HTTP
-charsets, and HTML meta charsets where applicable. Without an `Accept` header, `auto` sends
+charsets, and HTML meta charsets where applicable. Without `save_to` or an `Accept` header, `auto` sends
 `text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8`, as a browser asks, so sites
 that answer other requests with an empty page or a non-HTML variant return their HTML, while APIs
 that serve no HTML still return JSON; `readable` sends
 `text/html,application/xhtml+xml;q=0.9,*/*;q=0.8`.
-`save_to: {path, overwrite?}` saves the response to the file at `path` on success instead of
-embedding the payload, creating missing parent directories, and ignores `response_format`. An
-existing file fails the call unless `overwrite` is true. `save_to` is offered only to agents with
-the `write` capability. Errors or cancellation do not replace an existing destination.
 
-A body over 4 MiB with no `save_to` is not returned inline either. The target that fetched it
-writes it to a new file in its [spill directory](job-output.md#spill-files) and the result names
-it: `body: {kind: "file", path, bytes}`, the same shape `save_to` returns, with the bytes as sent
-and no `response_format` applied. Read it with `read`, process it with `exec`, or move it with
-`write({path, source: {path}})`: the session reads that file without asking while it stays open.
-A fetch whose spill file cannot be created fails; a failed or cancelled fetch leaves no file.
+`save_to: {path, overwrite?}` atomically saves the final 2xx response body at `path`, creating
+missing parent directories. Even an empty `200 OK` response to GET saves a zero-byte file.
+HEAD, successful CONNECT, 204, 205 and all non-2xx responses (including redirects not followed
+and HTTP errors) leave the destination alone. Their bodies are returned normally, using
+`response_format` for inline data. A saved file does not use `response_format`.
+
+`save_to` requires the `write` capability. The destination is checked before sending the
+request: an existing file fails the call unless `overwrite` is true. Only a completed download
+can replace a regular file.
+
+If a body over 4 MiB isn't saved to `save_to`, the target writes it to a new
+[spill file](job-output.md#spill-files). Both kinds of file return
+`body: {kind: "file", path, bytes}` and contain the decompressed bytes without any
+`response_format` conversion. Read the file with `read`, process it with `exec` or copy it with
+`write({path, source: {path}})`. A fetch that cannot create its spill file fails. Cancelling a
+download before it finishes leaves no partial file.
 
 HTML is returned as `{kind: "page", title, byline?, site_name?, language?, scope, markdown}`.
 `scope` is `article` when the page has a readable main article, and `markdown` holds only that
@@ -126,7 +135,8 @@ complete payload for processing.
 ## Limits and failure diagnostics
 
 The default total `timeout` is 30 seconds; `timeout: null` waits without a deadline.
-`connect_timeout` is 10 seconds, at most 3600, and `max_redirects` cannot exceed 20.
+`connect_timeout` defaults to 10 seconds. Both timeouts take positive whole seconds.
+`max_redirects` cannot exceed 20.
 `max_bytes` is unset by default; when given it fails a response whose decoded body is longer,
 whether returned or saved. It never applies to an upload.
 Limits apply while streaming, including to decompressed data; exceeding a limit fails

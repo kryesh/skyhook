@@ -1,7 +1,5 @@
 use super::extensions::Shown;
 use super::input::InputTarget;
-use super::observation::PreparedObservation;
-use super::queue::Paused;
 use super::{App, PASTE_COLLAPSE_LINES, Pane, SCROLL_STEP, Stage, TOAST_TTL, menus, observation};
 use crate::tui::commands::Command;
 use crate::tui::editor::TextField;
@@ -11,14 +9,13 @@ use crate::tui::model::{LoadedOutput, OutputAttempt, Tab, Ticket};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers as M, MouseButton, MouseEventKind,
 };
-#[cfg(test)]
-use ratatui::layout::Rect;
 use skyhook::attachment::AttachmentError;
+use skyhook_base::job::JobId;
 use skyhook_display::identity::{AgentId, SessionId};
 use skyhook_display::session::SessionTitle;
-use skyhook_display::{AgentGrants, Loaded, Output, PageRead, Refusal};
+use skyhook_display::{AgentGrants, Loaded, Output, OutputPush, Refusal, Supplied};
 use skyhook_media::Attachment;
-use skyhook_worker::job::JobId;
+use tokio_util::task::AbortOnDropHandle;
 
 /// Whether a continuation owns the root's UI operation or leaves it untouched.
 pub enum Operation {
@@ -27,11 +24,11 @@ pub enum Operation {
 }
 
 pub enum Work {
+    /// A page of view `view` as its product supplied it, followed for what `open` shows.
     ExtensionView {
         view: usize,
-        /// What the page was read for.
         open: skyhook_display::product::page::Disclosed,
-        result: Result<PageRead, Refusal>,
+        supplied: Supplied,
     },
     /// The session took the oldest batch on its way.
     QueueSent(skyhook_display::Enqueued),
@@ -39,10 +36,13 @@ pub enum Work {
     QueueRefused {
         refusal: Refusal,
     },
-    /// What the session gave back of a row asked back for `then`, if anything.
-    QueueWithdrawn {
-        row: Option<skyhook_display::Queued>,
-        then: super::queue::Then,
+    QueueEdit {
+        row: skyhook_display::agent::RowId,
+        result: Result<skyhook_display::Queued, Refusal>,
+    },
+    EditFinished {
+        row: skyhook_display::agent::RowId,
+        failed: Option<(Refusal, Option<skyhook_display::Queued>)>,
     },
     /// The session took on the script this app offered it.
     Scripted(skyhook_display::Scripted),
@@ -61,23 +61,28 @@ pub enum Work {
         operation: Operation,
         result: Result<Option<u64>, crate::OperationError>,
     },
+    /// A job's output as its subscription first read it.
     Output {
         attempt: OutputAttempt,
+        result: Box<LoadedOutput>,
+    },
+    /// A job's output as its subscription read it since.
+    Followed {
+        job: JobId,
         result: Box<LoadedOutput>,
     },
     MenuLoaded(menus::MenuLoaded),
     File {
         draft: Ticket,
-        /// Composer offset just after the `@` that opened the file picker.
-        at: Option<usize>,
         result: Result<Attachment, AttachmentError>,
     },
+    /// A draft opened its session, or the opening itself was refused.
     Started {
-        result: Result<Box<PreparedObservation>, Refusal>,
+        result: Result<Box<skyhook::display::Viewer>, Refusal>,
     },
     /// The drafts' catalog, asked again.
     Drafted(Box<Result<skyhook_display::DraftCatalog, Refusal>>),
-    /// What the resubscription `attempt` read once the session's updates were lost.
+    /// What `attempt` read on first observing a session or after losing updates.
     Observed {
         attempt: Ticket,
         result: observation::Reobserved,
@@ -163,10 +168,12 @@ pub enum Hit {
 impl App {
     pub fn work(&mut self, work: Work) {
         match work {
-            Work::ExtensionView { view, open, result } => self.extension_loaded(view, open, result),
-            Work::Started {
-                result: Ok(prepared),
-            } => self.session_started(*prepared),
+            Work::ExtensionView {
+                view,
+                open,
+                supplied,
+            } => self.extension_loaded(view, open, supplied),
+            Work::Started { result: Ok(viewer) } => self.session_started(*viewer),
             Work::Started { result: Err(error) } => self.start_failed(error),
             Work::Drafted(result) => self.drafted(*result),
             Work::Observed { attempt, result } => self.observed_again(&attempt, result),
@@ -177,7 +184,8 @@ impl App {
             } => self.page_loaded(window, direction, result),
             Work::QueueSent(enqueued) => self.queue_sent(enqueued),
             Work::QueueRefused { refusal } => self.queue_refused(&refusal),
-            Work::QueueWithdrawn { row, then } => self.queue_withdrawn(row, then),
+            Work::QueueEdit { row, result } => self.queue_edit(row, result),
+            Work::EditFinished { row, failed } => self.edit_finished(row, failed),
             Work::Interrupted { count } => {
                 if count > 0 {
                     // Journal the status only for an interruption that happened.
@@ -224,28 +232,31 @@ impl App {
                     self.content_dirty = true;
                 }
             }
+            Work::Followed { job, result } => {
+                if let Some(job) = self.outputs.followed(job, *result) {
+                    self.content_cache.invalidate_job(job);
+                    self.content_dirty = true;
+                }
+            }
             Work::MenuLoaded(loaded) => {
                 if !self.menu_loaded(loaded) {
                     return;
                 }
             }
-            Work::File { draft, at, result } => {
-                if !draft.matches(&self.draft_ticket) {
+            Work::File { draft, result } => {
+                let Some((editor, pending)) = self.attachment_target(&draft) else {
                     return;
-                }
+                };
+                *pending -= 1;
                 match result {
                     Ok(attachment) => {
-                        // A chosen file consumes the `@` that opened the picker.
-                        let at = at.filter(|&at| {
-                            at > 0 && self.editor.text().get(at - 1..at) == Some("@")
-                        });
-                        if let Some(at) = at {
-                            self.editor.delete(at - 1..at);
+                        let notice = attachment
+                            .file()
+                            .map(|file| format!("Attached {}", file.display()));
+                        editor.attach(attachment);
+                        if let Some(notice) = notice {
+                            self.toast(notice);
                         }
-                        if let Some(file) = attachment.file() {
-                            self.toast(format!("Attached {}", file.display()));
-                        }
-                        self.editor.attach(attachment);
                     }
                     Err(error) => self.toast(error.to_string()),
                 }
@@ -282,7 +293,7 @@ impl App {
         self.claim_root(super::lifecycle::Claim::Free);
         if let Err(error) = result {
             self.report(&error);
-            self.pause(Paused::Stopped);
+            self.queue_stopped = true;
         }
     }
     /// Report an operation's failure, except a failed journal: the session it
@@ -312,22 +323,45 @@ impl App {
             self.dirty = true;
         }
         self.retry_observation();
+        self.retry_extension();
         self.deliver_queue();
-        self.dirty |= self.render.animating || self.extension_due();
+        self.dirty |= self.render.animating;
         // Retire completed child rows once, rather than redrawing forever while idle.
         self.dirty |= self.projection.retire_completed_grace();
     }
+    /// Follow `job`'s output while its card is shown, as a slot for its first read
+    /// allows.
     pub(super) fn fetch_output(&mut self, job: JobId) {
-        if self.viewer().is_none() {
+        let Some(viewer) = self.viewer().cloned() else {
             return;
-        }
+        };
         let Some(attempt) = self.outputs.begin(job) else {
             return;
         };
-        self.call(Output { job }, |result| {
+        let tx = self.tx.clone();
+        let following = tokio::spawn(async move {
+            let (result, subscription) = match viewer.follow_output(Output::whole(job)).await {
+                Ok((read, subscription)) => (Ok(read), Some(subscription)),
+                Err(refusal) => (Err(refusal), None),
+            };
             let result = Box::new(result);
-            Some(Work::Output { attempt, result })
+            if tx.send(Work::Output { attempt, result }).is_err() {
+                return;
+            }
+            let Some(mut subscription) = subscription else {
+                return;
+            };
+            // A card follows the whole, which is held whole.
+            while let Ok(OutputPush::Replaced(read) | OutputPush::Followed(read)) =
+                subscription.recv().await
+            {
+                let result = Box::new(Ok(read));
+                if tx.send(Work::Followed { job, result }).is_err() {
+                    return;
+                }
+            }
         });
+        self.outputs.follow(job, AbortOnDropHandle::new(following));
     }
     pub fn event(&mut self, event: Event) {
         if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Release) {
@@ -421,7 +455,7 @@ impl App {
                     }
                     InputTarget::Prompt if self.prompt_takes_text() => {
                         let outcome = self.prompt_input_mut().editor.insert(&text);
-                        if self.multiple_pages() && outcome.text_changed() {
+                        if outcome.text_changed() {
                             self.set_page_editing(true);
                             self.invalidate_page();
                         }
@@ -547,8 +581,10 @@ impl App {
                             }
                         }
                         if select_text && let Some(position) = self.text_position(point) {
-                            // Hold the viewport still while selecting a streaming reply.
-                            self.scroll_to(Some(self.scroll_offset()));
+                            // Hold a streaming reply still without replacing a pending jump.
+                            if self.render.scroll().is_none() {
+                                self.scroll_to(Some(self.scroll_offset()));
+                            }
                             self.focus = Pane::Content;
                             self.selection =
                                 crate::tui::render::Selection::new(&self.render.rows, position);
@@ -645,10 +681,10 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::super::played::*;
     use super::super::tests::*;
     use super::*;
     use crate::tui::composer::Submission;
+    use ratatui::layout::Rect;
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use tokio::sync::mpsc;
@@ -686,30 +722,32 @@ mod tests {
             file: Some(PathBuf::from("fixture.txt")),
             content: "contents".into(),
         };
-        let attachment = |draft| Work::File {
-            draft,
-            at: None,
-            result: Ok(text.clone()),
+        let attachment = |app: &mut App| {
+            app.reads.pending += 1;
+            Work::File {
+                draft: app.reads.ticket.clone(),
+                result: Ok(text.clone()),
+            }
         };
-        let draft = app.draft_ticket.clone();
+        let file = attachment(&mut app);
         app.info("Unrelated overlay", "Still the same draft".into());
-        app.work(attachment(draft.clone()));
+        app.work(file);
         assert_eq!(app.editor.attachments(), [text.clone().into()]);
         app.editor.take();
 
         // Queue without starting a session: even a queued submission consumes its draft.
-        app.paused = Some(Paused::Stopped);
+        app.queue_stopped = true;
+        let stale = attachment(&mut app);
         app.submit("submitted".into());
-        let stale_then_current = |app: &mut App, stale| {
-            app.work(attachment(stale));
-            assert!(app.editor.attachments().is_empty());
-            app.work(attachment(app.draft_ticket.clone()));
-            assert_eq!(app.editor.attachments().len(), 1);
-        };
-        stale_then_current(&mut app, draft);
+        app.work(stale);
+        assert!(app.editor.attachments().is_empty());
+        let current = attachment(&mut app);
+        app.work(current);
+        assert_eq!(app.editor.attachments().len(), 1);
 
-        // Tickets follow draft replacement.
-        let ticket = app.draft_ticket.clone();
+        // Reads begun for the original draft finish there during an edit.
+        app.editor.take();
+        let file = attachment(&mut app);
         let queued = app.queued_input(Submission {
             text: "queued replacement".into(),
             attachments: vec![png_attachment("image.png").await],
@@ -717,12 +755,13 @@ mod tests {
         app.queue = VecDeque::from([queued]);
         app.command(Command::Queue);
         app.choose();
-        assert!(!ticket.matches(&app.draft_ticket));
-        app.work(attachment(ticket));
+        app.work(file);
         assert_eq!(
             app.editor.attachments(),
             [png_attachment("image.png").await.into()]
         );
+        app.discard_edit();
+        assert_eq!(app.editor.attachments(), [text.into()]);
     }
 
     #[tokio::test]
@@ -800,7 +839,7 @@ mod tests {
             AssistantItem::text("text", 1, &full),
         ]);
         bounded(asked).await.unwrap().unwrap();
-        observe_until(&mut app, |app| count(&app.journal, answered) > 0).await;
+        observe_seen_until(&mut app, |_, seen| count(seen, answered) > 0).await;
         let settled = draw_buffer(&mut app);
         assert_eq!(selection(&app).as_deref(), Some(selected));
         let color = crate::tui::theme::theme().ui.selected;

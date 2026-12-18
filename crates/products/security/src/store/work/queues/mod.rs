@@ -40,11 +40,14 @@ macro_rules! task_live {
 /// work is read once, as a list each subject's basis is looked up in.
 macro_rules! retryable {
     ($phase:tt, $id:expr) => {
+        retryable!($phase, $id, basis!($phase, $id))
+    };
+    ($phase:tt, $id:expr, $basis:expr) => {
         concat!(
             "((",
             $id,
             ",",
-            basis!($phase, $id),
+            $basis,
             ") NOT IN (SELECT sw.node,sw.basis FROM spent sw WHERE sw.phase='",
             $phase,
             "') AND (SELECT count(*) FROM task_node rt WHERE rt.phase='",
@@ -52,7 +55,7 @@ macro_rules! retryable {
             "' AND rt.node=",
             $id,
             " AND rt.basis=",
-            basis!($phase, $id),
+            $basis,
             ")<2)"
         )
     };
@@ -115,20 +118,23 @@ pub(in crate::store) use probes;
 /// page of offered entries that are `$ready`, past `?1` up to `?2` in key order, or, `ranked`,
 /// every one past entry `?1` in the order of `$rank` of each, highest first, then key, each rank
 /// computed once and `?1`'s read from them, or as `$after` once it is offered no more; every
-/// `$owed` subject without a live task, flagged when exhausted; and, for a bundled
-/// phase, the offered and ready entries `$naming` selects from the nodes bound as `?1`, at least
-/// every one about one of them, and those `$bundle` selects as the bundle of the entry bound as
-/// `?1`, `NULL` for a phase not bundled. Each statement but the whole listing and a ranked page
-/// reads the facts of only the root groups of the subjects it may list.
+/// `$owed` subject without a live task, flagged when exhausted, or just whether any exists;
+/// and, for a bundled phase, the offered and ready entries `$naming` selects from the nodes
+/// bound as `?1`, at least every one about one of them, and those `$bundle` selects as the
+/// bundle of the entry bound as `?1`, `NULL` for a phase not bundled. Only the whole listing
+/// shares the optional `$listing` relation across all subjects.
 macro_rules! phase_sql {
-    ($phase:tt, $kind:literal, $owed:expr, $ready:expr, $naming:expr, $bundle:expr) => {
+    ($phase:tt, $kind:literal, $owed:expr, $ready:expr, $naming:expr, $bundle:expr
+        $(, $listing:expr)?) => {
         Sql {
             page: Paged::Windowed(concat!(
                 relations!(concat!("SELECT id FROM node WHERE kind='", $kind,
                     "' AND merged_into IS NULL AND id>?1 AND id<=?2")),
                 phase_sql!(@select $phase, $kind), "n.id>?1 AND n.id<=?2 AND ",
                 phase_sql!(@offered $phase, $owed, $ready), " ORDER BY n.id")),
-            owed: phase_sql!(@owed $phase, $kind, $owed),
+            owed: phase_sql!(@owed $phase, $kind, $owed $(, $listing)?),
+            summary: phase_sql!(@summary $phase, $kind, $owed $(, $listing)?),
+            any_owed: phase_sql!(@any_owed $phase, $kind, $owed),
             naming: phase_sql!(@among $phase, $kind, $owed, $ready, $naming),
             bundle: phase_sql!(@among $phase, $kind, $owed, $ready, $bundle),
         }
@@ -143,14 +149,35 @@ macro_rules! phase_sql {
                 ") SELECT id,title,basis FROM ranked WHERE ?1=0 OR (-rank,id)>(-coalesce((SELECT \
                  rank FROM ranked WHERE id=?1),", $after, "),?1) ORDER BY rank DESC,id")),
             owed: phase_sql!(@owed $phase, $kind, $owed),
+            summary: phase_sql!(@summary $phase, $kind, $owed),
+            any_owed: phase_sql!(@any_owed $phase, $kind, $owed),
             naming: phase_sql!(@among $phase, $kind, $owed, $ready, $naming),
             bundle: phase_sql!(@among $phase, $kind, $owed, $ready, $bundle),
         }
     };
-    (@owed $phase:tt, $kind:literal, $owed:expr) => {
-        concat!(relations!(), "SELECT n.id,n.title,", basis!($phase, "n.id"), ",NOT ",
-            retryable!($phase, "n.id"), " FROM node n WHERE n.kind='", $kind,
-            "' AND n.merged_into IS NULL AND ", phase_sql!(@unstarted $phase, $owed), " ORDER BY n.id")
+    // The whole listing uses each basis three times: in the row and in both retry checks.
+    // Keep the first-match query free of both the bases and the listing's shared relations.
+    (@owed $phase:tt, $kind:literal, $owed:expr $(, $listing:expr)?) => {
+        concat!(relations!(), $(",", $listing,)? ",owed AS MATERIALIZED (SELECT n.id,n.title,",
+            basis!($phase, "n.id"), " AS basis", phase_sql!(@subjects $phase, $kind, $owed),
+            ") SELECT n.id,n.title,n.basis,NOT ", retryable!($phase, "n.id", "n.basis"),
+            " FROM owed n ORDER BY n.id")
+    };
+    // The summary has no scheduler-spent work and needs neither titles nor bases. Only a
+    // basis tried twice can exhaust a subject; compare those with the current basis.
+    (@summary $phase:tt, $kind:literal, $owed:expr $(, $listing:expr)?) => {
+        concat!(relations!(), $(",", $listing,)?
+            " SELECT n.id,EXISTS (SELECT 1 FROM task_node rt WHERE rt.phase='", $phase,
+            "' AND rt.node=n.id GROUP BY rt.basis HAVING count(*)>=2 AND rt.basis=",
+            basis!($phase, "n.id"), ")", phase_sql!(@subjects $phase, $kind, $owed),
+            " ORDER BY n.id")
+    };
+    (@any_owed $phase:tt, $kind:literal, $owed:expr) => {
+        concat!(relations!(), "SELECT 1", phase_sql!(@subjects $phase, $kind, $owed), " LIMIT 1")
+    };
+    (@subjects $phase:tt, $kind:literal, $owed:expr) => {
+        concat!(" FROM node n WHERE n.kind='", $kind, "' AND n.merged_into IS NULL AND ",
+            phase_sql!(@unstarted $phase, $owed))
     };
     (@among $phase:tt, $kind:literal, $owed:expr, $ready:expr, $nodes:expr) => {
         concat!(relations!($nodes), phase_sql!(@select $phase, $kind), "n.id IN (", $nodes, ") AND ",
@@ -195,6 +222,8 @@ macro_rules! relations {
 struct Sql {
     page: Paged,
     owed: &'static str,
+    summary: &'static str,
+    any_owed: &'static str,
     naming: &'static str,
     bundle: &'static str,
 }
@@ -374,10 +403,19 @@ pub(in crate::store) fn owed(db: &Db, phase: Phase, spent: &Spent) -> Result<Vec
     rows(db, sql(phase).owed, spent.bound(Vec::new()), owed_row)
 }
 
-/// Whether `phase` owes any subject with no task of it live. Each of its other statements lists
-/// only such subjects, and costs more to compile for what it adds.
+/// The subjects `phase` owes and whether each is exhausted, without the synthesis details.
+pub(in crate::store) fn summary(db: &Db, phase: Phase) -> Result<Vec<(NodeId, bool)>> {
+    rows(
+        db,
+        sql(phase).summary,
+        Spent::default().bound(Vec::new()),
+        |row| Ok((NodeId(row.get(0)?), row.get(1)?)),
+    )
+}
+
+/// Whether `phase` owes any subject with no task of it live.
 pub(in crate::store) fn owes(db: &Db, phase: Phase, spent: &Spent) -> Result<bool> {
-    exists(db, sql(phase).owed, spent.bound(Vec::new()))
+    exists(db, sql(phase).any_owed, spent.bound(Vec::new()))
 }
 
 /// The next page of `phase` work that can start now: a subject whose prerequisites are still

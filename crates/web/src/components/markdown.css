@@ -1,0 +1,58 @@
+/* Markdown */
+.markdown {
+  min-width: 0; display: flex; flex-direction: column; gap: 8px; font-family: var(--sk-font-body);
+  font-size: var(--sk-text-body); line-height: var(--sk-leading-body); color: var(--sk-ink); overflow-wrap: anywhere;
+}
+.markdown-small { font-size: var(--sk-text-small); }
+.markdown-small code { font-size: var(--sk-text-code); }
+.markdown-lead { font-size: var(--sk-text-lead); }
+.markdown-quiet { color: var(--sk-ink-muted); }
+.markdown-reader { gap: 13px; font-size: var(--sk-text-lead); line-height: var(--sk-leading-reader); }
+.markdown-reader > p, .markdown-reader > ul, .markdown-reader > ol, .markdown-reader > blockquote,
+.markdown-reader > h1, .markdown-reader > h2, .markdown-reader > h3, .markdown-reader > h4,
+.markdown-reader > .markdown-heading { max-width: 75ch; }
+.markdown p, .markdown ul, .markdown ol, .markdown blockquote, .markdown hr { margin: 0; }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4, .markdown h5, .markdown h6 {
+  margin: 4px 0 0; font-family: var(--sk-font-display); font-size: var(--sk-text-lead); font-weight: 600;
+  line-height: var(--sk-leading-title); color: var(--sk-ink-strong);
+}
+.markdown h1 { font-size: var(--sk-text-display); }
+.markdown h2 { font-size: var(--sk-text-title); }
+.markdown h3 { font-size: var(--sk-text-heading); }
+.markdown-line :is(h1, h2, h3, h4, h5, h6) { margin: 0; font-family: inherit; font-size: inherit; line-height: inherit; color: inherit; }
+.markdown strong { font-weight: 600; color: var(--sk-ink-strong); }
+.markdown ul, .markdown ol { display: flex; flex-direction: column; gap: 4px; padding-left: 20px; }
+.markdown li > p:only-child { display: inline; }
+.markdown blockquote { padding-left: 10px; border-left: 2px solid var(--sk-edge); color: var(--sk-ink-2); }
+.markdown code { font-family: var(--sk-font-mono); font-size: 0.93em; color: var(--sk-accent); }
+.markdown .code-block { color: var(--sk-ink); }
+.markdown a, .markdown-file { color: var(--sk-link); text-decoration: underline; text-underline-offset: 2px; }
+/* A link to a file opens it on the screen, so it is a button drawn as the links around it. */
+.markdown-file { padding: 0; border: 0; background: none; font: inherit; text-align: inherit; cursor: pointer; }
+.markdown-inert { text-decoration: underline dotted; color: var(--sk-ink-muted); }
+.markdown hr { border: 0; border-top: 1px solid var(--sk-hairline); }
+.markdown-task { display: inline-flex; margin-right: 5px; vertical-align: middle; }
+.markdown-task + p { display: inline; }
+/* A page of the docs, at a reader's measure: its headings open their sections, each with its link. */
+.markdown-page { overflow-wrap: break-word; }
+.markdown-page h1, .markdown-page h2, .markdown-page h3, .markdown-page h4, .markdown-page h5, .markdown-page h6 {
+  margin: 0; min-width: 0;
+}
+/* A heading opens its section with room above it; what follows a heading sits close under it. */
+.markdown-page > .markdown-heading:has(h2) { margin-top: 15px; }
+.markdown-page > .markdown-heading:has(h3) { margin-top: 7px; }
+.markdown-page > .markdown-heading:has(h4) { margin-top: 3px; }
+.markdown-page > :is(h1, .markdown-heading) + * { margin-top: -5px; }
+.markdown-page > :first-child { margin-top: 0; }
+.markdown-heading { display: flex; align-items: center; gap: 6px; }
+.markdown-anchor {
+  flex: none; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px;
+  border-radius: var(--sk-radius-control); color: var(--sk-ink-muted);
+}
+.markdown-external { display: inline-flex; margin-left: 3px; }
+.markdown-block { display: grid; grid-template-columns: minmax(0, 1fr); }
+.markdown-cell { min-width: 0; overflow-wrap: anywhere; }
+.markdown-cell-first { font-weight: 600; color: var(--sk-ink-strong); }
+.markdown-cell-last { color: var(--sk-ink-2); }
+.markdown-center { text-align: center; }
+.markdown .data-table-head-cell:has(> .markdown-center) { justify-content: center; }

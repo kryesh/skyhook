@@ -7,13 +7,22 @@ use skyhook_chat::Chat;
 use skyhook_link::stop::{Asked, StopRequests};
 use skyhook_security::Security;
 use skyhook_server::{
-    Settings,
+    Settings, WebClient,
     account::{Password, PasswordHash},
 };
 use tracing_subscriber::{filter::Targets, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// The web client as `target/web` stages it: embedded in a release build, read from there
+/// as the server starts in a debug one.
+#[derive(rust_embed::RustEmbed)]
+#[folder = "$SKYHOOK_WEB"]
+#[allow_missing = true]
+#[exclude = ".*"]
+#[exclude = "**/.*"]
+struct Web;
 
 const USAGE: &str = "\
 Usage: skyhook-server [--json]
@@ -104,6 +113,8 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .with(Skyhook)?
         .with(Security)?
         .with(Chat)?;
+    let web =
+        WebClient::from_embedded_assets(Web::iter(), |name| Web::get(name).map(|file| file.data));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -116,6 +127,6 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!(signal, "stopping");
             requests.then_exit("skyhook-server: asked again to stop; exiting at once".to_owned());
         };
-        Ok(skyhook_server::run(settings, read, products, stop).await?)
+        Ok(skyhook_server::run(settings, read, products, web, stop).await?)
     })
 }

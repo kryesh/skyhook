@@ -1,5 +1,6 @@
 //! A structured page an extension view supplies. The host lays it out with its own theme,
 //! width, reflow, disclosure and scrolling; a product only describes what it shows.
+use crate::Direction;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -24,7 +25,51 @@ pub enum Block {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fact {
     pub label: String,
-    pub value: Cell,
+    pub value: FactValue,
+}
+
+/// What a fact says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FactValue {
+    Cell(Cell),
+    /// A moment, which the host shows on its own clock with how long ago it was, painting
+    /// that part as its clock moves: the page stays the same as time passes.
+    Since(Moment),
+}
+
+impl From<Cell> for FactValue {
+    fn from(cell: Cell) -> Self {
+        Self::Cell(cell)
+    }
+}
+
+/// A moment, in epoch milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moment(pub i64);
+
+impl Moment {
+    /// As a page tells it at `now` on `zone`'s wall clock: its time of day, then how long
+    /// ago, `14:02 (5m ago)`.
+    pub fn told<Tz: chrono::TimeZone>(self, now: i64, zone: &Tz) -> String
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        format!("{} {}", self.clock(zone), self.ago(now))
+    }
+
+    /// Its time of day on `zone`'s wall clock, as [`Moment::told`] starts: `14:02`.
+    pub fn clock<Tz: chrono::TimeZone>(self, zone: &Tz) -> String
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        let at = chrono::DateTime::from_timestamp_millis(self.0).unwrap_or_default();
+        at.with_timezone(zone).format("%H:%M").to_string()
+    }
+
+    /// How long before `now` it was, as [`Moment::told`] ends: `(5m ago)`.
+    pub fn ago(self, now: i64) -> String {
+        format!("({})", crate::words::ago(now, self.0))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,11 +88,15 @@ pub enum StageState {
     Waiting,
     /// Not reached yet.
     Pending,
+    /// Work remains, but none is running or queued.
+    Incomplete,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Panel {
     pub title: String,
+    /// The whole its rows are shares of, shown beside its title; none where they are not.
+    pub total: Option<u64>,
     /// Headers of the value columns, right-aligned over them; empty for none.
     pub columns: Vec<String>,
     pub rows: Vec<PanelRow>,
@@ -56,11 +105,14 @@ pub struct Panel {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelRow {
     pub label: String,
+    /// How many levels it sits below the panel's top: a row one level deeper than the
+    /// nearest shallower row above it is a part of that row.
+    pub depth: u8,
     pub values: Vec<Cell>,
     pub meter: Option<Meter>,
 }
 
-/// A bar filled to `value` of `total`.
+/// A bar filled to `value` of `total`: the share a row is of the whole it is part of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meter {
     pub value: u64,
@@ -71,7 +123,7 @@ pub struct Meter {
 pub struct Section {
     pub key: SectionKey,
     pub title: String,
-    pub summary: Option<String>,
+    pub summary: Option<Cell>,
     /// Records the section holds; `records` are the first of them while it is open.
     pub total: u64,
     pub columns: Vec<Column>,
@@ -85,6 +137,18 @@ pub struct Column {
     /// column takes what width remains.
     pub priority: u8,
     pub align: Align,
+    /// How the product orders its records by this column, which [`Toggle::Sort`] asks
+    /// for; none where it does not.
+    pub sort: Option<SortKind>,
+}
+
+/// What a sortable column's values are, which says what each [`Direction`] of it means:
+/// ascending is A to Z, smallest first, or oldest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SortKind {
+    Text,
+    Number,
+    Time,
 }
 
 /// Which side of its column a cell keeps to; numbers keep to the right.
@@ -202,6 +266,9 @@ enum Disclosure {
     Shown(BTreeMap<SectionKey, Opened>),
     /// Every section open with every record it holds, for a page shown once and whole.
     Whole,
+    /// The page's first section open, once the page says which that is: until then,
+    /// nothing open.
+    First,
 }
 
 impl Default for Disclosure {
@@ -215,6 +282,9 @@ struct Opened {
     limit: usize,
     /// Each open record with how many continued entries its detail shows.
     records: BTreeMap<RecordKey, usize>,
+    /// The column its records are ordered by, and which way; none for the product's own
+    /// order.
+    sort: Option<(usize, Direction)>,
 }
 
 impl Disclosed {
@@ -226,11 +296,55 @@ impl Disclosed {
         Self(Disclosure::Whole)
     }
 
+    /// The page's first section open, as a page is first shown: what it opens is settled
+    /// by the page read with it ([`settled`](Self::settled)).
+    pub fn first() -> Self {
+        Self(Disclosure::First)
+    }
+
+    /// What this opens of `page`, read with it: the first section `page` holds, for one that
+    /// opens the first, and else what it opened.
+    #[must_use]
+    pub fn settled(self, page: &Page) -> Self {
+        if self.0 != Disclosure::First {
+            return self;
+        }
+        let first = page.blocks.iter().find_map(|block| match block {
+            Block::Section(section) => Some(section.key.clone()),
+            _ => None,
+        });
+        let mut settled = Self::default();
+        if let Some(first) = first {
+            settled.apply(&Toggle::Section(first));
+        }
+        settled
+    }
+
+    /// Whether both show the same records, order and detail for this section.
+    pub fn same_section(&self, other: &Self, section: &SectionKey) -> bool {
+        match (&self.0, &other.0) {
+            (Disclosure::Shown(a), Disclosure::Shown(b)) => a.get(section) == b.get(section),
+            (Disclosure::First, Disclosure::Shown(shown))
+            | (Disclosure::Shown(shown), Disclosure::First) => !shown.contains_key(section),
+            _ => self == other,
+        }
+    }
+
     /// How many records to supply for an open section.
     pub fn limit(&self, section: &SectionKey) -> Option<usize> {
         match &self.0 {
             Disclosure::Shown(sections) => sections.get(section).map(|opened| opened.limit),
             Disclosure::Whole => Some(usize::MAX),
+            Disclosure::First => None,
+        }
+    }
+
+    /// The column of an open section its records are ordered by, and which way; none for
+    /// the product's own order.
+    pub fn sort(&self, section: &SectionKey) -> Option<(usize, Direction)> {
+        match &self.0 {
+            Disclosure::Shown(sections) => sections.get(section)?.sort,
+            Disclosure::Whole | Disclosure::First => None,
         }
     }
 
@@ -238,13 +352,17 @@ impl Disclosed {
     pub fn detail(&self, section: &SectionKey, record: &RecordKey) -> Option<usize> {
         match &self.0 {
             Disclosure::Shown(sections) => sections.get(section)?.records.get(record).copied(),
-            Disclosure::Whole => None,
+            Disclosure::Whole | Disclosure::First => None,
         }
     }
 
-    /// Open or close what `toggle` names; a record or "more" of a closed section is nothing,
-    /// and a whole page opens nothing more.
+    /// Open or close what `toggle` names; a record, "more" or sort of a closed section is
+    /// nothing, and a whole page opens nothing more. A section sorted by a column is sorted
+    /// by it ascending, then the other way at each toggle of it.
     pub fn apply(&mut self, toggle: &Toggle) {
+        if self.0 == Disclosure::First {
+            self.0 = Disclosure::default();
+        }
         let Disclosure::Shown(sections) = &mut self.0 else {
             return;
         };
@@ -254,6 +372,7 @@ impl Disclosed {
                     let opened = Opened {
                         limit: Self::PAGE,
                         records: BTreeMap::new(),
+                        sort: None,
                     };
                     sections.insert(section.clone(), opened);
                 }
@@ -277,6 +396,16 @@ impl Disclosed {
                     *shown = shown.saturating_add(Self::PAGE);
                 }
             }
+            Toggle::Sort(section, column) => {
+                if let Some(opened) = sections.get_mut(section) {
+                    opened.sort = Some(match opened.sort {
+                        Some((sorted, Direction::Ascending)) if sorted == *column => {
+                            (*column, Direction::Descending)
+                        }
+                        _ => (*column, Direction::Ascending),
+                    });
+                }
+            }
         }
     }
 }
@@ -289,11 +418,23 @@ pub enum Toggle {
     More(SectionKey),
     /// More of an open record's continued detail entries.
     MoreDetail(SectionKey, RecordKey),
+    /// Order an open section's records by its column of this index.
+    Sort(SectionKey, usize),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A moment tells its time of day on the zone's clock, then how long ago it was.
+    #[test]
+    fn a_moment_tells_its_time_of_day_then_how_long_ago() {
+        let zone = chrono::FixedOffset::east_opt(10 * 3600).unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339("2026-09-29T14:02:31+10:00").unwrap();
+        let at = at.timestamp_millis();
+        let now = at + 5 * 60_000;
+        assert_eq!(Moment(at).told(now, &zone), "14:02 (5m ago)");
+    }
 
     /// A record opens only within its open section, and closing the section closes it; its
     /// detail's continued entries extend apart from the section's records.
@@ -314,5 +455,52 @@ mod tests {
         open.apply(&Toggle::Section(ITEMS));
         open.apply(&Toggle::Section(ITEMS));
         assert_eq!(open.detail(&ITEMS, &key), None);
+    }
+
+    /// A disclosure of the first section opens the first section a page read with it holds,
+    /// and nothing of a page that holds none; any other disclosure is as it was.
+    #[test]
+    fn a_first_disclosure_settles_on_the_pages_first_section() {
+        let section = |key: &'static str| {
+            Block::Section(Section {
+                key: SectionKey::new(key),
+                title: key.to_owned(),
+                summary: None,
+                total: 0,
+                columns: Vec::new(),
+                records: Vec::new(),
+            })
+        };
+        let page = Page {
+            blocks: vec![Block::Facts(Vec::new()), section("items"), section("more")],
+        };
+        let first = Disclosed::first();
+        assert_eq!(first.limit(&SectionKey::new("items")), None);
+        let settled = first.clone().settled(&page);
+        assert_eq!(
+            settled.limit(&SectionKey::new("items")),
+            Some(Disclosed::PAGE)
+        );
+        assert_eq!(settled.limit(&SectionKey::new("more")), None);
+        assert_eq!(first.settled(&Page::default()), Disclosed::default());
+        assert_eq!(settled.clone().settled(&page), settled);
+    }
+
+    /// A sort of a closed section is nothing; an open one sorts by the column ascending,
+    /// the other way at the next toggle of it, and ascending again by another column.
+    #[test]
+    fn a_sort_reverses_on_a_second_toggle_of_its_column() {
+        const ITEMS: SectionKey = SectionKey::new("items");
+        let mut open = Disclosed::default();
+        open.apply(&Toggle::Sort(ITEMS, 1));
+        assert_eq!(open, Disclosed::default());
+        open.apply(&Toggle::Section(ITEMS));
+        assert_eq!(open.sort(&ITEMS), None);
+        open.apply(&Toggle::Sort(ITEMS, 1));
+        assert_eq!(open.sort(&ITEMS), Some((1, Direction::Ascending)));
+        open.apply(&Toggle::Sort(ITEMS, 1));
+        assert_eq!(open.sort(&ITEMS), Some((1, Direction::Descending)));
+        open.apply(&Toggle::Sort(ITEMS, 2));
+        assert_eq!(open.sort(&ITEMS), Some((2, Direction::Ascending)));
     }
 }

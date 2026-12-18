@@ -1,0 +1,7 @@
+/* CenterFrame */
+.center-frame {
+  min-height: 100%; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 19px; padding: 27px 11px; background: var(--sk-base); color: var(--sk-ink); font-family: var(--sk-font-body);
+  font-size: var(--sk-text-body); line-height: var(--sk-leading-body);
+}
+.center-frame-card { box-sizing: border-box; width: 100%; max-width: 380px; display: grid; }

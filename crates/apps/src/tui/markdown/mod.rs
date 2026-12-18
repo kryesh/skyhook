@@ -4,7 +4,6 @@
 
 mod layout;
 mod parser;
-mod sections;
 mod tables;
 
 use crate::tui::tool_view::Document;
@@ -12,10 +11,7 @@ use ratatui::text::Line;
 use std::ops::Range;
 
 pub(crate) use layout::layout_highlighted;
-#[cfg(test)]
-pub(crate) use parser::tests::{render, render_highlighted, rendered};
-pub(crate) use sections::title;
-pub(crate) use sections::{Section, sections};
+pub(crate) use parser::title;
 
 /// Source and decoration stay separate: wrapping and code padding must not add
 /// bytes/newlines to selection. Prefix boundaries are recorded by the parser,
@@ -392,13 +388,6 @@ impl RowLayout {
     pub fn has_geometry(&self) -> bool {
         !self.prefix.spans.is_empty() || self.source_prefix() != (0, 0) || self.code().is_some()
     }
-    #[cfg(test)]
-    pub fn row_source(&self) -> Option<&RowSource> {
-        match &self.kind {
-            RowKind::Source(source) => Some(&source.source),
-            _ => None,
-        }
-    }
 }
 
 /// Validated code surface: width fits the container, padding is zero or one
@@ -483,12 +472,16 @@ pub(crate) fn text_len(line: &Line<'_>) -> usize {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    pub(crate) use parser::tests::{render, rendered};
 
     /// Whether a row continues a wrapped logical line.
     pub(crate) fn continued(layout: &RowLayout) -> bool {
         matches!(
-            layout.row_source(),
-            Some(RowSource::Line { start, .. }) if *start > 0
+            &layout.kind,
+            RowKind::Source(SourceLayout {
+                source: RowSource::Line { start, .. },
+                ..
+            }) if *start > 0
         )
     }
 

@@ -6,11 +6,12 @@ use std::{
 use futures_util::future::{BoxFuture, FutureExt as _, Shared, WeakShared};
 
 use crate::{job::CancellationToken, session::SessionStore, target::TargetRegistry};
+use skyhook_base::job::JobId;
 use skyhook_config::target::Revisions;
 use skyhook_display::identity::AgentId;
+use skyhook_display::session::RuntimeEvent;
 use skyhook_display::tool::policy::{ApprovalGrant, CapabilitySet, PermissionUse};
 use skyhook_tools::arguments::Arguments;
-use skyhook_worker::job::JobId;
 
 use super::policy::{Approval, Policy, PolicyDecision};
 use skyhook_display::tool::policy::AuthorizationRequest;
@@ -37,7 +38,7 @@ pub(crate) struct AuthorizationArguments {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct SourceArguments {
-    pub(crate) path: skyhook_worker::op::TargetPath,
+    pub(crate) path: skyhook_base::path::TargetPath,
     pub(crate) target: skyhook_config::target::TargetRef,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) route: Option<crate::target::RouteArguments>,
@@ -50,18 +51,10 @@ impl AuthorizationArguments {
     }
 }
 
-/// A decision every call proposing one of its grants shares. Only the calls
-/// waiting for it hold it: once the last stops waiting, the policy's prompt is
-/// withdrawn.
-type ApprovalFuture = Shared<BoxFuture<'static, Result<(), Ended>>>;
-
-/// Why a shared decision did not allow what it was asked.
-#[derive(Clone)]
-enum Ended {
-    Refused(AuthorizationError),
-    /// A redefinition replaced a target it was asked about.
-    Revoked,
-}
+/// Calls proposing the same grants can wait together for those grants. Only
+/// the requesting call takes the decision itself. The last waiter to leave
+/// withdraws the prompt.
+type ApprovalFuture = Shared<BoxFuture<'static, Result<(), AuthorizationError>>>;
 
 #[derive(Clone)]
 pub(crate) struct AuthorizationCoordinator {
@@ -80,13 +73,22 @@ struct ApprovalState {
     next_decision: u64,
 }
 
+/// Take out of `grants` those approved for a route `targets` no longer bear out: each
+/// counts only while the route it was approved for stands.
+fn lapsed(
+    grants: &mut Vec<(ApprovalGrant, Revisions)>,
+    targets: &TargetRegistry,
+) -> Vec<ApprovalGrant> {
+    let lapsed = grants.extract_if(.., |(_, approved)| !targets.stands(approved));
+    lapsed.map(|(grant, _)| grant).collect()
+}
+
 struct Decision {
-    /// What it may grant: a call proposing any of these shares it.
+    /// What another call can wait for instead of proposing again.
     proposals: Vec<ApprovalGrant>,
-    /// Only a decision that may ask someone is shared: a `Never` refusal
-    /// belongs to its own call.
+    /// Only calls that may ask someone can wait together.
     asking: Asking,
-    future: WeakShared<BoxFuture<'static, Result<(), Ended>>>,
+    future: WeakShared<BoxFuture<'static, Result<(), AuthorizationError>>>,
     /// The route of each target its call's permissions name, granted or not.
     revisions: Vec<Revisions>,
     revoked: CancellationToken,
@@ -103,6 +105,10 @@ impl AuthorizationCoordinator {
         }
     }
 
+    pub(crate) fn policy(&self) -> &Arc<dyn Policy> {
+        &self.policy
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, ApprovalState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -112,23 +118,32 @@ impl AuthorizationCoordinator {
         self.targets.read(|state| read(&state.targets))
     }
 
-    /// Withdraw the decisions asked about a route that no longer stands; a call
-    /// waiting for one plans again. Grants need no revoking: each counts only
-    /// while the route it was approved for stands.
+    /// Withdraw the decisions asked about a route that no longer stands, and the grants
+    /// approved for one; a call waiting for a decision plans again.
     pub(crate) fn revoke(&self) {
         let mut state = self.state();
-        self.read(|targets| {
+        let lapsed = self.read(|targets| {
             let revoked = |_: &u64, decision: &mut Decision| {
                 !(decision.revisions.iter()).all(|route| targets.stands(route))
             };
             for (_, decision) in state.decisions.extract_if(revoked) {
                 decision.revoked.cancel();
             }
+            lapsed(&mut state.grants, targets)
         });
+        self.lapse(lapsed);
     }
 
-    /// Ask the policy for what `permissions` need beyond the grants held, sharing
-    /// a decision another call already awaits for the same proposal. A call
+    /// Tell the session's viewers the grants `lapsed` no longer stand: outside the
+    /// session's state, which a publication never waits behind.
+    fn lapse(&self, lapsed: Vec<ApprovalGrant>) {
+        if !lapsed.is_empty() {
+            self.targets.post(RuntimeEvent::Lapsed(lapsed));
+        }
+    }
+
+    /// Ask the policy for what `permissions` need beyond the grants held, waiting
+    /// first for any overlapping proposals to settle. A call
     /// naming a target whose route has changed since, or asking from a connection
     /// `admitted` along such a route, is refused as redefined.
     pub(crate) async fn authorize(
@@ -152,28 +167,23 @@ impl AuthorizationCoordinator {
                 unique.push(permission);
             }
         }
-        loop {
-            let pending = self.pending(subject, &tool, &unique, &arguments, admitted, asking)?;
-            match pending {
-                None => return Ok(()),
-                Some(Pending::Asked(future)) => {
-                    return self
-                        .wait(subject, future)
-                        .await
-                        .map_err(|ended| match ended {
-                            Ended::Revoked => AuthorizationError::TargetRedefined,
-                            Ended::Refused(error) => error,
-                        });
-                }
-                // Whatever another call's decision granted, or its revocation, is
-                // checked again from the top.
-                Some(Pending::Joined(future)) => {
-                    if let Err(Ended::Refused(error)) = self.wait(subject, future).await {
-                        return Err(error);
+        let approval = async {
+            loop {
+                match self.pending(subject, &tool, &unique, &arguments, admitted, asking)? {
+                    None => return Ok(()),
+                    Some(Pending::Asked(future)) => return future.await,
+                    Some(Pending::Joined(future)) => {
+                        // Recheck routes and grants regardless of another call's answer.
+                        let _ = future.await;
                     }
                 }
             }
-        }
+        };
+        subject
+            .cancellation
+            .run_until_cancelled(approval)
+            .await
+            .unwrap_or(Err(AuthorizationError::Cancelled))
     }
 
     /// The decision `permissions` wait for, asked by this call or joined from
@@ -191,21 +201,25 @@ impl AuthorizationCoordinator {
     ) -> Result<Option<Pending>, AuthorizationError> {
         let mut state = self.state();
         let grants = &mut state.grants;
-        let asked = self.targets.read(|session| {
+        let (lapsed, asked) = self.targets.read(|session| {
             let targets = &session.targets;
-            grants.retain(|(_, approved)| targets.stands(approved));
+            let lapsed = lapsed(grants, targets);
             let asked = (permissions.iter()).map(|use_| targets.revisions(&use_.resource));
             let asked = (admitted.iter().all(|route| targets.stands(route)))
                 .then(|| asked.collect::<Option<Vec<_>>>())
-                .flatten()?;
+                .flatten();
             let covered = |use_: &&PermissionUse| {
                 session.spills.covers(use_, targets)
                     || (grants.iter())
                         .any(|(grant, _)| grant.covers(&use_.capability, &use_.resource))
             };
             let needed = (permissions.iter()).filter(|use_| !covered(use_)).cloned();
-            Some((asked, needed.collect::<Vec<_>>()))
+            (
+                lapsed,
+                asked.map(|asked| (asked, needed.collect::<Vec<_>>())),
+            )
         });
+        self.lapse(lapsed);
         let (asked, needed) = asked.ok_or(AuthorizationError::TargetRedefined)?;
         if needed.is_empty() {
             return Ok(None);
@@ -216,8 +230,7 @@ impl AuthorizationCoordinator {
         state
             .decisions
             .retain(|_, decision| decision.future.upgrade().is_some());
-        // Only calls that may ask share a decision: one that may not must
-        // neither refuse for one that may nor keep its prompt alive.
+        // A call that cannot ask must neither wait for a prompt nor hold one open.
         let shared = (state.decisions.values())
             .filter(|decision| {
                 (asking, decision.asking) == (Asking::Allowed, Asking::Allowed)
@@ -242,7 +255,7 @@ impl AuthorizationCoordinator {
         let future = async move {
             let result = tokio::select! {
                 biased;
-                () = cancelled.cancelled() => return Err(Ended::Revoked),
+                () = cancelled.cancelled() => return Err(AuthorizationError::TargetRedefined),
                 result = decision => result,
             };
             coordinator.finish(id, result)
@@ -266,10 +279,13 @@ impl AuthorizationCoordinator {
         &self,
         id: u64,
         result: Result<Vec<ApprovalGrant>, AuthorizationError>,
-    ) -> Result<(), Ended> {
+    ) -> Result<(), AuthorizationError> {
         let mut state = self.state();
-        let decision = state.decisions.remove(&id).ok_or(Ended::Revoked)?;
-        let grants = result.map_err(Ended::Refused)?;
+        let decision = state
+            .decisions
+            .remove(&id)
+            .ok_or(AuthorizationError::TargetRedefined)?;
+        let grants = result?;
         let approved = self.read(|targets| {
             let approved = grants.into_iter().filter_map(|grant| {
                 let revisions = targets.revisions(&grant.resource)?;
@@ -278,8 +294,9 @@ impl AuthorizationCoordinator {
             let standing = decision.revisions.iter().all(|route| targets.stands(route));
             standing.then(|| approved.collect::<Vec<_>>())
         });
-        for (grant, revisions) in approved.ok_or(Ended::Revoked)? {
+        for (grant, revisions) in approved.ok_or(AuthorizationError::TargetRedefined)? {
             state.grants.retain(|(known, _)| known != &grant);
+            self.targets.post(RuntimeEvent::Granted(grant.clone()));
             state.grants.push((grant, revisions));
         }
         Ok(())
@@ -306,7 +323,7 @@ impl AuthorizationCoordinator {
         let decided = async move {
             let decision = match (policy.authorize(request), asking) {
                 (Approval::Decided(decision), _) => decision,
-                (Approval::Ask(_), Asking::Never) => PolicyDecision::refused(),
+                (Approval::Ask(_), Asking::Never) => PolicyDecision::not_approved(),
                 (Approval::Ask(asked), Asking::Allowed) => asked.await,
             };
             match decision {
@@ -325,25 +342,11 @@ impl AuthorizationCoordinator {
                 }
             }
         };
-        // A policy that panics fails the decision for every call sharing it,
-        // rather than unwinding the waiter that happens to poll it.
+        // Fail the requesting call, not the waiter that happens to poll it.
         let decided = std::panic::AssertUnwindSafe(decided).catch_unwind();
         decided
             .map(|decided| decided.unwrap_or(Err(AuthorizationError::PolicyFailed)))
             .boxed()
-    }
-
-    async fn wait(
-        &self,
-        subject: &AuthorizationSubject,
-        approval: ApprovalFuture,
-    ) -> Result<(), Ended> {
-        tokio::select! {
-            result = approval => result,
-            () = subject.cancellation.cancelled() => {
-                Err(Ended::Refused(AuthorizationError::Cancelled))
-            }
-        }
     }
 }
 
@@ -474,6 +477,88 @@ mod tests {
         assert!(asked.try_recv().is_err());
     }
 
+    /// Two fetches propose the same file grant but send it to different origins.
+    /// Only a scope grant carries over, and even then not for the network request.
+    #[tokio::test]
+    async fn overlapping_approvals_share_only_the_granted_scope() {
+        use crate::interaction::{UiInteraction, policy::HostApprovalPolicy};
+        use skyhook_config::target::TargetRef;
+        use skyhook_display::interaction::{ApprovalMode, ApprovalReply, Asked, PromptAnswer};
+        let upload = PermissionUse::exact(
+            Capability::Read,
+            ResourceId::Path {
+                target: TargetRef::Root,
+                components: vec!["/".into(), "upload".into()],
+            },
+        );
+        let network = |url| {
+            PermissionUse::new(
+                Capability::Network,
+                ResourceId::network(&TargetRef::Root, url),
+            )
+        };
+        let (one, two) = ("https://one.test", "https://two.test");
+        for answer in [
+            ApprovalReply::Deny {
+                reason: Some("not to one".parse().unwrap()),
+            },
+            ApprovalReply::Allow,
+            ApprovalReply::Grant,
+        ] {
+            let (ui, mut prompts) = UiInteraction::new();
+            let mode = tokio::sync::watch::channel(ApprovalMode::Ask).1;
+            let (_session, coordinator) =
+                coordinator(Arc::new(HostApprovalPolicy { ui, mode })).await;
+            let first = subject(CancellationToken::new());
+            let second = AuthorizationSubject {
+                job: JobId::new(2).unwrap(),
+                ..subject(CancellationToken::new())
+            };
+            let fetch = |subject, url| {
+                let body = serde_json::json!({"kind":"file","path":"/upload"});
+                coordinator.authorize(
+                    subject,
+                    "fetch".into(),
+                    vec![upload.clone(), network(url)],
+                    serde_json::json!({"tool": {"url":url,"body":body}}),
+                    &[],
+                    Asking::Allowed,
+                )
+            };
+            let mut first = Box::pin(fetch(&first, one));
+            let mut second = Box::pin(fetch(&second, two));
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut second).is_pending());
+            let prompt = prompts.try_recv().unwrap();
+            assert!(prompts.try_recv().is_err());
+            prompt
+                .answer(PromptAnswer::Approval(answer.clone()))
+                .unwrap();
+            let result = crate::tests::bounded(first).await;
+            let mut needed = vec![network(two)];
+            match answer {
+                ApprovalReply::Deny { .. } => {
+                    assert_matches!(result, Err(AuthorizationError::Denied(_)))
+                }
+                _ => result.unwrap(),
+            }
+            if answer != ApprovalReply::Grant {
+                needed.insert(0, upload.clone());
+            }
+            assert!(futures_util::poll!(&mut second).is_pending());
+            let prompt = prompts.try_recv().unwrap();
+            let Asked::Approval(request) = &*prompt.asked else {
+                panic!("fetch approval")
+            };
+            assert_eq!(request.arguments["tool"]["url"], two);
+            assert_eq!(request.permissions, needed);
+            prompt
+                .answer(PromptAnswer::Approval(ApprovalReply::Allow))
+                .unwrap();
+            crate::tests::bounded(second).await.unwrap();
+        }
+    }
+
     /// A decision lasts while any call waits for it: cancelling one waiter
     /// leaves it to the others, whom it then allows, and once the last stops
     /// waiting the policy's prompt is withdrawn.
@@ -527,9 +612,9 @@ mod tests {
         }
     }
 
-    /// A policy that panics fails its one decision for every call sharing it.
+    /// A policy failure belongs to its own call. A waiter gets its own decision.
     #[tokio::test]
-    async fn a_panicking_policy_fails_every_call_waiting_on_it() {
+    async fn a_panicking_policy_fails_only_its_own_call() {
         let (prompts, mut asked) = tokio::sync::mpsc::unbounded_channel();
         let (_session, coordinator) = coordinator(Arc::new(PanickingPolicy(prompts))).await;
         let (subject, resource) = (
@@ -540,89 +625,97 @@ mod tests {
         let mut joined = Box::pin(authorize(&coordinator, &subject, &resource));
         assert!(futures_util::poll!(&mut asking).is_pending());
         assert!(futures_util::poll!(&mut joined).is_pending());
-        crate::tests::bounded(asked.recv())
-            .await
-            .unwrap()
-            .send(())
+        asked.try_recv().unwrap().send(()).unwrap();
+        assert!(futures_util::poll!(&mut joined).is_pending());
+        let failed = crate::tests::bounded(asking).await;
+        assert_matches!(failed, Err(AuthorizationError::PolicyFailed));
+        asked.try_recv().unwrap().send(()).unwrap();
+        let failed = crate::tests::bounded(joined).await;
+        assert_matches!(failed, Err(AuthorizationError::PolicyFailed));
+    }
+
+    async fn with_jump(session: &crate::tests::TestRuntime) {
+        use crate::target::tests::definition;
+        let targets = vec![
+            definition("edge", ".", None),
+            definition("home", ".", None),
+            definition("behind", ".", Some("home")),
+        ];
+        crate::session::tests::define(&session.store, session.agent.clone(), targets).await;
+    }
+
+    /// The destination holds its revision while its jump gains a hop.
+    async fn extend_jump(session: &crate::tests::TestRuntime) {
+        let jump = crate::target::tests::definition("home", ".", Some("edge"));
+        let added = session
+            .store
+            .read(|state| state.targets.upsert(jump))
             .unwrap();
-        let failed = crate::tests::bounded(futures_util::future::join(asking, joined)).await;
-        assert_matches!(
-            failed,
-            (
-                Err(AuthorizationError::PolicyFailed),
-                Err(AuthorizationError::PolicyFailed)
-            )
-        );
-        assert!(asked.try_recv().is_err());
+        crate::session::tests::define(&session.store, session.agent.clone(), vec![added]).await;
     }
 
     /// A grant counts only while the route it was approved for is the whole route its
-    /// target has: once a session target takes the name of the root machine an origin
-    /// names, that target is reached through it, on another machine, at the same
-    /// revision, and a write there is asked again.
+    /// target has: once its jump gains a hop the destination itself is at the same
+    /// revision, but a write there is asked again. The session's viewers see each grant
+    /// while it stands.
     #[tokio::test]
     async fn a_grant_lapses_when_its_targets_route_gains_a_hop() {
-        use crate::target::tests::{definition, remote_mut};
-        use skyhook_config::target::{Origin, TargetName, TargetRef};
-        let (prompts, mut asked) = tokio::sync::mpsc::unbounded_channel();
-        let policy = Arc::new(crate::tests::PromptingPolicy(prompts));
-        let (session, coordinator) = coordinator(policy).await;
-        let name = |name: &str| -> TargetName { name.parse().unwrap() };
-        let store = &session.store;
-        store
-            .live(move |state| state.targets.configure(Vec::new(), Some(name("home"))))
-            .await;
-        let define = async |target| {
-            let target = store.read(|state| state.targets.upsert(target)).unwrap();
-            crate::session::tests::define(store, session.agent.clone(), vec![target]).await;
-        };
-        let mut behind = definition("behind", ".", None);
-        remote_mut(&mut behind).origin = Origin::Target(name("home"));
-        define(behind).await;
-        let route = || store.read(|state| state.targets.route(&name("behind")).unwrap().identity());
-        assert_eq!(route(), [(name("behind"), 1)]);
-        let subject = subject(CancellationToken::new());
-        let resource = ResourceId::Path {
-            target: TargetRef::Named(name("behind")),
-            components: vec!["/".into(), "srv".into(), "file".into()],
-        };
-        let first = authorize(&coordinator, &subject, &resource);
-        let answer = async { asked.recv().await.unwrap().1.send(()).unwrap() };
-        crate::tests::bounded(async { tokio::join!(first, answer).0 })
-            .await
-            .unwrap();
-        define(definition("home", ".", None)).await;
-        assert_eq!(route(), [(name("home"), 1), (name("behind"), 1)]);
-        let mut again = Box::pin(authorize(&coordinator, &subject, &resource));
-        assert!(futures_util::poll!(&mut again).is_pending());
-        assert!(asked.try_recv().is_ok());
-    }
-
-    /// A decision asked about a route that then gains a hop, as a session target takes
-    /// the name of the root machine an origin names: withdrawn, its prompt with it, once
-    /// the coordinator is asked to revoke what the change no longer bears out, and
-    /// granting nothing if answered first. Either way the call is refused as redefined,
-    /// and the next asks afresh along the new route.
-    #[tokio::test]
-    async fn a_decision_whose_route_changes_is_withdrawn_and_grants_nothing() {
-        use crate::target::tests::{definition, remote_mut};
-        use skyhook_config::target::{Origin, TargetName, TargetRef};
+        use skyhook_config::target::{TargetName, TargetRef};
+        // The revocation a redefinition asks for lapses the grant at once; else the next
+        // call that would use it does.
         for revoked in [true, false] {
             let (prompts, mut asked) = tokio::sync::mpsc::unbounded_channel();
             let policy = Arc::new(crate::tests::PromptingPolicy(prompts));
             let (session, coordinator) = coordinator(policy).await;
             let name = |name: &str| -> TargetName { name.parse().unwrap() };
+            with_jump(&session).await;
             let store = &session.store;
-            store
-                .live(move |state| state.targets.configure(Vec::new(), Some(name("home"))))
-                .await;
-            let define = async |target| {
-                let target = store.read(|state| state.targets.upsert(target)).unwrap();
-                crate::session::tests::define(store, session.agent.clone(), vec![target]).await;
+            let route =
+                || store.read(|state| state.targets.route(&name("behind")).unwrap().identity());
+            assert_eq!(route(), [(name("home"), 1), (name("behind"), 1)]);
+            let subject = subject(CancellationToken::new());
+            let resource = ResourceId::Path {
+                target: TargetRef::Named(name("behind")),
+                components: vec!["/".into(), "srv".into(), "file".into()],
             };
-            let mut behind = definition("behind", ".", None);
-            remote_mut(&mut behind).origin = Origin::Target(name("home"));
-            define(behind).await;
+            let first = authorize(&coordinator, &subject, &resource);
+            let answer = async { asked.recv().await.unwrap().1.send(()).unwrap() };
+            crate::tests::bounded(async { tokio::join!(first, answer).0 })
+                .await
+                .unwrap();
+            let shown = || store.observe().snapshot.views.grants;
+            let granted = ApprovalGrant::exact(Capability::Write, resource.clone());
+            // A grant told again is still one grant.
+            store.post(RuntimeEvent::Granted(granted.clone()));
+            assert_eq!(shown(), [granted]);
+            extend_jump(&session).await;
+            assert_eq!(
+                route(),
+                [(name("edge"), 1), (name("home"), 2), (name("behind"), 1)]
+            );
+            if revoked {
+                coordinator.revoke();
+                assert!(shown().is_empty());
+            }
+            let mut again = Box::pin(authorize(&coordinator, &subject, &resource));
+            assert!(futures_util::poll!(&mut again).is_pending());
+            assert!(asked.try_recv().is_ok());
+            assert!(shown().is_empty(), "{revoked}");
+        }
+    }
+
+    /// If a jump gains a hop while a decision waits, revocation withdraws the
+    /// prompt. Answering first grants nothing either: the call is refused as
+    /// redefined, and the next asks afresh along the new route.
+    #[tokio::test]
+    async fn a_decision_whose_route_changes_is_withdrawn_and_grants_nothing() {
+        use skyhook_config::target::{TargetName, TargetRef};
+        for revoked in [true, false] {
+            let (prompts, mut asked) = tokio::sync::mpsc::unbounded_channel();
+            let policy = Arc::new(crate::tests::PromptingPolicy(prompts));
+            let (session, coordinator) = coordinator(policy).await;
+            let name = |name: &str| -> TargetName { name.parse().unwrap() };
+            with_jump(&session).await;
             let subject = subject(CancellationToken::new());
             let resource = ResourceId::Path {
                 target: TargetRef::Named(name("behind")),
@@ -631,7 +724,7 @@ mod tests {
             let mut first = Box::pin(authorize(&coordinator, &subject, &resource));
             assert!(futures_util::poll!(&mut first).is_pending());
             let (_, reply) = crate::tests::bounded(asked.recv()).await.unwrap();
-            define(definition("home", ".", None)).await;
+            extend_jump(&session).await;
             let withdrawn = if revoked {
                 coordinator.revoke();
                 Some(reply)
@@ -648,36 +741,29 @@ mod tests {
         }
     }
 
-    /// Only calls that may ask share a decision: a call that may not ask
-    /// anyone neither shares its refusal nor joins a prompt it cannot keep.
+    /// A request that cannot ask gets a neutral denial without joining an
+    /// overlapping prompt, and cannot keep it open after the asker leaves.
     #[tokio::test]
-    async fn only_calls_that_may_ask_share_a_decision() {
-        let (prompts, _asked) = tokio::sync::mpsc::unbounded_channel();
+    async fn unasked_calls_do_not_wait_for_approvals() {
+        let (prompts, mut asked) = tokio::sync::mpsc::unbounded_channel();
         let policy = Arc::new(crate::tests::PromptingPolicy(prompts));
         let (_session, coordinator) = coordinator(policy).await;
         let subject = subject(CancellationToken::new());
-        let permissions = [PermissionUse::exact(
-            Capability::Write,
-            ResourceId::session("one"),
-        )];
-        let pending = |asking| {
-            coordinator.pending(
-                &subject,
-                "tool",
-                &permissions,
-                &serde_json::Value::Null,
-                &[],
-                asking,
-            )
-        };
-        let never = pending(Asking::Never);
-        assert!(matches!(never, Ok(Some(Pending::Asked(_)))));
-        let allowed = pending(Asking::Allowed);
-        assert!(matches!(allowed, Ok(Some(Pending::Asked(_)))));
-        assert!(matches!(
-            pending(Asking::Never),
-            Ok(Some(Pending::Asked(_)))
-        ));
-        drop((never, allowed));
+        let resource = ResourceId::session("one");
+        let mut first = Box::pin(authorize(&coordinator, &subject, &resource));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let (_, reply) = asked.try_recv().unwrap();
+        let unasked = coordinator.authorize(
+            &subject,
+            "tool".into(),
+            vec![PermissionUse::exact(Capability::Write, resource.clone())],
+            serde_json::Value::Null,
+            &[],
+            Asking::Never,
+        );
+        let error = crate::tests::bounded(unasked).await.unwrap_err();
+        assert_matches!(error, AuthorizationError::Denied(reason) if reason == "operation not approved");
+        drop(first);
+        assert!(reply.is_closed());
     }
 }

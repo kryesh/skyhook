@@ -46,6 +46,7 @@ fn mode(
                 .expect("embedded mode name is nonblank"),
         )),
         hint: hint.map(|hint| hint.parse().expect("embedded mode hint is nonblank")),
+        description: None,
     };
     (self::name(name), (mode, requires))
 }
@@ -168,7 +169,7 @@ fn embedded() -> IndexMap<ModeName, (Mode<Instructions>, Requires)> {
             needs(&[], &[Scheduled, Test, Live]).any([Exec, Network]),
         ),
         mode("report", &[Write, Exec, Network], &[Research, Scheduled, Verdict],
-            Some("Write one root flaw's evidence-based report, covering its group's validated scenarios, citing its tests"),
+            Some("Write one root flaw's evidence-based report, covering its group's scenarios, citing its tests"),
             needs(&[Write], &[Scheduled, Verdict]),
         ),
     ]
@@ -186,7 +187,7 @@ pub(crate) mod tests {
     /// each other.
     pub(crate) fn editions() -> IndexMap<ModeName, Edition> {
         let prompts = crate::prompts::prompts();
-        let workspace = skyhook_worker::op::TargetPath::from("/workspace");
+        let workspace = skyhook_base::path::TargetPath::from("/workspace");
         let modes = modes();
         let edition = |(name, mode): (&ModeName, &Mode<Instructions>)| {
             let agent = skyhook::prompts::Agent {

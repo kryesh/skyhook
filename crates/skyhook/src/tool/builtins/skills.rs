@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -9,23 +9,28 @@ use serde::{Deserialize, Serialize};
 
 mod sync;
 
-pub use sync::{Node as Held, held};
+pub use sync::{Node as Held, Stamp, held};
 
 use crate::session::SessionStore;
 use crate::target::{Machine, RootMachine, files};
 use crate::tool::catalog::{Admitted, Invocation, RegistryError, TARGET, ToolOptions, serialized};
 use crate::tool::{ToolError, ToolOutput, ToolRegistryBuilder};
-use skyhook_base::limits::MAX_TEXT_BYTES;
+use skyhook_base::{
+    failure::{Failure, Fault, Operation, Subject},
+    files::{Entry, EntryKind, ReadFrom},
+    label::escape_controls,
+    limits::MAX_TEXT_BYTES,
+    path::{ResolvedPath, TargetPath},
+};
 use skyhook_display::Described;
+use skyhook_display::config::skill::{SkillName, Skip, names_within};
 use skyhook_display::tool::policy::{Capability, CapabilitySet};
 use skyhook_media::{Finished, MAX_IMAGE_BYTES};
 use skyhook_tools::{
-    diagnostic::{Diagnostic, FailureSite, PartialContext, escape_controls},
+    diagnostic::{Diagnostic, FailureSite, PartialContext},
     error::AdmissionError,
 };
-use skyhook_worker::diagnostic::{Fault, Operation, Subject};
 use skyhook_worker::local::Local;
-use skyhook_worker::op::{Entry, EntryKind, ResolvedPath, TargetPath};
 use skyhook_worker::target::Target;
 
 #[derive(Deserialize, JsonSchema)]
@@ -62,8 +67,7 @@ impl TryFrom<SkillArgs> for SkillRequest {
 const MAX_DESCRIPTION_CHARS: usize = 512;
 /// Where skills live, under the user's home and each workspace ancestor.
 const SKILLS_DIR: &str = ".agents/skills";
-/// A skill directory's instructions, with optional YAML frontmatter.
-pub const INSTRUCTIONS_FILE: &str = "SKILL.md";
+pub use skyhook_display::config::skill::INSTRUCTIONS_FILE;
 /// The most bytes of a skill's file the `skill` tool presents; a larger one is only
 /// copied, from the skill's location.
 const MAX_ASSET_BYTES: u64 = if MAX_IMAGE_BYTES > MAX_TEXT_BYTES {
@@ -71,21 +75,6 @@ const MAX_ASSET_BYTES: u64 = if MAX_IMAGE_BYTES > MAX_TEXT_BYTES {
 } else {
     MAX_TEXT_BYTES
 };
-
-skyhook_base::string_newtype! {
-    /// A skill's name, which is its directory's: ASCII letters, digits, `-`, `_` and `.`,
-    /// and neither `.` nor `..`.
-    #[derive(PartialOrd, Ord)]
-    pub struct SkillName(InvalidSkillName) = |name| {
-        let named = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
-        let admitted = !matches!(name, "" | "." | "..") && name.bytes().all(named);
-        admitted.then_some(()).ok_or(InvalidSkillName)
-    };
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("a skill's name is ASCII letters, digits, `-`, `_` and `.`, and neither `.` nor `..`")]
-pub struct InvalidSkillName;
 
 pub struct SkillInstructions {
     text: String,
@@ -99,8 +88,24 @@ pub enum InvalidSkillInstructions {
     TooLarge,
     #[error(transparent)]
     NotText(#[from] std::str::Utf8Error),
-    #[error("{0}")]
-    Unparsed(String),
+    #[error("unterminated YAML frontmatter")]
+    Unterminated,
+    #[error("invalid YAML frontmatter: {0}")]
+    Frontmatter(String),
+    #[error("skill has no description or prose")]
+    NoDescription,
+}
+
+impl From<&InvalidSkillInstructions> for Skip {
+    fn from(invalid: &InvalidSkillInstructions) -> Self {
+        match invalid {
+            InvalidSkillInstructions::TooLarge => Self::TooLarge,
+            InvalidSkillInstructions::NotText(_) => Self::NotText,
+            InvalidSkillInstructions::Unterminated => Self::Unterminated,
+            InvalidSkillInstructions::Frontmatter(reason) => Self::Frontmatter(reason.clone()),
+            InvalidSkillInstructions::NoDescription => Self::NoDescription,
+        }
+    }
 }
 
 impl SkillInstructions {
@@ -112,8 +117,7 @@ impl SkillInstructions {
             return Err(InvalidSkillInstructions::TooLarge);
         }
         let text = String::from_utf8(bytes).map_err(|error| error.utf8_error())?;
-        let (description, frontmatter) =
-            parse_instructions(&text).map_err(InvalidSkillInstructions::Unparsed)?;
+        let (description, frontmatter) = parse_instructions(&text)?;
         Ok(Self {
             text,
             description,
@@ -146,6 +150,9 @@ pub enum Shown<'a> {
 #[derive(Clone, Debug)]
 pub struct SkillWarning {
     path: String,
+    /// The entry of a skills directory discovery skipped, by its name there, and why: none
+    /// where what failed is a skills directory itself, or a skill's file it describes.
+    skipped: Option<(String, Skip)>,
     diagnostic: Diagnostic,
 }
 
@@ -153,7 +160,20 @@ impl SkillWarning {
     fn new(path: impl Into<String>, error: ToolError) -> Self {
         Self {
             path: path.into(),
+            skipped: None,
             diagnostic: at_host(error),
+        }
+    }
+
+    /// Discovery skipped the entry `entry`, for `skip`, or where that is none because
+    /// `error` read it, for that.
+    fn skipped(path: String, entry: &str, skip: Option<Skip>, error: ToolError) -> Self {
+        let diagnostic = at_host(error);
+        let skip = skip.unwrap_or_else(|| Skip::Unreadable(diagnostic.reason()));
+        Self {
+            path,
+            skipped: Some((entry.to_owned(), skip)),
+            diagnostic,
         }
     }
 
@@ -161,6 +181,12 @@ impl SkillWarning {
     /// `.` for that directory itself.
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// The entry of a skills directory skipped, by its name there, and why.
+    pub fn entry(&self) -> Option<(&str, &Skip)> {
+        let (entry, skip) = self.skipped.as_ref()?;
+        Some((entry, skip))
     }
 
     pub fn reason(&self) -> String {
@@ -194,26 +220,34 @@ impl HostSkills {
     /// the one in the last directory that holds one is offered. A directory that does
     /// not exist holds none.
     pub async fn kept(directories: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self::kept_except(directories, None).await
+    }
+
+    /// Like [`Self::kept`], leaving out an entry the host reserves for itself.
+    pub async fn kept_except(
+        directories: impl IntoIterator<Item = PathBuf>,
+        reserved: Option<&str>,
+    ) -> Self {
         let mut skills = Self::default();
         for directory in directories {
             if let Some((machine, directory)) = skills.here(&directory).await {
-                let Ok(()) = skills.scan(&machine, &directory, ".").await;
+                let Ok(()) = skills.scan(&machine, &directory, ".", reserved).await;
             }
         }
         skills
     }
 
     /// The skill `name` alone of those `directory` holds on this machine, as
-    /// [`kept`](Self::kept) admits it there: the entry the directory lists by that name,
-    /// with no other entry inspected, resolved or read.
-    pub async fn named(directory: &Path, name: &SkillName) -> Self {
+    /// [`kept`](Self::kept) admits it there, or why it skips it: the entry the directory
+    /// lists by that name, with no other entry inspected, resolved or read.
+    pub async fn named(directory: &Path, name: &str) -> Self {
         let mut skills = Self::default();
         if let Some((machine, directory)) = skills.here(directory).await {
             // A skill's name is its entry's as the directory lists it: resolving the name
             // asked for would find whichever entry the file system takes that name for.
-            match files::lists(&directory, name.as_str()).await {
+            match files::lists(&directory, name).await {
                 Ok(true) => {
-                    let names = vec![name.to_string()];
+                    let names = vec![name.to_owned()];
                     let Ok(()) = skills.load(&machine, &directory, ".", names).await;
                 }
                 Ok(false) => {}
@@ -276,7 +310,7 @@ impl HostSkills {
                 // Above its machine's top a path names the top again.
                 Ok(directory) if scanned.as_ref() == Some(&directory.path) => {}
                 Ok(directory) => {
-                    self.scan(root, &directory.path, spelled).await?;
+                    self.scan(root, &directory.path, spelled, None).await?;
                     scanned = Some(directory.path);
                 }
                 Err(failure) if files::absent(&failure) => {}
@@ -293,20 +327,28 @@ impl HostSkills {
         machine: &T,
         directory: &TargetPath,
         spelled: &str,
+        reserved: Option<&str>,
     ) -> Result<(), T::Unreachable>
     where
         T: Target + Clone,
         Machine: From<T>,
     {
         let mut names: Vec<_> = match files::list(machine, directory).await? {
-            Ok(entries) => entries.into_iter().map(|entry| entry.name).collect(),
+            Ok(entries) => entries
+                .into_iter()
+                .map(|entry| entry.name)
+                .filter(|name| Some(name.as_str()) != reserved)
+                .collect(),
             Err(failure) => {
                 self.warnings
                     .push(SkillWarning::new(spelled, failure.into()));
                 return Ok(());
             }
         };
+        // A machine spells a name that is not text with U+FFFD, so two entries can be listed
+        // by one spelling, which names the same entry for both.
         names.sort();
+        names.dedup();
         self.load(machine, directory, spelled, names).await
     }
 
@@ -332,16 +374,24 @@ impl HostSkills {
         for (name, [skill, instructions]) in names.into_iter().zip(resolved) {
             let entry = inside(name.clone());
             let file = inside(format!("{name}/{INSTRUCTIONS_FILE}"));
+            let skipped = |path, (skip, error)| SkillWarning::skipped(path, &name, skip, error);
             let loaded = match skill_files(&name, skill, instructions) {
                 Ok((root, found)) => {
-                    let read = files::read_regular(machine, &found.path, MAX_TEXT_BYTES).await?;
+                    let read =
+                        files::read_regular(machine, &found.path, ReadFrom::Start, MAX_TEXT_BYTES)
+                            .await?;
                     let keeper = Machine::from(machine.clone());
-                    (read.map_err(ToolError::from))
-                        .and_then(|bytes| load_skill(keeper, name, root, found, bytes))
-                        .map_err(|error| SkillWarning::new(file, error))
+                    let unread = |failure: &Failure| match failure.fault {
+                        Fault::TooLarge { .. } => Some(Skip::TooLarge),
+                        Fault::NotRegular => Some(Skip::InstructionsNotAFile),
+                        _ => None,
+                    };
+                    let read = read.map_err(|failure| (unread(&failure), failure.into()));
+                    (read.and_then(|bytes| load_skill(keeper, name.clone(), root, found, bytes)))
+                        .map_err(|unloaded| skipped(file, unloaded))
                 }
-                Err(Unadmitted::Entry(error)) => Err(SkillWarning::new(entry, error)),
-                Err(Unadmitted::Instructions(error)) => Err(SkillWarning::new(file, error)),
+                Err(Unadmitted::Entry(skip, error)) => Err(skipped(entry, (skip, error))),
+                Err(Unadmitted::Instructions(skip, error)) => Err(skipped(file, (skip, error))),
             };
             match loaded {
                 Ok(entry) => {
@@ -440,6 +490,11 @@ impl KeptSkill<'_> {
     }
 }
 
+/// Why `failure` kept a skill directory's files from being listed, naming no path.
+pub fn unlisted(failure: Failure) -> String {
+    at_host(failure.into()).reason()
+}
+
 /// Discovery and describe report outside tool dispatch, which would otherwise bind the site.
 fn at_host(error: ToolError) -> Diagnostic {
     error.at(FailureSite::Host).diagnostic()
@@ -449,9 +504,11 @@ fn host_view(diagnostic: &Diagnostic) -> String {
     diagnostic.render(CapabilitySet::default().target_view())
 }
 
+/// Why a skill's entry or its instructions file is not admitted: what it is skipped for,
+/// none where it could not be read, and the failure.
 enum Unadmitted {
-    Entry(ToolError),
-    Instructions(ToolError),
+    Entry(Option<Skip>, ToolError),
+    Instructions(Option<Skip>, ToolError),
 }
 
 fn skill_files(
@@ -460,36 +517,45 @@ fn skill_files(
     instructions: &files::Sought,
 ) -> Result<(ResolvedPath, ResolvedPath), Unadmitted> {
     let entry = || Subject::Path(directory.spelled.clone());
-    let root = (directory.found.clone()).map_err(|failure| Unadmitted::Entry(failure.into()))?;
+    let root = directory.found.clone();
+    let root = root.map_err(|failure| Unadmitted::Entry(None, failure.into()))?;
     if !root.directory {
         let error = ToolError::failed("entry is not a directory");
-        return Err(Unadmitted::Entry(error.operation(Operation::Load, entry())));
+        let error = error.operation(Operation::Load, entry());
+        return Err(Unadmitted::Entry(Some(Skip::NotADirectory), error));
     }
     if let Err(invalid) = name.parse::<SkillName>() {
         let error = ToolError::failed(invalid).operation(Operation::Validate, entry());
-        return Err(Unadmitted::Entry(error));
+        return Err(Unadmitted::Entry(Some(Skip::Name), error));
     }
-    let file =
-        (instructions.found.clone()).map_err(|failure| Unadmitted::Instructions(failure.into()))?;
+    let file = (instructions.found.clone()).map_err(|failure| {
+        let absent = files::absent(&failure).then_some(Skip::NoInstructions);
+        Unadmitted::Instructions(absent, failure.into())
+    })?;
     if !file.components.starts_with(&root.components) {
         let error = ToolError::failed(format!("{INSTRUCTIONS_FILE} escapes its skill directory"))
             .operation(Operation::Validate, Subject::Path(file.path));
-        return Err(Unadmitted::Instructions(error));
+        return Err(Unadmitted::Instructions(Some(Skip::Escapes), error));
     }
     Ok((root, file))
 }
 
 /// The skill `name` that `machine` keeps in `root`, whose instruction `file` holds
-/// `bytes`.
+/// `bytes`; else what it is skipped for, and why.
 fn load_skill(
     machine: Machine,
     name: String,
     root: ResolvedPath,
     file: ResolvedPath,
     bytes: Vec<u8>,
-) -> Result<SkillEntry, ToolError> {
+) -> Result<SkillEntry, (Option<Skip>, ToolError)> {
     let instructions = SkillInstructions::read(bytes).map_err(|error| {
-        ToolError::failed(error).operation(Operation::Deserialize, Subject::Path(file.path))
+        let skip = Skip::from(&error);
+        let error = ToolError::failed(error);
+        (
+            Some(skip),
+            error.operation(Operation::Deserialize, Subject::Path(file.path)),
+        )
     })?;
     Ok(SkillEntry {
         name,
@@ -505,7 +571,9 @@ struct Frontmatter {
     description: Option<String>,
 }
 
-fn parse_instructions(instructions: &str) -> Result<(String, serde_json::Value), String> {
+fn parse_instructions(
+    instructions: &str,
+) -> Result<(String, serde_json::Value), InvalidSkillInstructions> {
     use serde_json::Value;
 
     // Normalize only for parsing: the stored instructions retain their original bytes.
@@ -519,8 +587,10 @@ fn parse_instructions(instructions: &str) -> Result<(String, serde_json::Value),
                 rest.strip_suffix("\n---")
                     .map(|frontmatter| (frontmatter, ""))
             })
-            .ok_or_else(|| "unterminated YAML frontmatter".to_owned())?;
-        let invalid = |error: &dyn std::fmt::Display| format!("invalid YAML frontmatter: {error}");
+            .ok_or(InvalidSkillInstructions::Unterminated)?;
+        let invalid = |error: &dyn std::fmt::Display| {
+            InvalidSkillInstructions::Frontmatter(error.to_string())
+        };
         let value = skyhook_config::yaml::from_str(frontmatter).map_err(|error| invalid(&error))?;
         // A derived struct would also accept a sequence positionally.
         let fields = Option::<serde_json::Map<String, Value>>::deserialize(value)
@@ -545,11 +615,16 @@ fn parse_instructions(instructions: &str) -> Result<(String, serde_json::Value),
         .find(|line| !line.is_empty() && !line.starts_with('#'))
         .map(compact_description)
         .map(|description| (description, metadata))
-        .ok_or_else(|| "skill has no description or prose".to_owned())
+        .ok_or(InvalidSkillInstructions::NoDescription)
 }
 
 fn compact_description(description: &str) -> String {
-    description.chars().take(MAX_DESCRIPTION_CHARS).collect()
+    let mut summary: String = description.chars().take(MAX_DESCRIPTION_CHARS).collect();
+    if summary.len() < description.len() {
+        summary.pop();
+        summary.push('…');
+    }
+    summary
 }
 
 pub(super) fn register(
@@ -624,7 +699,13 @@ async fn inspect_asset(
     }
     let subject = || Subject::Path(source.path.clone());
     // Presentation reads only: larger assets are copied with write's source.
-    let read = files::read_regular(&entry.machine, &source.path, MAX_ASSET_BYTES).await?;
+    let read = files::read_regular(
+        &entry.machine,
+        &source.path,
+        ReadFrom::Start,
+        MAX_ASSET_BYTES,
+    )
+    .await?;
     let bytes = read.map_err(|failure| match failure.fault {
         Fault::TooLarge { limit } => ToolError::failed(format!(
             "skill asset exceeds {limit} bytes; copy it with write's source"
@@ -761,14 +842,6 @@ async fn asset_tree(
     Ok(tree)
 }
 
-/// Whether `path`, as it is spelled, names something inside the directory it is read
-/// in: it is nonblank and relative, with no `..`. Whether its links lead out is its
-/// machine's to resolve.
-pub fn names_within(path: &str) -> bool {
-    let inside = |component| matches!(component, Component::Normal(_) | Component::CurDir);
-    !path.trim().is_empty() && Path::new(path).components().all(inside)
-}
-
 fn check_asset_syntax(asset: &str) -> Result<(), ToolError> {
     match names_within(asset) {
         true => Ok(()),
@@ -886,9 +959,22 @@ mod tests {
             summary("---\r\ndescription: summary\r\n---\r\nBody").unwrap(),
             "summary"
         );
-        assert!(summary("---\ndescription: unterminated").is_err());
-        assert!(summary("# Heading only").is_err());
-        assert_eq!(summary(&"é".repeat(600)).unwrap().chars().count(), 512);
+        let unterminated = summary("---\ndescription: unterminated");
+        assert!(matches!(
+            unterminated,
+            Err(InvalidSkillInstructions::Unterminated)
+        ));
+        let undescribed = summary("# Heading only");
+        assert!(matches!(
+            undescribed,
+            Err(InvalidSkillInstructions::NoDescription)
+        ));
+        let full = "é".repeat(512);
+        assert_eq!(summary(&full).unwrap(), full);
+        assert_eq!(
+            summary(&format!("{full}x")).unwrap(),
+            format!("{}…", "é".repeat(511))
+        );
         // The frontmatter is a mapping, retained whole as metadata.
         let (_, metadata) =
             parse_instructions("---\ndescription: summary\nextra: [1, {two: null}]\n---\nBody")
@@ -898,7 +984,10 @@ mod tests {
             json!({"description": "summary", "extra": [1, {"two": null}]})
         );
         let error = parse_instructions("---\n- text\n---\nBody").unwrap_err();
-        assert!(error.starts_with("invalid YAML frontmatter:"), "{error}");
+        assert!(
+            matches!(error, InvalidSkillInstructions::Frontmatter(_)),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -954,7 +1043,7 @@ mod tests {
             std::fs::create_dir(path).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
         }
-        let is_root = std::fs::read_dir(&locked[0]).is_ok();
+        let is_root = crate::tests::as_root();
         let described = workspace_skills(temp.path())
             .await
             .describe(Shown::Paths)
@@ -1010,16 +1099,6 @@ mod tests {
         builder
     }
 
-    /// The fixture is found through the manifest directory the test runner sets, not the
-    /// one compiled in: cargo keys artifacts by workspace-relative paths, so a binary built
-    /// from another copy of the workspace into the same target directory stays fresh while
-    /// naming that copy's sources.
-    async fn fixture_skills() -> HostSkills {
-        let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo or nextest");
-        let workspace = Path::new(&manifest).join("src/tool/builtins/testdata/skill-workspace");
-        workspace_skills(&workspace).await
-    }
-
     #[tokio::test]
     async fn malformed_requests_never_authorize_and_assets_stay_confined() {
         use crate::tool::policy::{Approval, Policy};
@@ -1032,8 +1111,17 @@ mod tests {
         }
         let runtime = TestRuntime::new().await;
         let agent = &runtime.agent;
+        let skill = runtime.root.path().join(".agents/skills/mixed-assets");
+        fs::create_dir_all(&skill).await.unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\ndescription: Assets\n---\nBody",
+        )
+        .await
+        .unwrap();
+        let skills = workspace_skills(runtime.root.path()).await;
         let strict = runtime.executor_with_policy(
-            builder(&runtime, fixture_skills().await),
+            builder(&runtime, skills.clone()),
             Arc::new(UnexpectedAuthorization),
         );
         let before = runtime.jobs.list(agent).await.unwrap().len();
@@ -1050,7 +1138,7 @@ mod tests {
         }
         assert_eq!(runtime.jobs.list(agent).await.unwrap().len(), before);
 
-        let executor = runtime.executor(builder(&runtime, fixture_skills().await));
+        let executor = runtime.executor(builder(&runtime, skills));
         for path in ["../mixed-assets/SKILL.md", "/etc/passwd"] {
             let args = json!({"name":"mixed-assets", "path":path});
             assert!(
@@ -1108,7 +1196,7 @@ mod tests {
         fs::create_dir(temp.path().join("empty")).await.unwrap();
         std::os::unix::fs::symlink("wanted", temp.path().join("linked")).unwrap();
         let named = async |name: &str| {
-            let skills = HostSkills::named(temp.path(), &name.parse().unwrap()).await;
+            let skills = HostSkills::named(temp.path(), name).await;
             let kept = skills.skills().map(|skill| skill.name().to_owned());
             let skipped = skills.warnings().iter().map(|warning| warning.path.clone());
             (Vec::from_iter(kept), Vec::from_iter(skipped))
@@ -1145,7 +1233,7 @@ mod tests {
         fs::create_dir(link.join(&beside)).await.unwrap();
         assert!(fs::symlink_metadata(directory.join(&beside)).await.is_err());
 
-        let skills = HostSkills::named(&directory, &"wanted".parse().unwrap()).await;
+        let skills = HostSkills::named(&directory, "wanted").await;
         let kept = Vec::from_iter(skills.skills().map(|skill| skill.name().to_owned()));
         assert_eq!(kept, ["wanted"]);
     }

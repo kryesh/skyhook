@@ -1,0 +1,34 @@
+/* QuestionCard */
+.question-card-tabs {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 3px 9px 5px;
+  border-bottom: 1px solid var(--sk-hairline);
+}
+.question-card-gap { flex: 1; }
+.question-card-progress {
+  display: none; align-items: center; gap: 7px; padding: 3px 9px 7px; border-bottom: 1px solid var(--sk-hairline);
+}
+.question-card-progress .meter { flex: 1; min-width: 0; }
+.question-card-step { flex: none; font-size: var(--sk-text-code); color: var(--sk-warn); }
+.question-card-body { display: flex; flex-direction: column; gap: 9px; padding: 9px; }
+.question-card-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 11px;
+}
+.question-card-question { margin: 0; padding: 0; border: 0; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.question-card-prompt { padding: 0 0 7px; font-size: var(--sk-text-lead); font-weight: 600; }
+.question-card-prompt { font-weight: 600; }
+.question-card-preview { display: flex; min-width: 0; flex-direction: column; gap: 5px; }
+.question-card-confirm { display: flex; justify-content: flex-end; }
+.question-card-dismiss { display: none; justify-content: center; }
+@container sk-screen (max-width: 600px) {
+  .question-card-tabs, .question-card-preview { display: none; }
+  .question-card-progress, .question-card-dismiss { display: flex; }
+  .question-card-confirm > .button { width: 100%; }
+}
+.question-card-answers { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 5px; }
+/* An answer reviewed leads back to its question, so it is a button drawn as the row it is. */
+.question-card-answer {
+  box-sizing: border-box; width: 100%; display: flex; gap: 9px; padding: 0; border: 0; border-radius: var(--sk-radius-control);
+  background: none; font: inherit; font-size: var(--sk-text-small); color: inherit; text-align: left; cursor: pointer;
+}
+.question-card-answer-header { flex: none; min-width: 120px; color: var(--sk-ink-muted); }
+.question-card-unanswered { color: var(--sk-warn); }

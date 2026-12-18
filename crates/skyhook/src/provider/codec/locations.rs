@@ -6,7 +6,7 @@
 
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
-use skyhook_base::decode::{Context, Decode, Node, Value as DecodedValue};
+use skyhook_base::decode::{Context, Decode, Node, Reach, Shape, Value as DecodedValue};
 
 use super::BodyPath;
 use skyhook_display::provider::ProviderError;
@@ -123,6 +123,14 @@ impl<T: Decode + PartialEq> Decode for NonEmpty<T> {
             _ => T::decode(node, cx).map(Self::one),
         }
     }
+
+    fn describe(reach: Reach) -> Shape {
+        let list = Shape::List {
+            item: Box::new(T::describe(reach)),
+            empty: false,
+        };
+        Shape::Either(vec![T::describe(reach), list])
+    }
 }
 
 #[cfg(test)]
@@ -132,8 +140,16 @@ mod tests {
 
     /// One location or a list of distinct ones, written back as read: a single location
     /// as itself.
+    /// As their description says too, which never offers an empty list.
     #[test]
     fn locations_read_and_write_one_location_or_a_list() {
+        use skyhook_base::decode::Reach;
+        let list = Shape::List {
+            item: Box::new(Shape::Text),
+            empty: false,
+        };
+        let described = NonEmpty::<BodyPath>::describe(Reach::Process);
+        assert_eq!(described, Shape::Either(vec![Shape::Text, list]));
         let read = |text: &str| skyhook_config::yaml::parse::<NonEmpty<BodyPath>>(text);
         assert_eq!(read("a.b").unwrap(), NonEmpty::one(path("a.b")));
         let both = read("[a, b.c]").unwrap();

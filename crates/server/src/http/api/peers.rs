@@ -1,5 +1,5 @@
 //! The management API's part for links: enrolment tokens, machines and who is granted
-//! the system's, and clients.
+//! the system's, and clients, each listed as the display connection's records show them.
 
 use axum::{
     Json, Router,
@@ -10,10 +10,12 @@ use axum::{
 use serde::Serialize;
 
 use super::{Admin, App, Body, Done, Named, SignedIn};
+use skyhook_display::{Client, Machine};
+
 use crate::{
     Error,
     account::{AccountName, Caller, Leave},
-    link::{Client, Enrols, Machine, MachineSettings, PeerId, Role, Whose},
+    link::{Enrols, MachineSettings, Owner, PeerId, Role, Whose},
 };
 
 pub(super) fn routes() -> Router<App> {
@@ -23,22 +25,26 @@ pub(super) fn routes() -> Router<App> {
         rotate(app, leave, Enrols::Account(Whose::Named(name)))
     };
     let machines_token = |State(app), Admin(leave)| rotate(app, leave, Enrols::System);
+    let read_own = |State(app), SignedIn(caller)| read(app, Owner::Account(caller.account.id));
+    let read_machines = |State(app), Admin(_)| read(app, Owner::System);
     let revoking =
         |kind| move |State(app), SignedIn(caller), Named(peer)| revoke(app, caller, kind, peer);
     let deleting = |kind| {
         move |State(app), SignedIn(caller), Named(peer)| delete_peer(app, caller, kind, peer)
     };
     Router::new()
-        .route("/account/enrolment-token", post(own))
+        .route("/account/enrolment-token", get(read_own).post(own))
         .route("/accounts/{name}/enrolment-token", post(named))
-        .route("/machines/enrolment-token", post(machines_token))
+        .route(
+            "/machines/enrolment-token",
+            get(read_machines).post(machines_token),
+        )
         .route("/machines", get(machines))
         .route("/machines/{id}/revoke", post(revoking(Role::Machine)))
         .route(
             "/machines/{id}",
             patch(set_machine).delete(deleting(Role::Machine)),
         )
-        .route("/machines/{id}/grants", get(grants))
         .route(
             "/machines/{id}/grants/{account}",
             put(grant).delete(withdraw),
@@ -48,15 +54,19 @@ pub(super) fn routes() -> Router<App> {
         .route("/clients/{id}", delete(deleting(Role::Client)))
 }
 
-/// An enrolment token, shown the one time it can be.
 #[derive(Serialize)]
-struct Rotated {
+struct EnrolmentToken {
     token: String,
 }
 
-async fn rotate(app: App, leave: Leave, enrols: Enrols) -> Result<Json<Rotated>, Error> {
+async fn rotate(app: App, leave: Leave, enrols: Enrols) -> Result<Json<EnrolmentToken>, Error> {
     let token = app.links.rotate(leave, enrols).await?.reveal();
-    Ok(Json(Rotated { token }))
+    Ok(Json(EnrolmentToken { token }))
+}
+
+async fn read(app: App, owner: Owner) -> Result<Json<EnrolmentToken>, Error> {
+    let token = app.links.token(owner).await?.reveal();
+    Ok(Json(EnrolmentToken { token }))
 }
 
 async fn machines(
@@ -88,14 +98,6 @@ async fn delete_peer(app: App, caller: Caller, kind: Role, peer: PeerId) -> Done
     app.closing(async move { links.delete(leave, kind, peer).await })
         .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn grants(
-    State(app): State<App>,
-    Admin(_): Admin,
-    Named(machine): Named<PeerId>,
-) -> Result<Json<Vec<AccountName>>, Error> {
-    Ok(Json(app.links.grants(machine).await?))
 }
 
 async fn grant(

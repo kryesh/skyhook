@@ -375,6 +375,7 @@ pub(crate) mod tests {
             capabilities: held.try_into().unwrap(),
             instructions: None,
             hint: None,
+            description: None,
         };
         let name: skyhook_display::config::mode::ModeName = "held".parse().unwrap();
         config.modes.modes.insert(name.clone(), mode);
@@ -488,8 +489,11 @@ pub(crate) mod tests {
         (session, store, actor)
     }
 
-    fn created<I: KindId>(id: NodeId) -> I {
-        I::of(id)
+    pub(in crate::store) fn upserted<I: KindId>(result: UpsertResult) -> I {
+        I::of(match result {
+            UpsertResult::Written(id) => id,
+            UpsertResult::Duplicate { id, .. } => id.into(),
+        })
     }
 
     /// Title `title` with the fixture's body.
@@ -511,7 +515,7 @@ pub(crate) mod tests {
             files: Listed::of([text(&format!("{name}/lib.c"))]),
             interfaces: Listed::of([format!("{name}-api").parse().unwrap()]),
         };
-        created(
+        upserted(
             store
                 .upsert(actor, &Upsert::Create(NewNode::Component(new)))
                 .unwrap(),
@@ -548,7 +552,7 @@ pub(crate) mod tests {
             body,
             steps: Listed::of(steps(through.iter().map(|component| (*component, "calls")))),
         };
-        let path = created(
+        let path = upserted(
             store
                 .upsert(actor, &Upsert::Create(NewNode::Path(new)))
                 .unwrap(),
@@ -560,7 +564,7 @@ pub(crate) mod tests {
             location: at.clone(),
             trust: Trust::Untrusted,
         });
-        let input = created(
+        let input = upserted(
             store
                 .upsert(actor, &Upsert::Create(NewNode::State(detail)))
                 .unwrap(),
@@ -603,7 +607,7 @@ pub(crate) mod tests {
     /// A state the target keeps, of `scope`.
     pub(crate) fn state(store: &Store, actor: &AgentId, scope: fn(NewText) -> NewState) -> StateId {
         let change = Upsert::Create(NewNode::State(scope(titled("decoder state"))));
-        created(store.upsert(actor, &change).unwrap())
+        upserted(store.upsert(actor, &change).unwrap())
     }
 
     /// Path `path`'s `access` of `state` at `at`.
@@ -666,7 +670,7 @@ pub(crate) mod tests {
             location: None,
         };
         let change = Upsert::Create(NewNode::Premise(new));
-        created(store.upsert(actor, &change).unwrap())
+        upserted(store.upsert(actor, &change).unwrap())
     }
 
     pub(crate) fn flaw(store: &Store, actor: &AgentId, component: ComponentId) -> FlawId {
@@ -688,7 +692,7 @@ pub(crate) mod tests {
             cwe: None,
         };
         let change = Upsert::Create(NewNode::Flaw(new));
-        created(store.upsert(actor, &change).unwrap())
+        upserted(store.upsert(actor, &change).unwrap())
     }
 
     pub(crate) fn candidate(
@@ -705,7 +709,7 @@ pub(crate) mod tests {
             chain: flaws.to_vec().try_into().unwrap(),
         };
         let change = Upsert::Create(NewNode::Candidate(new));
-        created(store.upsert(actor, &change).unwrap())
+        upserted(store.upsert(actor, &change).unwrap())
     }
 
     /// A candidate of one flaw along a path through the flaw's component.
@@ -868,27 +872,31 @@ pub(crate) mod tests {
     }
 
     /// A child of `parent` with an agent job in `state`, as [`child_agent`] is of the root.
+    /// The entry standing in for its launch is numbered past any the session journals, in
+    /// the journal and among `parent`'s entries, so records the session journals later
+    /// take numbers it has not.
     pub(crate) fn child_of(store: &Store, parent: &AgentId, state: JobState) -> (AgentId, i64) {
         let (index, job) = store
             .write(|db| {
                 let parent = agent_row(db, parent)?;
                 db.execute(
-                    "INSERT INTO entry(agent,agent_ordinal,created_millis,kind) VALUES \
-                     (?1,(SELECT coalesce(max(agent_ordinal),-1)+1 FROM entry \
-                     WHERE agent=?1),0,(SELECT name FROM entry_kind WHERE name!='agent_started' \
+                    "INSERT INTO entry(seq,agent,agent_ordinal,created_millis,kind) VALUES \
+                     ((SELECT max(max(seq),?2)+1 FROM entry),?1,(SELECT \
+                     max(coalesce(max(agent_ordinal),-1),?2)+1 FROM entry WHERE agent=?1),0,\
+                     (SELECT name FROM entry_kind WHERE name!='agent_started' \
                      ORDER BY name LIMIT 1))",
-                    params![parent],
+                    params![parent, 1_i64 << 32],
                 )?;
                 db.execute(
                     "INSERT INTO target(name) VALUES ('local') ON CONFLICT DO NOTHING",
                     Vec::new(),
                 )?;
                 let job = db.insert(
-                    "INSERT INTO job(id,created,tool,role,arguments,accepts_input,background,\
+                    "INSERT INTO job(id,created,agent,tool,role,arguments,accepts_input,background,\
                      location_target,location_workspace) VALUES ((SELECT coalesce(max(id),0)+1 FROM \
-                     job),(SELECT max(seq) FROM entry),'agent','agent','{\"prompt\":\"brief\"}',0,0,\
-                     (SELECT id FROM target WHERE name='local'),'')",
-                    Vec::new(),
+                     job),(SELECT max(seq) FROM entry),?1,'agent','agent','{\"prompt\":\"brief\"}',\
+                     0,0,(SELECT id FROM target WHERE name='local'),'')",
+                    params![parent],
                 )?;
                 let index = stored(
                     db,
@@ -902,9 +910,9 @@ pub(crate) mod tests {
                     params![parent, index, job],
                 )?;
                 db.execute(
-                    "INSERT INTO job_status(job,state,terminal,invocation,background,\
-                     cancel_recorded,resident) VALUES (?1,?2,?3,0,0,0,0)",
-                    params![job, state.as_str(), state.is_terminal()],
+                    "INSERT INTO job_status(job,agent,root,state,terminal,invocation,background,\
+                     cancel_recorded,resident) VALUES (?1,?4,1,?2,?3,0,0,0,0)",
+                    params![job, state.as_str(), state.is_terminal(), parent],
                 )?;
                 Ok((index, job))
             })

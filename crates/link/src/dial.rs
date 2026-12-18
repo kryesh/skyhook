@@ -1,6 +1,7 @@
 //! How a peer reaches its server: a WebSocket to the endpoint of each connection's
 //! purpose, over TLS for an `https` server, and through an HTTP proxy's tunnel where
-//! the peer's environment names a proxy for the server.
+//! the peer's environment names a proxy for the server. The handshake and a proxy's
+//! tunnel request each send [`skyhook_base::USER_AGENT`].
 
 use std::{
     io,
@@ -13,7 +14,7 @@ use bytes::Bytes;
 use futures_util::{FutureExt as _, Sink, Stream, StreamExt as _};
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use rustls::RootCertStore;
-use skyhook_base::limits::MESSAGE_BYTES;
+use skyhook_base::{USER_AGENT, limits::MESSAGE_BYTES};
 use skyhook_worker::tls;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
@@ -21,7 +22,12 @@ use tokio::{
 };
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
-    tungstenite::{self, Message, protocol::WebSocketConfig},
+    tungstenite::{
+        self, Message,
+        client::IntoClientRequest as _,
+        http::{HeaderValue, header},
+        protocol::WebSocketConfig,
+    },
 };
 
 use crate::{
@@ -95,7 +101,10 @@ const ANSWER_BYTES: usize = 8 * 1024;
 /// Ask the proxy on `stream` for a tunnel to `authority`, the server's host and port.
 /// Once it has agreed, the stream is a connection to the server.
 async fn tunnel(stream: &mut TcpStream, authority: &str, proxy: &Intercept) -> io::Result<()> {
-    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n").into_bytes();
+    let mut request = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {USER_AGENT}\r\n"
+    )
+    .into_bytes();
     if let Some(credentials) = proxy.basic_auth() {
         request.extend_from_slice(b"Proxy-Authorization: ");
         request.extend_from_slice(credentials.as_bytes());
@@ -131,9 +140,12 @@ impl Dial for WebSocket {
             .max_message_size(Some(MESSAGE_BYTES))
             .max_frame_size(Some(MESSAGE_BYTES));
         let url = server.endpoint(purpose);
+        let mut request = url.as_str().into_client_request().map_err(failed)?;
+        let agent = HeaderValue::from_static(USER_AGENT);
+        request.headers_mut().insert(header::USER_AGENT, agent);
         let stream = self.reach(server).await?;
         let connector = Some(self.tls.clone());
-        let dialed = client_async_tls_with_config(url.as_str(), stream, Some(limits), connector);
+        let dialed = client_async_tls_with_config(request, stream, Some(limits), connector);
         let (socket, _response) = dialed.await.map_err(failed)?;
         Ok(Tungstenite::new(socket))
     }
@@ -251,6 +263,7 @@ mod tests {
     use futures_util::SinkExt as _;
     use rustls::pki_types::PrivatePkcs8KeyDer;
     use tokio::{net::TcpListener, sync::mpsc};
+    use tokio_tungstenite::tungstenite::handshake::server::Request;
     use tokio_util::either::Either;
 
     use super::*;
@@ -294,7 +307,8 @@ mod tests {
 
     /// The dialer reaches a server without TLS and with it, where it agrees on HTTP/1.1
     /// with a front that would rather speak HTTP/2, both directly and through the
-    /// tunnel of a proxy, which it asks for one with the credentials it was given. A
+    /// tunnel of a proxy, which it asks for one with the credentials it was given. The
+    /// handshake and the tunnel's request each say they are Skyhook's. A
     /// ping is heard at the server and its answer at the dialer, a message of the
     /// largest size a link sends crosses both ways, and the server's close ends the
     /// socket.
@@ -339,14 +353,20 @@ mod tests {
                     Either::Right(_) => None,
                 };
                 let protocol = protocol.map(<[u8]>::to_vec);
-                let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                let mut socket = Tungstenite::new(socket);
+                let mut agent = None;
+                #[expect(clippy::result_large_err, reason = "tungstenite's callback signature")]
+                let named = |request: &Request, response| {
+                    agent = request.headers().get(header::USER_AGENT).cloned();
+                    Ok(response)
+                };
+                let socket = tokio_tungstenite::accept_hdr_async(stream, named);
+                let mut socket = Tungstenite::new(socket.await.unwrap());
                 let ping = socket.next().await.unwrap().unwrap();
                 let message = receive(&mut socket).await.unwrap();
                 socket.send(Sent::Binary(message)).await.unwrap();
                 socket.close().await.unwrap();
                 assert!(socket.next().await.is_none());
-                (protocol, ping)
+                (protocol, ping, agent)
             });
             let mut socket = bounded(dialer.dial(&server, Purpose::Stream))
                 .await
@@ -359,10 +379,11 @@ mod tests {
             assert_eq!((answer, echo), (Heard::Alive, Heard::Binary(message)));
             let ended = bounded(socket.next()).await;
             assert!(ended.is_none(), "{scheme}: {ended:?}");
-            let (protocol, ping) = bounded(serving).await.unwrap();
+            let (protocol, ping, agent) = bounded(serving).await.unwrap();
             assert_eq!((protocol.as_deref(), ping), (agreed, Heard::Alive));
+            assert_eq!(agent, Some(HeaderValue::from_static(USER_AGENT)));
             let asked = format!(
-                "CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\
+                "CONNECT {address} HTTP/1.1\r\nHost: {address}\r\nUser-Agent: {USER_AGENT}\r\n\
                  Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=\r\n\r\n"
             );
             assert_eq!(tunnels.try_recv().ok(), tunnelled.then_some(asked));

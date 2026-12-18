@@ -1,33 +1,22 @@
 //! Pending calls and admitted jobs rendered as structured tool cards.
 
-use super::super::tool_view::{Document, Hints, Role, Run, starts_child};
+use super::super::tool_view::{Document, Role, Run};
 use super::{Entry, EntryKey, EntryView, Projection};
 use crate::text::brief;
 use crate::tui::format::Timing;
-use crate::tui::format::{Precision, local_time};
 use crate::tui::model::OutputStore;
 use chrono::Local;
 use serde_json::Value;
 use skyhook_config::target::TargetRef;
 use skyhook_display::identity::AgentId;
-use skyhook_display::job::{JobEnvelope, JobState};
+use skyhook_display::job::{JobEnvelope, JobState, shown};
 use skyhook_display::provider::protocol::ToolResult;
+use skyhook_display::tool::hints::{Hints, starts_child};
+use skyhook_display::words::{Precision, local_time};
 
 /// Characters of a card header's free-text detail, such as a command or name.
 pub(super) const HEADER_DETAIL: usize = 80;
 
-pub fn state_name(state: JobState) -> &'static str {
-    match state {
-        JobState::Queued => "Queued",
-        JobState::Pending => "Pending",
-        JobState::Running => "Running",
-        JobState::WaitingInput => "Waiting for input",
-        JobState::Completed => "Completed",
-        JobState::Failed => "Failed",
-        JobState::Cancelled => "Cancelled",
-        JobState::Interrupted => "Interrupted",
-    }
-}
 pub fn state_glyph(state: JobState) -> &'static str {
     match state {
         JobState::Queued => "·",
@@ -99,7 +88,7 @@ pub(super) fn call_entry(
     }
     if let Some(state) = state {
         header.push(Run::new(" · ", Role::Muted));
-        header.push(Run::new(state_name(state), state_role(state)));
+        header.push(Run::new(state.word(), state_role(state)));
     }
     let document = open.then(|| {
         // Collapsed cards never allocate a Value copy of the arguments.
@@ -142,7 +131,7 @@ pub(super) fn job_entry(
             Role::Detail,
         ),
         Run::new(" · ", Role::Muted),
-        Run::new(state_name(job.state), state_role(job.state)),
+        Run::new(job.state.word(), state_role(job.state)),
     ];
     if let Some(took) = timing.took() {
         header.push(Run::new(format!(" · {took}"), Role::Muted));
@@ -162,12 +151,12 @@ pub(super) fn job_entry(
         body.arguments(hints);
         let output = outputs.get(&job.id);
         let error = projection.job_error(job);
-        if output.is_some() || error.is_some() {
-            let failure = output.and_then(|output| output.as_ref().err().map(ToString::to_string));
-            let summaries: Vec<&str> = error.iter().chain(&failure).map(String::as_str).collect();
-            let loaded = output.and_then(|output| output.as_ref().ok());
-            body.output(hints, loaded.map(|(view, _)| view), &summaries);
-            body.files(loaded.map_or(&[], |(_, files)| files));
+        let failure = output.and_then(|output| output.as_ref().err().map(ToString::to_string));
+        let summaries: Vec<&str> = error.iter().chain(&failure).map(String::as_str).collect();
+        let loaded = output.and_then(|output| output.as_ref().ok());
+        if shown::headed(loaded.map(|read| &read.view), &summaries) {
+            body.output(hints, loaded.map(|read| &read.view), &summaries);
+            body.files(loaded.map_or(&[], |read| &read.files));
         } else {
             body.line("Loading output…", Role::Muted);
         }
@@ -184,24 +173,13 @@ pub(super) fn job_entry(
 #[cfg(test)]
 mod tests {
     use super::super::super::tool_view::Section;
-    use super::super::tests::{header_text, loaded, root};
+    use super::super::tests::{header_text, job, loaded, root};
     use super::super::{Tab, View};
     use super::*;
-    use crate::tui::app::{
-        App,
-        played::{observe_find, sleeping_script},
-        tests::{cancel_job, execute, fixture, job_named, run_script},
-    };
     use crate::tui::format::Timing;
     use crate::tui::format::clean;
-    use skyhook_display::job::JobState;
+    use skyhook_display::job::{JobRole, JobState, RunTiming};
     use skyhook_display::provider::protocol::ToolCall;
-
-    /// The job `app` shows once `ready` holds for it.
-    async fn job(app: &mut App, ready: impl Fn(&JobEnvelope) -> bool) -> JobEnvelope {
-        let found = |app: &App| app.snapshot.jobs.values().find(|job| ready(job)).cloned();
-        observe_find(app, found).await
-    }
 
     /// `job`'s card with every detail `open` or none.
     fn card(job: &JobEnvelope, outputs: &OutputStore, open: bool) -> Entry {
@@ -222,29 +200,30 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn job_cards_time_their_run_and_show_when_it_started_once_expanded() {
-        let (_root, mut app) = fixture().await;
+    #[test]
+    fn job_cards_time_their_run_and_show_when_it_started_once_expanded() {
         let outputs = OutputStore::default();
-        let script = sleeping_script(app.viewer().unwrap());
         // A running job's counter is painted, never part of its header.
-        for step in 0..3 {
-            let job = match step {
-                0 => job(&mut app, |job| job.state == JobState::Queued).await,
-                1 => job(&mut app, |job| job.state == JobState::Running).await,
-                _ => {
-                    let id = app.snapshot.jobs.keys().next().copied().unwrap();
-                    cancel_job(app.viewer().unwrap(), id).await.unwrap();
-                    job(&mut app, |job| job.state.is_terminal()).await
-                }
-            };
+        for (state, run) in [
+            (JobState::Queued, RunTiming::Unstarted),
+            (JobState::Running, RunTiming::Since(1000)),
+            (
+                JobState::Cancelled,
+                RunTiming::Took {
+                    since: 1000,
+                    until: 4500,
+                },
+            ),
+        ] {
+            let mut job = job(1, JobRole::Script, state);
+            job.timing = run;
             let timing = Timing::from(job.timing);
             let entry = |open| card(&job, &outputs, open);
             let header = header_text(entry(false).header().unwrap());
             let took = timing
                 .took()
                 .map_or_else(String::new, |took| format!(" · {took}"));
-            let state = state_name(job.state);
+            let state = job.state.word();
             assert!(
                 header.ends_with(&format!("{state}{took} · #{}", job.id)),
                 "{header}"
@@ -253,7 +232,7 @@ mod tests {
                 let started = local_time(since, Default::default(), &Local, Precision::Seconds);
                 format!(" · started {started}")
             });
-            let expanded = entry(true).text().to_owned();
+            let expanded = entry(true).text();
             assert_eq!(
                 expanded.contains(" · started "),
                 started.is_some(),
@@ -267,7 +246,6 @@ mod tests {
             );
             assert_eq!(entry(false).timing, timing);
         }
-        let _ = crate::tests::bounded(script).await.unwrap();
     }
 
     fn has_code(entry: &Entry, test: impl Fn(&str) -> bool) -> bool {
@@ -277,8 +255,8 @@ mod tests {
             .any(|section| matches!(section, Section::Code { source, .. } if test(source)))
     }
 
-    #[tokio::test]
-    async fn expanded_jobs_and_historical_call_results_omit_null_object_fields() {
+    #[test]
+    fn expanded_jobs_and_historical_call_results_omit_null_object_fields() {
         let agent = root(1);
         let value = serde_json::json!({
             "state": "completed", "result": {
@@ -293,9 +271,7 @@ mod tests {
             images: vec![],
             is_error: false,
         };
-        let (_root, mut app) = crate::tui::app::tests::approving_fixture().await;
-        run_script(&mut app, "return await tool.exec({command:['true']});").await;
-        let job = app.snapshot.jobs[&job_named(&app, "exec")].clone();
+        let job = job(1, JobRole::Tool, JobState::Completed);
         let (projection, mut outputs) = (
             Projection::empty(&"test".parse().unwrap()),
             OutputStore::default(),
@@ -314,19 +290,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn failed_jobs_put_errors_in_expanded_output_and_keep_real_results() {
-        let (_root, mut app) = fixture().await;
-        let viewer = app.viewer().unwrap().clone();
-        // Its stack quotes its source line, which must not spell the message.
-        let source = "throw new Error(['failed', 'exactly'].join(' '));";
-        let failed = execute(&viewer, source).await;
-        assert_eq!(failed, Ok(skyhook_display::job::JobEnd::Failed));
-        let job = job(&mut app, |job| {
-            job.spec.tool == "script" && job.state.is_terminal()
-        })
-        .await;
-        assert_eq!(job.state, JobState::Failed);
+    #[test]
+    fn failed_jobs_put_errors_in_expanded_output_and_keep_real_results() {
+        use skyhook_tools::diagnostic::{Cause, PartialDiagnostic};
+        let mut job = job(1, JobRole::Script, JobState::Failed);
+        let cause = Cause::Message("failed exactly".into());
+        job.diagnostic = Some(PartialDiagnostic::new(Default::default(), cause).resolve());
         let error = Projection::empty(&"test".parse().unwrap())
             .job_error(&job)
             .unwrap();
@@ -344,15 +313,16 @@ mod tests {
             let collapsed = card(&outputs, false);
             assert_eq!(collapsed.text().lines().count(), 1);
             let expanded = card(&outputs, true);
-            assert!(expanded.text().contains(&format!("Output\n  {error}")));
-            assert_eq!(expanded.text().matches("failed exactly").count(), 1);
-            assert!(!expanded.text().contains("Loading output"));
+            let text = expanded.text();
+            assert!(text.contains(&format!("Output\n  {error}")));
+            assert_eq!(text.matches("failed exactly").count(), 1);
+            assert!(!text.contains("Loading output"));
             let result = output.as_ref().map(|output| &output["result"]);
             if let Some(Value::String(stdout)) = result.map(|result| &result["stdout"]) {
                 assert!(has_code(&expanded, |source| source == clean(stdout)));
             }
             if result.is_some_and(|result| result.get("stderr").is_some()) {
-                assert!(expanded.text().contains("other details"));
+                assert!(text.contains("other details"));
             }
         }
     }

@@ -1,4 +1,5 @@
 //! What the core folds from the journal: the one in-memory copy of session state.
+use skyhook_display::product::Presentation;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
@@ -9,7 +10,7 @@ use super::{
     waits::{Dirty, Wait, Waits},
 };
 use crate::{
-    job::{Jobs, Run},
+    job::Jobs,
     session::{
         agent_state::AgentStates,
         db::Opening,
@@ -17,19 +18,19 @@ use crate::{
         todo::{self, AgentTodos},
     },
 };
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::mcp::McpServerStatus;
+use skyhook_display::provider::protocol::ReasoningSpan;
 use skyhook_display::session::SessionPhase;
 use skyhook_display::session::{JournalFailure, RootTurn};
 use skyhook_display::{
     Change,
-    job::Invocation,
     session::{
         EntryKind, Message, ObservationSnapshot, ObservedActivity, ObservedEvent, RecordSeq,
         RequestSeq, ResidentLedger, RuntimeEvent,
     },
 };
-use skyhook_worker::job::JobId;
 
 #[derive(Default)]
 pub(crate) struct CoreState {
@@ -96,7 +97,7 @@ impl Counters {
 }
 
 /// A non-blocking step a change takes outside the critical section that applies it.
-pub(crate) type Effect = Box<dyn FnOnce() + Send>;
+pub(super) type Effect = Box<dyn FnOnce() + Send>;
 
 /// What observers see beside the committed state: the views the runtime posts
 /// without journaling them, as streaming deltas, and the revision every
@@ -111,9 +112,11 @@ pub(in crate::session) struct Observed {
     views: skyhook_display::session::Views,
     mcp: BTreeMap<String, McpServerStatus>,
     warnings: Vec<String>,
-    /// The run of each job whose output changed after it was last read, as
-    /// observers were told.
-    unread: HashMap<JobId, Invocation>,
+    /// Routes can change independently of the host's other warnings.
+    route_warnings: Vec<String>,
+    /// What each job someone follows tells its followers: a count of the times its
+    /// output or its state changed.
+    followed: HashMap<JobId, tokio::sync::watch::Sender<u64>>,
     /// The responses that streamed after they were last read, as observers were told.
     unread_responses: HashSet<(AgentId, RequestSeq)>,
     replaced: Replacements,
@@ -152,6 +155,7 @@ impl CoreState {
     pub(in crate::session) fn open(
         counters: Counters,
         opening: Opening,
+        presentation: Presentation,
     ) -> Result<(Self, Observed), SessionError> {
         let Opening {
             ledger,
@@ -159,18 +163,21 @@ impl CoreState {
             records,
             children,
             todos,
-            gauged,
+            context,
             jobs,
             seeds,
             title,
+            reply,
+            prompt,
             entries,
             spills,
             targets,
+            saves,
         } = opening;
         let mut state = Self {
             counters,
             requests: ledger,
-            agent_states: AgentStates::opened(agents),
+            agent_states: AgentStates::opened(agents, saves),
             todos,
             contracts: crate::session::Contracts::opened(&records, children),
             targets: crate::target::TargetRegistry::opened(targets),
@@ -185,11 +192,17 @@ impl CoreState {
         state.listed = super::Listed {
             mode,
             title,
+            reply: super::listed::Reply::of(presentation, reply),
+            prompt,
             ..super::Listed::default()
         };
+        let counted = (state.agent_states.iter())
+            .filter(|(_, agent)| agent.jobs != Default::default())
+            .map(|(id, agent)| (id.clone(), agent.jobs));
         let views = skyhook_display::session::Views {
             entries,
-            context: skyhook_display::session::ContextGauge::opened(&gauged),
+            jobs: counted.collect(),
+            context,
             ..Default::default()
         };
         let observed = Observed {
@@ -219,6 +232,11 @@ impl CoreState {
         self.listed.summary(&self.counters)
     }
 
+    /// The first text the root was sent, once it was sent one.
+    pub(crate) fn prompt(&self) -> Option<skyhook_display::session::FirstPrompt> {
+        self.listed.prompt.clone()
+    }
+
     /// The sequence the next record takes.
     pub(crate) fn next_sequence(&self) -> RecordSeq {
         self.counters.newest.next()
@@ -229,14 +247,13 @@ impl CoreState {
         self.counters.last_activity
     }
 
-    /// Fold one record its transaction journals, with the definitions of `defined` it
-    /// pins, into the whole state, ahead of its COMMIT. Returns the job whose lifecycle
+    /// Fold one record ahead of COMMIT. The transaction applies its target definitions
+    /// together, once all records have folded. Returns the job whose lifecycle
     /// it moved, and what the views observers fold once it commits read of the requests;
     /// a transition its job's phase does not admit is refused, before it changes anything.
     pub(super) fn apply(
         &mut self,
         record: &Arc<EventRecord>,
-        defined: &[crate::target::TargetDefinition],
     ) -> Result<(Option<JobId>, skyhook_display::session::ViewRead), SessionError> {
         let job = self.jobs.apply(record)?;
         let fact = self.agent_states.apply(record, &mut self.requests);
@@ -254,7 +271,6 @@ impl CoreState {
         let read = skyhook_display::session::Views::read(&self.requests, record);
         self.contracts.observe(record);
         todo::apply(&mut self.todos, record);
-        self.targets.apply(&record.event, defined);
         self.dirty.agent(&record.agent);
         let moded = matches!(
             record.event,
@@ -263,6 +279,8 @@ impl CoreState {
         if moded && record.agent.parent().is_none() {
             self.listed.mode = self.root_mode(&record.agent);
         }
+        self.listed.answered(record);
+        self.listed.prompted(record);
         Ok((job, read))
     }
 
@@ -281,9 +299,16 @@ impl CoreState {
         }
         observed.views.count(record);
         observed.feed(record);
-        // The finish tells observers of the run's last output.
-        if let SessionEvent::JobFinished { job, .. } = &record.event {
-            observed.unread.remove(job);
+        if let SessionEvent::MessageCommitted { message } = &record.event
+            && crate::session::Projection::has_images(message)
+            && let Some(facts) = self.agents.get_mut(&record.agent)
+        {
+            facts.last_image = Some(record.sequence);
+        }
+        if let SessionEvent::JobStateChanged { job, .. } | SessionEvent::JobFinished { job, .. } =
+            &record.event
+        {
+            observed.changed(*job);
         }
         // A record can replace what observers fold of its agent's responses, so what
         // streams into them next is news.
@@ -292,6 +317,17 @@ impl CoreState {
 
     pub(crate) fn phase(&self) -> &SessionPhase {
         &self.phase
+    }
+
+    /// Whether an instance without viewers can close. Queued input outlives
+    /// a viewer, including between the release of an edit and the next claim.
+    pub(crate) fn can_unload(&self) -> bool {
+        !self.phase.runs()
+            || (self
+                .activity
+                .values()
+                .all(|agent| !agent.state.is_busy() && agent.queued.is_empty())
+                && !self.jobs.keeps_open())
     }
 
     pub(crate) fn failure(&self) -> Option<&Arc<SessionError>> {
@@ -352,12 +388,6 @@ impl CoreState {
         self.wait(wait, tokio::sync::oneshot::channel().0);
     }
 
-    /// How many registered waits read `key`.
-    #[cfg(test)]
-    pub(crate) fn waits_reading(&self, key: &super::waits::Key) -> usize {
-        self.waits.reading(key)
-    }
-
     /// What every change since the last settle touched.
     fn take_dirty(&mut self) -> Dirty {
         let mut dirty = std::mem::take(&mut self.dirty);
@@ -416,7 +446,7 @@ impl CoreState {
         for agent in touched {
             let activity = crate::agent::activity(self, &agent);
             if agent.parent().is_none() {
-                self.listed.root = RootTurn::of(activity.as_ref().map(|activity| &activity.state));
+                self.listed.root = RootTurn::of(activity.as_ref());
             }
             if self.activity.get(&agent) != activity.as_ref() {
                 match &activity {
@@ -437,7 +467,7 @@ impl CoreState {
             .activity
             .iter()
             .find(|(agent, _)| agent.parent().is_none());
-        self.listed.root = RootTurn::of(root.map(|(_, activity)| &activity.state));
+        self.listed.root = RootTurn::of(root.map(|(_, activity)| activity));
     }
 
     /// Drop every wait and question batch, whose asks see it stopped: a closed
@@ -478,7 +508,8 @@ impl CoreState {
         state.jobs.let_go(&self.jobs);
         state.set_phase(SessionPhase::Failed(told));
         state.failure = Some(cause);
-        // What the session still asks, and how it approves, stays: nothing journals it.
+        // What the session still asks, how it approves, who views it and what approvals
+        // granted stay: nothing journals them.
         state.listed.asking = observed.asking();
         for (agent, _) in observed.views.responses.keys() {
             *observed.replaced.entry(agent.clone()).or_default() += 1;
@@ -488,6 +519,8 @@ impl CoreState {
         observed.views = skyhook_display::session::Views {
             prompts,
             approvals: observed.views.approvals,
+            viewers: observed.views.viewers,
+            grants: std::mem::take(&mut observed.views.grants),
             ..reopened.views
         };
         observed.unread_responses.clear();
@@ -515,8 +548,8 @@ impl CoreState {
 }
 
 impl Observed {
-    /// Fold an update the journal does not carry. Returns whether it changed whether a
-    /// prompt stands.
+    /// Fold an update the journal does not carry. Returns whether it changed what the
+    /// session asks.
     pub(in crate::session) fn post(&mut self, event: RuntimeEvent) -> bool {
         if let RuntimeEvent::Prepared { mcp, warnings } = event {
             (self.mcp, self.warnings) = (mcp, warnings);
@@ -528,27 +561,43 @@ impl Observed {
         self.asking() != asking
     }
 
-    /// Whether a prompt it holds stands unanswered.
-    pub(super) fn asking(&self) -> bool {
-        !self.views.prompts.is_empty()
+    /// Replace only the route warnings, preserving the rest of the prepared view.
+    pub(super) fn routes(&mut self, warnings: Vec<String>) -> Option<ObservedEvent> {
+        if warnings == self.route_warnings {
+            return None;
+        }
+        self.route_warnings = warnings;
+        Some(self.publish(RuntimeEvent::Prepared {
+            mcp: self.mcp.clone(),
+            warnings: self.warnings.clone(),
+        }))
     }
 
-    /// Fold `event`, streamed for `request`, returning the notice telling observers
-    /// the response changed, unless they were told since it was last read.
+    /// What the prompts it holds ask.
+    pub(super) fn asking(&self) -> skyhook_display::session::Asking {
+        skyhook_display::session::Asking::of(&self.views.prompts)
+    }
+
+    /// Fold `event`, streamed for `request` and arriving now, returning the notice telling
+    /// observers the response changed, unless they were told since it was last read, and
+    /// the span of each reasoning item it streamed where the event ended it.
     pub(super) fn stream(
         &mut self,
         (agent, request): (AgentId, RequestSeq),
         event: skyhook_display::provider::protocol::ResponseEvent,
-    ) -> Option<ObservedEvent> {
+    ) -> (Option<ObservedEvent>, Option<Vec<ReasoningSpan>>) {
         let key = (agent, request);
-        skyhook_display::session::stream(&mut self.views.responses, key.clone(), event);
+        let now = chrono::Utc::now().timestamp_millis();
+        let responses = &mut self.views.responses;
+        let timed = skyhook_display::session::stream(responses, key.clone(), event, now);
         let told = !self.unread_responses.insert(key.clone());
-        (!told).then(|| {
+        let notice = (!told).then(|| {
             self.notice(RuntimeEvent::ResponseChanged {
                 agent: key.0,
                 request,
             })
-        })
+        });
+        (notice, timed)
     }
 
     /// How `request`'s response changed for a viewer that holds `sent` of it, which
@@ -584,7 +633,12 @@ impl Observed {
             applied: self.applied,
             views: self.views.clone(),
             mcp: self.mcp.clone(),
-            warnings: self.warnings.clone(),
+            warnings: self
+                .warnings
+                .iter()
+                .chain(&self.route_warnings)
+                .cloned()
+                .collect(),
         }
     }
 
@@ -593,17 +647,24 @@ impl Observed {
         seeded(&self.views, &self.replaced)
     }
 
-    /// The notice telling observers `run` captured output, unless they were
-    /// told since its output was last read.
-    pub(super) fn output_changed(&mut self, Run(job, invocation): Run) -> Option<ObservedEvent> {
-        let told = self.unread.insert(job, invocation) == Some(invocation);
-        (!told).then(|| self.notice(RuntimeEvent::OutputChanged { job, invocation }))
+    /// What tells of each change of `job`'s output or state from now on.
+    pub(in crate::session) fn follow(&mut self, job: JobId) -> tokio::sync::watch::Receiver<u64> {
+        let told = self.followed.entry(job);
+        told.or_insert_with(|| tokio::sync::watch::channel(0).0)
+            .subscribe()
     }
 
-    /// `run`'s output is being read: tell observers of what it captures next.
-    pub(in crate::session) fn output_read(&mut self, Run(job, invocation): Run) {
-        if self.unread.get(&job) == Some(&invocation) {
-            self.unread.remove(&job);
+    /// One who followed `job` is gone: what tells them goes with the last.
+    pub(in crate::session) fn unfollow(&mut self, job: JobId) {
+        if (self.followed.get(&job)).is_some_and(|told| told.receiver_count() == 0) {
+            self.followed.remove(&job);
+        }
+    }
+
+    /// Tell those who follow `job` its output or its state changed.
+    pub(in crate::session) fn changed(&mut self, job: JobId) {
+        if let Some(told) = self.followed.get(&job) {
+            told.send_modify(|changes| *changes = changes.wrapping_add(1));
         }
     }
 
@@ -643,7 +704,10 @@ impl Observed {
     }
 
     /// The next publication a snapshot folds.
-    pub(in crate::session) fn publish(&mut self, event: RuntimeEvent) -> ObservedEvent {
+    pub(in crate::session) fn publish(&mut self, mut event: RuntimeEvent) -> ObservedEvent {
+        if let RuntimeEvent::Prepared { warnings, .. } = &mut event {
+            warnings.extend_from_slice(&self.route_warnings);
+        }
         self.revision += 1;
         self.notice(event)
     }
@@ -653,6 +717,52 @@ impl Observed {
         ObservedEvent {
             revision: self.revision,
             event,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skyhook_display::identity::SessionId;
+    use skyhook_display::session::{AgentActivity, TurnFailure};
+
+    /// A session nobody views is let go once nothing of it runs, its root's turn
+    /// included, unless prompts remain queued for its root: those would be lost
+    /// with it.
+    #[test]
+    fn a_session_nobody_views_is_let_go_once_nothing_of_it_runs_or_is_held() {
+        let root = AgentId::root(SessionId::from_bytes([3; 16]));
+        let stopped = AgentActivity::Stopped(TurnFailure::Interrupted);
+        let unloads = |state, queued, held| {
+            let mut core = CoreState::default();
+            let activity = ObservedActivity {
+                state,
+                since: 0,
+                queued,
+                held,
+            };
+            core.activity.insert(root.clone(), activity);
+            core.can_unload()
+        };
+        let row = skyhook_display::session::QueuedRow {
+            id: skyhook_display::agent::RowId(1),
+            text: "held".into(),
+            attachments: 0,
+            choice: None,
+            mode: None,
+            state: skyhook_display::session::QueueState::Waiting,
+        };
+        assert!(!unloads(AgentActivity::Idle, vec![row.clone()], false));
+        assert!(!unloads(stopped.clone(), vec![row], true));
+        assert!(!unloads(AgentActivity::Working, Vec::new(), false));
+        assert!(unloads(stopped, Vec::new(), true));
+    }
+
+    impl CoreState {
+        /// How many registered waits read `key`.
+        pub(crate) fn waits_reading(&self, key: &crate::session::core::waits::Key) -> usize {
+            self.waits.reading(key)
         }
     }
 }

@@ -1,0 +1,39 @@
+/* SessionRow */
+.session-row {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; font-family: var(--sk-font-body);
+  font-size: var(--sk-text-small); color: var(--sk-ink); text-decoration: none; background: transparent;
+}
+.session-row:hover { color: var(--sk-ink); }
+.session-row-rail { gap: 6px; padding: 3px 6px; border-radius: var(--sk-radius-control); line-height: 1.4; }
+.session-row-current, .session-row-current:hover { background: var(--sk-current); color: var(--sk-ink-strong); }
+.session-row-mark { flex: none; display: flex; align-items: center; height: 14px; margin-top: 2px; }
+.session-row-lines { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.session-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-row-line {
+  min-width: 0; display: flex; align-items: center; gap: 4px; font-size: var(--sk-text-caption); color: var(--sk-ink-muted);
+}
+.session-row-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-row-compact {
+  align-items: center; gap: 8px; min-height: var(--sk-h-form); padding: 0 14px; line-height: var(--sk-leading-body);
+  border-top: 1px solid var(--sk-hairline);
+}
+.session-row-compact .session-row-title { flex: 0 1 auto; }
+.session-row-gap { flex: 1 1 0; }
+.session-row-words { white-space: nowrap; }
+.session-row-needs .session-row-words { color: var(--sk-warn); }
+.session-row-working .session-row-words { color: var(--sk-accent); }
+.session-row-failed .session-row-words { color: var(--sk-bad); }
+.session-row-stopped .session-row-words { color: var(--sk-ink-muted); }
+.session-row-idle .session-row-words { color: var(--sk-ink-muted); }
+.session-row-waiting .session-row-words { color: var(--sk-ink-2); }
+.session-row-when { flex: none; min-width: 72px; text-align: right; white-space: nowrap; color: var(--sk-ink-muted); }
+.session-row-phone {
+  align-items: center; gap: 9px; min-height: 56px; padding: 7px 8px 7px 12px; border-top: 1px solid var(--sk-hairline);
+  font-size: var(--sk-text-lead); line-height: var(--sk-leading-body);
+}
+.session-row-phone .session-row-lines { flex: 1; }
+.session-row-phone .session-row-title { font-weight: 500; }
+.session-row-phone .session-row-line { gap: 5px; font-size: var(--sk-text-small); }
+.session-row-phone .session-row-words { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session-row-answer { color: var(--sk-ink-muted); }
+.session-row-short { flex: none; font-size: var(--sk-text-caption); color: var(--sk-ink-muted); }

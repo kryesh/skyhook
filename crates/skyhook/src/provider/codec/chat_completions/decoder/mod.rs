@@ -30,11 +30,9 @@ enum Block {
         object: Map<String, Value>,
         shape: NativeShape,
     },
-    Tool {
-        call_id: String,
-        name: String,
-        arguments: String,
-    },
+    Tool(tools::Tool),
+    /// An omitted call leaves a hole: later blocks have already streamed under their IDs.
+    Omitted,
 }
 
 /// How a native reasoning object is continued and bound.
@@ -124,27 +122,16 @@ impl Decoder {
         }
         let mut events = Vec::new();
         if let Some(choice) = choice {
-            let delta = if choice.delta.is_noop(self.format) {
-                choice
-                    .message
-                    .map(|message| {
-                        if self.blocks.is_empty() {
-                            message
-                        } else {
-                            self.unstreamed(message)
-                        }
-                    })
-                    .filter(|delta| !delta.is_noop(self.format))
-            } else {
-                Some(choice.delta)
-            };
-            if let Some(delta) = delta {
-                // After the finish, metadata, usage and empty envelopes may still
-                // arrive, but output would be silently lost.
-                if self.settlement != Settlement::Open {
-                    return Err(NATIVE.error("output received after finish_reason"));
+            self.delta(&choice.delta, &mut events)?;
+            if let Some(mut message) = choice.message {
+                let calls = message.tool_calls.take();
+                let has_content = !message.is_noop(self.format);
+                if has_content {
+                    self.delta(&self.unstreamed(message), &mut events)?;
                 }
-                self.delta(&delta, &mut events);
+                if has_content || calls.is_some() {
+                    self.whole_calls(calls.unwrap_or_default(), &mut events)?;
+                }
             }
             if let Some(reason) = choice
                 .finish_reason
@@ -179,11 +166,8 @@ impl Settle for Decoder {
     fn admit(&self, finish: Finish) -> Result<(), ProviderError> {
         if finish == Finish::Normal {
             for block in &self.blocks {
-                if let Block::Tool {
-                    name, arguments, ..
-                } = block
-                {
-                    tools::tool_arguments(name, arguments)?;
+                if let Block::Tool(tool) = block {
+                    tool.input()?;
                 }
             }
         }

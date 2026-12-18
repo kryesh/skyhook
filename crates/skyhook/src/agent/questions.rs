@@ -4,21 +4,21 @@
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, hash_map::Entry},
     sync::Arc,
 };
 use tokio::sync::oneshot;
 
 use crate::{
     agent::QuestionHandler,
-    job::{AskPhase, Asked, JobManager},
+    job::{AskPhase, Asked, JobError, JobManager},
     session::{CoreState, Key, Wait},
     tool::ToolError,
 };
+use skyhook_base::failure::{Effects, Operation, Subject};
+use skyhook_base::job::JobId;
 use skyhook_display::agent::{Question, QuestionHeader, QuestionReply};
 use skyhook_display::identity::AgentId;
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
-use skyhook_worker::job::JobId;
 
 pub(super) struct QuestionCoordinator {
     jobs: JobManager,
@@ -35,22 +35,7 @@ pub(super) struct Batches(HashMap<BatchKey, Vec<PendingAsk>>);
 struct PendingAsk {
     context: crate::tool::ToolContext,
     question: Question,
-    result: oneshot::Sender<Result<serde_json::Value, ToolError>>,
-}
-
-impl PendingAsk {
-    fn asked(&self) -> Asked {
-        Asked {
-            ask: self.context.job(),
-            question: self.question.clone(),
-        }
-    }
-
-    fn finish(self, result: Result<serde_json::Value, ToolError>, operation: Operation) {
-        let subject = question_subject(&self.question);
-        let result = result.map_err(|error| error.operation(operation, subject));
-        let _ = self.result.send(result);
-    }
+    result: oneshot::Sender<Result<serde_json::Value, (Operation, ToolError)>>,
 }
 
 impl QuestionCoordinator {
@@ -63,7 +48,7 @@ impl QuestionCoordinator {
         context: crate::tool::ToolContext,
         question: Question,
     ) -> Result<serde_json::Value, crate::tool::ToolError> {
-        let subject = question_subject(&question);
+        let subject = Subject::Label(format!("question {:?}", question.header.as_str()));
         // Enforced before batching or waiting on a job input channel.
         if context.agent().parent().is_none()
             && !context
@@ -89,9 +74,15 @@ impl QuestionCoordinator {
         let coordinator = self.clone();
         let join = move |state: &mut CoreState| coordinator.join(state, key, ask);
         self.jobs.store().live(join).await;
-        received.await.unwrap_or_else(|_| {
-            Err(ToolError::failed("question batch stopped").operation(Operation::Receive, subject))
-        })
+        received
+            .await
+            .unwrap_or_else(|_| {
+                Err((
+                    Operation::Receive,
+                    ToolError::failed("question batch stopped"),
+                ))
+            })
+            .map_err(|(operation, error)| error.operation(operation, subject))
     }
 
     /// Join `ask` to its issuer's open batch, or open one that waits for the issuer's
@@ -135,157 +126,78 @@ impl QuestionCoordinator {
     }
 
     async fn present_question_batch(&self, agent: AgentId, batch: Vec<PendingAsk>) {
-        // Only explicit background asks expose their own input state. Marking a
-        // foreground ask WaitingInput would cause its native call to return early.
-        for pending in &batch {
-            let job = pending.context.job();
-            if self.jobs.is_background(job).await.unwrap_or(false)
-                && let Err(error) = self.jobs.request_input(job, vec![pending.asked()]).await
-            {
-                send_question_error(batch, error.into());
+        let mut asked = Vec::with_capacity(batch.len());
+        let mut pending = Vec::with_capacity(batch.len());
+        let mut mailboxes = FuturesUnordered::new();
+        for PendingAsk {
+            context,
+            question,
+            result,
+        } in batch
+        {
+            let index = pending.len();
+            pending.push(Some((question.header.clone(), result)));
+            asked.push(Asked {
+                ask: context.job(),
+                question,
+            });
+            mailboxes.push(async move { (index, context.receive().await) });
+        }
+        let handler = self.handler.as_ref().filter(|_| agent.parent().is_none());
+        let child = handler.is_none().then_some(&agent);
+        let host = match self.jobs.register_questions(child, asked).await {
+            Ok(host) => handler.zip(host),
+            Err(error) => {
+                for (_, send) in pending.into_iter().flatten() {
+                    let mut failure = ToolError::from(&error);
+                    if handler.is_some() && matches!(error, JobError::DuplicateQuestion(_)) {
+                        failure = failure.effects(Effects::NotStarted);
+                    }
+                    let _ = send.send(Err((Operation::Prepare, failure)));
+                }
                 return;
             }
-        }
-        // A root asks only holding `interactive`, which a session holds only with a
-        // handler.
-        match (agent.parent(), &self.handler) {
-            (None, Some(handler)) => self.present_root_questions(handler, agent, batch).await,
-            _ => self.present_child_questions(batch).await,
-        }
-    }
-
-    async fn present_root_questions(
-        &self,
-        handler: &Arc<dyn QuestionHandler>,
-        agent: AgentId,
-        batch: Vec<PendingAsk>,
-    ) {
-        let questions: Vec<_> = batch.iter().map(|ask| ask.question.clone()).collect();
-        let headers = questions.iter().map(|question| &question.header);
-        if let Some(duplicate) = duplicate_header(headers) {
-            let error = crate::job::JobError::DuplicateQuestion(duplicate.clone());
-            send_question_error(batch, ToolError::from(error).effects(Effects::NotStarted));
-            return;
-        }
-        let mut background = false;
-        for ask in &batch {
-            // A foreground ask inside a background script does not block the agent.
-            match self.jobs.is_effectively_background(ask.context.job()) {
-                Ok(true) => {
-                    background = true;
-                    break;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    send_question_error(batch, error.into());
-                    return;
-                }
-            }
-        }
-        let mut answers = batch
-            .iter()
-            .enumerate()
-            .map(|(index, pending)| {
-                let context = pending.context.clone();
-                async move { (index, context.receive().await) }
-            })
-            .collect::<FuturesUnordered<_>>();
-        let headers = questions
-            .iter()
-            .map(|question| question.header.clone())
-            .collect::<Vec<_>>();
-        let mut pending = batch.into_iter().map(Some).collect::<Vec<_>>();
-        // Retain the normal host UI, but also allow a background ask to be
-        // answered through its durable job's input channel.
-        let answer = handler.ask(agent, questions, background);
-        let answer = async { answer.await.map_err(|error| error.to_string()) };
-        tokio::pin!(answer);
-        while pending.iter().any(Option::is_some) {
-            tokio::select! {
-                answer = &mut answer => {
-                    let results = match answer {
-                        Ok(answer) => split_answers(&headers, answer),
-                        Err(error) => headers.iter().map(|_| Err(error.clone())).collect(),
-                    };
-                    for (ask, result) in pending.iter_mut().zip(results) {
-                        if let Some(ask) = ask.take() {
-                            ask.finish(result.map_err(ToolError::failed), Operation::Receive);
-                        }
-                    }
-                }
-                Some((index, result)) = answers.next() => {
-                    if let Some(ask) = pending[index].take() {
-                        ask.finish(result, Operation::Receive);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Ask the batch of the agent job a child answers through, after what it
-    /// already asks, and pass each ask the answer its mailbox receives.
-    async fn present_child_questions(&self, batch: Vec<PendingAsk>) {
-        let asked = batch.iter().map(PendingAsk::asked).collect();
-        let owner = self.jobs.answered_through(batch[0].context.job());
-        let opened = match owner {
-            Ok(owner) => self.jobs.request_input(owner, asked).await,
-            Err(error) => Err(error),
         };
-        if let Err(error) = opened {
-            send_question_error(batch, error.into());
-            return;
+        // A mailbox can answer an ask before the host replies. Drop the
+        // host prompt once none of its asks still needs an answer.
+        let receive = async {
+            while let Some((index, result)) = mailboxes.next().await {
+                let (_, send) = pending[index].take().expect("one mailbox per ask");
+                let _ = send.send(result.map_err(|error| (Operation::Receive, error)));
+            }
+        };
+        let Some((handler, host)) = host else {
+            return receive.await;
+        };
+        let mut reply = tokio::select! {
+            () = receive => return,
+            reply = handler.ask(agent, host.questions, host.background) => reply,
+        };
+        for (header, send) in pending.into_iter().flatten() {
+            let result = match &mut reply {
+                Ok(reply) => host_answer(reply, &header),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ =
+                send.send(result.map_err(|error| (Operation::Receive, ToolError::failed(error))));
         }
-        let mut answers = batch
-            .into_iter()
-            .map(|pending| async move {
-                let answer = pending.context.receive().await;
-                pending.finish(answer, Operation::Receive);
-            })
-            .collect::<FuturesUnordered<_>>();
-        while answers.next().await.is_some() {}
     }
 }
 
-fn question_subject(question: &Question) -> Subject {
-    Subject::Label(format!("question {:?}", question.header.as_str()))
-}
-
-fn send_question_error(batch: Vec<PendingAsk>, error: ToolError) {
-    let (diagnostic, _) = error.into_facts();
-    for pending in batch {
-        pending.finish(
-            Err(ToolError::from_facts(diagnostic.clone(), None)),
-            Operation::Prepare,
-        );
-    }
-}
-
-fn duplicate_header<'a>(
-    mut headers: impl Iterator<Item = &'a QuestionHeader>,
-) -> Option<&'a QuestionHeader> {
-    let mut seen = HashSet::new();
-    headers.find(|header| !seen.insert(*header))
-}
-
-/// Each question's answer from a host reply, as the value its ask returns.
-fn split_answers(
-    headers: &[QuestionHeader],
-    mut reply: QuestionReply,
-) -> Vec<Result<serde_json::Value, String>> {
-    headers
-        .iter()
-        .map(|header| {
-            let answer = reply
-                .remove(header)
-                .ok_or_else(|| format!("answer is missing question `{header}`"))?;
-            Ok(serde_json::to_value(answer).expect("answers serialize as JSON strings"))
-        })
-        .collect()
+/// The value an ask returns for its part of a host reply.
+fn host_answer(
+    reply: &mut QuestionReply,
+    header: &QuestionHeader,
+) -> Result<serde_json::Value, String> {
+    let answer = reply
+        .remove(header)
+        .ok_or_else(|| format!("answer is missing question `{header}`"))?;
+    Ok(serde_json::to_value(answer).expect("answers serialize as JSON"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::split_answers;
+    use super::host_answer;
     use crate::agent::tests::*;
     use crate::tool::ToolContext;
     use crate::tool::catalog::InvocationKind;
@@ -307,11 +219,11 @@ mod tests {
             ("choice", QuestionAnswer::Text("Continue".into())),
             ("commented", commented),
         ];
-        let reply = reply
+        let mut reply = reply
             .map(|(header, answer)| (header.parse().unwrap(), answer))
             .into();
         let headers = ["choice", "commented", "missing"].map(|header| header.parse().unwrap());
-        let found = split_answers(&headers, reply);
+        let found = headers.map(|header| host_answer(&mut reply, &header));
         let suggestion =
             json!({"answer": "Use the default", "comment": "  Keep the existing settings.\n"});
         assert_eq!(found[..2], [Ok(json!("Continue")), Ok(suggestion)]);
@@ -331,12 +243,20 @@ mod tests {
         )
     }
 
+    fn ask_spec() -> JobSpec {
+        JobSpec {
+            accepts_input: true,
+            role: skyhook_display::job::JobRole::Question,
+            ..crate::tests::job_spec("ask")
+        }
+    }
+
     /// A running ask job of the root agent and the context its handler receives.
     async fn ask_context(
         session: &SessionHandle,
         workspace: &Path,
         spec: JobSpec,
-    ) -> (ToolContext, crate::job::JobWorker) {
+    ) -> (ToolContext, crate::job::tests::JobWorker) {
         let jobs = &session.runtime.jobs;
         let parent = spec.parent;
         let lease = jobs.test_running(&session.root, spec).await;
@@ -356,7 +276,7 @@ mod tests {
     async fn hanging_session(root: &tempfile::TempDir) -> SessionHandle {
         let sessions = root.path().join("sessions");
         let harness = test_harness(root.path(), &sessions, Arc::new(HangingProvider)).await;
-        ephemeral_session(&harness).await
+        open_session(&harness).await
     }
 
     async fn mode_session(
@@ -377,7 +297,7 @@ mod tests {
             ..test_config(root, &root.join("sessions"), provider, false)
         });
         let harness = harness.await.unwrap();
-        (ephemeral_session(&harness).await, batches, backgrounds)
+        (open_session(&harness).await, batches, backgrounds)
     }
 
     #[tokio::test]
@@ -459,16 +379,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let provider = Arc::new(HangingProvider);
         let (session, batches, _) = mode_session(root.path(), provider, "yes", false).await;
-        let spec = || JobSpec {
-            accepts_input: true,
-            role: skyhook_display::job::JobRole::Question,
-            ..crate::tests::job_spec("ask")
-        };
-        let (context, worker) = ask_context(&session, root.path(), spec()).await;
+        let (context, worker) = ask_context(&session, root.path(), ask_spec()).await;
         let sibling = session
             .runtime
             .jobs
-            .test_running(&session.root, spec())
+            .test_running(&session.root, ask_spec())
             .await;
         let questions = &session.runtime.questions;
         let script = (session.runtime.jobs)
@@ -476,7 +391,7 @@ mod tests {
             .await;
         let scripted = JobSpec {
             parent: Some(script.id()),
-            ..spec()
+            ..ask_spec()
         };
         let (scripted, scripted_worker) = ask_context(&session, root.path(), scripted).await;
         let scripted = questions.coordinate_question(scripted, question("scripted"));
@@ -486,7 +401,7 @@ mod tests {
         let first = context.job();
         let mut asked = Box::pin(questions.coordinate_question(context, question("first")));
         pending_until(&mut asked, async || joined(first)).await;
-        let (dropped, dropped_worker) = ask_context(&session, root.path(), spec()).await;
+        let (dropped, dropped_worker) = ask_context(&session, root.path(), ask_spec()).await;
         let second = dropped.job();
         let mut dropped = Box::pin(questions.coordinate_question(dropped, question("dropped")));
         pending_until(&mut dropped, async || joined(second)).await;
@@ -495,7 +410,7 @@ mod tests {
         session.runtime.jobs.cancel(sibling.id()).await.unwrap();
         drop(sibling);
         assert_eq!(bounded(asked).await.unwrap(), json!("yes"));
-        let (later, later_worker) = ask_context(&session, root.path(), spec()).await;
+        let (later, later_worker) = ask_context(&session, root.path(), ask_spec()).await;
         let later = questions.coordinate_question(later, question("later"));
         assert_eq!(bounded(later).await.unwrap(), json!("yes"));
         let presented = batches.lock().unwrap().clone();
@@ -520,18 +435,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let provider = Arc::new(HangingProvider);
         let (session, batches, _) = mode_session(root.path(), provider, "yes", false).await;
-        let spec = || JobSpec {
-            accepts_input: true,
-            role: skyhook_display::job::JobRole::Question,
-            ..crate::tests::job_spec("ask")
-        };
-        let (context, worker) = ask_context(&session, root.path(), spec()).await;
+        let (context, worker) = ask_context(&session, root.path(), ask_spec()).await;
         let sibling = session
             .runtime
             .jobs
-            .test_running(&session.root, spec())
+            .test_running(&session.root, ask_spec())
             .await;
-        let (late, late_worker) = ask_context(&session, root.path(), spec()).await;
+        let (late, late_worker) = ask_context(&session, root.path(), ask_spec()).await;
         let questions = session.runtime.questions.clone();
         let first = context.job();
         let mut asked = Box::pin(questions.coordinate_question(context, question("first")));
@@ -555,8 +465,7 @@ mod tests {
     }
 
     /// A background child's asks from separate calls merge into its owner's
-    /// questions; a repeated id fails. Answering them is
-    /// `a_childs_batched_questions_resolve_one_answer_at_a_time`'s.
+    /// questions; a repeated header fails without changing them.
     #[tokio::test]
     async fn background_child_asks_merge_across_turns() {
         let root = tempfile::tempdir().unwrap();
@@ -578,6 +487,10 @@ mod tests {
             assert!(result.background);
             if index == 2 {
                 assert_eq!(terminal(&session, result.job).await.state, JobState::Failed);
+                assert_eq!(
+                    session.runtime.store.read(asked).unwrap(),
+                    ["first", "second"]
+                );
                 continue;
             }
             waiting_with(index + 1).await;
@@ -605,7 +518,7 @@ mod tests {
                 ..test_config(root.path(), &root.path().join("sessions"), provider, false)
             });
             let harness = harness.await.unwrap();
-            let session = ephemeral_session(&harness).await;
+            let session = open_session(&harness).await;
             // The idle root is told about its background child's question and would
             // spend a scripted response on it; this test answers through scripts.
             let root_inbox = quiet_root(&session);
@@ -631,6 +544,126 @@ mod tests {
         }
     }
 
+    /// A child that asks in the background and waits is answered only by a reply
+    /// that fits its questions: a parent's misfit fails its own `control` call
+    /// and changes nothing, before an interrupt and after the continue that asks
+    /// its questions again. The fitting reply wakes the child's wait and reaches
+    /// it once, as its asks' results.
+    #[tokio::test]
+    async fn a_waiting_child_takes_only_answers_that_fit_its_questions() {
+        use crate::agent::wait::tests::call_view;
+        for interrupted in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let in_background = |index, header: &str| {
+                let arguments = json!({"header": header, "prompt": "Question?", "bg": true});
+                tool_call(index, header, "ask", arguments)
+            };
+            let wait = |id: &str| tool_call(2, id, "wait", json!({"timeout": 300}));
+            let asks = vec![
+                in_background(0, "first"),
+                in_background(1, "second"),
+                wait("w"),
+            ];
+            let child = |events| Step::new(events).model("child");
+            let mut steps = vec![child(response(asks))];
+            if interrupted {
+                steps.push(child(response(vec![wait("w2")])));
+            }
+            let done = steps.len();
+            steps.push(child(answer("child done")));
+            let launch = json!({"prompt": "ask", "model": "q/child", "bg": true});
+            let launch = response(vec![tool_call(0, "kid", "agent", launch)]);
+            steps.push(Step::new(launch).model("root"));
+            steps.extend((0..8).map(|_| Step::new(answer("root done")).model("root")));
+            let script = Script::new(steps, &Requests::default());
+            // Each ask job ends on its own once the reply reaches it; the window
+            // releases once both have, so the child's wait takes them together.
+            let harness = Harness::new(HarnessConfig {
+                coalescing: inbox::Coalescing::OPEN,
+                questions: None,
+                ..delegating(root.path(), "q", script.clone(), false)
+            });
+            let session = open_session(&harness.await.unwrap()).await;
+            let prompted = spawn_prompt(&session, "delegate");
+            let job = job_found(&session, &session.root, |job| job.spec.tool == "agent").await;
+            let child = session.root.child(1);
+            // The child's wait running now: an interrupt cancels the one before.
+            let waits = async || {
+                let running = |job: &skyhook_display::job::JobEnvelope| {
+                    job.spec.tool == "wait" && job.state == JobState::Running
+                };
+                job_found(&session, &child, running).await
+            };
+            let asking = async || {
+                let both = move |state: &CoreState| {
+                    let asked = crate::job::tests::asked(state, job)?;
+                    let waiting = crate::job::tests::job_snapshot(state, job)?.state;
+                    (asked == ["first", "second"] && waiting == JobState::WaitingInput)
+                        .then_some(())
+                };
+                found(&session, [Key::Job(job)], both).await;
+            };
+            let control = async |send: serde_json::Value| {
+                let script = format!("return await tool.control({{job:{job}, send:{send}}});");
+                let sent = bounded(session.run_script(script)).await.unwrap();
+                sent.value["value"]["error"].as_str().map(str::to_owned)
+            };
+            let misfits = [
+                (json!("plain"), "keyed by question header"),
+                (json!({"other": 1}), "no pending question headers"),
+                (
+                    json!({"first": ["listed"]}),
+                    "the answer to `first` must be",
+                ),
+            ];
+            asking().await;
+            let mut waiting = waits().await;
+            for (misfit, refusal) in misfits.clone() {
+                let refused = control(misfit).await.expect("a misfit fails the call");
+                assert!(refused.contains(refusal), "{refused}");
+            }
+            asking().await;
+            if interrupted {
+                session.interrupt().await;
+                session.runtime.settle_interrupts().await;
+                let continued = bounded(continue_turn_with(&session, Selection::default())).await;
+                assert_eq!(continued.unwrap().children_resumed, 1);
+                asking().await;
+                waiting = waits().await;
+                let (misfit, refusal) = misfits[0].clone();
+                let refused = control(misfit).await.expect("a misfit fails the call");
+                assert!(refused.contains(refusal), "{refused}");
+            }
+            let wait_state = session.runtime.jobs.snapshot(waiting).await.unwrap().state;
+            assert_eq!(wait_state, JobState::Running);
+            assert_eq!(
+                control(json!({"first": "one", "second": "two"})).await,
+                None
+            );
+            for header in ["first", "second"] {
+                let ask = job_found(&session, &child, move |job| {
+                    job.spec.tool == "ask" && job.spec.arguments["header"] == header
+                })
+                .await;
+                until(&session, ask, |job| job.state.is_terminal()).await;
+            }
+            bounded(inbox::release(&session.runtime.store, &child)).await;
+            let answered = script.request(done).await;
+            let id = if interrupted { "w2" } else { "w" };
+            let (failed, view) = call_view(&answered, id);
+            assert!(!failed && view["result"]["reason"] == "event", "{view}");
+            let history = rendered(&answered);
+            for text in ["\\\"one\\\"", "\\\"two\\\""] {
+                assert_eq!(history.matches(text).count(), 1, "{text}: {history}");
+            }
+            assert!(!history.contains("Owner input"), "{history}");
+            let output = terminal(&session, job).await.output;
+            assert_eq!(output, Some(json!({"reply": "child done"})));
+            drop(prompted);
+            shutdown_session(session).await;
+        }
+    }
+
     #[tokio::test]
     async fn question_coordinator_rechecks_root_gate_before_waiting_for_input() {
         let root = tempfile::tempdir().unwrap();
@@ -640,13 +673,12 @@ mod tests {
             ..test_config(root.path(), &sessions, provider, false)
         });
         let harness = harness.await.unwrap();
-        let session = ephemeral_session(&harness).await;
+        let session = open_session(&harness).await;
         let (jobs, questions) = (&session.runtime.jobs, &session.runtime.questions);
         for background in [false, true] {
             let spec = JobSpec {
-                accepts_input: true,
                 background,
-                ..crate::tests::job_spec("ask")
+                ..ask_spec()
             };
             let (context, _worker) = ask_context(&session, root.path(), spec).await;
             let job = context.job();

@@ -1,0 +1,2 @@
+/* SettingsListPane: what the server said where no entry could be shown. */
+.settings-list-pane-said { display: grid; padding: 10px; }

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use skyhook_base::decode::one_of;
+use skyhook_base::{decode::one_of, machine::MachineId};
 
 use super::{
     ConnectionKind, Remote, SshOptions, TargetDefinition, TargetEdge, TargetName, TargetRef,
@@ -21,12 +21,22 @@ pub enum Origin {
     Root,
     /// The worker of the target it names.
     Target(TargetName),
+    /// A machine the session identified when it took the definition. The journal
+    /// keeps the name as written; a route shows the machine's current name.
+    Machine { name: TargetName, id: MachineId },
 }
 
 impl Origin {
+    pub fn machine(&self) -> Option<MachineId> {
+        match self {
+            Self::Machine { id, .. } => Some(*id),
+            Self::Root | Self::Target(_) => None,
+        }
+    }
+
     pub fn target(&self) -> Option<&TargetName> {
         match self {
-            Self::Target(target) => Some(target),
+            Self::Target(name) | Self::Machine { name, .. } => Some(name),
             Self::Root => None,
         }
     }
@@ -36,7 +46,7 @@ impl std::fmt::Display for Origin {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Root => write!(formatter, "`{}`", TargetRef::Root),
-            Self::Target(target) => write!(formatter, "`{target}`"),
+            Self::Target(name) | Self::Machine { name, .. } => write!(formatter, "`{name}`"),
         }
     }
 }
@@ -115,15 +125,20 @@ pub fn jumps() -> String {
     format!("`via` must name a target of type {kinds}")
 }
 
+/// Follow named targets and bound machine origins. A target and a machine of
+/// the same name are not interchangeable, nor are two machines.
 pub fn route<'a>(
     targets: &'a BTreeMap<TargetName, TargetDefinition>,
-    name: &'a TargetName,
     destination: &'a TargetDefinition,
 ) -> Result<Walk<'a>, RouteError> {
-    walk(targets, name, destination, &mut BTreeSet::new())
+    walk(
+        targets,
+        destination,
+        &mut BTreeSet::from([&destination.name]),
+    )
 }
 
-/// The route to `destination`, the target `name` of `targets`, through no target already
+/// The route to `destination`, a target of `targets`, through no target already
 /// `visited`. Jumps belong to the connection their destination's origin starts, so a
 /// jump's key paths and agent are never reinterpreted on another machine: each is an SSH
 /// target of that origin. That connection's one terminal shows every prompt, so at most
@@ -131,11 +146,10 @@ pub fn route<'a>(
 /// prompts.
 fn walk<'a>(
     targets: &'a BTreeMap<TargetName, TargetDefinition>,
-    name: &'a TargetName,
     destination: &'a TargetDefinition,
     visited: &mut BTreeSet<&'a TargetName>,
 ) -> Result<Walk<'a>, RouteError> {
-    visited.insert(name);
+    let name = &destination.name;
     let Some(remote) = destination.remote() else {
         return Ok(Walk {
             origin: None,
@@ -148,19 +162,20 @@ fn walk<'a>(
         if !visited.insert(reference) {
             return Err(RouteError::Cycle(reference.clone()));
         }
-        (targets.get(reference)).ok_or_else(|| RouteError::UnknownReference {
-            target: from.clone(),
-            edge,
-            reference: reference.clone(),
-        })
+        targets
+            .get(reference)
+            .filter(|target| edge == TargetEdge::Via || target.machine() == origin.machine())
+            .ok_or_else(|| RouteError::UnknownReference {
+                target: from.clone(),
+                edge,
+                reference: reference.clone(),
+            })
     };
     let mut jumps = Vec::new();
     let (mut from, mut target) = (name, destination);
     while let Some(via) = target.via() {
         let jump = reference(from, TargetEdge::Via, via)?;
-        let remote = jump.remote();
-        let ssh = remote.and_then(|remote| remote.connection.ssh());
-        let (Some(remote), Some(ssh)) = (remote, ssh) else {
+        let Some((remote, ssh)) = jump.jump() else {
             return Err(RouteError::NotJumpable {
                 target: from.clone(),
                 jump: via.clone(),
@@ -181,21 +196,19 @@ fn walk<'a>(
     jumps.reverse();
     let ssh = (jumps.iter()).map(|(jump, _, ssh)| (&jump.name, *ssh));
     let connection = ssh.chain(connection.ssh().map(|ssh| (name, ssh)));
-    let secrets: Vec<_> = (connection.filter(|(_, ssh)| ssh.auth.password().is_some()))
-        .map(|(name, _)| name)
-        .collect();
-    if let [first, second, ..] = secrets[..] {
+    let mut secrets = connection.filter_map(|(name, ssh)| ssh.auth.password().map(|_| name));
+    if let (Some(first), Some(second)) = (secrets.next(), secrets.next()) {
         return Err(RouteError::SecretsInOneConnection {
             first: first.clone(),
             second: second.clone(),
         });
     }
-    let origin = match origin {
-        Origin::Target(origin) => {
-            let target = reference(name, TargetEdge::Origin, origin)?;
-            Some(Box::new(walk(targets, origin, target, visited)?))
+    let origin = match origin.target() {
+        Some(at) => {
+            let target = reference(name, TargetEdge::Origin, at)?;
+            Some(Box::new(walk(targets, target, visited)?))
         }
-        Origin::Root => None,
+        None => None,
     };
     Ok(Walk {
         origin,
@@ -223,8 +236,7 @@ mod tests {
             (target.name.clone(), target)
         });
         let targets: BTreeMap<_, _> = checked.collect();
-        let (name, destination) = targets.get_key_value(&named(name)).unwrap();
-        route(&targets, name, destination).map(drop)
+        route(&targets, &targets[&named(name)]).map(drop)
     }
 
     fn named(name: &str) -> TargetName {

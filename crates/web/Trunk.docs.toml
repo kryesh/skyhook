@@ -1,0 +1,25 @@
+# The documentation alone, the public site: the crate's `skyhook-docs` binary, laid out in
+# target/docs-site for the address it is published at, which `--public-url` names, with no
+# connection, sign-in or server behind it.
+[build]
+target = "docs.html"
+dist = "../../target/docs-site"
+filehash = false
+inject_scripts = false
+
+# The highlighter, as the client's own (`Trunk.toml`).
+[[hooks]]
+stage = "build"
+command = "npm"
+command_arguments = ["run", "--silent", "--prefix", "editor", "build"]
+
+# The stylesheets as one, the page without the link Trunk built it from, and the page again as
+# 404.html, which the host serves for any other path: the page opens the docs page that path
+# names.
+[[hooks]]
+stage = "post_build"
+command = "sh"
+command_arguments = [
+    "-c",
+    "mkdir -p \"$TRUNK_STAGING_DIR/style\" && cat src/components/*.css src/pages/*/*.css > \"$TRUNK_STAGING_DIR/style/components.css\" && sed -i '/data-trunk/d' \"$TRUNK_STAGING_DIR/index.html\" && cp \"$TRUNK_STAGING_DIR/index.html\" \"$TRUNK_STAGING_DIR/404.html\"",
+]

@@ -2,15 +2,16 @@
 //! lists or opens it again, then, in a task the server owns, its run ended where it is
 //! open, its files removed and its record last.
 
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::sync::Arc;
 
 use skyhook::db::{Db, DbError};
 use skyhook_display::identity::SessionId;
 
-use super::index;
+use super::index::{self, Watching, Which};
 use crate::{
     Error, Server,
     account::{Account, AccountId, Caller},
+    layer::removed,
 };
 
 impl Server {
@@ -30,15 +31,23 @@ impl Server {
     ) -> Result<(), Error> {
         let (server, caller) = (self.clone(), caller.clone());
         self.event(async move {
+            let notices = server.links.notices.clone();
+            let watched = notices.clone();
             let mark = move |account: &Account, db: &Db| {
-                let marked = index::mark(db, account.id, session)?;
-                marked
-                    .then_some(account.id)
-                    .ok_or(Error::NoSession(session))
+                let watching = Watching::before(db, &watched, Which::Session(account.id, session))?;
+                if !index::mark(db, account.id, session)? {
+                    return Err(Error::NoSession(session));
+                }
+                Ok((account.id, watching.after(db)?))
             };
-            let account = server.layers.turn(caller.leave(), mark).await?;
-            let changed = skyhook_display::wire::Changed::Sessions;
-            server.links.notices.tell([account], changed);
+            let pushed = move |(account, left)| {
+                notices.push(left);
+                account
+            };
+            let account = server
+                .layers
+                .turn_told(caller.leave(), mark, pushed)
+                .await?;
             server.deleted(account, session).await?;
             tracing::info!(account = %caller.account.name, %session, "deleted a session");
             Ok(())
@@ -46,19 +55,10 @@ impl Server {
         .await
     }
 
-    /// Finish each deletion a server that stopped left: the directories of accounts
-    /// deleted, each session marked, and the files of sessions no record names, as a
-    /// creation or a deletion cut short leaves them.
+    /// Retry only recorded deletions. Unrecorded files may be newer than the store.
     pub(crate) async fn finish_deletions(self: &Arc<Self>) -> Result<(), DbError> {
-        self.layers.forget_deleted().await?;
         let recorded = self.layers.system.read(index::recorded).await?;
-        for (account, sessions) in recorded {
-            for kept in [self.layers.sessions(account), self.layers.spill(account)] {
-                for unrecorded in unrecorded(&kept, &sessions).await {
-                    let _ = removed(&kept.join(unrecorded.to_string())).await;
-                }
-            }
-        }
+        self.layers.recover(recorded).await?;
         let marked = self.layers.system.read(index::deleting).await?;
         for (account, session) in marked {
             let server = self.clone();
@@ -94,41 +94,6 @@ impl Server {
         })?;
         drop(deleting);
         Ok(())
-    }
-}
-
-async fn unrecorded(kept: &Path, recorded: &HashSet<SessionId>) -> Vec<SessionId> {
-    let mut entries = match tokio::fs::read_dir(kept).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(error) => {
-            tracing::warn!(path = %kept.display(), %error, "sessions' files could not be listed");
-            return Vec::new();
-        }
-    };
-    let mut unrecorded = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let session = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse().ok());
-        if let Some(session) = session.filter(|session| !recorded.contains(session)) {
-            unrecorded.push(session);
-        }
-    }
-    unrecorded
-}
-
-async fn removed(path: &Path) -> std::io::Result<()> {
-    match tokio::fs::remove_dir_all(path).await {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            tracing::error!(
-                path = %path.display(), %error,
-                "a deleted session's files were not removed"
-            );
-            Err(error)
-        }
-        _ => Ok(()),
     }
 }
 
@@ -196,12 +161,18 @@ pub(super) mod tests {
             StatusCode::NO_CONTENT
         );
         assert_eq!(ended(&mut updates).await, Missed::Closed(Closure::Deleted));
-        let told = bounded(viewer.call(Begin { model: None })).await;
+        let told = bounded(viewer.call(Begin { choice: None })).await;
         assert_eq!(told.unwrap_err().to_string(), "This session was deleted");
         assert!(!journal.exists() && !saved.exists());
         let report = std::fs::read_to_string(directory.path().join("report.md"));
         assert_eq!(report.unwrap(), "kept");
-        assert!(bounded(alice.call(List)).await.unwrap().is_empty());
+        assert!(
+            bounded(alice.call(List::newest()))
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
         let resumed = bounded(alice.open(Opening::resume(session, Attended))).await;
         let refused = resumed.err().unwrap().to_string();
         assert_eq!(refused, format!("You have no session {session}"));
@@ -263,7 +234,13 @@ pub(super) mod tests {
         assert_eq!(refused.refusal(), internal);
         assert_eq!(refused.body["message"], "the server could not do this");
         assert!(!none_deleting(&hosted).await);
-        assert!(bounded(alice.call(List)).await.unwrap().is_empty());
+        assert!(
+            bounded(alice.call(List::newest()))
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
         let resumed = bounded(alice.open(Opening::resume(session, Attended))).await;
         let refused = resumed.err().unwrap().to_string();
         assert_eq!(refused, format!("You have no session {session}"));
@@ -288,36 +265,54 @@ pub(super) mod tests {
         let deleting = hosted.app.delete_session(&caller, session);
         assert!(deleting.now_or_never().is_none());
         assert!(hosted.app.tasks.is_empty());
-        let find = move |db: &Db| index::find(db, account, session);
+        let scope = crate::sessions::listed::tests::scope(&hosted, account);
+        let find = move |db: &Db| index::find(db, &scope, session);
         assert!(hosted.app.layers.system.read(find).await.unwrap().is_some());
         assert!(journal.is_dir());
     }
 
-    /// A session marked as being deleted by a server that stopped first is finished by
-    /// the next server to start on the data directory, which removes the files of a
-    /// session no record names too, as a creation cut short leaves them.
+    /// Recovery removes a marked session, but a missing index entry is no deletion:
+    /// neither the journal nor its spill is adopted or removed on either restart.
     #[tokio::test]
     async fn a_deletion_a_stopped_server_left_is_finished_as_the_next_starts() {
         let mut hosted = Hosted::start().await;
         let alice = hosted.connect("alice").await;
         let session = chat(&alice, None).await.facts().id;
-        let journal = hosted.sessions("alice").await.join(session.to_string());
+        let missing = chat(&alice, None).await.facts().id;
+        let sessions = hosted.sessions("alice").await;
         let account = caller(&hosted.app.accounts, "alice").await.account.id;
+        let spill = hosted.app.layers.spill(account);
+        let journal = sessions.join(session.to_string());
+        let saved = spill.join(session.to_string());
+        std::fs::create_dir_all(&saved).unwrap();
         let mark = move |db: &Db| index::mark(db, account, session);
         assert!(hosted.app.layers.system.write(mark).await.unwrap());
         hosted.stop().await;
         assert!(journal.is_dir());
-        let unrecorded = skyhook_display::identity::SessionId::from_bytes([7; 16]).to_string();
-        let unrecorded = journal.with_file_name(unrecorded);
-        std::fs::create_dir(&unrecorded).unwrap();
-        std::fs::write(unrecorded.join("session.db"), "").unwrap();
-        let settings = crate::tests::settings(&hosted.data);
-        let products = crate::config::tests::products();
-        let (next, _held) = bounded(crate::Server::start(settings, |_| None, products))
-            .await
-            .unwrap();
-        assert!(!unrecorded.exists());
-        let marked = async || next.layers.system.read(index::deleting).await.unwrap();
-        until(async || (!journal.exists() && marked().await.is_empty()).then_some(())).await;
+
+        let forget = move |db: &Db| index::delete(db, missing);
+        hosted.app.layers.system.write(forget).await.unwrap();
+        let unrecorded = sessions.join(missing.to_string()).join("session.db");
+        let bytes = std::fs::read(&unrecorded).unwrap();
+        let output = spill.join(missing.to_string());
+        std::fs::create_dir_all(&output).unwrap();
+        let output = output.join("result");
+        std::fs::write(&output, "kept").unwrap();
+        for _ in 0..2 {
+            hosted.restart().await;
+            until(async || none_deleting(&hosted).await.then_some(())).await;
+            assert!(!journal.exists() && !saved.exists());
+            assert_eq!(std::fs::read(&unrecorded).unwrap(), bytes);
+            assert_eq!(std::fs::read_to_string(&output).unwrap(), "kept");
+            let alice = hosted.connect("alice").await;
+            let listed = bounded(alice.call(List::newest())).await.unwrap();
+            assert!(listed.rows.is_empty());
+            let resumed = bounded(alice.open(Opening::resume(missing, Attended))).await;
+            assert_eq!(
+                resumed.err().unwrap().to_string(),
+                format!("You have no session {missing}")
+            );
+            hosted.stop().await;
+        }
     }
 }

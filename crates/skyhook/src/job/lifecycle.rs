@@ -1,8 +1,9 @@
 //! Job creation, state transitions, and terminal result supervision.
 
 use super::*;
+use skyhook_base::failure::Failure;
+use skyhook_base::failure::{Operation, Subject};
 use skyhook_tools::diagnostic::{FailureSite, PartialContext};
-use skyhook_worker::diagnostic::{Failure, Operation, Subject};
 use skyhook_worker::fs::spill::SpillError;
 
 /// Proof of a claim on invocation `0`'s finish. Only an outcome applying ends
@@ -66,10 +67,10 @@ impl JobManager {
                 Ok(Plan::new(journaled, move |state, _| {
                     let lease = |(id, parent): (JobId, Option<JobId>)| {
                         let cancellation = manager.token_under(&state.jobs, parent);
-                        let (handles, input) = JobHandles::new(cancellation.clone());
-                        state
+                        let input = state
                             .jobs
-                            .modify(id, |entry, _| entry.live.handles = Some(handles));
+                            .modify(id, |entry, _| entry.live.start(cancellation.clone(), None))
+                            .expect("a newly created job is held");
                         // Created under a cancelled parent, it is cancelled with it.
                         let parent = parent.and_then(|parent| state.jobs.get(parent));
                         if parent.is_some_and(JobFacts::cancel_requested) {
@@ -96,12 +97,43 @@ impl JobManager {
         }
     }
 
-    /// A lease's startup transition. Its stage guarantees the order, so the only
-    /// phase that refuses is a job finished underneath it.
-    pub(super) async fn advance(&self, id: JobId, state: JobTransition) -> Result<(), JobError> {
+    /// A lease's startup transition, with what the invocation it starts launches to
+    /// change. Its stage guarantees the order, so the only phase that refuses is a job
+    /// finished underneath it.
+    pub(super) async fn advance(
+        &self,
+        id: JobId,
+        state: JobTransition,
+        changes: Option<Changes>,
+    ) -> Result<(), JobError> {
         let change = JobChange::Advance(state);
-        let refused = |_, job| JobError::AlreadyTerminal(job);
-        let changed = move |state: &CoreState| journaled(state, id, change, refused);
+        let changed = move |state: &CoreState| {
+            let entry = state.job(id)?;
+            (entry.steps(change.step()).ok()).ok_or(JobError::AlreadyTerminal(id))?;
+            let launched = changes.map(|changes| changes.event(id));
+            let journaled = std::iter::once(change.event(id)).chain(launched);
+            let journaled = journaled.map(|event| (entry.agent.clone(), event));
+            Ok(Plan::new(journaled.collect(), |_, _| ()))
+        };
+        self.inner
+            .store
+            .commit_on([id], Command::Journal, changed)
+            .await
+    }
+
+    /// Journal that invocation `run` may change `changes`, unless the journal holds that
+    /// of it already; refused once it has ended.
+    pub(super) async fn changing(&self, run: Run, changes: Changes) -> Result<(), JobError> {
+        let Run(id, invocation) = run;
+        let changed = move |state: &CoreState| {
+            let entry = state.job(id)?;
+            let running = entry.invocation == invocation && entry.end().is_none();
+            running.then_some(()).ok_or(JobError::AlreadyTerminal(id))?;
+            let held = entry.changing.as_ref().map(|changing| &changing.changes);
+            let journaled =
+                (held != Some(&changes)).then(|| (entry.agent.clone(), changes.event(id)));
+            Ok(Plan::new(journaled.into_iter().collect(), |_, _| ()))
+        };
         self.inner
             .store
             .commit_on([id], Command::Journal, changed)
@@ -181,16 +213,16 @@ impl JobManager {
                 let current = entry.saved_replies(end).map(sources);
                 (current == saved).then_some(()).ok_or(JobError::Stale)?;
                 let mut journaled = vec![(entry.agent.clone(), finish.event(id))];
+                let changed = entry.changed(id, &finish);
+                journaled.extend(changed.map(|changed| (entry.agent.clone(), changed)));
                 // An ask ending leaves the question it asked answered.
                 let unasked = state.jobs.unasked(id);
-                if let Some((asking, agent, change)) = &unasked {
-                    journaled.push((agent.clone(), change.event(*asking)));
-                }
+                journaled.extend(unasked.as_ref().and_then(Unasked::event));
                 journaled.extend(Delivery::claims(entry.live.reads.clone(), state));
                 let acknowledged = Plan::new(journaled, move |state, _| {
                     state.jobs.unread(id);
-                    if let Some((asking, _, change)) = unasked {
-                        asked(state, asking, change);
+                    if let Some(unasked) = unasked {
+                        unasked.apply(state);
                     }
                     woken(state, id)
                 });
@@ -206,7 +238,7 @@ impl JobManager {
         }
     }
 
-    /// The change that ends invocation `run` with `outcome`, with the output it
+    /// The finish that ends invocation `run` with `outcome`, with the output it
     /// saves unless an earlier finish of the run saved one; refused unless that
     /// invocation is current and its phase admits the end. A child's reply saves
     /// `carried` before it. The output is prepared here, off the core: one the session
@@ -216,9 +248,10 @@ impl JobManager {
         run: Run,
         outcome: JobOutcome,
         carried: Vec<ChildReply>,
-    ) -> Result<Result<(JobChange, Option<Prepared>), PartialDiagnostic>, JobError> {
+    ) -> Result<Result<(Box<Finished>, Option<Prepared>), PartialDiagnostic>, JobError> {
         let Run(id, invocation) = run;
         let end = outcome.end();
+        let inspection = matches!(outcome, JobOutcome::Completed(Completion::Inspection(_)));
         let (output, mut diagnostic) = match outcome {
             JobOutcome::Completed(completion) => (Some(completion.saved(carried)), None),
             JobOutcome::NoResult => (None, None),
@@ -237,22 +270,26 @@ impl JobManager {
             ..
         } = output.unwrap_or_default();
         let output = has_result.then_some(value);
-        let mut finished = Box::new(Finished {
-            end,
-            images,
-            diagnostic: None,
-        });
-        let (previous, schema) = self
+        let (previous, schema, tool) = self
             .entry(id, |entry| {
                 let schema = entry
                     .spec
                     .output_schema
                     .clone()
                     .unwrap_or_else(|| Arc::new(Value::Bool(true)));
-                (entry.ends(run, end)).then(|| (entry.finished().cloned(), schema))
+                let tool = entry.spec.tool.clone();
+                (entry.ends(run, end)).then(|| (entry.finished().cloned(), schema, tool))
             })
             .await?
             .ok_or(JobError::AlreadyTerminal(id))?;
+        let outcome = (output.as_ref())
+            .and_then(|result| skyhook_display::tool::hints::outcome(&tool, result));
+        let mut finished = Box::new(Finished {
+            end,
+            images,
+            diagnostic: None,
+            outcome,
+        });
         let rows = if let Some(previous) = previous {
             // Cancelling an interruption ends resumability, not its published
             // output, which stays as it was saved.
@@ -260,12 +297,17 @@ impl JobManager {
                 diagnostic = diagnostic.map(|d| d.or(interrupted.context.into()));
             }
             finished.images = previous.images;
+            finished.outcome = previous.outcome;
             None
         } else {
             let saved = self.run_output(id, invocation);
             // Captures have independent pointer/type metadata. A failed tool need not
             // produce a result, and unfinished JSON captures are not valid result trees.
-            let product = (output, capture_complete);
+            let product = crate::session::Product {
+                result: output,
+                captures_complete: capture_complete,
+                inspection,
+            };
             let prepare =
                 move || output::prepare_completed(&saved, &schema, product, captures, presented);
             let prepared = self.store().reads().hold(prepare).await;
@@ -280,7 +322,7 @@ impl JobManager {
             Some(prepared.map_err(SessionError::Io))
         };
         finished.diagnostic = diagnostic.map(PartialDiagnostic::resolve);
-        Ok(Ok((JobChange::Finish(finished), rows)))
+        Ok(Ok((finished, rows)))
     }
 }
 
@@ -291,35 +333,6 @@ pub(crate) fn woken(state: &mut CoreState, id: JobId) {
     let pending = (state.jobs.get(id)).filter(|entry| entry.has_pending());
     if let Some(owner) = pending.map(|entry| entry.agent.clone()) {
         state.agents.wake(&owner);
-    }
-}
-
-/// The plan journaling `change` of job `id`, refused, as `refused` reports it,
-/// when the phase does not admit its step.
-pub(super) fn journaled(
-    state: &CoreState,
-    id: JobId,
-    change: JobChange,
-    refused: fn(Rejected, JobId) -> JobError,
-) -> Result<Plan<()>, JobError> {
-    let entry = state.job(id)?;
-    entry
-        .steps(change.step())
-        .map_err(|rejected| refused(rejected, id))?;
-    let journaled = vec![(entry.agent.clone(), change.event(id))];
-    Ok(Plan::new(journaled, move |state, _| {
-        asked(state, id, change)
-    }))
-}
-
-/// Apply what the journal does not record of `change` to job `id`: what it asks,
-/// which is delivered, so it wakes its owner.
-fn asked(state: &mut CoreState, id: JobId, change: JobChange) {
-    if let JobChange::Ask(asking) = change {
-        state
-            .jobs
-            .modify(id, |entry, _| entry.phase = Phase::WaitingInput(asking));
-        woken(state, id);
     }
 }
 
@@ -396,11 +409,11 @@ mod tests {
             let id = jobs
                 .test_create(&agent, crate::tests::job_spec("capture"))
                 .await;
-            let output = jobs.output(id).await;
+            let output = jobs.test_output(id).await;
             let field = "/result/stdout".parse().unwrap();
             let kind = CaptureKind::Text;
             let mut writer =
-                crate::job::output::StoredCapture::reserve(&output, &field, kind).unwrap();
+                crate::job::output::tests::StoredCapture::reserve(&output, &field, kind).unwrap();
             writer.append(b"partial \xff output").unwrap();
             let capture = writer.finish().unwrap();
             if unreadable {
@@ -499,7 +512,8 @@ mod tests {
         jobs.store()
             .live(move |state| {
                 state.jobs.modify(id, |entry, _| {
-                    entry.live.handles.as_mut().unwrap().task_abort = Some((invocation, abort))
+                    let attached = Attached { invocation, abort };
+                    entry.live.handles.as_mut().unwrap().attached = Some(attached);
                 })
             })
             .await;
@@ -531,8 +545,10 @@ mod tests {
         let lease = jobs.test_running(&agent, spec).await;
         let (id, run) = (lease.id(), jobs.run(lease.id()).await);
         let (_input, _worker) = lease.split();
-        let handler: ResumeHandler = Arc::new(|_, mut input| {
-            Box::pin(async move { Ok(ToolOutput::new(input.recv().await.unwrap()).into()) })
+        let handler: ResumeHandler = Arc::new(|_, input| {
+            Box::pin(
+                async move { Ok(ToolOutput::new(input.lock().await.recv().await.unwrap()).into()) },
+            )
         });
         jobs.test_resume_with(id, handler);
         let stale = || JobOutcome::Completed(ToolOutput::new(serde_json::json!("stale")).into());
@@ -696,7 +712,7 @@ mod tests {
                 .create(&agent, crate::tests::job_spec("abandoned"))
                 .await
                 .map(drop),
-            Op::Transition => jobs.advance(id, JobTransition::Running).await,
+            Op::Transition => jobs.advance(id, JobTransition::Running, None).await,
             Op::Claim => jobs.test_claim(id).await,
             Op::Send => jobs.send(id, serde_json::json!("resumed")).await,
             Op::RequestInput => {

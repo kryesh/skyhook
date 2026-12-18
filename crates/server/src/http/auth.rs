@@ -3,7 +3,7 @@
 //! come from.
 
 use axum::{
-    extract::FromRequestParts,
+    extract::{FromRequestParts, OptionalFromRequestParts},
     http::{
         HeaderMap,
         header::{AUTHORIZATION, COOKIE, ORIGIN},
@@ -82,8 +82,8 @@ impl Cookie<'_> {
     }
 }
 
-/// What a request that presents the sign-in cookie asks only from the server's own
-/// pages.
+/// What a request signed in by cookie asks only from the configured public origin,
+/// where one is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwnOrigin {
     /// A change: any method that is not safe, every one but `GET`, `HEAD`, `OPTIONS`
@@ -128,26 +128,31 @@ impl Presented {
         Token::parse(Cookie::SignIn.of(headers, url)?).map(Self::Cookie)
     }
 
-    /// What `parts` present, when the request may be made with it. A browser sends its
-    /// cookie along with whatever page makes it ask, so a request that changes something
-    /// has to show that the server's own pages made it. A bearer token is sent only by a
+    /// A browser can send its cookie on another page's request, so a change by cookie
+    /// is subject to the deployment's origin check. A bearer token is sent only by a
     /// client that means to send it.
-    fn admitted(parts: &Parts, app: &App) -> Result<Self, Error> {
+    fn admitted(parts: &Parts, app: &App) -> Result<Option<Self>, Error> {
         let asked = (!parts.method.is_safe()).then_some(OwnOrigin::Change);
         Self::admitted_for(parts, app, asked)
     }
 
-    /// [`admitted`](Self::admitted), for a request that asks `asked`, if it asks
-    /// anything only the server's own pages may ask with the cookie.
-    fn admitted_for(parts: &Parts, app: &App, asked: Option<OwnOrigin>) -> Result<Self, Error> {
-        let presented = Self::of(&parts.headers, &app.public_url).ok_or(Denied::SignedOut)?;
-        if let (Self::Cookie(_), Some(asked)) = (&presented, asked) {
-            let origin = parts.headers.get(ORIGIN).map(|origin| origin.as_bytes());
-            if origin != Some(app.public_url.origin().as_bytes()) {
-                return Err(Error::CrossOrigin(asked));
-            }
+    /// [`admitted`](Self::admitted), including a WebSocket upgrade.
+    fn admitted_for(
+        parts: &Parts,
+        app: &App,
+        asked: Option<OwnOrigin>,
+    ) -> Result<Option<Self>, Error> {
+        let Some(presented) = Self::of(&parts.headers, &app.public_url) else {
+            return Ok(None);
+        };
+        if let (Self::Cookie(_), Some(asked)) = (&presented, asked)
+            && let Some(required) = app.public_url.required_origin()
+            && parts.headers.get(ORIGIN).map(|origin| origin.as_bytes())
+                != Some(required.as_bytes())
+        {
+            return Err(Error::CrossOrigin(asked));
         }
-        Ok(presented)
+        Ok(Some(presented))
     }
 
     fn token(&self) -> &Token {
@@ -164,12 +169,21 @@ async fn signed_in(app: &App, token: &Token) -> Result<Option<Caller>, Error> {
     Ok(caller)
 }
 
+/// The caller of a request that may be made with what it presents, if that is a sign-in
+/// that stands.
+async fn caller(parts: &Parts, app: &App) -> Result<Option<Caller>, Error> {
+    match Presented::admitted(parts, app)? {
+        Some(presented) => signed_in(app, presented.token()).await,
+        None => Ok(None),
+    }
+}
+
 /// Whom a request to switch its connection to a display connection acts as. Such a
 /// connection changes things for as long as it lasts, though its request is a `GET`,
-/// and a browser opens one from whatever page it is on, cookie and all: one that
-/// presents the cookie must come from the server's own pages.
+/// so it gets the same origin check as a change by cookie.
 pub(super) async fn upgrading(parts: &Parts, app: &App) -> Result<Caller, Error> {
     let presented = Presented::admitted_for(parts, app, Some(OwnOrigin::Display))?;
+    let presented = presented.ok_or(Denied::SignedOut)?;
     let caller = signed_in(app, presented.token()).await?;
     Ok(caller.ok_or(Denied::SignedOut)?)
 }
@@ -180,19 +194,23 @@ pub(super) struct SignedIn(pub(super) Caller);
 /// A signed-in admin's leave to ask.
 pub(super) struct Admin(pub(super) Leave);
 
-/// Whoever may take a daemon: the holder of a sign-in, or a machine being set up, which
-/// has the enrolment token it enrols with, the system's or an account's, to present as
-/// its bearer and nothing else. A download changes nothing, so a cookie's request for
-/// one may come from any origin.
+/// A sign-in, a current bearer enrolment token or a machine signing the download.
 pub(super) struct Downloads;
 
 impl FromRequestParts<App> for SignedIn {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, Error> {
-        let presented = Presented::admitted(parts, app)?;
-        let caller = signed_in(app, presented.token()).await?;
-        Ok(Self(caller.ok_or(Denied::SignedOut)?))
+        Ok(Self(caller(parts, app).await?.ok_or(Denied::SignedOut)?))
+    }
+}
+
+/// A request that presents no sign-in, or one that has ended, is a stranger's.
+impl OptionalFromRequestParts<App> for SignedIn {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Option<Self>, Error> {
+        Ok(caller(parts, app).await?.map(Self))
     }
 }
 
@@ -200,7 +218,8 @@ impl FromRequestParts<App> for Admin {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, Error> {
-        let SignedIn(caller) = SignedIn::from_request_parts(parts, app).await?;
+        let signed_in = <SignedIn as FromRequestParts<App>>::from_request_parts(parts, app);
+        let SignedIn(caller) = signed_in.await?;
         Ok(Self(caller.admin()?))
     }
 }
@@ -212,7 +231,19 @@ impl FromRequestParts<App> for Downloads {
     /// by its hash, so a token that is neither is looked up the same way whatever it was
     /// meant to be, and is refused as signed out either way.
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, Error> {
-        let presented = Presented::admitted(parts, app)?;
+        let proof = parts
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok());
+        if let Some(key) =
+            proof.and_then(|value| skyhook_link::download::signer(value, parts.uri.path()))
+        {
+            return match app.links.enrolled_machine(key).await? {
+                true => Ok(Self),
+                false => Err(Denied::SignedOut.into()),
+            };
+        }
+        let presented = Presented::admitted(parts, app)?.ok_or(Denied::SignedOut)?;
         if signed_in(app, presented.token()).await?.is_some() {
             return Ok(Self);
         }

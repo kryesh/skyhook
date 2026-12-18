@@ -148,7 +148,28 @@ RUN just compile-daemons-release \
     && mv target/daemons /staged \
     && rm -rf target "$CARGO_HOME/registry"
 
-# staged-shims, staged-daemons: what a checkout keeps under target/shims and target/daemons
+# web: the web client, built for browsers with nothing downloaded but the editor's packages
+# ============================================
+FROM builder AS web
+# Debian's binaryen takes the wasm-opt feature flags crates/web/index.html passes.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        binaryen brotli nodejs npm \
+    && rm -rf /var/lib/apt/lists/*
+# Trunk runs the wasm-bindgen of the version Cargo.lock names, found on PATH.
+COPY justfile Cargo.lock ./
+RUN rustup target add $(just --evaluate browser_target) \
+    && cargo install --locked "trunk@$(just --evaluate trunk_version)" \
+    && cargo install --locked wasm-bindgen-cli \
+        --version "$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' Cargo.lock)"
+COPY . .
+# Only what was staged stays in the layer.
+RUN just compile-web-release \
+    && mv target/web /staged \
+    && rm -rf target "$CARGO_HOME/registry" crates/web/editor/node_modules
+
+# staged-shims, staged-daemons, staged-web: what a checkout keeps under target/shims,
+# target/daemons and target/web
 # ============================================
 FROM scratch AS staged-shims
 COPY --from=shims /staged /
@@ -156,21 +177,24 @@ COPY --from=shims /staged /
 FROM scratch AS staged-daemons
 COPY --from=daemons /staged /
 
+FROM scratch AS staged-web
+COPY --from=web /staged /
+
 # cli: the applications, linked against this image's C library
 # ============================================
 FROM native AS cli
 COPY --from=shims /staged target/shims
 COPY . .
 # Only the applications stay in the layer.
-RUN just compile-release \
+RUN just compile-cli-release \
     && release=target/$(just --evaluate native_target)/release \
     && mkdir /out \
     && mv "$release/skyhook" "$release/skyhook-security" /out \
     && rm -rf target "$CARGO_HOME/registry"
 
-# release: the two applications alone
+# cli-release: the two applications alone
 # ============================================
-FROM scratch AS release
+FROM scratch AS cli-release
 COPY --from=cli /out /
 
 # daemon: the daemon image, which holds the daemon of its platform and an empty state directory
@@ -189,13 +213,15 @@ RUN case "$TARGETARCH" in \
 
 FROM scratch AS daemon
 ENV SKYHOOK_STATE_DIR=/state
+ENV SKYHOOK_AUTO_UPDATE=false
 COPY --from=daemon-binary /image /
 ENTRYPOINT ["/bin/skyhook-daemon"]
 
-# server: the server image
+# server-build: the server, which embeds the web client
 # ============================================
 FROM native AS server-build
 COPY . .
+COPY --from=web /staged target/web
 # Only the image's own files stay in the layer: the server, and an empty data directory that is
 # its user's alone, as one the server makes is.
 RUN just compile-server-release \
@@ -203,6 +229,17 @@ RUN just compile-server-release \
     && install -d -m 700 /image/data \
     && rm -rf target "$CARGO_HOME/registry"
 
+# server-release: the server alone
+# ============================================
+FROM scratch AS server-release
+COPY --from=server-build /image/bin /
+
+# Only the server image takes compressed copies of the daemons.
+FROM daemons AS downloads
+RUN gzip -n /staged/*
+
+# server: the server image
+# ============================================
 FROM scratch AS server
 ENV SKYHOOK_DATA_DIR=/data
 ENV SKYHOOK_DAEMONS_DIR=/daemons
@@ -211,7 +248,7 @@ ENV SKYHOOK_HTTP_IP=0.0.0.0
 ENV SKYHOOK_HTTP_PORT=8080
 ENV SKYHOOK_ADMIN_NAME=admin
 COPY --from=server-build /image /
-COPY --from=daemons /staged /daemons
+COPY --from=downloads /staged /daemons
 COPY --from=shims /staged /shims
 EXPOSE 8080/tcp
 ENTRYPOINT ["/bin/skyhook-server"]

@@ -7,10 +7,12 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use crate::target::ExecutionLocation;
-use skyhook_base::enums::{Kinds, NamedEnum};
-use skyhook_worker::diagnostic::{Effects, Operation, PathFact, PathRole, Subject};
-use skyhook_worker::job::JobId;
-use skyhook_worker::op::{OsError, TargetPath};
+use skyhook_base::{
+    enums::{Kinds, NamedEnum},
+    failure::{Effects, Operation, OsError, PathFact, PathRole, Subject},
+    job::JobId,
+    path::TargetPath,
+};
 
 #[cfg(not(target_family = "wasm"))]
 mod fault;
@@ -21,7 +23,7 @@ pub(crate) use fault::write_too_large;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use render::quoted;
 pub(crate) use render::safe_text;
-pub use render::{DiagnosticViewer, TargetView, escape_controls};
+pub use render::{DiagnosticViewer, TargetView};
 
 /// What a request sent over the network, to an MCP server or to a remote
 /// target may have done there, independent of the local [`Effects`].

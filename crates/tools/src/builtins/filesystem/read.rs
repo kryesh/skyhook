@@ -7,7 +7,10 @@ use crate::{
     error::CallError,
     spec::{Call, ended},
 };
-use skyhook_worker::diagnostic::{Effects, Failure, Fault, Operation, Subject};
+use skyhook_base::failure::{Effects, Operation, Subject};
+use skyhook_base::failure::{Failure, Fault};
+use skyhook_base::files::{Entry, EntryKind, ReadFrom};
+use skyhook_base::path::TargetPath;
 
 use super::super::ImageSummary;
 use crate::output::{AsyncOutput, FinishedOutput, TextCaptureField};
@@ -17,12 +20,7 @@ use serde::{Deserialize, Serialize};
 use skyhook_media::{Classifier, DecodeError, Finished, MAX_IMAGE_BYTES, Step};
 use skyhook_worker::{op, op::PathKind};
 
-/// The most bytes of a referenced file its capture keeps: more than any preview
-/// shows.
-const REFERENCED_HEAD_BYTES: u64 = 2 * op::CHUNK_BYTES as u64;
-
-/// Capture a text file or list a directory, or attach an image. A text file past the
-/// saved-field limit is referenced where it is instead of captured.
+/// Capture a text file or list a directory, or attach an image.
 pub struct Read;
 
 impl TargetTool for Read {
@@ -53,10 +51,11 @@ impl TargetTool for Read {
         Ok(op::Read {
             path: args.path.clone(),
             workspace: call.execution_location().workspace.clone(),
-            mode: op::ReadMode::Entry {
-                counts: call.spills().inline,
+            mode: op::ReadMode::Capture {
+                inline: call.spills().inline,
+                spill: call.spills().name("content"),
             },
-            from: op::ReadFrom::Start,
+            from: ReadFrom::Start,
         })
     }
 
@@ -69,24 +68,7 @@ impl TargetTool for Read {
         let mut file = Classifier::default();
         let mut text = TextCapture::default();
         let mut entries = DirectoryGroups::default();
-        // All the file holds, as its target counted one too long to capture: text
-        // that long is referenced, and read no further than the head a preview shows.
-        let mut referenced = None;
-        let reference = |capture: FinishedOutput, path: &op::TargetPath, extent| {
-            let path = path.clone();
-            capture.in_file(crate::output::CaptureFile::Named { path, extent })
-        };
         loop {
-            if let Some(extent) = referenced
-                && text.full
-            {
-                // Dropping the read stops it: the rest stays where it is.
-                drop(running);
-                let capture = reference(text.finish(call, &path).await?, &path, extent);
-                let content = String::new();
-                return Ok(ProducedOutput::serialized(ReadOutput::File { content })?
-                    .with_captures(vec![capture]));
-            }
             let event = tokio::select! {
                 event = running.event() => event,
                 () = call.cancelled() => {
@@ -97,12 +79,7 @@ impl TargetTool for Read {
             };
             match event {
                 None => break,
-                Some(op::ReadEvent::Opened { counted, .. }) => {
-                    referenced = counted;
-                    let head = REFERENCED_HEAD_BYTES.min(call.spills().inline);
-                    text.head = referenced.map(|_| head);
-                }
-                // Dropping the read stops it once nothing more of it could be shown.
+                Some(op::ReadEvent::Opened { .. }) => {}
                 Some(op::ReadEvent::Bytes(chunk)) => {
                     match file
                         .push(&chunk)
@@ -121,21 +98,23 @@ impl TargetTool for Read {
             }
         }
         let end = ended(running).await??;
-        let shown = match end {
+        let (shown, spilled) = match end {
             op::ReadEnd::Directory => {
                 entries.sort();
                 return Ok(ProducedOutput::serialized(ReadOutput::Directory {
                     entries,
                 })?);
             }
-            op::ReadEnd::File { shown } => shown,
+            op::ReadEnd::File { shown } => (Some(shown), None),
+            op::ReadEnd::Binary => return Err(unreadable(DecodeError::Unsupported, &path)),
+            op::ReadEnd::Spilled(file) => (None, Some(file)),
         };
         let image = match file.finish().await {
             Ok(Finished::Text(rest)) => {
                 text.write(call, &path, &rest).await?;
                 let capture = text.finish(call, &path).await?;
-                let capture = match referenced {
-                    Some(extent) => reference(capture, &path, extent),
+                let capture = match spilled {
+                    Some(file) => capture.in_file(file),
                     None => capture,
                 };
                 return Ok(ProducedOutput::serialized(ReadOutput::File {
@@ -148,7 +127,7 @@ impl TargetTool for Read {
             Err(error) => return Err(unreadable(error, &path)),
         };
         let reference = call
-            .store_image(Some(shown), &image)
+            .store_image(shown, &image)
             .await
             .map_err(|error| error.operation(Operation::StoreImage, Subject::path(&path)))?;
         Ok(ProducedOutput::serialized(ReadOutput::Image {
@@ -160,7 +139,7 @@ impl TargetTool for Read {
 
 /// How a file that is not text fails to be shown: an image too large to keep, or bytes
 /// that are no image it can show.
-fn unreadable(error: DecodeError, path: &op::TargetPath) -> CallError {
+fn unreadable(error: DecodeError, path: &TargetPath) -> CallError {
     match error {
         DecodeError::TooLarge => {
             let limit = MAX_IMAGE_BYTES;
@@ -179,21 +158,17 @@ fn unreadable(error: DecodeError, path: &op::TargetPath) -> CallError {
     }
 }
 
-/// A text file's capture, opened with its first text. That of a file referenced
-/// where it is takes its first `head` bytes, and is `full` once it has them.
+/// A text file's capture, opened with its first text.
 #[derive(Default)]
 struct TextCapture {
     capture: Option<AsyncOutput>,
-    written: u64,
-    head: Option<u64>,
-    full: bool,
 }
 
 impl TextCapture {
     async fn open(
         capture: Option<AsyncOutput>,
         call: &Call,
-        path: &op::TargetPath,
+        path: &TargetPath,
     ) -> Result<AsyncOutput, CallError> {
         match capture {
             Some(capture) => Ok(capture),
@@ -205,22 +180,7 @@ impl TextCapture {
         }
     }
 
-    async fn write(
-        &mut self,
-        call: &Call,
-        path: &op::TargetPath,
-        text: &str,
-    ) -> Result<(), CallError> {
-        let text = match self.head {
-            None => text,
-            Some(head) => {
-                let room = usize::try_from(head.saturating_sub(self.written));
-                let kept = &text[..text.floor_char_boundary(room.unwrap_or(usize::MAX))];
-                self.written += kept.len() as u64;
-                self.full |= kept.len() < text.len() || self.written >= head;
-                kept
-            }
-        };
+    async fn write(&mut self, call: &Call, path: &TargetPath, text: &str) -> Result<(), CallError> {
         if text.is_empty() {
             return Ok(());
         }
@@ -230,14 +190,14 @@ impl TextCapture {
         written.map_err(|error| CallError::io(error).or(Self::at(Operation::WriteCapture, path)))
     }
 
-    async fn finish(self, call: &Call, path: &op::TargetPath) -> Result<FinishedOutput, CallError> {
+    async fn finish(self, call: &Call, path: &TargetPath) -> Result<FinishedOutput, CallError> {
         let capture = Self::open(self.capture, call, path).await?;
         let finished = capture.finish().await;
         finished.map_err(|error| CallError::io(error).or(Self::at(Operation::FinishCapture, path)))
     }
 
     /// The file whose capture failed at `operation`.
-    fn at(operation: Operation, path: &op::TargetPath) -> PartialContext {
+    fn at(operation: Operation, path: &TargetPath) -> PartialContext {
         PartialContext::new(operation, Subject::path(path))
     }
 }
@@ -246,7 +206,7 @@ impl TextCapture {
 #[serde(deny_unknown_fields)]
 pub struct ReadArgs {
     /// File or directory path
-    path: op::TargetPath,
+    path: TargetPath,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -278,13 +238,13 @@ struct DirectoryFile {
 
 impl DirectoryGroups {
     /// Classifies by the entry's own metadata, so a symlink is never followed.
-    fn push(&mut self, entry: op::Entry) {
-        let op::Entry { name, kind } = entry;
+    fn push(&mut self, entry: Entry) {
+        let Entry { name, kind } = entry;
         match kind {
-            op::EntryKind::File { bytes } => self.files.push(DirectoryFile { name, bytes }),
-            op::EntryKind::Directory => self.directories.push(name),
-            op::EntryKind::Symlink => self.symlinks.push(name),
-            op::EntryKind::Other => self.other.push(name),
+            EntryKind::File { bytes } => self.files.push(DirectoryFile { name, bytes }),
+            EntryKind::Directory => self.directories.push(name),
+            EntryKind::Symlink => self.symlinks.push(name),
+            EntryKind::Other => self.other.push(name),
         }
     }
 
@@ -305,7 +265,7 @@ mod tests {
 
     use super::*;
     use crate::diagnostic::Cause;
-    use skyhook_worker::op::IoKind;
+    use skyhook_base::failure::IoKind;
     use tokio_util::sync::CancellationToken;
 
     /// Invalid UTF-8 and NUL bytes are not text, whichever chunk they arrive in,
@@ -322,9 +282,11 @@ mod tests {
             ("nul-byte", b"valid\0".to_vec(), None),
             ("split", b"valid\xc3".to_vec(), None),
             ("late-nul-byte", late, None),
+            ("late-invalid", [long.as_bytes(), b"\xff"].concat(), None),
+            ("late-split", [long.as_bytes(), b"\xf0\x9f"].concat(), None),
         ] {
             std::fs::write(workspace.path().join(name), bytes).unwrap();
-            let read = workspace.run("read", json!({"path": name})).await;
+            let read = workspace.run::<Read>(json!({"path": name})).await;
             match text {
                 Some(text) => assert_eq!(read.unwrap()["content"], text, "{name}"),
                 None => assert_matches!(
@@ -334,13 +296,44 @@ mod tests {
                 ),
             }
         }
+        assert!(workspace.spilled().is_empty());
+    }
+
+    /// Only the preview crosses from the worker, ending before a split character.
+    /// Images past the same threshold still go to the decoder, not a text spill.
+    #[tokio::test]
+    async fn a_large_text_snapshot_sends_just_its_head_but_an_image_is_decoded() {
+        let workspace = crate::spec::tests::Workspace::new().spilling_past(128 * 1024);
+        let path = workspace.path().join("source");
+        let args = json!({"path": "source"});
+        let image = crate::tests::png_bytes(&vec![0; 256 * 1024]);
+        std::fs::write(&path, image).unwrap();
+        let read = workspace.run::<Read>(args.clone()).await.unwrap();
+        assert_eq!(read["kind"], "image");
+        let text = "€".repeat(100_000) + "\nend";
+        std::fs::write(&path, &text).unwrap();
+        let sink = Arc::<crate::spec::tests::CapturedOutput>::default();
+        let read = workspace
+            .produce::<Read>(args, &sink, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            sink.bytes(),
+            &text.as_bytes()[..text.floor_char_boundary(64 * 1024)]
+        );
+        let stream = read.captures[0].file().unwrap();
+        assert_eq!(stream.extent, op::Extent::default().after(text.as_bytes()));
+        let [file] = &workspace.spilled()[..] else {
+            panic!("one snapshot")
+        };
+        assert_eq!(std::fs::read_to_string(file).unwrap(), text);
     }
 
     #[tokio::test]
     async fn capture_failures_name_their_stage() {
         use crate::output::OutputContext;
         use crate::output::capture::tests::{CaptureStage, FailingCapture};
-        use crate::spec::tests::{CapturedOutput, call, run_named};
+        use crate::spec::tests::{CapturedOutput, call, run_spec};
 
         let root = tempfile::tempdir().unwrap();
         tokio::fs::write(root.path().join("source.txt"), "captured text")
@@ -360,13 +353,13 @@ mod tests {
             )));
             let call = call(root.path(), output.clone(), CancellationToken::new());
             let arguments = json!({"path":"source.txt"});
-            let error = run_named(&local, "read", arguments, call)
+            let error = run_spec::<Read>(&local, serde_json::from_value(arguments).unwrap(), call)
                 .await
                 .unwrap_err();
             assert_eq!(error.diagnostic().context.operation, operation);
             assert_matches!(
                 error.diagnostic().cause,
-                Cause::Io(skyhook_worker::op::OsError {
+                Cause::Io(skyhook_base::failure::OsError {
                     kind: IoKind::PermissionDenied,
                     ..
                 })
@@ -383,7 +376,7 @@ mod tests {
         std::fs::write(listing.join("file"), b"abc").unwrap();
         std::os::unix::fs::symlink(listing.join("file"), listing.join("link")).unwrap();
         let _socket = std::os::unix::net::UnixListener::bind(listing.join("socket")).unwrap();
-        let read = async |path| workspace.run("read", json!({"path": path})).await.unwrap();
+        let read = async |path| workspace.run::<Read>(json!({"path": path})).await.unwrap();
         assert_eq!(
             read("listing").await,
             json!({"kind":"directory", "entries":{

@@ -1,6 +1,5 @@
 //! What a session asks whoever attends it, the answer one of them gives, and whether it
 //! asks approval at all.
-use crate::Operation;
 use crate::interaction::{ApprovalMode, PromptAnswer, PromptId};
 use serde::{Deserialize, Serialize};
 
@@ -16,10 +15,6 @@ pub struct Answer {
     pub answer: PromptAnswer,
 }
 
-impl Operation for Answer {
-    type Reply = ();
-}
-
 /// Switch the session's approval mode to `mode`, for every viewer
 /// ([`Views::approvals`](crate::session::Views)). In [`ApprovalMode::Allow`] what would
 /// ask approval runs unasked, and what asks it already is allowed and withdrawn. The
@@ -28,8 +23,4 @@ impl Operation for Answer {
 #[derive(Serialize, Deserialize)]
 pub struct SetApprovals {
     pub mode: ApprovalMode,
-}
-
-impl Operation for SetApprovals {
-    type Reply = ();
 }

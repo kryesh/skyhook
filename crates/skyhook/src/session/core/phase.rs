@@ -100,7 +100,7 @@ mod tests {
         use Command::*;
         let crate::tests::TestRuntime {
             root, store, agent, ..
-        } = crate::tests::TestRuntime::on_disk().await;
+        } = crate::tests::TestRuntime::new().await;
         let (sessions, id) = (root.path().join("sessions"), store.id());
         drop(store);
         // Each chain starts from the session reopened to view it.

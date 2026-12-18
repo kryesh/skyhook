@@ -1,28 +1,38 @@
 //! Provider turn execution and terminal response handling.
 
+use super::queue::Intake;
+use super::recovery::Attempt;
 use super::{
     AgentContext, Boundary, CreatedCall, HarnessError, SessionRuntime, TurnContext, compact,
     recovery,
 };
-use crate::provider::ProviderContext;
-use crate::session::{Command, CoreState};
+use crate::job::CancellationToken;
+use crate::provider::{ProviderContext, ResponseStream};
+use crate::session::{Command, CoreState, Plan};
 use chrono::{SubsecRound, Utc};
 use futures_util::StreamExt as _;
 use skyhook_display::provider::ProviderError;
+use skyhook_display::provider::model::StateMode;
 use skyhook_display::provider::protocol::{CutReason, Outcome, ToolCall, Usage, visible_text};
 use skyhook_display::provider::{
     ProviderErrorKind,
     protocol::{AssistantItem, Completion, ModelRequest, ResponseEvent},
 };
-use skyhook_display::session::RuntimeState;
 use skyhook_display::session::{
-    Failure, Message, RecordSeq, RuntimeEvent, SessionEvent, Settlement,
+    AttemptFailure, AttemptRef, CompactionTrigger, Failure, Message, RecordSeq, RequestSeq,
+    RuntimeEvent, RuntimeState, SessionEvent, Settlement,
 };
+
+pub(super) enum Attempted {
+    Completed(Attempt, Completion),
+    Failed(ProviderError, recovery::FailureRecord),
+    Steered,
+}
 
 impl SessionRuntime {
     pub(super) async fn run_turn(
         &self,
-        mut turn: TurnContext<'_>,
+        turn: &mut TurnContext<'_>,
         agent_context: &mut AgentContext,
     ) -> Result<recovery::Answered, recovery::TurnError> {
         let (agent, owner_job) = (turn.agent, turn.owner_job);
@@ -30,67 +40,52 @@ impl SessionRuntime {
         let mut final_text = String::new();
         let mut provider_attempt = 0u64;
         let mut context_failures = 0u8;
-        let mut overflowed = false;
+        let mut overflowed = None;
+        let mut taking = Intake::Queued;
         'requests: loop {
-            // A held turn whose wait ended without `continue` ends here, its
-            // results committed.
-            if !self.agents(|agents| agents.busy(agent)) {
-                return Err(HarnessError::Interrupted.into());
-            }
-            if self
-                .consume_queued(&mut turn, agent_context)
-                .await
-                .map_err(recovery::TurnError::refused)?
-            {
+            let consumed = match self.take_queued(turn, agent_context, taking).await {
+                Ok(consumed) => consumed,
+                Err(HarnessError::Interrupted) => return Err(HarnessError::Interrupted.into()),
+                Err(error) => return Err(recovery::TurnError::refused(error)),
+            };
+            if consumed {
+                taking = Intake::Queued;
                 provider_attempt = 0;
                 context_failures = 0;
+                // More input still needs the summary. A switch of model, delegation
+                // or mode lets the new settings try the history first.
+                if let Some(request) = overflowed
+                    && self.store.read(|state| {
+                        state
+                            .agent_states
+                            .get(agent)
+                            .is_some_and(|agent| agent.profiled.max(agent.granted) > request)
+                    })
+                {
+                    overflowed = None;
+                }
             }
             let viewer = turn.diagnostic_viewer();
             (self.deliver_events(agent, viewer, &[], Boundary::Request(cancellation))).await?;
-            agent_context.refresh(&self.store, agent).await?;
-            let profile = &agent_context.model.profile;
-            self.profile_for(profile, None, agent_context.holds_images())?;
-            let profile = agent_context.model.profile.profile.clone();
-            let tail = self.state_tail(agent_context.sends_state(), &turn).await?;
+            let images = agent_context.refresh(&self.store, agent).await?;
+            Self::check_images(&agent_context.profile, images)?;
             // An overflow is the latest word on the context's size.
-            let trigger = if overflowed {
-                Some(skyhook_display::session::CompactionTrigger::Overflow)
+            let trigger = if overflowed.is_some() {
+                Some(CompactionTrigger::Overflow)
             } else {
                 agent_context.compaction_due()
             };
             if let Some(trigger) = trigger {
-                overflowed = false;
-                let request = agent_context.request(tail.as_ref());
-                self.compact_history(&turn, agent_context, &request, trigger)
-                    .await?;
+                match self.compact_history(turn, agent_context, trigger).await? {
+                    compact::Compacted::Installed => overflowed = None,
+                    compact::Compacted::Steered => taking = Intake::Retry,
+                }
                 // Consume input received during compaction before starting the
                 // normal request, rather than delaying it by another request.
                 continue 'requests;
             }
-            // Persisted state joins the conversation ahead of the request, which later
-            // requests then extend unchanged: signed reasoning is bound to it. A state
-            // the latest one in history already holds, whatever its time, is not repeated.
-            let tail = match tail {
-                Some(Message::State(state))
-                    if profile.state_mode
-                        == skyhook_display::provider::model::StateMode::Persist =>
-                {
-                    let last = agent_context.projected.last_state();
-                    if !last.is_some_and(|last| last.same_as(&state)) {
-                        let state = SessionEvent::MessageCommitted {
-                            message: Message::State(state),
-                        };
-                        self.journal_turn(agent, Command::Journal, move |_| vec![state])
-                            .await?;
-                        agent_context.refresh(&self.store, agent).await?;
-                    }
-                    None
-                }
-                tail => tail,
-            };
-            let mut request = agent_context.request(tail.as_ref());
-            // The request is frozen across provider recovery; input and model changes
-            // wait for the next request boundary.
+            let tail = self.state_tail(turn, agent_context).await?;
+            let (model, mut request) = agent_context.request(tail.as_ref());
             self.store
                 .load_blobs(&mut request, &mut agent_context.blobs)
                 .await?;
@@ -107,28 +102,38 @@ impl SessionRuntime {
                 tail,
                 history_lifetime,
             };
-            let model = agent_context.model.clone();
             let sequence = self.journal_request(agent, model, requested).await?;
-            let observe = |event: &ResponseEvent| self.store.stream(agent, sequence, event.clone());
+            // The attempt that answers is the last to end its stream.
+            let mut reasoning = Vec::new();
+            let observe = |event: &ResponseEvent| {
+                let timed = self.store.stream(agent, sequence, event.clone());
+                if matches!(event, ResponseEvent::End(_)) {
+                    reasoning = timed.unwrap_or_default();
+                }
+            };
             let provider = agent_context.provider()?;
             let attempted = self.attempt(
-                &turn,
+                turn,
                 provider,
-                &request,
+                request,
                 sequence,
                 &mut provider_attempt,
                 observe,
             );
-            let (attempt, completion, usage) = match attempted.await? {
-                Ok(response) => response,
+            let (attempt, completion) = match attempted.await? {
+                Attempted::Completed(attempt, completion) => (attempt, completion),
+                Attempted::Steered => {
+                    taking = Intake::Retry;
+                    continue 'requests;
+                }
                 // Streamed output is discarded with the attempt, so an overflow
                 // compacts wherever the stream stopped.
-                Err((error, record)) => {
+                Attempted::Failed(error, record) => {
                     if error.kind() == ProviderErrorKind::ContextWindowExceeded {
                         context_failures += 1;
                         if context_failures < compact::MAX_COMPACTION_ATTEMPTS {
                             self.record_failure(agent, record).await?;
-                            overflowed = true;
+                            overflowed = Some(RecordSeq::from(sequence));
                             continue 'requests;
                         }
                     }
@@ -166,7 +171,7 @@ impl SessionRuntime {
                 Ok(completed) => completed,
                 Err(error) => {
                     let failure = Failure::from(&error);
-                    let record = recovery::FailureRecord::attempt(attempt, usage, failure.clone());
+                    let record = attempt.failed(AttemptFailure::Final(failure.clone()));
                     self.store.post(RuntimeEvent::ResponseSettled {
                         agent: agent.clone(),
                         request: sequence,
@@ -176,34 +181,31 @@ impl SessionRuntime {
                     return Err(recovery::TurnError { error, record });
                 }
             };
-            // The message, its usage and its outcome commit in one transaction, so a
-            // crash never leaves a response without the attempt's outcome.
-            let outcome = {
-                let (agent, request) = (agent.clone(), sequence);
-                move |message: RecordSeq| {
-                    let message = message.message();
-                    let completed = SessionEvent::ResponseCompleted {
-                        attempt,
-                        message,
-                        outcome: completed,
-                    };
-                    (SessionEvent::usage(request, usage).into_iter())
-                        .chain([completed])
-                        .map(|event| (agent.clone(), event))
-                        .collect::<Vec<_>>()
-                }
-            };
             let ends = calls.is_empty();
             let author = agent.clone();
             let commit = move |state: &CoreState| {
-                // A response whose stream outlived an interrupt is discarded.
+                // Settle even a discarded response here: the owning job can cancel
+                // the turn waiting for this commit, but not the commit itself.
                 if !state.agents.busy(&author) {
-                    return Err(HarnessError::Interrupted);
+                    let events = attempt.interrupted().events(&author).collect();
+                    return Ok::<_, HarnessError>(Plan::new(events, |_, _| None));
                 }
+                let outcome = |message: RecordSeq| {
+                    let completed = SessionEvent::ResponseCompleted {
+                        attempt: attempt.id,
+                        message: message.message(),
+                        outcome: completed,
+                        reasoning,
+                    };
+                    attempt
+                        .events(completed)
+                        .map(|event| (author.clone(), event))
+                        .collect()
+                };
                 let answered = author.clone();
-                Ok(crate::job::Jobs::message_plan(
+                let plan = crate::job::Jobs::message_plan(
                     state,
-                    author,
+                    author.clone(),
                     assistant,
                     owner_job,
                     outcome,
@@ -212,21 +214,14 @@ impl SessionRuntime {
                             state.agents.answered(&answered);
                         }
                     },
-                )?)
+                )?;
+                Ok(plan.after(Vec::new(), |_| {}, Some))
             };
-            let origin = match self
+            let origin = self
                 .store
                 .commit_on(owner_job, Command::Journal, commit)
-                .await
-            {
-                Err(HarnessError::Interrupted) => {
-                    let interrupted = recovery::AttemptEnd::Interrupted;
-                    self.record_attempt(agent, attempt, usage, interrupted)
-                        .await?;
-                    return Err(HarnessError::Interrupted.into());
-                }
-                committed => committed?,
-            };
+                .await?
+                .ok_or(HarnessError::Interrupted)?;
             // A child's earlier replies are published at commit; only the eventual
             // answer is its job's result.
             if owner_job.is_none() || calls.is_empty() {
@@ -241,15 +236,21 @@ impl SessionRuntime {
             // newly produced tool results and queued input. An answer ends the turn's
             // model work: what it would compact waits for the next request boundary.
             agent_context.refresh(&self.store, agent).await?;
-            if !ends && let Some(trigger) = agent_context.compaction_due() {
-                let tail = self.state_tail(agent_context.sends_state(), &turn).await?;
-                let current = agent_context.request(tail.as_ref());
-                self.compact_history(&turn, agent_context, &current, trigger)
-                    .await?;
-                agent_context.refresh(&self.store, agent).await?;
-            }
-            if !calls.is_empty() {
-                let capabilities = &turn.settings.capabilities;
+            if !ends {
+                // A wait can depend on its siblings, so keep the batch together. If it
+                // can edit todos, let the next request boundary settle any held wait
+                // and take steering before summarizing the completed batch.
+                if let Some(trigger) = agent_context.compaction_due()
+                    && !calls.iter().any(super::tools::may_edit_todos)
+                {
+                    if let compact::Compacted::Steered =
+                        self.compact_history(turn, agent_context, trigger).await?
+                    {
+                        taking = Intake::Retry;
+                    }
+                    agent_context.refresh(&self.store, agent).await?;
+                }
+                let capabilities = &*turn.capabilities;
                 let created =
                     (self.create_calls(agent, owner_job, &calls, origin, location, capabilities))
                         .await?;
@@ -292,10 +293,13 @@ impl SessionRuntime {
                     let viewer = turn.diagnostic_viewer();
                     let delivered =
                         (self.deliver_events(agent, viewer, &[], Boundary::Jobs)).await?;
-                    Ok::<_, HarnessError>(
-                        delivered.is_some()
-                            || (self.consume_queued(&mut turn, agent_context)).await?,
-                    )
+                    if delivered.is_some() {
+                        return Ok(true);
+                    }
+                    match self.take_queued(turn, agent_context, Intake::Queued).await {
+                        Err(HarnessError::Interrupted) => Ok(false),
+                        result => result,
+                    }
                 };
                 match joined.await {
                     Ok(true) => {
@@ -319,115 +323,132 @@ impl SessionRuntime {
             }
         }
     }
-}
 
-/// How an attempt's stream ended by itself; a failure keeps the usage observed before it.
-type Streamed = Result<(Completion, Usage), (ProviderError, Usage)>;
-
-impl SessionRuntime {
-    /// The runtime-state tail of the next request, when the profile `sends` one. It shows
-    /// only unfinished todos; a summary, which returns the whole list, sees every one.
+    /// The runtime-state tail of the next normal request, when the profile sends one.
     async fn state_tail(
         &self,
-        sends: bool,
         turn: &TurnContext<'_>,
+        context: &mut AgentContext,
     ) -> Result<Option<Message>, HarnessError> {
-        if !sends {
+        if !context.sends_state() {
             return Ok(None);
         }
-        let mut state = self.runtime_state(turn).await?;
-        (state.todos).retain(|item| item.status != skyhook_display::session::TodoStatus::Completed);
-        Ok(Some(Message::State(state)))
+        let state = self.runtime_state(turn).await?;
+        if context.profile.profile.state_mode != StateMode::Persist {
+            return Ok(Some(Message::State(state)));
+        }
+        // Persisted state joins history so later requests extend the conversation
+        // signed reasoning is bound to. A change of time alone doesn't repeat it.
+        if !context
+            .projected
+            .last_state()
+            .is_some_and(|last| last.same_as(&state))
+        {
+            let state = SessionEvent::MessageCommitted {
+                message: Message::State(state),
+            };
+            self.journal_turn(turn.agent, Command::Journal, move |_| vec![state])
+                .await?;
+            context.refresh(&self.store, turn.agent).await?;
+        }
+        Ok(None)
     }
 
     /// A response to the frozen `request` journaled as `sequence`, retrying
-    /// transient failures until one succeeds, or the permanent error with its
-    /// unjournaled record. Each attempt starts as a busy-gated commit, so an
+    /// transient failures until success, steering or permanent failure (returned
+    /// with its unjournaled record). Each attempt starts as a busy-gated commit, so an
     /// interrupt landing first sends nothing; `attempts` counts those that
     /// committed, the audit numbering of the logical response. The failed stream
     /// is dropped before any recovery wait, as it may own the connection. Nothing
-    /// from a failed attempt is committed or executed.
+    /// from a failed attempt becomes history or executes.
     pub(super) async fn attempt(
         &self,
-        turn: &TurnContext<'_>,
+        turn: &mut TurnContext<'_>,
         provider: &mut dyn ProviderContext,
-        request: &ModelRequest,
-        sequence: skyhook_display::session::RequestSeq,
+        request: ModelRequest,
+        sequence: RequestSeq,
         attempts: &mut u64,
         mut observe: impl FnMut(&ResponseEvent),
-    ) -> Result<
-        Result<
-            (skyhook_display::session::AttemptRef, Completion, Usage),
-            (ProviderError, recovery::FailureRecord),
-        >,
-        HarnessError,
-    > {
+    ) -> Result<Attempted, HarnessError> {
         let mut transient = 0u64;
         loop {
-            let attempt = skyhook_display::session::AttemptRef {
+            let id = AttemptRef {
                 request: sequence,
                 attempt: attempts.saturating_add(1),
             };
-            let started = SessionEvent::ModelAttemptStarted(attempt);
-            self.journal_turn(turn.agent, Command::Start, move |_| vec![started])
-                .await?;
-            *attempts = attempt.attempt;
+            let agent = turn.agent.clone();
+            let retry = *attempts > 0;
+            let start = move |state: &CoreState| {
+                if retry && recovery::steering(state, &agent) {
+                    return Vec::new();
+                }
+                vec![SessionEvent::ModelAttemptStarted(id)]
+            };
+            if self
+                .journal_turn(turn.agent, Command::Start, start)
+                .await?
+                .is_none()
+            {
+                return Ok(Attempted::Steered);
+            }
+            *attempts = id.attempt;
             let stream = provider.invoke(request.clone());
-            match (self.consume_stream(turn, attempt, stream, &mut observe)).await? {
-                Ok((completion, usage)) => return Ok(Ok((attempt, completion, usage))),
-                Err((error, usage)) => {
-                    let recovered = (attempt, &mut transient);
-                    let recovered = self.recover_model_failure(turn, recovered, usage, error);
-                    if let Some(failed) = recovered.await? {
-                        return Ok(Err(failed));
+            let streaming = turn.streaming.insert(Attempt {
+                id,
+                usage: Usage::default(),
+            });
+            let result = streaming
+                .consume(turn.cancellation, stream, &mut observe)
+                .await;
+            let attempt = turn.streaming.take().expect("the streaming attempt");
+            match result {
+                Ok(Some(completion)) => return Ok(Attempted::Completed(attempt, completion)),
+                Ok(None) => {
+                    self.record_failure(turn.agent, attempt.interrupted())
+                        .await?;
+                    return Err(HarnessError::Interrupted);
+                }
+                Err(error) => {
+                    let recovered =
+                        self.recover_model_failure(turn, attempt, &mut transient, error);
+                    if let Some((error, record)) = recovered.await? {
+                        return Ok(Attempted::Failed(error, record));
                     }
                 }
             }
         }
     }
+}
 
-    /// Stream one attempt to its end, handing each event to `observe`. Cancellation
-    /// journals the observed usage with the attempt's interruption. An invalid usage
-    /// snapshot ends the response before it is observed or accumulated; the attempt
-    /// keeps the last valid one.
-    async fn consume_stream(
-        &self,
-        turn: &TurnContext<'_>,
-        attempt: skyhook_display::session::AttemptRef,
-        mut stream: crate::provider::ResponseStream,
+impl Attempt {
+    /// Stream until completion or interruption (`None`). Invalid usage ends the
+    /// response before it is observed, keeping the last valid snapshot.
+    async fn consume(
+        &mut self,
+        cancellation: &CancellationToken,
+        mut stream: ResponseStream,
         mut observe: impl FnMut(&ResponseEvent),
-    ) -> Result<Streamed, HarnessError> {
-        let mut usage = Usage::default();
+    ) -> Result<Option<Completion>, ProviderError> {
         loop {
             // An interrupt that lands before a poll wins even over a ready stream.
             let event = tokio::select! {
                 biased;
-                () = turn.cancellation.cancelled() => {
-                    self.record_attempt(turn.agent, attempt, usage, recovery::AttemptEnd::Interrupted).await?;
-                    return Err(HarnessError::Interrupted);
-                },
+                () = cancellation.cancelled() => return Ok(None),
                 event = stream.next() => event,
             };
-            let checked = |event: ResponseEvent| event.checked().map_err(ProviderError::from);
-            let event = match event.map(|event| event.and_then(checked)) {
-                Some(Ok(event)) => event,
-                Some(Err(error)) => return Ok(Err((error, usage))),
-                None => {
-                    let error =
-                        ProviderErrorKind::Protocol.error("stream ended without completion");
-                    return Ok(Err((error, usage)));
-                }
+            let Some(event) = event else {
+                return Err(ProviderErrorKind::Protocol.error("stream ended without completion"));
             };
+            let event = event?.checked()?;
             observe(&event);
             match event {
                 ResponseEvent::Delta { .. } => {}
-                ResponseEvent::Usage(reported) => usage = reported,
+                ResponseEvent::Usage(reported) => self.usage = reported,
                 ResponseEvent::End(completion) if empty(&completion) => {
-                    let error = ProviderErrorKind::EmptyResponse
-                        .error("provider returned no assistant content");
-                    return Ok(Err((error, usage)));
+                    return Err(ProviderErrorKind::EmptyResponse
+                        .error("provider returned no assistant content"));
                 }
-                ResponseEvent::End(completion) => return Ok(Ok((completion, usage))),
+                ResponseEvent::End(completion) => return Ok(Some(completion)),
             }
         }
     }
@@ -470,7 +491,7 @@ impl SessionRuntime {
         &self,
         turn: &TurnContext<'_>,
     ) -> Result<RuntimeState, HarnessError> {
-        let root = &self.router.root_files();
+        let root = &self.router.root_files(turn.agent);
         // Only a session with the host's tables, its own, has a host section.
         let host = match self.store.extension() {
             Some(tables) => tokio::select! {
@@ -485,11 +506,9 @@ impl SessionRuntime {
         let now = Utc::now().trunc_subsecs(3);
         Ok(RuntimeState {
             time: now,
-            jobs: self.jobs.active_states(
-                turn.agent,
-                &turn.settings.capabilities,
-                now.timestamp_millis(),
-            ),
+            jobs: self
+                .jobs
+                .active_states(turn.agent, turn.capabilities, now.timestamp_millis()),
             todos,
             location: turn.location.clone(),
             host,
@@ -502,7 +521,6 @@ mod tests {
     use super::*;
     use crate::agent::tests::*;
     use crate::tests::new_id;
-    use skyhook_display::session::AttemptFailure;
     use std::assert_matches;
 
     /// A decoded response that ends in a refusal, as a content filter produces.
@@ -535,11 +553,8 @@ mod tests {
             ),
         ];
         for (events, expected) in cases {
-            let (root, requests) = (tempfile::tempdir().unwrap(), Requests::default());
-            let provider = scripted_provider(&requests, [events, answer("must not be requested")]);
-            let sessions = root.path().join("sessions");
-            let harness = test_harness(root.path(), &sessions, provider).await;
-            let session = ephemeral_session(&harness).await;
+            let (_root, requests, session) =
+                scripted_session([events, answer("must not be requested")]).await;
             let failure = session.prompt("hello").await.unwrap_err();
             assert_eq!(Failure::from(&failure), expected);
             assert_eq!(requests.lock().unwrap().len(), 1, "{expected}: retried");
@@ -556,6 +571,75 @@ mod tests {
                 count!(&records, SessionEvent::ModelAttemptStarted { .. }),
                 1
             );
+            shutdown_session(session).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn conflicting_tool_calls_fail_the_turn_before_any_dispatch() {
+        use crate::provider::{
+            dialect::{
+                compatible,
+                tests::{common, provider},
+            },
+            http::tests::serve,
+        };
+        use skyhook_display::provider::CodecName;
+
+        let call = |id: &str, command: &str| {
+            json!({"id":id, "function":{
+                "name":"exec", "arguments":{"command":command}
+            }})
+        };
+        let valid = call("valid", "echo valid");
+        let chat = vec![
+            json!({"choices":[{"delta":{"tool_calls":[valid,call("other", "echo one")]}}]}),
+            json!({"choices":[{"message":{"tool_calls":[valid,call("other", "echo two")]},
+                "finish_reason":"tool_calls"}]}),
+        ];
+        let responses = |item: &str, event| {
+            let call = |id: &str, call: &str, args: &str| {
+                json!({
+                    "type":"function_call", "id":id, "call_id":call, "name":"exec", "arguments":args
+                })
+            };
+            vec![
+                json!({"type":"response.output_item.added", "item":call("f", "other", "")}),
+                event,
+                json!({"type":"response.completed", "response":{"status":"completed", "output":[
+                    call("v", "valid", r#"{"command":"echo valid"}"#),
+                    call(item, "other", r#"{"command":"echo two"}"#),
+                ]}}),
+            ]
+        };
+        let delta = json!({"type":"response.function_call_arguments.delta", "item_id":"f", "delta":r#"{"command":"echo one"}"#});
+        let done = json!({"type":"response.function_call_arguments.done", "item_id":"f", "arguments":r#"{"command":"echo one"}"#});
+        for (codec, frames) in [
+            (CodecName::ChatCompletions, chat),
+            (CodecName::Responses, responses("f", delta)),
+            (CodecName::Responses, responses("fresh", done)),
+        ] {
+            let (url, server) = serve(vec![frames]).await;
+            let provider = provider(
+                "test",
+                &compatible::Config::default(),
+                codec,
+                &common(&url, None),
+            );
+            let root = tempfile::tempdir().unwrap();
+            let harness = test_harness(
+                root.path(),
+                &root.path().join("sessions"),
+                Arc::new(provider),
+            )
+            .await;
+            let session = open_session(&harness).await;
+            let failure = bounded(session.prompt("Run both.")).await.unwrap_err();
+            assert_matches!(failure, HarnessError::Provider(error) if error.kind() == ProviderErrorKind::Protocol && error.message.contains("conflict"));
+            let records = session.runtime.store.records();
+            assert_eq!(count!(&records, SessionEvent::JobCreated { .. }), 0);
+            assert_eq!(assistant_commits(&records), 0);
+            assert_eq!(server.finish().await.len(), 1);
             shutdown_session(session).await;
         }
     }
@@ -666,6 +750,31 @@ mod tests {
         shutdown_session(session).await;
     }
 
+    /// A committed response journals how long each reasoning item it streamed took, as
+    /// its observers saw it: one only its end carried has no span.
+    #[tokio::test]
+    async fn a_response_journals_how_long_its_streamed_reasoning_took() {
+        use skyhook_display::provider::protocol::ItemKind;
+        let mut streamed = vec![
+            delta("thought", ItemKind::Reasoning, "hmm"),
+            delta("answer", ItemKind::Text, "done"),
+        ];
+        streamed.extend(response(vec![
+            AssistantItem::reasoning("thought", 0, "hmm", None),
+            AssistantItem::reasoning("unstreamed", 1, "aha", None),
+            AssistantItem::text("answer", 2, "done"),
+        ]));
+        let (_root, _requests, session) = scripted_session([streamed]).await;
+        session.prompt("think").await.unwrap();
+        let records = session.runtime.store.records();
+        let timed = events!(&records, SessionEvent::ResponseCompleted { reasoning, .. } => reasoning.clone());
+        let timed: Vec<_> = (timed.iter().flatten())
+            .map(|span| (span.item.as_str(), span.began <= span.ended))
+            .collect();
+        assert_eq!(timed, [("thought", true)]);
+        shutdown_session(session).await;
+    }
+
     // End-to-end automatic compaction uses completed provider usage.
 
     use crate::session::tests::request_purpose;
@@ -687,16 +796,6 @@ mod tests {
 
     fn threshold_usage() -> Usage {
         usage(THRESHOLD.0, THRESHOLD.1, THRESHOLD.2)
-    }
-
-    async fn seed_history(session: &SessionHandle, repetitions: usize) {
-        let research = AssistantItem::text("old-history", 0, "research ".repeat(repetitions));
-        let research = Message::Assistant(vec![research]);
-        session
-            .runtime
-            .commit(&session.root, research)
-            .await
-            .unwrap();
     }
 
     fn purposes(records: &[Arc<EventRecord>]) -> Vec<ModelPurpose> {
@@ -730,9 +829,7 @@ mod tests {
         );
         let harness =
             test_harness(root.path(), &root.path().join("sessions"), script.clone()).await;
-        let session = ephemeral_session(&harness).await;
-        // Enough old material to remove, but nowhere near the automatic threshold.
-        seed_history(&session, 6_000).await;
+        let session = open_session(&harness).await;
         let (found, ()) = bounded(async {
             tokio::join!(session.prompt("Run the tool."), async {
                 script.request(1).await;
@@ -808,7 +905,6 @@ mod tests {
         let [.., directive, Message::State(_)] = summarized.1 else {
             panic!("unexpected summary tail: {:?}", summarized.1)
         };
-        assert_eq!(directive, &super::compact::summary::directive());
         for (purpose, tail, lifetime) in [first, after] {
             assert_eq!((*purpose, *lifetime), (Agent, Extends));
             assert_matches!(tail, [Message::State(_)]);
@@ -816,6 +912,8 @@ mod tests {
         {
             let captured = requests.lock().unwrap();
             assert_eq!(captured.len(), 3);
+            let schema = captured[1].response_schema.as_ref().unwrap();
+            assert_eq!(directive, &compact::summary::directive(schema, false));
             assert!(captured[1].tools.is_empty());
             assert_eq!(captured[0].tools, captured[2].tools);
             let sent_tool_message = sent(tool_message);
@@ -848,79 +946,113 @@ mod tests {
         shutdown_session(session).await;
     }
 
-    /// Only a todo replacement the triggering response issued directly is superseded;
-    /// reads, replacements from its scripts and every other call run after compaction.
+    /// The summary starts from the same committed list for either way of editing it.
+    /// Its own replacement stands, with the call and result still in history.
     #[tokio::test]
-    async fn compaction_supersedes_only_direct_pending_todo_replacements() {
+    async fn compaction_reconciles_direct_and_scripted_todo_edits() {
         use skyhook_display::session::TodoStatus;
 
-        let direct = vec![todo("Direct replacement", TodoStatus::Completed)];
-        let scripted = vec![todo("Script replacement", TodoStatus::Pending)];
-        let reconciled = vec![todo("Reconciled task", TodoStatus::InProgress)];
-        let source = format!(
-            "const before = await tool.todo({{}}); await tool.todo({{items:{}}}); return {{before, after: await tool.todo({{}})}};",
-            serde_json::to_string(&scripted).unwrap()
-        );
-        let calls = vec![
-            tool_call(0, "direct-write", "todo", json!({"items": direct})),
-            tool_call(1, "direct-read", "todo", json!({})),
-            tool_call(2, "scripted", "script", json!({"source": source})),
-            tool_call(
-                3,
-                "append-once",
-                "exec",
-                json!({"command": "printf 'executed\\n' >> executions"}),
-            ),
-        ];
-        let mut summary = summary_json();
-        summary["todos"] = json!(reconciled);
-        let (root, requests, session) = scripted_session([
-            with_usage(response(calls), &[threshold_usage()]),
-            answer(summary.to_string()),
-            answer("done"),
-        ])
-        .await;
-        seed_history(&session, 6_000).await;
-        assert_eq!(session.prompt("Continue the task.").await.unwrap(), "done");
-        let records = session.runtime.store.records();
-        assert_eq!(count!(&records, SessionEvent::Compaction { .. }), 1);
-        assert_eq!(
-            events!(&records, SessionEvent::TodosReplaced { items } => items.clone()),
-            vec![scripted.clone()]
-        );
-        assert_eq!(
-            fs::read_to_string(root.path().join("executions"))
-                .await
-                .unwrap(),
-            "executed\n"
-        );
-        {
-            let captured = requests.lock().unwrap();
-            let results: Vec<_> = captured[2]
-                .messages()
-                .filter_map(|message| match message {
-                    Sent::Tool(results) => Some(results),
-                    _ => None,
-                })
-                .flatten()
-                .collect();
-            for id in ["direct-write", "direct-read", "scripted", "append-once"] {
-                let result = results.iter().find(|result| result.call_id == id).unwrap();
-                let superseded = id == "direct-write";
-                assert_eq!(result.is_error, superseded, "{id}: {}", result.result);
-                if superseded {
-                    assert!(result.result.to_string().contains("superseded"));
+        let edited = vec![todo("Inspect queue", TodoStatus::Completed)];
+        let reconciled = vec![todo("Verify queue fix", TodoStatus::InProgress)];
+        let update = json!({"items": edited});
+        let source = format!("return tool.todo({update});");
+        for edit in [
+            tool_call(0, "edit", "todo", update),
+            tool_call(0, "edit", "script", json!({"source": source})),
+        ] {
+            let calls = response(vec![edit, tool_call(1, "sibling", "jobs", json!({}))]);
+            let mut summary = summary_json();
+            summary["todos"] = json!(reconciled);
+            let (_root, requests, session) = scripted_session([
+                with_usage(calls, &[threshold_usage()]),
+                answer(summary.to_string()),
+                answer("done"),
+            ])
+            .await;
+            assert_eq!(session.prompt("Continue the task.").await.unwrap(), "done");
+            let store = &session.runtime.store;
+            let records = store.records();
+            assert_eq!(
+                events!(&records, SessionEvent::TodosReplaced { items } => items),
+                [&edited]
+            );
+            assert_eq!(store.inspect_todos(&session.root), reconciled);
+            {
+                let captured = requests.lock().unwrap();
+                let [_, summary, next] = captured.as_slice() else {
+                    panic!("expected one summary between requests")
+                };
+                let state = request_runtime_state(summary);
+                assert!(state.contains("Inspect queue") && state.contains("completed"));
+                assert!(request_runtime_state(next).contains("Verify queue fix"));
+                for request in [summary, next] {
+                    let results = request
+                        .messages()
+                        .filter_map(|message| match message {
+                            Sent::Tool(results) => Some(results),
+                            _ => None,
+                        })
+                        .flatten();
+                    assert!(
+                        results
+                            .map(|result| (result.call_id.as_str(), result.is_error))
+                            .eq([("edit", false), ("sibling", false)])
+                    );
                 }
             }
-            let script = results
-                .iter()
-                .find(|result| result.call_id == "scripted")
-                .unwrap();
-            let value = &script.result["result"]["value"];
-            assert_eq!(value["before"]["result"]["items"], json!(reconciled));
-            assert_eq!(value["after"]["result"]["items"], json!(scripted));
+            shutdown_session(session).await;
         }
-        shutdown_session(session).await;
+    }
+
+    /// A redirect can win the held turn or start the next one after cancellation.
+    /// Either way the summary must see both the edit and the redirect.
+    #[tokio::test]
+    async fn deferred_compaction_follows_the_redirect_of_a_held_turn() {
+        use crate::agent::queue::tests::{queued, texts};
+        use skyhook_display::{job::JobState, session::TodoStatus};
+
+        for cancel in [false, true] {
+            let edited = todo("Inspect queue", TodoStatus::Completed);
+            let edit = tool_call(1, "edit", "todo", json!({"items": [edited]}));
+            let calls = response(vec![delegation("child", 0), edit]);
+            let (_root, provider, session) = stepped_session([
+                Step::new(with_usage(calls, &[threshold_usage()])),
+                Step::new(Vec::new()).midstream(),
+                Step::new(answer(summary_json().to_string())),
+                Step::new(answer("redirected")),
+            ])
+            .await;
+            let parent = spawn_prompt(&session, "delegate");
+            provider.held(1).await;
+            job_found(&session, &session.root, |job| {
+                job.spec.tool == "todo" && job.state == JobState::Completed
+            })
+            .await;
+            assert_eq!(session.interrupt().await, 2);
+            assert_eq!(turn(&session, &session.root), Turn::Held);
+            if cancel {
+                let child =
+                    job_found(&session, &session.root, |job| job.spec.tool == "agent").await;
+                session.runtime.jobs.cancel(child).await.unwrap();
+                until(&session, child, |job| job.state == JobState::Cancelled).await;
+            }
+            let redirect = queued("test:redirect", vec![], None);
+            bounded(enqueue_prompts(&session, vec![redirect]))
+                .await
+                .unwrap();
+            let summary = provider.request(2).await;
+            assert!(request_runtime_state(&summary).contains("Inspect queue"));
+            assert_eq!(texts(summary.messages()), ["test:redirect"]);
+            assert_eq!(
+                texts(provider.request(3).await.messages()),
+                ["test:redirect"]
+            );
+            match bounded(parent).await.unwrap() {
+                Err(HarnessError::Interrupted) if cancel => {}
+                answer => assert_eq!(answer.unwrap(), "redirected"),
+            }
+            session.shutdown().await.unwrap();
+        }
     }
 
     /// A failed pre-tool compaction closes each of its response's calls with its own
@@ -944,7 +1076,6 @@ mod tests {
         let provider = scripted_provider(&requests, steps);
         let harness = test_harness(root.path(), &sessions, provider).await;
         let session = harness.new_session(new_id()).await.unwrap();
-        seed_history(&session, 6_000).await;
         assert_matches!(
             session.prompt("Run the tools.").await,
             Err(HarnessError::Refused(_))
@@ -1020,10 +1151,7 @@ mod tests {
         let script = Script::new(steps, &requests);
         let harness =
             test_harness(root.path(), &root.path().join("sessions"), script.clone()).await;
-        let session = ephemeral_session(&harness).await;
-        if compacting {
-            seed_history(&session, 6_000).await;
-        }
+        let session = open_session(&harness).await;
         let lands: fn(&SessionEvent) -> bool = match compacting {
             true => |event| matches!(event, SessionEvent::Compaction { .. }),
             false => |_| true,
@@ -1052,11 +1180,7 @@ mod tests {
             Step::new(answer("answer")).midstream(),
             Step::new(Vec::new()).midstream(),
         ];
-        let provider = Script::new(steps, &Requests::default());
-        let root = tempfile::tempdir().unwrap();
-        let sessions = root.path().join("sessions");
-        let harness = test_harness(root.path(), &sessions, provider.clone()).await;
-        let session = ephemeral_session(&harness).await;
+        let (_root, provider, session) = stepped_session(steps).await;
         let prompt = spawn_prompt(&session, "task");
         provider.held(0).await;
         // A host call's child holds the streaming root.
@@ -1094,7 +1218,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let sessions = root.path().join("sessions");
             let harness = test_harness(root.path(), &sessions, script.clone()).await;
-            let session = ephemeral_session(&harness).await;
+            let session = open_session(&harness).await;
             let store = session.runtime.store.clone();
             let agent = match tree {
                 true => spawned_child(&session).await.0,
@@ -1227,7 +1351,7 @@ mod tests {
             profile.state_mode = mode;
             let harness = Harness::new(serving(root.path(), provider, [("test", profile)]));
             let harness = harness.await.unwrap();
-            let session = ephemeral_session(&harness).await;
+            let session = open_session(&harness).await;
             assert_eq!(session.prompt("Run the tool.").await.unwrap(), "done");
             let captured = requests.lock().unwrap().clone();
             assert_eq!(
@@ -1264,52 +1388,45 @@ mod tests {
         }
     }
 
-    /// An answered turn goes on only for work the session lets it take: one that
-    /// runs on in a session an interrupt paused leaves what became pending
-    /// during its answer for the next request.
+    fn assistant_committed(event: &SessionEvent) -> bool {
+        matches!(
+            event,
+            SessionEvent::MessageCommitted {
+                message: Message::Assistant(_)
+            }
+        )
+    }
+
+    /// An interrupt just behind an answer stops the pending delivery, not the
+    /// answer. The turn must not rejoin for it while the session is paused.
     #[tokio::test]
-    async fn a_turn_running_on_while_paused_leaves_deliveries_at_its_answer() {
-        let child = json!({"prompt": "child task", "depth": 0});
+    async fn an_interrupt_at_the_answer_leaves_deliveries_for_the_next_prompt() {
         let steps = [
-            Step::new(response(vec![tool_call(0, "agent-0", "agent", child)])),
-            Step::new(Vec::new()).midstream(),
             Step::new(answer("done")).gated(),
             Step::new(answer("again")),
         ];
-        let provider = Script::new(steps, &Requests::default());
-        let root = tempfile::tempdir().unwrap();
-        let sessions = root.path().join("sessions");
-        let harness = test_harness(root.path(), &sessions, provider.clone()).await;
-        let session = ephemeral_session(&harness).await;
-        let parent = spawn_prompt(&session, "delegate");
-        provider.request(1).await;
-        root_waiting(&session).await;
-        assert_eq!(session.interrupt().await, 2);
-        // Cancelling the held child lets the root run on, the session still paused.
-        let job = session.runtime.jobs.list(&session.root).await.unwrap()[0].id;
-        session.runtime.jobs.cancel(job).await.unwrap();
-        provider.request(2).await;
-        let arguments = json!({"source": "return 1", "bg": true});
-        let executor = session.runtime.executor();
-        let script = executor.execute(session.root.clone(), "script", arguments, None);
-        let script = script.await.unwrap().job;
-        bounded(session.runtime.jobs.wait_settled(script))
-            .await
-            .unwrap();
-        provider.release(2);
-        assert_eq!(bounded(parent).await.unwrap().unwrap(), "done");
+        let (_root, provider, session) = stepped_session(steps).await;
+        let prompt = spawn_prompt(&session, "start");
+        provider.request(0).await;
+        crate::agent::wait::tests::complete_background(&session, &session.root, "late-output")
+            .await;
+        let interrupted = interrupt_on(&session, &session.root, assistant_committed).await;
+        provider.release(0);
+        assert_eq!(bounded(interrupted).await, 1);
+        assert_eq!(bounded(prompt).await.unwrap().unwrap(), "done");
         assert!(pending(&session, &session.root));
-        assert!(!provider.requested_from(3));
+        assert!(!provider.requested_from(1));
+
+        assert_eq!(bounded(session.prompt("next")).await.unwrap(), "again");
+        let next = rendered(&provider.request(1).await);
+        assert_eq!(next.matches("late-output").count(), 1, "{next}");
         session.shutdown().await.unwrap();
     }
 
-    /// A call's result commits with the acknowledgement of the outcome it
-    /// reports. One that never commits, as when the process dies between them,
-    /// leaves the outcome for delivery once the session reopens; one that
-    /// commits is not reported again. A `jobs` read is acknowledged with its own
-    /// finish: cut off from its result, reopening delivers the read once, in its
-    /// outcome, and never the outcome it read again. A call denied before it
-    /// starts reports its job's end as its result too.
+    /// A result and its claim commit together. Even if the journal fails just
+    /// before that commit, the next request sees the saved result once. A
+    /// successful inspection returns its target's saved view, not a new view
+    /// wrapping it, and acknowledges the target with its own finish.
     #[tokio::test]
     async fn a_result_acknowledges_the_outcome_it_reports_as_it_commits() {
         use crate::tool::policy::PolicyDecision;
@@ -1317,6 +1434,7 @@ mod tests {
         let cases = [
             (false, true, Completed),
             (false, false, Completed),
+            (true, true, Completed),
             (true, false, Completed),
             (false, true, Failed),
             (false, false, Failed),
@@ -1340,7 +1458,7 @@ mod tests {
             let mut config = test_config(root.path(), &sessions, provider.clone(), false);
             if ends == Failed {
                 config.policy =
-                    crate::tests::RecordingPolicy::deciding(|_| PolicyDecision::refused());
+                    crate::tests::RecordingPolicy::deciding(|_| PolicyDecision::refused(None));
             }
             let harness = Harness::new(config).await.unwrap();
             let session = harness.new_session(new_id()).await.unwrap();
@@ -1367,13 +1485,39 @@ mod tests {
             assert_eq!(session.close().await.is_ok(), commits);
             let resumed = harness.resume_session(id).await.unwrap();
             resumed.running().await.unwrap();
-            let receipt = resumed.runtime.jobs.pending_delivery(&resumed.root);
-            let receipt = receipt.await.unwrap();
-            let pending =
-                (receipt.envelopes().iter()).map(|job| (job.spec.tool.as_str(), job.state));
-            let expected = (!commits).then_some((tool, ends));
-            assert_eq!(pending.collect::<Vec<_>>(), Vec::from_iter(expected));
-            drop(receipt);
+            assert!(!pending(&resumed, &resumed.root));
+            if !commits {
+                assert_eq!(bounded(continue_turn(&resumed)).await.unwrap(), "done");
+            }
+            let next = {
+                let calls = requests.lock().unwrap();
+                assert_eq!(calls.len(), 2);
+                calls[1].clone()
+            };
+            let results = next
+                .messages()
+                .flat_map(|message| match message {
+                    Sent::Tool(results) => results.as_slice(),
+                    _ => &[],
+                })
+                .collect::<Vec<_>>();
+            let [result] = results.as_slice() else {
+                panic!("{results:?}")
+            };
+            assert_eq!(result.name, tool);
+            assert_eq!(result.is_error, ends == Failed);
+            if reads {
+                assert_eq!(result.result["id"], 1);
+                assert_eq!(result.result["result"]["value"], 1);
+            } else if ends == Failed {
+                assert_eq!(result.result["meta"]["code"], "permission_denied");
+            } else {
+                assert_eq!(result.result["result"]["exit"]["code"], 0);
+            }
+            let records = resumed.runtime.store.records();
+            let jobs = count!(&records, SessionEvent::JobCreated { .. });
+            assert_eq!(jobs, 1 + usize::from(reads));
+            assert_eq!(count!(&records, SessionEvent::JobClaimed { .. }), jobs);
             shutdown_session(resumed).await;
         }
     }
@@ -1392,16 +1536,7 @@ mod tests {
         let provider = scripted_provider(&requests, [final_answer, summary, answer("next")]);
         let harness = test_harness(root.path(), &root.path().join("sessions"), provider).await;
         let session = harness.new_session(new_id()).await.unwrap();
-        seed_history(&session, 6_000).await;
-        let answered: fn(&SessionEvent) -> bool = |event| {
-            matches!(
-                event,
-                SessionEvent::MessageCommitted {
-                    message: Message::Assistant(_)
-                }
-            )
-        };
-        let interrupted = interrupt_on(&session, &session.root, answered).await;
+        let interrupted = interrupt_on(&session, &session.root, assistant_committed).await;
         let prompt = spawn_prompt(&session, "Finish.");
         assert_eq!(bounded(interrupted).await, 0);
         assert_eq!(bounded(prompt).await.unwrap().unwrap(), "original final");
@@ -1426,7 +1561,7 @@ mod tests {
         let expected = [ModelPurpose::Agent, ModelPurpose::Compaction];
         assert_eq!(purposes(&records), expected);
 
-        assert_eq!(bounded(session.continue_turn()).await.unwrap(), "next");
+        assert_eq!(bounded(continue_turn(&session)).await.unwrap(), "next");
         let records = session.runtime.store.records();
         let found = purposes(&records);
         let expected = [
@@ -1493,7 +1628,6 @@ mod tests {
             with_usage(answer("done"), &snapshots),
         ];
         let (_root, _, session) = scripted_session(responses).await;
-        seed_history(&session, 6_000).await;
         assert_eq!(session.prompt("Run then finish.").await.unwrap(), "done");
         let records = session.runtime.store.records();
         let found = purposes(&records);

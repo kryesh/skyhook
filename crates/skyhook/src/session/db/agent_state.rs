@@ -5,11 +5,9 @@ use std::collections::HashMap;
 use libsql::Row;
 
 use super::{
-    Db, DbResult, Encoder, corrupt,
-    decode::*,
-    optional_enum_column, params,
-    requests::{failure_at, reported_at},
+    Db, DbResult, Encoder, corrupt, decode::*, optional_enum_column, params, requests::reported_at,
 };
+use crate::db::failure_at;
 use crate::session::agent_state::{AgentState, Decided, Last, LastKind, Marked, Rows};
 use skyhook_display::identity::AgentId;
 use skyhook_display::{
@@ -70,7 +68,7 @@ impl Encoder {
         rows: &Rows,
         ledger: &ResidentLedger,
     ) -> DbResult<()> {
-        super::requests::write_requests(db, &rows.requests)?;
+        self.write_requests(db, &rows.requests)?;
         for (agent, state) in &rows.agents {
             let row = self.agent(db, agent)?;
             let last = (state.last.as_ref()).map(|last| last.value.kind());
@@ -80,9 +78,9 @@ impl Encoder {
                 "INSERT OR REPLACE INTO agent_state (agent, profiled, granted, todos, checkpoint, \
                    request, awaiting, occupancy, gauged, last, last_entry, outcome, outcome_entry, \
                    turn, ended, finished, finished_entry, input_tokens, cached_input_tokens, \
-                   cache_write_input_tokens, output_tokens, host_events) \
+                   cache_write_input_tokens, output_tokens, host_events, roots, tools) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                   ?17, ?18, ?19, ?20, ?21, ?22)",
+                   ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
                 params![
                     row,
                     state.profiled,
@@ -105,7 +103,9 @@ impl Encoder {
                     usage.cached_input_tokens,
                     usage.cache_write_input_tokens,
                     usage.output_tokens,
-                    state.host_events.map(|(message, _)| message)
+                    state.host_events.map(|(message, _)| message),
+                    state.jobs.roots,
+                    state.jobs.tools
                 ],
             )?;
         }
@@ -154,14 +154,15 @@ pub(in crate::session) fn agent_states(
          JOIN agent_capability c ON c.entry = s.granted",
         |row| parsed(row.get(1)?),
     )?;
-    let rows = db.query(
+    let mut states = HashMap::with_capacity(agents.len());
+    db.scan(
         "SELECT s.agent, a.available_depth, s.profiled, s.granted, s.todos, s.checkpoint, \
            s.occupancy, o.reported, o.reported_input_tokens, o.reported_cached_input_tokens, \
            o.reported_cache_write_input_tokens, o.reported_output_tokens, s.gauged, s.last, \
            lf.failure, lf.provider, lf.detail, s.last_entry, l.created_millis, s.outcome, \
            xf.failure, xf.provider, xf.detail, s.outcome_entry, x.created_millis, s.turn, \
            s.ended, s.finished, s.finished_entry, s.input_tokens, s.cached_input_tokens, \
-           s.cache_write_input_tokens, s.output_tokens, s.host_events, \
+           s.cache_write_input_tokens, s.output_tokens, s.host_events, s.roots, s.tools, \
            (SELECT h.cursor FROM message_commit hm JOIN user_part hp ON hp.message = hm.message \
              JOIN user_part_job_event h ON h.part = hp.id AND h.kind = 'host' \
              WHERE hm.entry = s.host_events) \
@@ -179,14 +180,16 @@ pub(in crate::session) fn agent_states(
                 Some(request) => Some((request, reported_at(row, 7)?.ok_or_else(unreported)?)),
                 None => None,
             };
+            let id = row.get::<i64>(0)?;
+            let granted = capabilities.remove(&id).unwrap_or_default();
             let state = AgentState {
                 profiled: sequence(row.get(2)?),
                 granted: sequence(row.get(3)?),
-                capabilities: Default::default(),
+                capabilities: granted.into_iter().collect(),
                 available_depth: usize::try_from(row.get::<i64>(1)?).unwrap_or_default(),
                 todos: optional(4)?,
                 checkpoint: optional(5)?,
-                host_events: match (optional(33)?, row.get::<Option<i64>>(34)?) {
+                host_events: match (optional(33)?, row.get::<Option<i64>>(36)?) {
                     (Some(message), Some(through)) => Some((
                         message,
                         HostCursor::try_from(through)
@@ -208,17 +211,16 @@ pub(in crate::session) fn agent_states(
                     cache_write_input_tokens: u64_of(row.get(31)?),
                     output_tokens: u64_of(row.get(32)?),
                 },
+                jobs: skyhook_display::session::JobTally {
+                    roots: u64_of(row.get(34)?),
+                    tools: u64_of(row.get(35)?),
+                },
             };
-            Ok((row.get::<i64>(0)?, state))
+            let agent = agents.get(&id).cloned();
+            let agent = agent.ok_or_else(|| corrupt("an agent's state names no agent"))?;
+            states.insert(agent, state);
+            DbResult::Ok(std::ops::ControlFlow::Continue(()))
         },
     )?;
-    (rows.into_iter())
-        .map(|(row, mut state)| {
-            let agent = agents.get(&row).cloned();
-            let agent = agent.ok_or_else(|| corrupt("an agent's state names no agent"))?;
-            let granted = capabilities.remove(&row).unwrap_or_default();
-            state.capabilities = granted.into_iter().collect();
-            Ok((agent, state))
-        })
-        .collect()
+    Ok(states)
 }

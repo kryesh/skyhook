@@ -11,16 +11,23 @@ use crate::{
     session::Schema,
 };
 use skyhook_base::decode::{Decode, Fields, Layer};
+use skyhook_display::config::effective::{Delegated, Shared};
+use skyhook_display::config::row::Row;
 use skyhook_display::identity::{AgentId, SessionId};
 use skyhook_display::product::form::{ScopeForm, ScopeReply};
 use skyhook_display::product::page::{Disclosed, Page};
-use skyhook_display::product::{Profile, RootMode, Rooting};
+use skyhook_display::product::{Presentation, Profile, RootMode, Rooting};
 use skyhook_display::session::{HostCursor, HostEvent};
 use skyhook_display::tool::policy::Requires;
 use std::{future::Future, path::Path, pin::Pin, sync::Arc};
 
 /// A product failure, displayed by the host with terminal controls escaped.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+/// What a view an extension does not offer is read as.
+pub fn unoffered() -> Error {
+    "view is not available".into()
+}
+
 /// Object-safe asynchronous session work.
 pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 
@@ -53,11 +60,32 @@ pub trait Settings: Decode + Fields + Default + Send + 'static {
     fn check(&self) -> Vec<Refused> {
         Vec::new()
     }
+
+    /// What an account reads of `row`, an entry of the system's layer, of settings that
+    /// hold that row alone: what the product's sessions run with of it, where that is more
+    /// than its name. Only what its sessions run with may be shown, never a credential nor
+    /// where one is read from.
+    fn shared(&self, _row: &Row) -> Shared {
+        Shared::Named
+    }
+
+    /// The delegation the settings make for sessions launched from `config`, where the
+    /// product's [profile](Product::profile) declares one, as [`Product::configure`] gives
+    /// them it.
+    fn delegation(&self, _config: &Config) -> Option<Delegated> {
+        None
+    }
 }
 
 #[derive(Debug, Default, Decode)]
 pub struct NoSettings {}
 impl Settings for NoSettings {}
+
+/// The schema `product`'s sessions are hosted with: its tables, presented as its profile
+/// says. Every schema of a product's sessions is this one ([`Hosted::schema`]).
+pub fn schema<P: Product + ?Sized>(product: &P) -> Schema {
+    product.tables().presented(product.profile().presentation)
+}
 
 /// A product resolves its configuration before runtime admission.
 ///
@@ -70,10 +98,10 @@ pub trait Product: Send + Sync + 'static {
 
     fn profile(&self) -> Profile;
 
-    /// The schema of every session this product creates, with any tables of its own.
-    /// A session of another schema, another product's or one of another build's, is
-    /// neither listed nor resumed.
-    fn schema(&self) -> Schema {
+    /// The journal and any tables this product adds to each session. [`Hosted::schema`]
+    /// takes the session's presentation from the product's profile. A session of this
+    /// product in a supported older format is upgraded on resume, not on listing.
+    fn tables(&self) -> Schema {
         Schema::JOURNAL
     }
 
@@ -156,6 +184,9 @@ impl Product for Skyhook {
             rooting: Rooting::Workspace,
             capabilities: Vec::new(),
             required: Requires::none(),
+            badge: None,
+            presentation: Presentation::Workbench,
+            delegation: None,
         }
     }
 }
@@ -163,7 +194,7 @@ impl Product for Skyhook {
 /// Shared process configuration, preparing a separate extension for each session.
 ///
 /// A resumed session's resources are its own: tables the product keeps in its sessions
-/// (see [`Product::schema`]) reach tools through their context and the extension through
+/// (see [`Product::tables`]) reach tools through their context and the extension through
 /// the session it is handed.
 pub trait SessionFactory: Send + Sync + 'static {
     /// The scope a new session's draft is written with: shown above the conversation
@@ -208,7 +239,7 @@ pub trait SessionExtension: Send + Sync + 'static {
         _session: SessionHandle,
         _open: Disclosed,
     ) -> HookFuture<'_, Arc<Page>> {
-        Box::pin(async { Err("view is not available".into()) })
+        Box::pin(async { Err(unoffered()) })
     }
 
     /// Set up what the session runs with, and recover what an interrupted setup left
@@ -217,7 +248,8 @@ pub trait SessionExtension: Send + Sync + 'static {
     /// `session`, or a clone of it, run at once. A session only viewed never reaches it, and
     /// its product tables refuse every write. A failure refuses the call that ran it, a
     /// new session's `Begin` or the call that activated a reopened one, and the next
-    /// such call runs it again.
+    /// such call runs it again; or the opening that carried a new session's first message,
+    /// which then leaves nothing of the session.
     fn opened<'a>(
         &'a self,
         _session: &'a SessionHandle,

@@ -1,0 +1,6 @@
+/* SectionLabel */
+.section-label {
+  margin: 0; font-family: var(--sk-font-body); font-size: var(--sk-text-label); font-weight: 600;
+  line-height: var(--sk-leading-body); letter-spacing: var(--sk-tracking-label); text-transform: uppercase;
+}
+.section-label-plain { white-space: nowrap; }

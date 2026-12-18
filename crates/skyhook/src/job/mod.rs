@@ -13,6 +13,7 @@ use crate::{
     tool::{ToolError, ToolOutput},
 };
 use skyhook_base::enums::Kinds;
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::job::{
     AgentMessage, AgentProgress, Ended, Invocation, JobEnd, JobEnvelope, JobName, JobRole, JobSpec,
@@ -26,7 +27,6 @@ use skyhook_display::{
 use skyhook_media::ImageRef;
 use skyhook_tools::diagnostic::{Diagnostic, PartialDiagnostic};
 use skyhook_tools::target::ExecutionLocation;
-use skyhook_worker::job::JobId;
 
 mod cancellation;
 mod delivery;
@@ -45,25 +45,22 @@ mod supervisor;
 pub(super) mod views;
 
 pub(crate) use cancellation::CancelScope;
-pub(crate) use delivery::{Delivery, Notification};
+pub(crate) use delivery::Delivery;
 use entry::{
-    Answer, CancelState, Child, DeliveryState, Finished, JobChange, JobFacts, JobHandles, Live,
-    Phase, Queued, Rejected, RoleState, Stamps, Start, addressed,
+    Answer, Attached, CancelState, Changing, Child, DeliveryState, Finished, JobChange, JobFacts,
+    Live, Phase, Queued, Rejected, RoleState, Stamps, Start, addressed,
 };
-pub(crate) use entry::{AnswerKind, AskPhase, Run, WaitFloor};
+pub(crate) use entry::{AnswerKind, AskPhase, Changes, Run, WaitFloor};
 pub use error::{InputUnavailableReason, JobError};
 use index::Lookup;
 pub(crate) use index::issuing::Issuing;
 pub(crate) use index::{JobSeeds, Jobs};
-pub(crate) use input::Concluding;
+pub(crate) use input::{Concluding, Mailbox};
 pub(crate) use lifecycle::woken;
 pub use output::{OutputArgs as JobOutputQuery, OutputSelection, PageLimit, PresentedOutput};
-pub use pages::JobScope;
-pub(crate) use persistence::{ChildStatus, JobStatus, Settled};
+pub(crate) use persistence::{ChildStatus, JobStatus, Recovered, Settled};
 pub(crate) use questions::Asked;
-use questions::Asking;
-#[cfg(test)]
-pub(crate) use supervisor::JobWorker;
+use questions::{Asking, Unasked, Unrouted};
 pub(crate) use supervisor::Supervisor;
 pub use supervisor::{JobLease, stage};
 pub(crate) use views::{Waiting, release_records, unpresentable_view};
@@ -93,6 +90,8 @@ pub struct ChildReply {
 #[derive(Clone)]
 pub enum Completion {
     Output(ToolOutput),
+    /// The view an inspection has already prepared for its caller.
+    Inspection(Box<PresentedOutput>),
     /// A child agent's final reply: its result saves it after the replies
     /// before it that its foreground call carries.
     Reply(String),
@@ -103,6 +102,7 @@ impl Completion {
     fn saved(self, messages: Vec<ChildReply>) -> ToolOutput {
         match self {
             Self::Output(output) => output,
+            Self::Inspection(view) => view.into_output(),
             Self::Reply(reply) => {
                 let result = ChildResult { messages, reply };
                 ToolOutput::new(serde_json::to_value(result).expect("a child result serializes"))
@@ -220,7 +220,7 @@ pub(crate) type Relaunch = Arc<
 pub(crate) type ResumeHandler = Arc<
     dyn Fn(
             Option<Value>,
-            mpsc::Receiver<Value>,
+            Mailbox,
         )
             -> futures_util::future::BoxFuture<'static, Result<Completion, crate::tool::ToolError>>
         + Send
@@ -367,6 +367,8 @@ pub(crate) mod tests {
 
     pub(crate) use super::cancellation::CANCELLATION_GRACE;
 
+    pub(crate) use super::supervisor::JobWorker;
+
     pub(super) async fn runtime() -> (tempfile::TempDir, JobManager, AgentId) {
         let runtime = crate::tests::TestRuntime::new().await;
         (runtime.root, runtime.jobs, runtime.agent)
@@ -412,9 +414,9 @@ pub(crate) mod tests {
 
     /// A resume handler that takes one input, then completes.
     pub(crate) fn resumes() -> ResumeHandler {
-        Arc::new(|_, mut input| {
+        Arc::new(|_, input| {
             Box::pin(async move {
-                input.recv().await;
+                input.lock().await.recv().await;
                 Ok(Completion::Reply("done".to_owned()))
             })
         })
@@ -427,7 +429,10 @@ pub(crate) mod tests {
         let plan = move |state: &CoreState| {
             let (running, restart) = manager.continue_resumable(state);
             let restarted = (running.iter()).filter_map(|(_, event)| match event {
-                SessionEvent::JobStateChanged { job, .. } => Some(*job),
+                SessionEvent::JobStateChanged {
+                    job,
+                    state: JobTransition::Running,
+                } => Some(*job),
                 _ => None,
             });
             let mut restarted: Vec<_> = restarted.collect();
@@ -455,13 +460,6 @@ pub(crate) mod tests {
             |_: &CoreState| Ok::<_, SessionError>(Plan::journal(interrupted).saving(outputs));
         store.commit(Command::Activate, settle).await.unwrap();
         jobs
-    }
-
-    /// A parent notification presenting `events`.
-    pub(super) fn job_events(events: Vec<skyhook_display::session::JobEvent>) -> Message {
-        Message::User(vec![skyhook_display::session::UserPart::JobEvents {
-            events,
-        }])
     }
 
     /// A one-question batch titled `header`.
@@ -539,186 +537,6 @@ pub(crate) mod tests {
             .into_iter()
             .map(|reply| reply.text)
             .collect()
-    }
-
-    /// A job's view as a notification presents it, with no result or metadata.
-    pub(super) fn job_view(job: JobId, state: JobState) -> skyhook_display::session::JobEvent {
-        skyhook_display::session::JobEvent::Job(Box::new(JobView {
-            id: Some(job),
-            state: Some(state),
-            result: None,
-            error: None,
-            meta: None,
-            presentation: None,
-        }))
-    }
-
-    /// Every phase change a job admits or rejects, with the effects the journaled
-    /// change carries when it is applied.
-    #[test]
-    fn changes_admit_only_lifecycle_order_and_cancel_interruptions() {
-        use JobChange::{Advance, Ask, Finish};
-        use JobTransition::{Pending, Running, WaitingInput};
-        let finished = |end| {
-            Box::new(Finished {
-                end,
-                images: Vec::new(),
-                diagnostic: None,
-            })
-        };
-        let agent = AgentId::root(skyhook_display::identity::SessionId::generate().unwrap());
-        let id = JobId::new(1).unwrap();
-        let created = crate::session::tests::job_created(id, JobRole::Agent);
-        // Applies a change as the journal does, when the phase admits it.
-        let apply = |entry: &mut JobFacts, stamps: &Stamps, change: &JobChange| {
-            entry.admits(change.step()).ok()?;
-            let (_, journaled) = JobChange::of(&change.event(id)).unwrap();
-            entry.enter(journaled, stamps);
-            Some(())
-        };
-        let at = |changes: &[JobChange]| {
-            let mut jobs = Jobs::default();
-            (jobs.apply(&crate::session::tests::record(&agent, 1, created.clone()))).unwrap();
-            jobs.modify(id, |entry, stamps| {
-                for change in changes {
-                    apply(entry, stamps, change).expect("fixture prefix is legal");
-                }
-            });
-            jobs
-        };
-        let running = [Advance(Pending), Advance(Running)];
-        let waiting = [Advance(Pending), Advance(Running), Ask(Asking::default())];
-        let interrupted = [
-            Advance(Pending),
-            Advance(Running),
-            Finish(finished(JobEnd::Interrupted)),
-        ];
-        let completed = [
-            Advance(Pending),
-            Advance(Running),
-            Finish(finished(JobEnd::Completed)),
-        ];
-        let cancelled = [
-            Advance(Pending),
-            Advance(Running),
-            Finish(finished(JobEnd::Cancelled)),
-        ];
-        let cases: Vec<(&str, &[JobChange], JobChange, Option<JobState>)> = vec![
-            (
-                "queued approval",
-                &[],
-                Advance(Pending),
-                Some(JobState::Pending),
-            ),
-            ("queued running", &[], Advance(Running), None),
-            ("queued question", &[], Ask(Asking::default()), None),
-            (
-                "queued finish",
-                &[],
-                Finish(finished(JobEnd::Failed)),
-                Some(JobState::Failed),
-            ),
-            ("running again", &running, Advance(Running), None),
-            (
-                "running approval",
-                &running,
-                Advance(Pending),
-                Some(JobState::Pending),
-            ),
-            (
-                "running question",
-                &running,
-                Ask(Asking::default()),
-                Some(JobState::WaitingInput),
-            ),
-            (
-                "waiting refresh",
-                &waiting,
-                Ask(Asking::default()),
-                Some(JobState::WaitingInput),
-            ),
-            (
-                "waiting replay",
-                &waiting,
-                Advance(WaitingInput),
-                Some(JobState::WaitingInput),
-            ),
-            (
-                "waiting resume",
-                &waiting,
-                Advance(Running),
-                Some(JobState::Running),
-            ),
-            (
-                "waiting finish",
-                &waiting,
-                Finish(finished(JobEnd::Completed)),
-                Some(JobState::Completed),
-            ),
-            (
-                "completed restart",
-                &completed,
-                Advance(Running),
-                Some(JobState::Running),
-            ),
-            (
-                "completed finish",
-                &completed,
-                Finish(finished(JobEnd::Failed)),
-                None,
-            ),
-            (
-                "interrupted cancel",
-                &interrupted,
-                Finish(finished(JobEnd::Cancelled)),
-                Some(JobState::Cancelled),
-            ),
-            (
-                "interrupted finish",
-                &interrupted,
-                Finish(finished(JobEnd::Completed)),
-                None,
-            ),
-            (
-                "interrupted restart",
-                &interrupted,
-                Advance(Running),
-                Some(JobState::Running),
-            ),
-            (
-                "cancelled restart",
-                &cancelled,
-                Advance(Running),
-                Some(JobState::Running),
-            ),
-            (
-                "cancelled finish",
-                &cancelled,
-                Finish(finished(JobEnd::Interrupted)),
-                None,
-            ),
-        ];
-        for (case, prefix, change, expected) in cases {
-            at(prefix).modify(id, |entry, stamps| {
-                let before = entry.state();
-                let applied = apply(entry, stamps, &change);
-                assert_eq!(applied.is_some(), expected.is_some(), "{case}");
-                assert_eq!(entry.state(), expected.unwrap_or(before), "{case}");
-            });
-        }
-        // A restart reports through delivery unless the interruption kept its waiter.
-        for (case, prefix, change, background) in [
-            ("completed", &completed[..], Advance(Running), true),
-            ("interrupted", &interrupted[..], Advance(Running), false),
-        ] {
-            at(prefix).modify(id, |entry, stamps| {
-                entry.background = false;
-                entry.acknowledge();
-                apply(entry, stamps, &change).unwrap();
-                assert_eq!(entry.background, background, "{case}");
-                assert!(entry.unacknowledged(), "{case}");
-            });
-        }
     }
 
     /// A job's envelope and the result its run saved.

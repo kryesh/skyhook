@@ -9,7 +9,7 @@ use std::{
 
 use indexmap::{IndexMap, IndexSet};
 
-use super::{Context, Decode, Node, Number, Segment, Value};
+use super::{Context, Decode, Node, Null, Number, Reach, Segment, Shape, Value};
 
 impl Decode for bool {
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
@@ -20,6 +20,10 @@ impl Decode for bool {
                 None
             }
         }
+    }
+
+    fn describe(_: Reach) -> Shape {
+        Shape::Bool
     }
 }
 
@@ -33,11 +37,19 @@ impl Decode for String {
             }
         }
     }
+
+    fn describe(_: Reach) -> Shape {
+        Shape::Text
+    }
 }
 
 impl Decode for PathBuf {
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         String::decode(node, cx).map(Self::from)
+    }
+
+    fn describe(_: Reach) -> Shape {
+        Shape::Text
     }
 }
 
@@ -61,6 +73,10 @@ macro_rules! unsigned {
                 };
                 Self::try_from(value).map_err(|_| refused(cx)).ok()
             }
+
+            fn describe(_: Reach) -> Shape {
+                Shape::Integer { min: 0, max: Self::MAX as u64 }
+            }
         }
     )+};
 }
@@ -83,44 +99,20 @@ macro_rules! nonzero {
                     None
                 })
             }
+
+            fn describe(_: Reach) -> Shape {
+                Shape::Integer { min: 1, max: <$type>::MAX.get().into() }
+            }
         }
     )+};
 }
 
 nonzero!(NonZeroU16, NonZeroU64);
 
-impl Decode for i64 {
-    fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
-        match node.value {
-            Value::Number(Number::Signed(value)) => Some(value),
-            Value::Number(Number::Unsigned(value)) if i64::try_from(value).is_ok() => {
-                Some(value as i64)
-            }
-            _ => {
-                cx.expected(node, "an integer");
-                None
-            }
-        }
-    }
-}
-
-impl Decode for f64 {
-    fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
-        match node.value {
-            Value::Number(Number::Float(value)) => Some(value),
-            Value::Number(Number::Signed(value)) => Some(value as f64),
-            Value::Number(Number::Unsigned(value)) => Some(value as f64),
-            _ => {
-                cx.expected(node, "a number");
-                None
-            }
-        }
-    }
-}
-
 /// Null decodes as nothing, as leaving the field out does.
 impl<T: Decode> Decode for Option<T> {
     const NAMED: bool = T::NAMED;
+    const NULL: Null = Null::LeftOut;
 
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         match node.value {
@@ -131,6 +123,10 @@ impl<T: Decode> Decode for Option<T> {
 
     fn absent() -> Option<Self> {
         Some(None)
+    }
+
+    fn describe(reach: Reach) -> Shape {
+        T::describe(reach)
     }
 }
 
@@ -152,17 +148,32 @@ impl<T: Decode> Decode for Vec<T> {
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         items(node, cx)
     }
+
+    fn describe(reach: Reach) -> Shape {
+        Shape::List {
+            item: Box::new(T::describe(reach)),
+            empty: true,
+        }
+    }
 }
 
 impl<T: Decode + Ord> Decode for BTreeSet<T> {
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         items(node, cx).map(Vec::into_iter).map(Iterator::collect)
     }
+
+    fn describe(reach: Reach) -> Shape {
+        Vec::<T>::describe(reach)
+    }
 }
 
 impl<T: Decode + Hash + Eq> Decode for IndexSet<T> {
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         items(node, cx).map(Vec::into_iter).map(Iterator::collect)
+    }
+
+    fn describe(reach: Reach) -> Shape {
+        Vec::<T>::describe(reach)
     }
 }
 
@@ -187,11 +198,30 @@ fn entries<K: Decode, V: Decode>(node: &Node, cx: &mut Context) -> Option<Vec<(K
     Some(decoded.flatten().collect())
 }
 
+/// A mapping of `V` by `K`, which says what each name names where it names another entry.
+fn described<K: Decode, V: Decode>(reach: Reach) -> Shape {
+    let names = match K::describe(reach) {
+        Shape::Names(names) => Some(names),
+        _ => None,
+    };
+    Shape::Map {
+        key: None,
+        names,
+        value: Box::new(V::describe(reach)),
+        ordered: false,
+        called: None,
+    }
+}
+
 impl<K: Decode + Hash + Eq, V: Decode> Decode for IndexMap<K, V> {
     const NAMED: bool = true;
 
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         entries(node, cx).map(Vec::into_iter).map(Iterator::collect)
+    }
+
+    fn describe(reach: Reach) -> Shape {
+        described::<K, V>(reach)
     }
 }
 
@@ -200,5 +230,9 @@ impl<K: Decode + Ord, V: Decode> Decode for BTreeMap<K, V> {
 
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         entries(node, cx).map(Vec::into_iter).map(Iterator::collect)
+    }
+
+    fn describe(reach: Reach) -> Shape {
+        described::<K, V>(reach)
     }
 }

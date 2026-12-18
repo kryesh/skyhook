@@ -6,14 +6,17 @@ use crate::{
     error::{AdmissionError, CallError},
     spec::{Call, ended},
 };
+use skyhook_base::files::Directories;
+use skyhook_base::path::TargetPath;
 use std::{collections::BTreeMap, num::NonZeroU64};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Bounded, OneOrMany, TimeoutSecs};
+use super::OneOrMany;
 use crate::path::{PathAccess, PathArgument};
+use skyhook_base::bounded::Bounded;
 use skyhook_worker::op::PathKind;
 
 mod entity;
@@ -25,10 +28,10 @@ mod validation;
 
 use progress::FetchProgress;
 use response::response_body;
-use skyhook_worker::diagnostic::{Operation, Subject};
+use skyhook_base::failure::{Operation, Subject};
 use skyhook_worker::{
     op,
-    op::{Redirect, RedirectPolicy},
+    op::{FetchedBody, Redirect, RedirectPolicy, SaveTo},
 };
 use validation::FetchPlan;
 
@@ -39,8 +42,8 @@ fn default_method() -> String {
 const fn default_timeout() -> Option<NonZeroU64> {
     NonZeroU64::new(30)
 }
-const fn default_connect_timeout() -> TimeoutSecs {
-    Bounded::new::<10>()
+const fn default_connect_timeout() -> NonZeroU64 {
+    NonZeroU64::new(10).unwrap()
 }
 const fn default_redirects() -> MaxRedirects {
     Bounded::new::<5>()
@@ -71,7 +74,7 @@ pub struct FetchArgs {
     timeout: Option<NonZeroU64>,
     /// Seconds
     #[serde(default = "default_connect_timeout")]
-    connect_timeout: TimeoutSecs,
+    connect_timeout: NonZeroU64,
     /// Decoded response bytes; excess fails
     max_bytes: Option<NonZeroU64>,
     #[serde(default)]
@@ -84,17 +87,6 @@ pub struct FetchArgs {
     insecure: bool,
 }
 
-// The file a response is saved to instead of returned, replacing an existing one
-// only with `overwrite`. Documentation here would become the argument's description.
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(inline)]
-pub(super) struct SaveTo {
-    path: op::TargetPath,
-    #[serde(default)]
-    overwrite: bool,
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum RequestBody {
@@ -102,7 +94,7 @@ pub(super) enum RequestBody {
     Json { value: Value },
     Form { fields: Vec<(String, String)> },
     Base64 { value: String },
-    File { path: op::TargetPath },
+    File { path: TargetPath },
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -182,7 +174,7 @@ enum ResponseBody {
     },
     /// The body in a file: at save_to, or a new one when it is over 4 MiB
     File {
-        path: op::TargetPath,
+        path: TargetPath,
         bytes: u64,
     },
     Empty,
@@ -192,6 +184,14 @@ enum ResponseBody {
 pub struct Fetch;
 
 impl Fetch {
+    /// Leave only bodies supplied directly in the call when files can't be read.
+    pub fn omit_upload(schema: &mut Value) {
+        schema["$defs"]["RequestBody"]["oneOf"]
+            .as_array_mut()
+            .expect("RequestBody is a tagged union")
+            .retain(|body| body["properties"]["kind"]["const"] != "file");
+    }
+
     /// The `save_to` argument, which the input schema leaves to whoever offers the
     /// tool to add where its caller may write.
     pub fn save_to_schema() -> Value {
@@ -217,7 +217,7 @@ impl TargetTool for Fetch {
 
     fn paths(plan: &mut FetchPlan) -> Vec<PathArgument<'_>> {
         let mut paths = Vec::new();
-        if let Output::Saved { path, .. } = &mut plan.output {
+        if let Some(SaveTo { path, .. }) = &mut plan.save_to {
             paths.push(PathArgument::new(path, PathAccess::Write, PathKind::Writable).exact());
         }
         if let Some(op::FetchBody::File { path }) = &mut plan.body {
@@ -239,16 +239,6 @@ impl TargetTool for Fetch {
             },
             op::FetchBody::File { path } => op::FetchBody::File { path: path.clone() },
         });
-        let output = match &plan.output {
-            Output::Inline(_) => op::FetchOutput::Return {
-                inline: call.spills().inline,
-                spill: call.spills().name("body"),
-            },
-            Output::Saved { path, overwrite } => op::FetchOutput::Save {
-                path: path.clone(),
-                overwrite: *overwrite,
-            },
-        };
         Ok(op::Fetch {
             url: plan.url.clone(),
             method: plan.method.clone(),
@@ -260,16 +250,24 @@ impl TargetTool for Fetch {
             max_redirects: plan.max_redirects,
             redirects: plan.redirects,
             include_headers: plan.include_headers,
-            output,
+            save_to: plan.save_to.clone(),
+            output: op::FetchOutput {
+                inline: call.spills().inline,
+                spill: call.spills().name("body"),
+            },
         })
     }
 
     async fn render<U: Into<CallError> + Send + 'static>(
-        FetchPlan { output, .. }: FetchPlan,
+        FetchPlan {
+            save_to,
+            output: format,
+            ..
+        }: FetchPlan,
         mut running: op::Running<op::Fetch, U>,
         call: &Call,
     ) -> Result<ProducedOutput, CallError> {
-        let mut progress = FetchProgress::new();
+        let mut progress = FetchProgress::new(save_to.as_ref());
         let mut received = Vec::new();
         loop {
             // The steps already told are taken before a cancellation, which names the
@@ -282,22 +280,22 @@ impl TargetTool for Fetch {
             match event {
                 None => break,
                 Some(op::FetchEvent::Step(step)) => progress.reach(step),
-                Some(op::FetchEvent::CreatedParents) => progress.parents = op::Directories::Created,
+                Some(op::FetchEvent::CreatedParents) => progress.parents = Directories::Created,
                 Some(op::FetchEvent::Body(chunk)) => received.extend_from_slice(&chunk),
             }
         }
         let fetched = ended(running).await?;
-        let fetched = fetched.map_err(|failure| progress.failure(failure.into()))?;
+        let fetched = fetched.map_err(|failure| progress.ended(failure.into()))?;
         let bytes = fetched.size;
         let mut spilled = Vec::new();
-        let body = match (output, fetched.spilled) {
-            (Output::Saved { path, .. }, _) => ResponseBody::File { path, bytes },
-            (Output::Inline(_), Some(file)) => {
+        let body = match fetched.body {
+            FetchedBody::Saved(path) => ResponseBody::File { path, bytes },
+            FetchedBody::Spilled(file) => {
                 let path = file.path.clone();
                 spilled.push(file);
                 ResponseBody::File { path, bytes }
             }
-            (Output::Inline(format), None) => {
+            FetchedBody::Inline => {
                 progress.step(
                     Operation::Deserialize,
                     Subject::Label("HTTP response body".into()),
@@ -320,16 +318,6 @@ impl TargetTool for Fetch {
     }
 }
 
-/// Where a fetch's body goes: returned in a format, when the target sends it back,
-/// or saved to a path, replacing a file there only with `overwrite`.
-pub enum Output {
-    Inline(ResponseFormat),
-    Saved {
-        path: op::TargetPath,
-        overwrite: bool,
-    },
-}
-
 #[cfg(test)]
 mod tests {
     use std::{assert_matches, sync::Arc, time::Duration};
@@ -343,8 +331,8 @@ mod tests {
     use crate::diagnostic::{Cause, RequestEffects};
     use crate::tests::{bounded, read_request};
     use crate::{error::OperationError, spec::tests::Workspace};
-    use skyhook_worker::diagnostic::{Effects, Operation, Subject};
-    use skyhook_worker::op::IoKind;
+    use skyhook_base::failure::IoKind;
+    use skyhook_base::failure::{Effects, Operation, Subject};
 
     pub(super) fn args(value: Value) -> FetchArgs {
         serde_json::from_value(value).unwrap()
@@ -438,7 +426,7 @@ mod tests {
         workspace: &Workspace,
         arguments: Value,
     ) -> Result<Value, OperationError<Value>> {
-        workspace.run("fetch", arguments).await
+        workspace.run::<Fetch>(arguments).await
     }
 
     /// Drive `operation` until `reached` completes, then fire every timer due
@@ -495,7 +483,7 @@ mod tests {
         assert!(output.is_none());
         assert_matches!(
             diagnostic.cause,
-            Cause::Io(skyhook_worker::op::OsError {
+            Cause::Io(skyhook_base::failure::OsError {
                 kind: IoKind::ConnectionRefused,
                 code: Some(_),
                 ..
@@ -540,9 +528,24 @@ mod tests {
 
     /// Cancelled once the body is being staged, a download names receiving it to
     /// its destination, leaves the destination as it was and removes what it staged.
+    /// Cancelled then or while its request is sent, it claims nothing of the
+    /// destination: its target may have gone on past the last step it told.
     #[tokio::test]
     async fn cancellation_while_staging_names_the_download_and_leaves_the_destination() {
         let workspace = Workspace::new();
+        let mut sending = Server::start(vec![Answer::Stall(Vec::new())]).await;
+        let arguments = json!({"url":sending.root(), "save_to":{"path":"sent.txt"}});
+        let (sink, cancellation) = (Arc::default(), CancellationToken::new());
+        let run = workspace.run_with::<Fetch>(arguments, &sink, cancellation.clone());
+        let (result, ()) = tokio::join!(bounded(run), async {
+            sending.request().await;
+            cancellation.cancel();
+        });
+        let context = result.unwrap_err().diagnostic().context;
+        assert_eq!(
+            (context.operation, context.effects),
+            (Operation::Send, Effects::Unknown)
+        );
         let destination = workspace.path().join("saved.txt");
         tokio::fs::write(&destination, b"original").await.unwrap();
         let partial = "partial";
@@ -551,7 +554,7 @@ mod tests {
         let arguments =
             json!({"url":server.root(), "save_to":{"path":"saved.txt", "overwrite":true}});
         let (sink, cancellation) = (Arc::default(), CancellationToken::new());
-        let run = workspace.run_with("fetch", arguments, &sink, cancellation.clone());
+        let run = workspace.run_with::<Fetch>(arguments, &sink, cancellation.clone());
         let (result, ()) = tokio::join!(bounded(run), async {
             staged(workspace.path(), partial.len() as u64).await;
             cancellation.cancel();
@@ -563,7 +566,7 @@ mod tests {
             diagnostic.context.subject,
             Subject::path(crate::tests::text(&destination))
         );
-        assert_eq!(diagnostic.context.effects, Effects::Unchanged);
+        assert_eq!(diagnostic.context.effects, Effects::Unknown);
         assert_eq!(diagnostic.context.request, RequestEffects::MayHaveExecuted);
         assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"original");
         // The stopped fetch removes what it staged as its target drops it.
@@ -625,7 +628,7 @@ mod tests {
         let stalling = Server::start(vec![Answer::Stall(stalled.into())]).await;
         let (sink, cancellation) = (Arc::default(), CancellationToken::new());
         let arguments = json!({"url":stalling.root()});
-        let run = workspace.run_with("fetch", arguments, &sink, cancellation.clone());
+        let run = workspace.run_with::<Fetch>(arguments, &sink, cancellation.clone());
         let (result, ()) = tokio::join!(bounded(run), async {
             staged(&spills, "partial".len() as u64).await;
             cancellation.cancel();
@@ -740,7 +743,11 @@ mod tests {
             );
             let (head, body) = request.split_once("\r\n\r\n").unwrap();
             assert_eq!(body, expected);
-            assert!(head.contains("user-agent: CustomClient/2") && !head.contains("Skyhook/"));
+            let agents = head.matches("user-agent: ").count();
+            assert!(
+                head.contains("user-agent: CustomClient/2") && agents == 1,
+                "{head}"
+            );
         }
         // A followed 307 replays the file upload with its method.
         let (url, task) = server(vec![
@@ -770,8 +777,8 @@ mod tests {
         let requests = task.finish();
         assert!(requests[0].starts_with("GET /p?z=0&q=a+b&q=c HTTP/1.1"));
         assert!(requests[0].contains("authorization: Basic dTpw"));
-        let user_agent = concat!("user-agent: Skyhook/", env!("CARGO_PKG_VERSION"), "\r\n");
-        assert!(requests[0].contains(user_agent));
+        let user_agent = format!("user-agent: {}\r\n", skyhook_base::USER_AGENT);
+        assert!(requests[0].contains(&user_agent));
         assert!(requests[0].contains("x-repeat: one\r\nx-repeat: two"));
     }
 
@@ -821,39 +828,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_publishes_only_successful_representations() {
+        let workspace = Workspace::new();
+        let destination = workspace.path().join("out");
+        tokio::fs::write(&destination, b"original").await.unwrap();
+        let save = json!({"path":"out", "overwrite":true});
+        for (status, headers, content) in [
+            (204, "", ""),
+            (205, "", ""),
+            (304, "", ""),
+            (302, "Location: /next\r\n", "moved"),
+            (404, OK, "null"),
+        ] {
+            let response = reply(&format!("{status} Test"), headers, content);
+            let (url, _task) = server(vec![response]).await;
+            let arguments = json!({
+                "url":url, "save_to":save, "redirects":"manual", "response_format":"text"
+            });
+            let result = fetch(&workspace, arguments).await.unwrap();
+            assert_eq!(result["status"], status);
+            let body = if content.is_empty() {
+                json!({"kind":"empty"})
+            } else {
+                json!({"kind":"text", "text":content})
+            };
+            assert_eq!(result["body"], body, "{status}");
+            assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"original");
+        }
+
+        // An empty representation at the end of a followed redirect replaces the file.
+        let (url, _task) = server(vec![
+            reply("302 Found", "Location: /next\r\n", "moved"),
+            reply("200 OK", OK, ""),
+        ])
+        .await;
+        let result = fetch(&workspace, json!({"url":url, "save_to":save}))
+            .await
+            .unwrap();
+        assert_eq!(result["status"], 200);
+        assert_eq!(
+            result["body"],
+            json!({"kind":"file", "path":crate::tests::text(&destination), "bytes":0})
+        );
+        assert!(tokio::fs::read(destination).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_large_http_error_spills_instead_of_creating_the_download() {
+        let workspace = Workspace::new().spilling_past(4);
+        let (url, _task) = server(vec![reply("500 Internal Server Error", OK, "failed")]).await;
+        let arguments = json!({"url":url, "save_to":{"path":"missing/download"}});
+        let result = fetch(&workspace, arguments).await.unwrap();
+        assert_eq!(result["status"], 500);
+        assert!(!workspace.path().join("missing").exists());
+        let [file] = &workspace.spilled()[..] else {
+            panic!("one spill file")
+        };
+        assert_eq!(
+            result["body"],
+            json!({"kind":"file", "path":crate::tests::text(file), "bytes":6})
+        );
+        assert_eq!(tokio::fs::read(file).await.unwrap(), b"failed");
+    }
+
+    /// A download that fails before its commit leaves its destination as it was, and
+    /// says so; a returned body has no destination to speak of.
+    #[tokio::test]
     async fn download_atomicity_limits_truncation_and_head() {
         let workspace = Workspace::new();
         let destination = workspace.path().join("out");
         tokio::fs::write(&destination, b"original").await.unwrap();
         let oversized = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\n1234\r\n4\r\n5678\r\n0\r\n\r\n";
+        let declared = reply("200 OK", "", "123456");
         // A truncated response fails.
         let truncated = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 100\r\n\r\nshort";
-        for (raw, mut arguments) in [
+        let save = json!({"path":"out","overwrite":true});
+        for (raw, mut arguments, effects) in [
             (
                 oversized,
-                json!({"save_to":{"path":"out","overwrite":true},"max_bytes":5}),
+                json!({"save_to":save,"max_bytes":5}),
+                Effects::Unchanged,
             ),
-            (truncated, json!({})),
+            (
+                declared.as_str(),
+                json!({"save_to":save,"max_bytes":5}),
+                Effects::Unchanged,
+            ),
+            (truncated, json!({}), Effects::Unknown),
         ] {
             let (url, _task) = server(vec![raw.to_owned()]).await;
             arguments["url"] = json!(url);
-            assert!(fetch(&workspace, arguments).await.is_err());
+            let error = fetch(&workspace, arguments).await.unwrap_err();
+            assert_eq!(error.diagnostic().context.effects, effects);
             assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"original");
         }
         let (url, _task) = server(vec![reply("200 OK", "", "replacement")]).await;
-        let arguments = json!({"url":url,"save_to":{"path":"out","overwrite":true}});
+        let refused = fetch(&workspace, json!({"url":url,"save_to":{"path":"out"}}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.diagnostic().context.operation, Operation::Inspect);
+        let arguments = json!({"url":url,"save_to":save});
         let result = fetch(&workspace, arguments).await.unwrap();
         assert_eq!(
             (&result["body"]["kind"], &result["body"]["bytes"]),
             (&json!("file"), &json!(11))
         );
         assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"replacement");
-        let unreachable = json!({"url":"http://127.0.0.1:1","save_to":{"path":"out"}});
-        assert!(fetch(&workspace, unreachable).await.is_err());
+        let unreachable = json!({"url":"http://127.0.0.1:1","save_to":{"path":"unreached"}});
+        let context = fetch(&workspace, unreachable)
+            .await
+            .unwrap_err()
+            .diagnostic()
+            .context;
+        let unreached = (context.effects, context.request);
+        assert_eq!(
+            unreached,
+            (Effects::Unchanged, RequestEffects::MayHaveExecuted)
+        );
         let head = "HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n";
         let (url, _task) = server(vec![head.to_owned()]).await;
-        let arguments = json!({"url":url,"method":"HEAD","max_bytes":1});
-        assert_eq!(fetch(&workspace, arguments).await.unwrap()["size"], 0);
+        let arguments = json!({"url":url,"method":"HEAD","max_bytes":1,"save_to":save});
+        let result = fetch(&workspace, arguments).await.unwrap();
+        assert_eq!(result["size"], 0);
+        assert_eq!(result["body"], json!({"kind":"empty"}));
+        assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"replacement");
     }
 
     #[tokio::test]

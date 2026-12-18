@@ -1,10 +1,13 @@
 const root = /* the assigned root flaw id */;
-const drain = async record => { const out = []; for (let after = 0;;) { const p = (await tool.research_list({record, page: {after, limit: 100}})).unwrap(); out.push(...p.items); if (p.next_after == null) return out; after = p.next_after; } };
 const scenarios = [];
-for (const c of (await drain({kind: "candidate", root})).filter(c => ["validated", "noted"].includes(c.status))) {
-  const node = (await tool.research_node({id: c.id})).unwrap();
-  const test = node.tests.find(t => t.id === node.settling_test);
-  scenarios.push({id: c.id, status: c.status, confidence: node.confidence, severity: node.assessment?.severity, test: test && {id: test.id, result: test.result, artifacts: test.artifacts}});
+for (let after = 0; after != null;) {
+  const page = (await tool.research_list({record: {kind: "scenario", root}, page: {after, limit: 100}})).unwrap();
+  for (const {id, status} of page.items) {
+    const node = (await tool.research_node({id})).unwrap();
+    const test = node.tests.find(t => t.id === node.settling_test);
+    scenarios.push({id, status, confidence: node.confidence, severity: node.assessment?.severity, test: test && {id: test.id, result: test.result, artifacts: test.artifacts}});
+  }
+  after = page.next_after;
 }
 const flaw = (await tool.research_node({id: root})).unwrap();
 const previous = flaw.finding == null ? null : (await tool.research_node({id: flaw.finding})).unwrap();

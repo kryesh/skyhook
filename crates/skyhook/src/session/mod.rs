@@ -15,7 +15,9 @@ mod store;
 pub(crate) mod todo;
 
 pub use blob::BlobError;
-pub(crate) use contract::{AppliedMode, Contract, Contracts, Journaled};
+pub(crate) use contract::{
+    Applied, AppliedDelegation, AppliedMode, Contract, Contracts, Journaled,
+};
 pub(crate) use core::{Command, CoreState, Dirty, Key, Plan, Prepared, Wait, refusal};
 pub use db::agent_row;
 pub(crate) use db::{
@@ -27,8 +29,6 @@ pub use error::{Foreign, SessionError};
 pub use extension::{AgentJobTexts, ExtensionDb, Unconfirmed};
 pub(crate) use history::Projected;
 pub use history::Projection;
-#[cfg(test)]
-pub(crate) use history::render_history;
 pub(crate) use history::{CompletedRequest, OpenedHistory, Requested};
 pub use observation::Observation;
 pub(crate) use observation::Sent;
@@ -41,8 +41,7 @@ pub(crate) use todo::{ReplaceError, TodoUpdate};
 #[cfg(test)]
 pub(crate) mod tests {
     //! Session tests, and fixtures other modules reuse: every journaled entry references a
-    //! started agent, so tests start the agents they write for, usually in an in-memory
-    //! database.
+    //! started agent, so tests start the agents they write for.
 
     pub(crate) use super::extension::tests::TABLES;
     use super::store::DATABASE_FILE;
@@ -50,29 +49,26 @@ pub(crate) mod tests {
     use crate::tests::TestRuntime;
     use crate::tests::new_id;
     use serde_json::json;
+    use skyhook_base::job::JobId;
     use skyhook_display::identity::{AgentId, SessionId};
     use skyhook_display::session::*;
     use skyhook_display::tool::ToolDefinition;
     use skyhook_display::tool::policy::Capability;
     use skyhook_display::tool::policy::ModeCapabilities;
     use skyhook_display::{
-        provider::{
-            model::ModelProfile,
-            protocol::{HistoryLifetime, ModelRequest, SystemSegment, Usage},
-        },
+        provider::protocol::{HistoryLifetime, ModelRequest, SystemSegment, Usage},
         session::TurnFailure,
     };
     use skyhook_tools::target::ExecutionLocation;
-    use skyhook_worker::job::JobId;
     use std::assert_matches;
     use std::{path::Path, sync::Arc};
 
+    pub(crate) use super::history::render_history;
+
     impl SessionStore {
-        /// Fail the next commit once it committed, before it applies: durable, yet
-        /// neither applied nor acknowledged.
-        pub(crate) async fn fail_committed(&self) {
-            let fail = |writer: &mut core::Writer| writer.fail_committed = true;
-            self.inner.core.call(fail).await.unwrap();
+        /// Fail every later sync of the journal, as a failed write-back does.
+        pub(crate) fn fail_syncs(&self) {
+            self.inner.db.fail_syncs();
         }
 
         pub(crate) async fn inherit_lock(&self) -> Option<std::fs::File> {
@@ -85,13 +81,15 @@ pub(crate) mod tests {
         /// The session as a reopen opens it, over the same database. Its appends do
         /// not reach this store's state.
         pub(crate) fn replica(&self) -> Self {
-            let id = self.id();
-            let state = (self.test_reads().read(|db| store::open_state(db, id))).unwrap();
+            let (id, schema) = (self.id(), self.inner.shared.schema);
+            let opened = |db: &_| store::open_state(db, id, schema.presentation());
+            let state = self.test_reads().read(opened).unwrap();
             let (db, directory) = (self.inner.db.clone(), self.inner.shared.directory.clone());
             let journal = self.test_journal();
             // Its source owns the log they share.
             let connections = (db.clone(), journal.clone());
-            let started = core::Core::start(self.id(), directory, state, connections, None);
+            let identity = (id, directory, schema);
+            let started = core::Core::start(identity, state, connections, None);
             let (shared, core) = started.unwrap();
             Self {
                 inner: Arc::new(store::StoreInner {
@@ -142,7 +140,7 @@ pub(crate) mod tests {
             self.test_reads().read(read)
         }
 
-        /// Every committed record, including an ephemeral session's.
+        /// Every committed record.
         pub(crate) fn records(&self) -> Vec<Arc<EventRecord>> {
             let id = self.id();
             let read = |db: &crate::db::Db| db::decode_records(db, id, db::Entries::All);
@@ -181,19 +179,11 @@ pub(crate) mod tests {
             }
         }
 
-        /// Reads a test may run on its own thread: a connection of their own, or an
-        /// in-memory session's writer.
+        /// Reads a test may run on its own thread, on a connection of their own.
         pub(crate) fn test_reads(&self) -> Reads {
-            match self.reads() {
-                Reads::Pool(_) => {
-                    let path = self.inner.shared.directory.join(DATABASE_FILE);
-                    Reads::Own(Arc::new(crate::db::Own::new(
-                        path,
-                        db::opener(db::OpenMode::Reader),
-                    )))
-                }
-                reads => reads,
-            }
+            let path = self.inner.shared.directory.join(DATABASE_FILE);
+            let own = crate::db::Own::new(path, db::opener());
+            Reads::Own(Arc::new(own), self.inner.shared.schema.latest())
         }
 
         /// Move the phase as `command` does, journaling nothing.
@@ -466,10 +456,7 @@ pub(crate) mod tests {
     pub(crate) fn profile() -> ProfileSnapshot {
         ProfileSnapshot {
             name: "test/test".parse().unwrap(),
-            profile: ModelProfile {
-                hint: Some("Test model.".parse().unwrap()),
-                ..crate::tests::profile("test", false)
-            },
+            profile: crate::tests::profile("test", false),
         }
     }
 
@@ -529,6 +516,7 @@ pub(crate) mod tests {
             profile: profile(),
             available_depth: 0,
             mode: None,
+            delegation: None,
             capabilities: [Capability::Read].into_iter().collect(),
             location,
         }
@@ -538,7 +526,7 @@ pub(crate) mod tests {
     async fn fresh() -> (tempfile::TempDir, SessionStore, SessionId, AgentId) {
         let TestRuntime {
             root, store, agent, ..
-        } = TestRuntime::on_disk().await;
+        } = TestRuntime::new().await;
         let id = store.id();
         (root, store, id, agent)
     }
@@ -633,31 +621,37 @@ pub(crate) mod tests {
         assert_matches!(last.event, SessionEvent::AgentInterrupted);
     }
 
-    /// Output writes share the connection, and wait for a commit only up to its COMMIT.
+    /// Output can be captured for a committed job even while its publication waits.
     #[tokio::test]
-    async fn the_connection_is_free_while_a_commit_publishes() {
-        let TestRuntime {
-            root: _root,
-            store,
-            agent,
-            ..
-        } = TestRuntime::new().await;
+    async fn output_can_be_written_while_a_commit_publishes() {
+        use crate::tests::bounded;
+        use skyhook_tools::output::{CaptureKind, FieldPointer};
+        let (_root, store, _, agent) = fresh().await;
+        let job = JobId::new(1).unwrap();
         let (reached, publishing) = tokio::sync::oneshot::channel();
         let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
-        let entries = vec![(agent, SessionEvent::AgentInterrupted)];
         let live = move |_: &mut CoreState, _: &[Arc<EventRecord>]| {
             let _ = reached.send(());
             let _ = resumed.blocking_recv();
         };
+        let entries = vec![(agent, job_created(job, skyhook_display::job::JobRole::Tool))];
         let plan = move |_: &CoreState| Ok::<_, SessionError>(Plan::new(entries, live));
-        let appending = tokio::spawn({
-            let store = store.clone();
-            async move { store.commit(Command::Journal, plan).await }
+        let db = store.outputs();
+        let appending = tokio::spawn(async move { store.commit(Command::Journal, plan).await });
+        bounded(publishing).await.unwrap();
+        let capture = tokio::task::spawn_blocking(move || {
+            let run = crate::job::Run(job, Default::default());
+            let field = FieldPointer::result().property("stdout");
+            let capture = db
+                .create_capture(run, &field, CaptureKind::Text)
+                .unwrap()
+                .unwrap();
+            db.append_capture(capture, CaptureExtent::default(), b"ok")
+                .unwrap()
         });
-        publishing.await.unwrap();
-        crate::tests::bounded(store.title()).await.unwrap();
+        assert_eq!(bounded(capture).await.unwrap().bytes, 2);
         resume.send(()).unwrap();
-        appending.await.unwrap().unwrap();
+        bounded(appending).await.unwrap().unwrap();
     }
 
     /// Park the core until the returned sender is used, which then leaves the
@@ -707,8 +701,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_refused_plan_in_a_group_leaves_its_neighbours_committed() {
         let (_root, store, _id, agent) = fresh().await;
-        let syncs = || store.inner.db.test_syncs();
-        let before = syncs();
         let (resume, park) = parked(&store).await;
         // Each queues as it is first polled.
         let mut first = Box::pin(store.append(agent.clone(), SessionEvent::AgentInterrupted));
@@ -735,7 +727,7 @@ pub(crate) mod tests {
         assert_eq!(last.sequence, first.sequence.next());
         let records = store.records();
         assert_eq!(&records[records.len() - 2..], [first, last]);
-        assert_eq!(syncs(), before + 1);
+        assert_eq!(store.inner.db.unsynced(), 0);
     }
 
     /// A group whose sync fails stops the session: what committed in it reports
@@ -753,14 +745,14 @@ pub(crate) mod tests {
         assert!(futures_util::poll!(&mut closed).is_pending());
         resume.send(()).unwrap();
         crate::tests::bounded(park).await.unwrap();
-        let Err(SessionError::JournalFailed(failure)) = crate::tests::bounded(appended).await
-        else {
-            panic!("the append reported success");
-        };
-        assert_matches!(failure.as_ref(), SessionError::Unconfirmed(Some(_)));
-        let same = |result| matches!(result, Err(SessionError::JournalFailed(later)) if Arc::ptr_eq(&later, &failure));
-        assert!(same(crate::tests::bounded(drained).await));
-        assert!(same(crate::tests::bounded(closed).await));
+        for reply in [
+            crate::tests::bounded(appended).await.map(drop),
+            crate::tests::bounded(drained).await,
+            crate::tests::bounded(closed).await,
+        ] {
+            assert_matches!(reply, Err(SessionError::JournalFailed(failure))
+                if matches!(failure.as_ref(), SessionError::Unconfirmed(Some(_))));
+        }
     }
 
     /// Every writer failure stops the session: the command that met it reports
@@ -768,14 +760,11 @@ pub(crate) mod tests {
     /// frees the session; every wait resolves with it. The connection takes no
     /// more writes, and the failed change applies nothing live, not even what it
     /// deferred. Reopening sees exactly what committed, which the failed session
-    /// already shows, and a session whose only append failed is kept exactly when
-    /// that append committed.
+    /// already shows, and a session whose only append was refused is removed.
     #[tokio::test]
     async fn every_writer_failure_stops_the_journal_and_reopen_sees_what_committed() {
         use std::sync::atomic::{AtomicBool, Ordering};
         enum Fault {
-            /// Committed, then failed before it applied.
-            Unconfirmed,
             /// A row its fold writes is refused, after the fold.
             Rejected,
             /// Lost while planning, before it was accepted.
@@ -784,19 +773,7 @@ pub(crate) mod tests {
             Applied,
             Blob,
         }
-        for fault in [
-            Fault::Unconfirmed,
-            Fault::Rejected,
-            Fault::Lost,
-            Fault::Applied,
-            Fault::Blob,
-        ] {
-            // Whether a new session's first append commits, failing so.
-            let first = match fault {
-                Fault::Unconfirmed => Some(true),
-                Fault::Rejected => Some(false),
-                _ => None,
-            };
+        for fault in [Fault::Rejected, Fault::Lost, Fault::Applied, Fault::Blob] {
             let (root, store, id, agent) = fresh().await;
             let sessions = root.path().join("sessions");
             let before = store.records();
@@ -816,10 +793,6 @@ pub(crate) mod tests {
                 })
             };
             let (failed, durable) = match fault {
-                Fault::Unconfirmed => {
-                    store.fail_committed().await;
-                    (journal(agent.clone()).await, true)
-                }
                 Fault::Rejected => {
                     let _refused = refuse(&store, "BEFORE INSERT ON agent_state");
                     (journal(agent.clone()).await, false)
@@ -845,16 +818,19 @@ pub(crate) mod tests {
                     (store.store_blob(b"refused").await.map(drop), false)
                 }
             };
-            let Err(SessionError::JournalFailed(failure)) = failed else {
-                panic!("expected a journal failure: {failed:?}");
+            let reason = failed.as_ref().unwrap_err().to_string();
+            let same = |result: Result<(), SessionError>| {
+                let Err(SessionError::JournalFailed(cause)) = result else {
+                    return false;
+                };
+                matches!(
+                    (&fault, cause.as_ref()),
+                    (Fault::Rejected | Fault::Blob, SessionError::Database(_))
+                        | (Fault::Lost, SessionError::WriterLost)
+                        | (Fault::Applied, SessionError::Unconfirmed(None))
+                )
             };
-            match failure.as_ref() {
-                SessionError::Unconfirmed(_)
-                | SessionError::WriterLost
-                | SessionError::Database(_) => {}
-                cause => panic!("unexpected cause: {cause:?}"),
-            }
-            let same = |result: Result<(), SessionError>| matches!(result, Err(SessionError::JournalFailed(later)) if Arc::ptr_eq(&later, &failure));
+            assert!(same(failed));
             assert!(same(crate::tests::bounded(waiting).await));
             assert!(same(
                 store.append(agent.clone(), interrupted()).await.map(drop)
@@ -870,11 +846,7 @@ pub(crate) mod tests {
             assert!(!live.load(Ordering::SeqCst), "a failed change applied live");
             assert_eq!(
                 store.read(|state| state.phase().clone()),
-                SessionPhase::Failed(
-                    SessionError::JournalFailed(failure.clone())
-                        .to_string()
-                        .into()
-                )
+                SessionPhase::Failed(reason.into())
             );
             // An observation attached before the failure is told it no longer follows
             // the session; observing again shows what reopening does.
@@ -900,7 +872,7 @@ pub(crate) mod tests {
             assert_eq!(appended.sequence.get(), replay.len() as u64 + 1);
             assert!(same(store.append(agent, interrupted()).await.map(drop)));
             drop(reopened);
-            if let Some(committed) = first {
+            if let Fault::Rejected = fault {
                 let first = SessionStore::create(
                     &sessions,
                     new_id(),
@@ -909,14 +881,11 @@ pub(crate) mod tests {
                 )
                 .await
                 .unwrap();
-                let refused = (!committed).then(|| refuse(&first, "BEFORE INSERT ON entry"));
-                if committed {
-                    first.fail_committed().await;
-                }
+                let refused = refuse(&first, "BEFORE INSERT ON entry");
                 let start = start_events(&AgentId::root(first.id()), root.path());
                 assert!(first.append_all(start).await.is_err());
                 assert!(first.close().await.is_err());
-                assert_eq!(first.inner.shared.directory.exists(), committed);
+                assert!(!first.inner.shared.directory.exists());
                 drop(refused);
             }
         }
@@ -1122,6 +1091,7 @@ pub(crate) mod tests {
             },
             message: answered.message(),
             outcome: CompletedOutcome::Answer,
+            reasoning: Vec::new(),
         };
         append(completed).await;
         assert_eq!(stopped().await, None);
@@ -1209,30 +1179,71 @@ pub(crate) mod tests {
         let sessions = root.path().join("sessions");
         drop(store);
         let path = sessions.join(id.to_string()).join(DATABASE_FILE);
-        for pragma in [
-            "user_version = 25",
-            "user_version = 3",
-            "application_id = 1",
+        let raw = crate::db::Db::connect(&path, crate::db::OpenMode::Open).unwrap();
+        raw.batch("PRAGMA journal_mode = DELETE").unwrap();
+        let exact = "test\0suffix";
+        raw.execute("UPDATE session SET host = ?1", crate::db::params![exact])
+            .unwrap();
+        let exact = exact.parse().unwrap();
+        SessionStore::summary(&sessions, id, &exact, Schema::JOURNAL)
+            .await
+            .unwrap();
+        // The host and public id are checked even before a product with entirely
+        // different tables tries to read its dictionaries.
+        assert!(matches!(
+            SessionStore::open(&sessions, id, &host(), TABLES).await,
+            Err(SessionError::Unsupported(Foreign::Product(made))) if made == exact
+        ));
+        raw.execute(
+            "UPDATE session SET host = ?1, public_id = zeroblob(16)",
+            crate::db::params![host().as_str()],
+        )
+        .unwrap();
+        for result in [
+            SessionStore::open(&sessions, id, &host(), TABLES)
+                .await
+                .map(drop),
+            SessionStore::reopening(&sessions, id, &host(), TABLES, true)
+                .await
+                .map(drop),
+            SessionStore::summary(&sessions, id, &host(), TABLES)
+                .await
+                .map(drop),
+            SessionStore::stats(&sessions, id, &host(), TABLES)
+                .await
+                .map(drop),
+            ExtensionDb::inspect(&sessions, id, &host(), TABLES)
+                .await
+                .map(drop),
         ] {
-            {
-                let raw = libsql::Builder::new_local(&path).build();
-                let raw = futures_util::FutureExt::now_or_never(raw).unwrap().unwrap();
-                let connection = raw.connect().unwrap();
-                futures_util::FutureExt::now_or_never(
-                    connection.execute_batch(&format!("PRAGMA {pragma}")),
-                )
-                .unwrap()
+            assert_matches!(
+                result,
+                Err(SessionError::Database(crate::db::DbError::Corrupt(_)))
+            );
+        }
+        for version in [0, i64::from(Schema::JOURNAL.version()) + 1] {
+            raw.batch(&format!("PRAGMA user_version = {version}"))
                 .unwrap();
-            }
             assert!(matches!(
                 SessionStore::open(&sessions, id, &host(), Schema::JOURNAL).await,
-                Err(SessionError::Unsupported(Foreign::Version(_)))
+                Err(SessionError::Unsupported(Foreign::Version(v))) if v == version
             ));
             assert_matches!(
                 SessionStore::read_records(&sessions, id, &host(), Schema::JOURNAL).await,
-                Err(SessionError::Unsupported(Foreign::Version(_)))
+                Err(SessionError::Unsupported(Foreign::Version(v))) if v == version
             );
         }
+        // Development journals could carry the very same version as the baseline.
+        raw.batch("PRAGMA application_id = 0x534B5948; PRAGMA user_version = 1")
+            .unwrap();
+        assert!(matches!(
+            SessionStore::open(&sessions, id, &host(), Schema::JOURNAL).await,
+            Err(SessionError::Unsupported(Foreign::Application(0x534B5948)))
+        ));
+        let mode = raw.query_row("PRAGMA journal_mode", Vec::new(), |row| {
+            Ok(row.get::<String>(0)?)
+        });
+        assert_eq!(mode.unwrap().as_deref(), Some("delete"));
     }
 
     /// A job's status row says whether it stays resident from the transaction that
@@ -1257,6 +1268,7 @@ pub(crate) mod tests {
             state: JobEnd::Completed,
             diagnostic: None,
             images: Vec::new(),
+            outcome: None,
         };
         append(job_created(job, JobRole::Tool)).await;
         append(moved(JobTransition::Pending)).await;
@@ -1315,83 +1327,67 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn stored_attachments_load_by_digest_and_reject_corrupt_blobs() {
         use skyhook_display::provider::protocol::{Message, ToolResult, UserContent};
-        use skyhook_media::{Attachment, AttachmentRef, ImageFormat, LoadError, LoadedBlobs};
-        for durable in [true, false] {
-            let root = tempfile::tempdir().unwrap();
-            let store = if durable {
-                SessionStore::create(
-                    root.path(),
-                    new_id(),
-                    "test".parse().unwrap(),
-                    Schema::JOURNAL,
-                )
-                .await
-                .unwrap()
-            } else {
-                SessionStore::create_ephemeral(root.path(), Schema::JOURNAL)
-                    .await
-                    .unwrap()
-            };
-            let png = crate::tests::png(b"pixels").await;
-            let image = Attachment::Image {
-                file: Some("shot.png".into()),
-                image: png.clone(),
-            };
-            let AttachmentRef::Image(image) = store.store_attachment(&image).await.unwrap() else {
-                panic!("image attachment")
-            };
-            let text = Attachment::Text {
-                file: None,
-                content: "notes".into(),
-            };
-            let AttachmentRef::Text(text) = store.store_attachment(&text).await.unwrap() else {
-                panic!("text attachment")
-            };
-            assert_eq!(image.file.as_deref(), Some("shot.png"));
-            assert_eq!(image.format, ImageFormat::Png);
-            let mut request = ModelRequest {
-                context: crate::tests::entries(vec![
-                    Message::User(vec![UserContent::Attachment {
-                        attachment: AttachmentRef::Text(text.clone()),
-                    }]),
-                    Message::Tool(vec![ToolResult {
-                        call_id: "call".into(),
-                        name: "read".into(),
-                        result: serde_json::json!({}),
-                        images: vec![image.clone()],
-                        is_error: false,
-                    }]),
-                ]),
-                ..crate::tests::model_request("fixture")
-            };
-            assert_matches!(request.blobs.get(&image.blob), Err(LoadError::NotLoaded));
-            let mut cache = LoadedBlobs::default();
+        use skyhook_media::{AttachmentRef, ImageFormat, LoadError, LoadedBlobs, TextRef};
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(
+            root.path(),
+            new_id(),
+            "test".parse().unwrap(),
+            Schema::JOURNAL,
+        )
+        .await
+        .unwrap();
+        let png = crate::tests::png(b"pixels").await;
+        let image = store
+            .store_image(Some("shot.png".into()), &png)
+            .await
+            .unwrap();
+        let text = TextRef {
+            file: None,
+            blob: store.store_blob(b"notes").await.unwrap(),
+        };
+        assert_eq!(image.file.as_deref(), Some("shot.png"));
+        assert_eq!(image.format, ImageFormat::Png);
+        let mut request = ModelRequest {
+            context: crate::tests::entries(vec![
+                Message::User(vec![UserContent::Attachment {
+                    attachment: AttachmentRef::Text(text.clone()),
+                }]),
+                Message::Tool(vec![ToolResult {
+                    call_id: "call".into(),
+                    name: "read".into(),
+                    result: serde_json::json!({}),
+                    images: vec![image.clone()],
+                    is_error: false,
+                }]),
+            ]),
+            ..crate::tests::model_request("fixture")
+        };
+        assert_matches!(request.blobs.get(&image.blob), Err(LoadError::NotLoaded));
+        let mut cache = LoadedBlobs::default();
+        store.load_blobs(&mut request, &mut cache).await.unwrap();
+        assert_eq!(request.blobs.text(&text).unwrap(), "notes");
+        assert_eq!(request.blobs.get(&image.blob).unwrap(), png.bytes());
+        // A store read verifies the bytes; cached blobs were verified when read.
+        for (bytes, reason) in [
+            (Some(b"changed".to_vec()), BlobError::HashMismatch),
+            (None, BlobError::Missing),
+        ] {
+            store.corrupt_blob(image.blob.sha256, bytes);
+            let mut uncached = LoadedBlobs::default();
+            let error = store.load_blobs(&mut request, &mut uncached).await;
+            assert_matches!(
+                error.unwrap_err(),
+                SessionError::Blob { digest, reason: found }
+                    if digest == image.blob.sha256 && found == reason
+            );
             store.load_blobs(&mut request, &mut cache).await.unwrap();
-            assert_eq!(request.blobs.text(&text).unwrap(), "notes");
-            assert_eq!(request.blobs.get(&image.blob).unwrap(), png.bytes());
-            if durable {
-                // A store read verifies the bytes; cached blobs were verified when read.
-                for (bytes, reason) in [
-                    (Some(b"changed".to_vec()), BlobError::HashMismatch),
-                    (None, BlobError::Missing),
-                ] {
-                    store.corrupt_blob(image.blob.sha256, bytes);
-                    let mut uncached = LoadedBlobs::default();
-                    let error = store.load_blobs(&mut request, &mut uncached).await;
-                    assert_matches!(
-                        error.unwrap_err(),
-                        SessionError::Blob { digest, reason: found }
-                            if digest == image.blob.sha256 && found == reason
-                    );
-                    store.load_blobs(&mut request, &mut cache).await.unwrap();
-                }
-            }
-            // A reused request and its cache keep only what its history still references.
-            request.context.pop();
-            store.load_blobs(&mut request, &mut cache).await.unwrap();
-            for blobs in [&request.blobs, &cache] {
-                assert_matches!(blobs.get(&image.blob), Err(LoadError::NotLoaded));
-            }
+        }
+        // A reused request and its cache keep only what its history still references.
+        request.context.pop();
+        store.load_blobs(&mut request, &mut cache).await.unwrap();
+        for blobs in [&request.blobs, &cache] {
+            assert_matches!(blobs.get(&image.blob), Err(LoadError::NotLoaded));
         }
     }
 

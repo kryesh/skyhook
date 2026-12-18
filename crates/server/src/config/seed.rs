@@ -12,7 +12,7 @@ use skyhook_base::decode::{Context, Decode, Diagnostics, Node, Segment, Source, 
 
 use super::{
     Configs,
-    document::{Document, Named},
+    document::{Document, MACHINES, Named},
     rows::{self, Name, Row, Rows},
 };
 
@@ -35,8 +35,8 @@ impl Seed {
     /// Write the seed's rows into the system's layer.
     pub(crate) fn put(&self, db: &Db) -> Result<(), DbError> {
         for (document, rows, _) in &self.0 {
-            for (row, body) in &rows.0 {
-                rows::put(db, None, document.product(), row, body)?;
+            for (row, body) in rows.bodies() {
+                rows::put(db, None, document.product(), row, None, body)?;
             }
         }
         Ok(())
@@ -45,7 +45,7 @@ impl Seed {
     pub(crate) fn imported(&self) {
         for (document, rows, path) in &self.0 {
             tracing::info!(
-                seed = %path.display(), %document, rows = rows.0.len(),
+                seed = %path.display(), %document, rows = rows.keys().len(),
                 "imported the seed into the system configuration"
             );
         }
@@ -103,14 +103,14 @@ fn seeded(document: &Document, path: &Path, required: bool) -> Result<Option<Row
             "it must be a mapping of settings, not {kind}"
         )));
     };
-    let named = document.named();
+    let layout = document.layout();
     let mut merged = Merged::default();
     let layer = Written {
         entries: entries.clone(),
         at: node.at,
         layer: skyhook_base::decode::Layer::System,
     };
-    merged.overlay(layer, &named);
+    merged.overlay(layer, &layout.named);
     let decoded = document.decode(merged, super::document::Judging::Seed);
     decoded.map_err(|diagnostics| SeedError::Invalid {
         path: path.to_owned(),
@@ -120,17 +120,25 @@ fn seeded(document: &Document, path: &Path, required: bool) -> Result<Option<Row
         let text = skyhook_config::yaml::to_string(&json(node));
         text.map_err(|error| unreadable(error.to_string()))
     };
-    let mut cx = Context::default();
-    let mut rows = Rows::default();
+    let (mut cx, mut rows) = (Context::default(), Rows::default());
     for (key, entry) in entries {
+        if layout.machined && key == MACHINES {
+            // A seed that decoded can only have an empty machines map.
+            continue;
+        }
         let section = name(&mut cx, &key, &entry.at);
-        match (named.contains(&key.as_str()), entry.value.value) {
+        match (layout.named.contains(&key.as_str()), entry.value.value) {
             (true, Value::Map(named)) => {
                 for (written, entry) in named {
                     let within = Segment::Key(key.clone());
                     let name = cx.within(within, |cx| name(cx, &written, &entry.at));
                     if let (Some(section), Some(name)) = (section.clone(), name) {
-                        rows.put(Row::Entry { section, name }, body(&entry.value)?);
+                        let row = Row::Entry {
+                            machine: None,
+                            section,
+                            name,
+                        };
+                        rows.put(row, body(&entry.value)?);
                     }
                 }
             }
@@ -140,7 +148,7 @@ fn seeded(document: &Document, path: &Path, required: bool) -> Result<Option<Row
                     at: entry.value.at,
                 };
                 if let Some(key) = section {
-                    rows.put(Row::Value { key }, body(&value)?);
+                    rows.put(Row::Value { machine: None, key }, body(&value)?);
                 }
             }
         }
@@ -167,17 +175,18 @@ fn name(cx: &mut Context, key: &str, at: &Source) -> Option<Name> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use skyhook_display::config::row::InvalidName;
 
     use super::*;
     use crate::{
         account::tests::caller,
-        config::{Layer, rows::InvalidName, tests::PROVIDER},
+        config::{Layer, tests::PROVIDER},
         tests::server,
     };
 
     /// A seed that does not decode is refused where it says what is refused. One that
-    /// does is the system's layer, each entry and value a row, with the settings beside
-    /// it of the product it is named after.
+    /// does is the system's layer, each entry and value a row, with the settings beside it of the product it is named after; a central
+    /// MCP server among them is offered to every account.
     #[tokio::test]
     async fn a_seed_is_refused_where_it_is_wrong_or_imported_as_rows() {
         let data = tempfile::tempdir().unwrap();
@@ -193,19 +202,22 @@ mod tests {
         // A name the API would refuse is refused where it is written, in place of it.
         write(
             &seed,
-            "mcp:\n  \"a\\u202Eb\": {transport: stdio, start_command: [x]}\n",
+            "mcp:\n  \"a\\u202Eb\": {transport: streamable_http, url: 'http://127.0.0.1:1/mcp'}\n",
         );
         let refused = read().await.err().unwrap();
         let expected = format!("{}:2:3: `mcp`: {}", seed.display(), InvalidName);
         assert_eq!(refused.to_string().lines().nth(1), Some(&*expected));
-        // A route is refused as a change's is, but for a name no target is, which a
-        // machine linked later may be.
+        // No machine can have enrolled on first start.
+        write(&seed, "machines:\n  gpu:\n    mcp_defaults: {db: false}\n");
+        let refused = read().await.err().unwrap();
+        assert!(refused.to_string().contains("`machines.gpu`"), "{refused}");
         let ssh = |name: &str, rest: &str| {
             format!("  {name}: {{host: {name}, transport: {{ssh: {{}}}}, {rest}}}\n")
         };
         let winrm =
             "  w: {host: w, transport: {winrm: {user: u, password: pw, auth: basic, tls: off}}}\n";
         for (targets, refusal) in [
+            (ssh("lab", "origin: gpu"), "gpu"),
             (ssh("a", "origin: b") + &ssh("b", "origin: a"), "a cycle at"),
             (
                 ssh("j", "via: w") + winrm,
@@ -221,8 +233,9 @@ mod tests {
         write(
             &seed,
             &format!(
-                "max_child_depth: 3\nproviders:\n  local:\n    {provider}\ntargets:\n{}",
-                ssh("lab", "origin: gpu")
+                "max_child_depth: 3\nproviders:\n  local:\n    {provider}\ntargets:\n{}\
+                 mcp: {{search: {{transport: streamable_http, url: 'http://127.0.0.1:1/mcp'}}}}\n",
+                ssh("lab", "")
             ),
         );
         write(
@@ -245,25 +258,28 @@ mod tests {
         let config = read(Named::Config).await;
         assert_eq!(
             config["values"],
-            json!([{"key": "max_child_depth", "body": "3\n"}])
+            json!([{"key": "max_child_depth", "value": 3, "revision": "1"}])
         );
         let local = &config["entries"][0];
         assert_eq!(
             (&local["section"], &local["name"]),
             (&json!("providers"), &json!("local"))
         );
-        let body = local["body"].as_str().unwrap();
-        let written = skyhook_config::yaml::from_str(body).unwrap();
-        assert_eq!(written, skyhook_config::yaml::from_str(PROVIDER).unwrap());
-        let lab = json!({"section": "targets", "name": "lab", "fault": {"unknown_origin": "gpu"}});
-        let listed = (
-            &config["entries"][1]["section"],
-            &config["entries"][1]["name"],
-        );
-        assert_eq!(listed, (&lab["section"], &lab["name"]));
-        assert_eq!(config["entries"][1]["fault"], lab["fault"]);
+        let written = skyhook_config::yaml::from_str(PROVIDER).unwrap();
+        assert_eq!(local["value"], written);
+        assert_eq!(config["entries"][1]["name"], "lab");
         let tools = read(Named::Product("tools".parse().unwrap())).await;
-        let tool = json!({"section": "tools", "name": "a", "body": "path: /bin/a\n"});
+        let tool =
+            json!({"section": "tools", "name": "a", "value": {"path": "/bin/a"}, "revision": "1"});
         assert_eq!(tools["entries"], json!([tool]));
+        let access = server.configs.access("search".parse().unwrap()).await;
+        let accounts = Vec::new();
+        assert_eq!(
+            access.unwrap(),
+            skyhook_display::config::effective::Access {
+                every: true,
+                accounts
+            }
+        );
     }
 }

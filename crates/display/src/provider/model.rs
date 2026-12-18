@@ -3,7 +3,7 @@ use std::{fmt, num::NonZeroU64, str::FromStr};
 use serde::Serialize;
 
 use crate::provider::protocol::WireModel;
-use skyhook_base::{enums::NamedEnum, newtype::Prose, string_newtype};
+use skyhook_base::{enums::NamedEnum, string_newtype};
 
 /// A configured key that also appears in a qualified model reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -67,7 +67,19 @@ impl ModelRef {
     }
 }
 
-skyhook_base::decode_from_str!(ModelRef);
+/// Written as its name, which names a configured model.
+impl skyhook_base::decode::Decode for ModelRef {
+    fn decode(
+        node: &skyhook_base::decode::Node,
+        cx: &mut skyhook_base::decode::Context,
+    ) -> Option<Self> {
+        skyhook_base::decode::parse(node, cx)
+    }
+
+    fn describe(_: skyhook_base::decode::Reach) -> skyhook_base::decode::Shape {
+        skyhook_base::decode::Shape::Names(skyhook_base::decode::Names::Model)
+    }
+}
 
 impl FromStr for ModelRef {
     type Err = ModelRefError;
@@ -91,17 +103,20 @@ impl fmt::Display for ModelRef {
     Clone, Debug, Serialize, PartialEq, Eq, skyhook_base::decode::Decode, serde::Deserialize,
 )]
 pub struct ModelProfile {
+    #[decode(label = "Name")]
     pub model: WireModel,
+    #[decode(label = "Reasoning")]
     pub reasoning: Option<Effort>,
+    #[decode(label = "Context")]
     pub max_context: NonZeroU64,
+    #[decode(label = "Reply limit")]
     pub max_output: NonZeroU64,
     #[serde(default)]
+    #[decode(label = "Images")]
     pub supports_images: bool,
     #[serde(default)]
+    #[decode(label = "State mode")]
     pub state_mode: StateMode,
-    /// Describes the model to agents choosing one for a child; without it they cannot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hint: Option<Prose>,
 }
 
 /// How hard a model reasons. Each codec accepts its own subset.
@@ -152,7 +167,6 @@ impl ModelProfile {
             max_output,
             supports_images,
             state_mode: StateMode::default(),
-            hint: None,
         }
     }
 

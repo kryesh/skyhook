@@ -1,6 +1,10 @@
 //! How a target's typed faults read, and what failed where only the tool can name it.
-use skyhook_worker::diagnostic::{Failure, Fault, Operation, Subject, Unkeepable};
-use skyhook_worker::op::{IoKind, OsError, Pipe, Protected, SHOWN_LINES};
+use skyhook_base::{
+    failure::{Failure, Fault, IoKind, Operation, OsError, Subject, Unkeepable},
+    path::Protected,
+    process::Pipe,
+};
+use skyhook_worker::op::SHOWN_LINES;
 
 use super::{Cause, PartialContext, PartialDiagnostic};
 
@@ -59,6 +63,7 @@ fn render(fault: Fault) -> (Cause, Option<(Operation, Subject)>) {
             "expected {expected} matches, found {found}{}",
             match_lines(&lines)
         )),
+        Fault::Changed => message("the file changed"),
         Fault::EditTooLarge { bytes, limit } => Cause::Message(write_too_large(bytes, limit)),
         Fault::UnsupportedEntry => message("unsupported filesystem entry"),
         Fault::NotEmpty(error) => Cause::Io(OsError {

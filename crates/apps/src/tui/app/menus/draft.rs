@@ -106,7 +106,7 @@ mod tests {
             .unwrap()
             .filter(|input| input.set("second".into()));
         app.choose();
-        assert!(app.paused.is_some());
+        assert!(app.editing());
         assert_eq!(app.editor.text(), "second");
         assert_eq!(
             app.editor.attachments(),
@@ -117,22 +117,21 @@ mod tests {
             .iter()
             .map(|input| &input.submission.text)
             .collect();
-        // The draft is queued behind; the edited row keeps its place until the edit
-        // ends.
-        assert_eq!(texts, ["first", "second", "draft"]);
-        assert_eq!(
-            app.queue[2].submission.attachments,
-            [png_attachment("draft.png").await]
-        );
+        assert_eq!(texts, ["first", "second"]);
         app.command(Command::Queue);
         app.menu
             .as_mut()
             .unwrap()
             .filter(|input| input.set("first".into()));
         key(&mut app, KeyCode::Delete, M::NONE);
-        assert_eq!(app.queue.len(), 2);
-        assert!(app.paused.is_some());
+        assert_eq!(app.queue.len(), 1);
+        assert!(app.editing());
         app.command(Command::Resume);
-        assert!(!app.paused.is_some());
+        assert!(!app.editing() && !app.queue_stopped);
+        assert_eq!(app.editor.text(), "draft");
+        assert_eq!(
+            app.editor.attachments(),
+            [png_attachment("draft.png").await.into()]
+        );
     }
 }

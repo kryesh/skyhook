@@ -10,16 +10,18 @@ use axum::{
     routing::get,
 };
 use skyhook::display::{self, local};
-use skyhook_display::{Refusal, wire::Changed};
-use skyhook_link::{Messages, Offer, Socket, messages};
-use tokio::sync::{broadcast, oneshot};
+use skyhook_display::Refusal;
+use skyhook_display::wire::{BrowserHello, Roots, ServedPage, TerminalHello, TerminalTold};
+use skyhook_link::{Messages, Offer, Socket, Terminal, messages};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use super::{App, auth, websocket::switch};
 use crate::{
     Error,
-    account::Caller,
-    link::{Accepted, Class},
-    sessions::{Connection, Tethered},
+    account::{AccountName, Caller},
+    link::{Accepted, Class, Owner, PeerId, Role},
+    sessions::{Attached, Connection, Tethered},
 };
 
 pub(super) fn routes() -> Router<App> {
@@ -32,9 +34,8 @@ pub(super) fn routes() -> Router<App> {
 const FRAME: usize = 1024 * 1024;
 
 /// Switch the connection of a request signed in as an account to a WebSocket, and serve
-/// that account's sessions on it. A request that is not signed in, that presents the
-/// cookie from another origin, or that asks for no WebSocket is refused, and nothing it
-/// sends is read as the display protocol.
+/// that account's sessions on it. Check the sign-in and any required cookie origin
+/// before switching, so nothing from a refused request is read as the display protocol.
 async fn display(State(app): State<App>, request: Request) -> Result<Response, Error> {
     let (parts, body) = request.into_parts();
     let refusing = |error: Error| {
@@ -54,11 +55,13 @@ async fn serve(app: App, caller: Caller, socket: impl Socket) {
     let account = caller.account.name.clone();
     tracing::info!(%account, "a display connection started");
     let (sign_in, account_name) = (caller.sign_in, account.clone());
+    let told = ServedPage {
+        build: app.web.build(),
+    };
     let Connection {
         sessions,
         departure,
         held,
-        changes,
     } = match app.connect(caller).await {
         Ok(connection) => connection,
         Err(refusal) => {
@@ -80,20 +83,24 @@ async fn serve(app: App, caller: Caller, socket: impl Socket) {
         }
     };
     let left = "the client left or was lost";
-    let ended = served((sessions, changes), socket, departure, left).await;
+    let departure = (departure, held.hushed());
+    let ended = served::<BrowserHello>((sessions, told), socket, departure, left).await;
     drop(held);
     tracing::info!(%account, ended, "a display connection ended");
 }
 
-/// Serve `sessions` on `socket`, telling the client what `changes` says changed, until the
-/// client leaves, which `left` says, or `departure` says why the server ends the
-/// connection: why it ended. Every stream of the connection's viewers has ended by then,
-/// and what each ended with was written before the socket closed, as far as the client
-/// took it.
-async fn served(
-    (sessions, changes): (local::Sessions, broadcast::Receiver<Changed>),
+/// Serve `sessions` on `socket` to a client that greets with an `H`, telling it `told` as
+/// it welcomes it, until the client leaves, which `left` says, or `departure` says why the
+/// server ends the connection, pushed nothing once it is `hushed`: why it ended. Every
+/// stream of the connection's viewers has ended by then, and what each ended with was
+/// written before the socket closed, as far as the client took it.
+async fn served<H: display::Hello>(
+    (sessions, told): (local::Sessions, H::Told),
     socket: impl Socket,
-    departure: impl Future<Output = Refusal> + Send + 'static,
+    (departure, hushed): (
+        impl Future<Output = Refusal> + Send + 'static,
+        CancellationToken,
+    ),
     left: &str,
 ) -> String {
     let Messages {
@@ -101,13 +108,15 @@ async fn served(
         outgoing,
         sent,
     } = messages(socket);
-    let (told, mut why) = oneshot::channel();
+    let (telling, mut why) = oneshot::channel();
     let departure = async move {
         let departed = departure.await;
-        drop(told.send(departed.to_string()));
+        drop(telling.send(departed.to_string()));
         departed
     };
-    let served = display::serve(sessions, incoming, outgoing, departure, changes).await;
+    let ends = (departure, hushed);
+    let served = display::serve::<H, _, _>(sessions, told, incoming, outgoing, ends);
+    let served = served.await;
     let _ = sent.await;
     match (why.try_recv(), served) {
         (Ok(why), _) => why,
@@ -116,67 +125,140 @@ async fn served(
     }
 }
 
-/// Serve the terminal of a client, admitted on `accepted` as a display connection, its
-/// account's sessions, rooted in the directory the terminal offers first, of the product
-/// it names there; until the terminal leaves or is lost, the client's enrolment ends or
-/// its account is deleted.
-pub(super) async fn tethered<S: Socket>(app: App, accepted: Accepted<S>) {
+/// Serve the command line admitted on `accepted` as a display connection the sessions it
+/// reaches of its account, of the product it names in what it offers first: a client's
+/// terminal those rooted in the directory it offers, and a command line attached through
+/// the key of one of its account's own machines those rooted on that machine; until it
+/// leaves or is lost, its peer's enrolment ends or its account is deleted. Each kind of
+/// offer is a peer's of one class, and any other ends the connection.
+pub(super) async fn peer<S: Socket>(app: App, accepted: Accepted<S>) {
     let Accepted {
         peer, mut socket, ..
     } = accepted;
-    let (client, name) = (peer.id, &peer.name);
-    let Offer {
-        terminal,
-        root,
-        product,
-    } = match Offer::heard(&mut socket).await {
+    let (id, name) = (peer.id, &peer.name);
+    let offer = match Offer::heard(&mut socket).await {
         Ok(offer) => offer,
         Err(error) => {
-            return tracing::info!(peer = client.0, %name, %error, "a client offered no root");
+            return tracing::info!(peer = id.0, %name, %error, "a command line offered nothing");
         }
     };
+    let (Offer::Terminal { product, .. } | Offer::Machine { product }) = &offer;
     let Ok(product) = product.parse() else {
-        return tracing::info!(peer = client.0, %name, %product, "a client named no product");
+        return tracing::info!(peer = id.0, %name, %product, "a command line named no product");
     };
-    // The display endpoint admits clients alone.
-    let Class::Client(_) = peer.class else {
-        return tracing::warn!(peer = client.0, %name, "a machine reached the display endpoint");
-    };
-    let account = match app.links.display(client).await {
+    let account = match app.links.display(id).await {
         Ok(Some(account)) => account,
-        // Its next connection is told so.
         Ok(None) => {
-            return tracing::warn!(peer = client.0, %name, "a client was revoked as it connected");
+            tracing::warn!(peer = id.0, %name, "a peer was revoked as it connected");
+            let Messages {
+                incoming,
+                outgoing,
+                sent,
+            } = messages(socket);
+            display::refuse::<TerminalHello, _, _>(incoming, outgoing, Refusal::KeyRevoked).await;
+            let _ = sent.await;
+            return;
         }
         Err(error) => {
-            return tracing::error!(peer = client.0, %error, "the store failed a client's display");
+            return tracing::error!(peer = id.0, %error, "the store failed a peer's display");
         }
     };
     let named = account.name.clone();
-    tracing::info!(account = %named, peer = client.0, %name, "a command line's display connection started");
-    // Once this connection goes while no control connection of the terminal is held,
-    // the terminal is gone, and so are the sessions it roots.
-    let displaying = app.links.online.displaying(client, terminal);
-    let tethered = Tethered {
-        account,
-        client,
-        terminal,
-        root,
-        product,
-        gone: displaying.gone.clone(),
-    };
+    tracing::info!(account = %named, peer = id.0, %name, "a command line's display connection started");
+    let connected = chrono::Utc::now().timestamp_millis();
+    match (offer, peer.class) {
+        (
+            Offer::Terminal {
+                terminal,
+                root,
+                file,
+                ..
+            },
+            Class::Client(_),
+        ) => {
+            // Once this connection goes while no control connection of the terminal is
+            // held, the terminal is gone, and so are the sessions it roots.
+            let shown = skyhook_display::Terminal {
+                connected,
+                serving: Some(skyhook_display::Serving {
+                    root: root.clone(),
+                    file,
+                }),
+            };
+            let host = (Role::Client, id);
+            let displaying = app.links.displaying(host, terminal, shown).await;
+            let tethered = Tethered {
+                account,
+                client: id,
+                terminal,
+                root,
+                product,
+                gone: displaying.gone.clone(),
+            };
+            serve_peer(
+                app.tethered(tethered).await,
+                Roots::Own,
+                socket,
+                (id, &named),
+            )
+            .await;
+            app.links.undisplayed(host, displaying).await;
+        }
+        (Offer::Machine { .. }, Class::Machine(Owner::Account(_))) => {
+            // Shown on the machine's row while it lasts, as a terminal that serves nothing.
+            let shown = skyhook_display::Terminal {
+                connected,
+                serving: None,
+            };
+            let host = (Role::Machine, id);
+            let displaying = app
+                .links
+                .displaying(host, Terminal::generate(), shown)
+                .await;
+            let attached = Attached {
+                account,
+                machine: id,
+                product,
+            };
+            let roots = Roots::Machine(id.into());
+            serve_peer(app.attached(attached).await, roots, socket, (id, &named)).await;
+            app.links.undisplayed(host, displaying).await;
+        }
+        (_, class) => {
+            tracing::warn!(peer = id.0, ?class, %name, "a peer offered what its kind does not");
+        }
+    }
+}
+
+/// Serve the display connection `socket` of the command line of the peer `id`, of the
+/// account named `named`, as `connection` says, telling it its sessions are rooted as
+/// `roots` says, until it leaves or is lost, its peer's enrolment ends or its account is
+/// deleted; or, where the server holds it no more, telling it why it is served nothing.
+async fn serve_peer(
+    connection: Result<Connection, Refusal>,
+    roots: Roots,
+    socket: impl Socket,
+    (id, named): (PeerId, &AccountName),
+) {
     let Connection {
         sessions,
         departure,
         held,
-        changes,
-    } = match app.tethered(tethered).await {
+    } = match connection {
         Ok(connection) => connection,
         Err(refusal) => {
-            return tracing::info!(
-                account = %named, peer = client.0, ended = %refusal,
+            tracing::info!(
+                account = %named, peer = id.0, ended = %refusal,
                 "a command line's display connection was refused"
             );
+            let Messages {
+                incoming,
+                outgoing,
+                sent,
+            } = messages(socket);
+            display::refuse::<TerminalHello, _, _>(incoming, outgoing, refusal).await;
+            let _ = sent.await;
+            return;
         }
     };
     let (ended, departed) = (held.ended(), departure.ended());
@@ -187,9 +269,14 @@ pub(super) async fn tethered<S: Socket>(app: App, accepted: Accepted<S>) {
         }
     };
     let left = "the command line left or was lost";
-    let ended = served((sessions, changes), socket, departure, left).await;
+    let departure = (departure, held.hushed());
+    let told = TerminalTold { roots };
+    let ended = served::<TerminalHello>((sessions, told), socket, departure, left).await;
     drop(held);
-    tracing::info!(account = %named, peer = client.0, ended, "a command line's display connection ended");
+    tracing::info!(
+        account = %named, peer = id.0, ended,
+        "a command line's display connection ended"
+    );
 }
 
 #[cfg(test)]
@@ -198,10 +285,36 @@ mod tests {
         Method, StatusCode,
         header::{AUTHORIZATION, COOKIE, ORIGIN},
     };
+    use futures_util::{SinkExt as _, StreamExt as _};
     use skyhook_display::Attendance::Attended;
-    use skyhook_display::{List, Refusal};
+    use skyhook_display::wire::{BrowserHello, Greeting, ServedPage};
+    use skyhook_display::{List, Refusal, codec};
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
 
     use crate::{account::tests::caller, sessions::tests::Hosted, tests::bounded};
+
+    /// A WebSocket to the display endpoint signed in as alice, on which nothing is said yet.
+    async fn opened(hosted: &Hosted) -> WebSocketStream<TcpStream> {
+        let url = format!("{}/display", hosted.origin().replace("http://", "ws://"));
+        let mut request = url.into_client_request().unwrap();
+        let (name, bearer) = hosted.bearer("alice").await;
+        request.headers_mut().insert(name, bearer.parse().unwrap());
+        let address = hosted.origin().replace("http://", "");
+        let tcp = TcpStream::connect(address).await.unwrap();
+        tokio_tungstenite::client_async(request, tcp)
+            .await
+            .unwrap()
+            .0
+    }
+
+    /// `hello` as the whole message it is on the wire.
+    fn greeting(hello: BrowserHello) -> Message {
+        let mut message = vec![0u8];
+        message.extend(codec::encode(&hello).unwrap());
+        Message::Binary(message.into())
+    }
 
     /// A display connection is served to a sign-in alone: a client presenting none is
     /// refused, and so is a browser's cookie from another origin than the server's, or
@@ -227,28 +340,17 @@ mod tests {
         assert_eq!(hosted.display(&elsewhere).await.err(), refused);
         let own = [cookie, (ORIGIN, hosted.origin())];
         let sessions = hosted.display(&own).await.unwrap();
-        bounded(sessions.call(List)).await.unwrap();
+        bounded(sessions.call(List::newest())).await.unwrap();
     }
 
     /// A signed-in connection that keeps beginning messages it never finishes is
     /// disconnected once it holds more unfinished than a connection may.
     #[tokio::test]
     async fn a_connection_holding_too_many_unfinished_messages_is_disconnected() {
-        use futures_util::{SinkExt as _, StreamExt as _};
         use skyhook_base::limits::Unfinished;
-        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
         let hosted = Hosted::start().await;
-        let url = format!("{}/display", hosted.origin().replace("http://", "ws://"));
-        let mut request = url.into_client_request().unwrap();
-        let (name, bearer) = hosted.bearer("alice").await;
-        request.headers_mut().insert(name, bearer.parse().unwrap());
-        let address = hosted.origin().replace("http://", "");
-        let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
-        let (mut socket, _) = tokio_tungstenite::client_async(request, tcp).await.unwrap();
-        let mut hello = vec![0u8];
-        let versions = crate::sessions::tests::plain();
-        hello.extend(skyhook_display::codec::encode(&versions).unwrap());
-        socket.send(Message::Binary(hello.into())).await.unwrap();
+        let mut socket = opened(&hosted).await;
+        socket.send(greeting(BrowserHello::SPOKEN)).await.unwrap();
         while !matches!(bounded(socket.next()).await, Some(Ok(Message::Binary(_)))) {}
         for id in 0..=Unfinished::CONNECTION.messages as u32 {
             let mut piece = vec![1u8];
@@ -265,6 +367,42 @@ mod tests {
             }
         };
         bounded(ended).await;
+    }
+
+    /// A browser is compared by the display protocol alone: one of another is answered
+    /// with the server's, and the connection ends; one of the server's is welcomed and
+    /// told the build of the page the server serves.
+    #[tokio::test]
+    async fn a_browser_of_another_display_protocol_is_told_the_servers_and_one_of_its_own_the_build()
+     {
+        let hosted = Hosted::start().await;
+        let answer = async |hello: BrowserHello| {
+            let mut socket = opened(&hosted).await;
+            socket.send(greeting(hello)).await.unwrap();
+            let Some(Ok(Message::Binary(answer))) = bounded(socket.next()).await else {
+                panic!("a browser speaking {hello} is answered");
+            };
+            let answer = codec::decode(&answer[1..]).unwrap();
+            (answer, socket)
+        };
+        let other = BrowserHello {
+            display: BrowserHello::SPOKEN.display + 1,
+        };
+        let (mismatch, mut socket) = answer(other).await;
+        assert!(matches!(
+            mismatch,
+            Greeting::<_, ServedPage>::Mismatch(told) if told == BrowserHello::SPOKEN
+        ));
+        match bounded(socket.next()).await {
+            Some(Ok(Message::Close(_)) | Err(_)) | None => {}
+            Some(Ok(message)) => panic!("{message:?} followed a mismatch"),
+        }
+        let (welcome, _) = answer(BrowserHello::SPOKEN).await;
+        let build = hosted.app.web.build();
+        assert!(matches!(
+            welcome,
+            Greeting::<BrowserHello, _>::Welcome { told: ServedPage { build: told }, .. } if told == build
+        ));
     }
 
     /// A connection ends as its sign-in does, a stream it observes with it, and as its
@@ -299,18 +437,66 @@ mod tests {
         ended.await.unwrap();
         bounded(async { while updates.recv().await.is_ok() {} }).await;
         let lost = async |sessions: &skyhook::display::Sessions, why: &Refusal| {
-            let listed = sessions.call(List).await;
+            let listed = sessions.call(List::newest()).await;
             listed.err().filter(|refusal| refusal == why)
         };
         let signed_out = Refusal::SignedOut;
         crate::tests::until(async || lost(&ending, &signed_out).await).await;
 
-        bounded(deleted.call(List)).await.unwrap();
+        bounded(deleted.call(List::newest())).await.unwrap();
         let root = [hosted.bearer("root").await];
         let path = "/api/v1/accounts/alice";
         let deleting = crate::http::tests::answered(&hosted.app, Method::DELETE, path, &root, None);
         assert_eq!(deleting.await.status, StatusCode::NO_CONTENT);
         let deleted_too = Refusal::Closed(skyhook_display::Closure::AccountDeleted);
         crate::tests::until(async || lost(&deleted, &deleted_too).await).await;
+    }
+
+    /// A command line's display connection is served only as what its peer is: an own
+    /// machine's key that offers a terminal, and a client's key that offers to attach, are
+    /// each ended before the server welcomes them, while each served as what it is is
+    /// welcomed.
+    #[tokio::test]
+    async fn a_command_line_is_served_only_as_what_its_key_is() {
+        use skyhook_display::wire::TerminalTold;
+        use skyhook_link::{Endpoint, Identity, Offer, Purpose, Sent, WebSocket, admit, messages};
+        let hosted = Hosted::start().await;
+        let bench = crate::sessions::tests::owned(&hosted, "alice", "bench").await;
+        let client = crate::sessions::tests::registered(&hosted, "alice").await;
+        let server = hosted.origin().parse().unwrap();
+        let endpoint = Endpoint {
+            server: &server,
+            purpose: Purpose::Display,
+            protocol: skyhook_display::wire::VERSION,
+        };
+        let welcomed = async |identity: &Identity, offer: Offer| {
+            let dial = WebSocket::default();
+            let admitted = admit(&dial, &endpoint, identity, "peer", None);
+            let mut socket = bounded(admitted).await.unwrap().socket;
+            let offer = skyhook_display::codec::encode(&offer).unwrap();
+            socket.send(Sent::Binary(offer.into())).await.unwrap();
+            let display = messages(socket);
+            let hello = crate::sessions::tests::plain();
+            let connected = skyhook_display::remote::Sessions::connect(
+                display.incoming,
+                display.outgoing,
+                hello,
+            );
+            let connected: Result<(_, TerminalTold, _), _> = bounded(connected).await;
+            connected.is_ok()
+        };
+        let terminal = || Offer::Terminal {
+            terminal: skyhook_link::Terminal::generate(),
+            root: "/w".to_owned(),
+            product: "skyhook".to_owned(),
+            file: skyhook_config::shown::Shown::default(),
+        };
+        let machine = || Offer::Machine {
+            product: "skyhook".to_owned(),
+        };
+        assert!(!welcomed(&bench.identity, terminal()).await);
+        assert!(!welcomed(&client, machine()).await);
+        assert!(welcomed(&bench.identity, machine()).await);
+        assert!(welcomed(&client, terminal()).await);
     }
 }

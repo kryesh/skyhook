@@ -9,12 +9,12 @@ use reqwest::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Input, TargetPath};
-use crate::diagnostic::Fault;
+use super::Input;
 use crate::fs::spill::SpillName;
+use skyhook_base::failure::Fault;
+use skyhook_base::path::TargetPath;
 
-/// The exchange, its response body going where `O` says: a [`FetchOutput`] once it
-/// runs, and before then whatever its tool admitted.
+/// The exchange, with `O` describing how to return a body not saved to `save_to`.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Fetch<O = FetchOutput> {
     pub url: HttpRequestUrl,
@@ -29,6 +29,7 @@ pub struct Fetch<O = FetchOutput> {
     pub max_redirects: u64,
     pub redirects: RedirectPolicy,
     pub include_headers: bool,
+    pub save_to: Option<SaveTo>,
     pub output: O,
 }
 
@@ -41,8 +42,7 @@ pub enum FetchEvent {
     /// A download created missing directories to hold its destination, which
     /// remain whatever follows.
     CreatedParents,
-    /// Bytes of a response body that [`FetchOutput::Return`] returns, sent once the
-    /// body ended within its `inline` bytes.
+    /// Bytes of a returned body, sent once it ended within its `inline` bytes.
     Body(#[serde(with = "serde_bytes")] Vec<u8>),
 }
 
@@ -79,14 +79,22 @@ impl ContentType {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub enum FetchOutput {
-    /// Send back a body of at most `inline` bytes; a longer one is kept whole as
-    /// `spill` in the target's spill directory.
-    Return { inline: u64, spill: SpillName },
-    /// Commit the body to `path` atomically, replacing a regular file there only
-    /// with `overwrite`.
-    Save { path: TargetPath, overwrite: bool },
+// Where to publish a successful representation. Documentation here would become
+// the tool argument's description.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct SaveTo {
+    pub path: TargetPath,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Return a body of at most `inline` bytes; keep a longer one whole as `spill`.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct FetchOutput {
+    pub inline: u64,
+    pub spill: SpillName,
 }
 
 /// The settings an HTTP client is built from, which the calls sharing it have in common.
@@ -129,10 +137,17 @@ pub struct Fetched {
     pub url: HttpRequestUrl,
     /// Decoded entity bytes received.
     pub size: u64,
-    /// The file a returned body longer than its `inline` bytes was kept in.
-    pub spilled: Option<crate::fs::spill::SpillFile>,
+    pub body: FetchedBody,
     /// Milliseconds.
     pub duration: u64,
+}
+
+/// Where the final response body was delivered.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum FetchedBody {
+    Inline,
+    Saved(TargetPath),
+    Spilled(crate::fs::spill::SpillFile),
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]

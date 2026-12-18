@@ -280,15 +280,29 @@ fn call(
     }
 }
 
-/// `[promise, number]`: the sleep, and the number that wakes it. The runtime's
-/// `sleep` admits only delays it can wait; its deadline is taken here, at the call.
+/// `[promise, number]`: the sleep, and the number that wakes it. Take the deadline
+/// at the call, rejecting delays the clock cannot represent.
 fn sleep(
     scope: &mut v8::PinScope<'_, '_>,
     arguments: v8::FunctionCallbackArguments,
     mut returned: v8::ReturnValue<v8::Value>,
 ) {
-    let milliseconds = arguments.get(0).number_value(scope).unwrap_or_default();
-    let deadline = Instant::now() + Duration::from_secs_f64(milliseconds / 1000.0);
+    let deadline = arguments
+        .get(0)
+        .try_cast::<v8::Number>()
+        .ok()
+        .map(|ms| ms.value())
+        .filter(|ms| *ms >= 0.0)
+        .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok())
+        .and_then(|delay| Instant::now().checked_add(delay));
+    let Some(deadline) = deadline else {
+        super::web::throw(
+            scope,
+            v8::Exception::type_error,
+            "sleep(ms) requires a nonnegative number of milliseconds within the clock's range",
+        );
+        return;
+    };
     let Some(resolver) = v8::PromiseResolver::new(scope) else {
         return;
     };
@@ -491,7 +505,7 @@ mod tests {
         // Cancellation ends the script only once a call in flight has ended, both
         // when the script settles first and when it awaits what never settles.
         for source in [
-            "await Promise.all([sleep(60000), tool.entered({})]); return 'finished';",
+            "await Promise.all([sleep(7200000), tool.entered({})]); return 'finished';",
             "await new Promise(() => { tool.entered({}).then(() => {}); });",
         ] {
             let entered = Arc::new(tokio::sync::Notify::new());
@@ -528,7 +542,8 @@ mod tests {
             assert!(ended.load(std::sync::atomic::Ordering::SeqCst), "{source}");
         }
         let unawaited = bounded(plain(
-            "sleep(60000); setTimeout(() => {}, 60000); return 'finished';",
+            "sleep(7200000); setTimeout(() => {}, 7200000); \
+             setInterval(() => {}, 7200000); return 'finished';",
         ));
         assert_eq!(unawaited.await.unwrap().value["value"], "finished");
     }

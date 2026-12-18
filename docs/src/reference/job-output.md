@@ -1,11 +1,18 @@
 # Saved job output
 
-Tools execute once and save their complete results. A file read captures a snapshot, which later
-retrieval does not reread; a text file over 4 MiB is the exception, read where it is each time
-(see [Spill files](#spill-files)). Search and glob capture their complete result sets. No output
-is cut or evicted to fit a size: a result field over 4 MiB is kept in a file instead of in the
-session. Storage failures are reported as failures, with retained partial output marked
-incomplete.
+Tools execute once and save their complete results. A text file read captures a snapshot:
+editing or deleting the source does not change later pages. Search and glob capture their
+complete result sets. No output is cut or evicted to fit a size: a result field over 4 MiB is
+kept in a [spill file](#spill-files) instead of in the session. Storage failures are reported
+as failures, with retained partial output marked incomplete.
+
+Saved results are not byte-for-byte copies of every input:
+
+- `exec` decodes stdout and stderr as UTF-8, replacing invalid sequences with U+FFFD (�)
+  before saving or spilling. Paging retrieves that text, not the original bytes.
+- An image attachment keeps only the first frame of an animation (the default image for APNG).
+  Even a still GIF is re-encoded. This happens when the image is stored, before any
+  [fitting for a model](../configuration/providers-and-models.md#image-limits).
 
 ## Tool result shapes
 
@@ -28,9 +35,13 @@ Groups are `files`, `directories`, `symlinks`, and `other`, with sorted names; e
 Search returns `{matches:{"src/main.rs":["12: matching text"]}}`, preserving source whitespace.
 Files are searched in parallel and come back in no particular order; each file's lines stay in
 order. An empty search result has `matches: {}`. A matched line longer than 1 KiB comes back as the text
-around its match, ending `(line truncated, N bytes)`. A file or directory the search cannot read
-is skipped and listed by path, as `skipped: [{path, reason}]` with reason `unlisted`, `unopened` or
-`unread`; the other files' matches stay, and `matches` is then incomplete.
+around its match, ending `(line truncated, N bytes)`.
+
+Search lists files and directories it could not cover in `skipped: [{path, reason}]`. The reason
+is `unlisted`, `unopened` or `unread` for a read failure, or `binary` when search encounters a NUL.
+A binary file is skipped in full, even if named directly or if a match preceded the NUL. Other
+files' matches stay, but `matches` is then incomplete.
+
 `targets` returns each target's routing and authentication metadata; fields a target does not set are absent.
 `target_add` completes without a result.
 All defaulted input fields are optional in tool schemas.
@@ -257,40 +268,40 @@ matches.
 
 ## Spill files
 
-A session's database holds at most 4 MiB of one result field. A larger field is kept in a file,
-on the machine that produced it, and reads as a field the database holds does: the same preview,
-pages, searches and queries, and whole in a script. A `fetch` body is the exception, returned as
-a file. This section tells the session's user where the files are.
+The database holds at most 4 MiB per result field. Larger fields spill to files but still
+support previews, paging, searches, queries and whole reads in scripts. A large `fetch` body
+is the exception: the result gives you its path instead.
 
 | Field | Where its bytes are |
 | --- | --- |
-| `fetch` body over 4 MiB, without `save_to` | A new file on the target that fetched it; the result names it as `body: {kind: "file", path, bytes}` ([HTTP](http.md)) |
+| `fetch` body over 4 MiB not saved to `save_to` | A new file on the target that fetched it; the result names it as `body: {kind: "file", path, bytes}` ([HTTP](http.md)) |
 | `exec` `stdout` or `stderr` over 4 MiB | A new file on the target that ran the command, holding the whole stream as text |
 | `search` matches, `glob` paths, script `console` and returned values, MCP text, over 4 MiB | A new file on the session host |
-| `read` of a text file over 4 MiB | The file itself, where it is; nothing is copied |
+| `read` of more than 4 MiB of text, even if the file was smaller when opened | A new file on the target that read it, holding the original text |
 
-New files are written to the spill directory of the machine that holds them, one directory per
-session: `~/.cache/skyhook/spill/<session id>/`, or under `$XDG_CACHE_HOME` when that is set; on
-Windows, `%LOCALAPPDATA%\skyhook\spill\<session id>\`. The directory and its files are readable
-by their user alone; a session directory that already exists as a link, one other users can
-enter, or one whose path is not Unicode, is refused rather than used. **Spill files are not part
-of a session and Skyhook never
-removes them**, neither when a session ends nor later: delete the directory when its contents
-are no longer wanted. A session opens, resumes and replays without them.
+On a standalone host or execution target, spills go under `~/.cache/skyhook/spill/<session id>/`
+(`$XDG_CACHE_HOME` replaces `~/.cache` when set). On Unix, Skyhook refuses a session directory
+that is a link, belongs to someone else or grants any group or other access. On Windows,
+`%LOCALAPPDATA%\skyhook\spill\<session id>\` inherits access from its parent. The path must
+be Unicode on either platform.
+
+Closing a session leaves its spills in place. You can remove cached spills when you no
+longer need them; the session still opens, resumes and replays. A Skyhook server keeps its
+own spills in `users/<id>/spill/<session id>/` and removes them when you
+[delete the session](../guide/server.md#deleting-a-session), without touching target caches.
 
 The TUI's job card shows each field kept in a file, as `<field> · file on <machine> · <bytes>
 bytes` with the file's path under it, to open there. The machine is `the session host`, or the
 name of the target holding the file.
 
 When the directory cannot be created or written, the call that needed the file fails, and the
-session goes on: a `fetch` fails; a command's call fails with the
+session goes on: a `fetch` or `read` fails; a command's call fails with the
 output it had sent; a stream to the session host fails its call with the 4 MiB it had, marked
 incomplete; and a job whose result holds a part that cannot be kept fails with no result saved.
 The failure says why, such as `storage full`, and on which machine: the file it could not keep
-belongs in that machine's spill directory. A fetch body or a command's stream appears
-only when it is whole: a fetch that fails, or a fetch or command that is cancelled part way,
-leaves none, while a command stopped by its `timeout` leaves the file of what it had written,
-which reads like any other.
+belongs in that machine's spill directory. A snapshot, fetch body or command stream appears
+only when it is whole. Cancelling part way leaves no partial file, while a command stopped
+by its `timeout` leaves the file of what it had written, which reads like any other.
 
 What a read of such a field does depends on who holds the file:
 
@@ -301,12 +312,10 @@ What a read of such a field does depends on who holds the file:
   a `pattern` search, a `query` or `pattern` over the result that contains it, or a script's
   whole view, is read from the file across the connection to the target, as far as the target
   counted when it wrote it.
-- **A referenced file** is counted once, on its target, when the `read` first opens it, which is
-  one pass over the file there; a file that is not UTF-8 text throughout fails the `read`, as a
-  smaller one does. `total_lines` is the count taken then, on every later page: it
-  is not taken again. Each page shows the file as it is when paged, so after the file changes a
-  page shows the changed file beside the first count, and a `start` past the file's end returns
-  an empty page. What a preview or page already showed stays as recorded.
+- **A text file snapshot** is checked for UTF-8 and NUL bytes and counted as the target
+  writes it. The target sends the counts and up to the first 64 KiB for the preview. Later
+  pages, searches and whole reads use the snapshot, never the source. If the source changes
+  during the read, the snapshot holds the bytes the target actually read.
 
 While a command whose stream passed 4 MiB still runs, its target reports the stream's latest
 16 KiB and its line count so far, at most four times a second and once more when the stream
@@ -322,15 +331,10 @@ remote file reads much of it across the connection. A `query`, or a `pattern` ov
 reads the field into memory within their 64 MiB limit, and a script's whole view is bounded by
 the script's memory.
 
-The files written for a session, a command's stream, a `fetch` body and the session host's own,
-are its saved output: it reads them without asking, before and after a resume. A stream is read
-as the database is, and a `fetch` body's path is handed to its caller, which reads that one file
-with `read` or as a `write` `source`. Reading one on another machine uses that target's
-connection, which is approved as any connection to it is. A referenced file is not the
-session's: each read of it through `jobs` resolves the path again and asks what a `read` of it by
-the caller would ask, so a grant held for the file answers it and a resumed session, which holds
-none, asks again. Any other `read` that names a file in a spill directory is an ordinary read of
-a path outside the workspace.
+The session can read its own spills without a new file approval, even after reopening. This
+includes using a returned `fetch` path with `read` or as a `write` source. A remote connection
+still needs the usual route approval. Other paths in the spill directory follow the normal
+rules for reads outside the workspace.
 
 A file on a target is on the machine the call reached: the target, and every target its
 connection passed through, as the session defined them then. Once `target_add`, or the
@@ -342,7 +346,7 @@ a path like any other.
 Saved bytes that cannot be read, because a file is gone, cannot be opened or read, is no longer
 a regular file, holds less than was saved, or its target cannot be reached, fail the read with
 `saved output for <field> is no longer available`. The rest of the job stays readable: a preview
-shows a command's stream or a referenced file from what the session holds, and a session-host
+shows a command's stream or a snapshot from what the session holds, and a session-host
 field as empty, listed in `presentation.captures` as incomplete. The job card shows why a
 session-host file cannot be read (`not found`, `permission denied`, `not a regular file`,
 `shorter than was saved`). A session-host file that fails while a read is under way fails that

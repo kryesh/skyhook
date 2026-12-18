@@ -5,9 +5,13 @@
 
 use crate::target::files;
 use crate::tool::ToolError;
-use skyhook_base::limits::MAX_TEXT_BYTES;
-use skyhook_worker::diagnostic::{Failure, Fault, Operation, Subject};
-use skyhook_worker::op::{FsError, TargetPath};
+use skyhook_base::{
+    failure::{Failure, Fault, Operation, Subject},
+    files::ReadFrom,
+    limits::MAX_TEXT_BYTES,
+    path::TargetPath,
+};
+use skyhook_worker::op::FsError;
 use skyhook_worker::target::Target;
 use std::path::PathBuf;
 
@@ -47,7 +51,14 @@ where
             Err(failure) if files::absent(&failure) => continue,
             Err(failure) => return Err(failure.into()),
         };
-        let unusable = match files::read_regular(machine, &file.path, MAX_TEXT_BYTES).await? {
+        let unusable = match files::read_regular(
+            machine,
+            &file.path,
+            ReadFrom::Start,
+            MAX_TEXT_BYTES,
+        )
+        .await?
+        {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|error| {
                     let subject = Subject::Path(candidate.spelled);
@@ -375,7 +386,7 @@ mod tests {
             ..test_config(&workspace, &sessions, provider, false)
         });
         let harness = harness.await.unwrap();
-        let session = ephemeral_session(&harness).await;
+        let session = open_session(&harness).await;
         assert_matches!(&session.store().observe().snapshot.warnings[..], [warning] if warning.contains("skipped"));
         session.prompt("go").await.unwrap();
         let system = requests.lock().unwrap()[0].system[0].text.clone();

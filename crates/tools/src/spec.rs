@@ -61,7 +61,7 @@ pub trait TargetTool: Send + Sync + 'static {
 #[derive(Clone, Debug)]
 pub struct Spills {
     session: String,
-    job: skyhook_worker::job::JobId,
+    job: skyhook_base::job::JobId,
     pub inline: u64,
     pub tail: u64,
     pub live: std::time::Duration,
@@ -70,7 +70,7 @@ pub struct Spills {
 impl Spills {
     pub fn new(
         session: &impl std::fmt::Display,
-        job: skyhook_worker::job::JobId,
+        job: skyhook_base::job::JobId,
         (inline, tail, live): (u64, u64, std::time::Duration),
     ) -> Self {
         let session = session.to_string();
@@ -181,11 +181,9 @@ pub(crate) async fn ended<O: skyhook_worker::op::Operation, U: Into<CallError>>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::diagnostic::PartialContext;
     use crate::error::OperationError;
     use crate::output::{CaptureEvent, CaptureId, OutputEvent, OutputSink};
     use serde_json::Value;
-    use skyhook_worker::diagnostic::{Operation, Subject};
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use tokio::sync::watch;
@@ -293,72 +291,26 @@ pub(crate) mod tests {
         }
     }
 
-    /// Run target tool `S` on `local` as a host runs it, every permission allowed:
-    /// its arguments admitted against its schema, its paths resolved, then its
-    /// operation run and rendered. Inputs only the registry offers, such as one a
-    /// capability gates, pass the schema; deserializing still refuses unknown ones.
-    pub(crate) async fn run_spec<S: crate::spec::TargetTool>(
+    /// Exercise a spec with a local worker. The fixture supplies its typed input;
+    /// only the host catalog decides what arguments to offer and admit.
+    pub(crate) async fn run_spec<S: TargetTool>(
         local: &skyhook_worker::local::Local,
-        arguments: Value,
+        input: S::Input,
         call: Call,
     ) -> Result<ProducedOutput, CallError> {
         use skyhook_worker::target::Target as _;
-        let fallback = PartialContext::new(Operation::Execute, Subject::Tool(S::NAME.to_owned()));
-        let run = async {
-            let schema = crate::schema::input_schema_for::<S::Input>();
-            let mut open = schema.clone();
-            open.as_object_mut().unwrap().remove("additionalProperties");
-            let validator =
-                crate::arguments::argument_validator(&open).map_err(CallError::failed)?;
-            let arguments = crate::arguments::admit_arguments(
-                &open,
-                &validator,
-                crate::arguments::Author::Program,
-                arguments,
-            )?;
-            let input = crate::arguments::deserialize_arguments::<S::Input>(&schema, &arguments)?;
-            let mut admitted = S::admit(input)?;
-            let location = call.execution_location().clone();
-            let arguments = S::paths(&mut admitted);
-            let mut facts = Vec::new();
-            if let Some(request) = crate::path::request(&arguments, &location) {
-                let Ok(Ok(resolved)) = local.call(request).await;
-                let admitted = crate::path::admit(arguments, resolved, &location)?;
-                if let Some(unresolved) = admitted.unresolved {
-                    return Err(unresolved.into());
-                }
-                facts = admitted.facts;
+        let mut admitted = S::admit(input)?;
+        let location = call.execution_location();
+        let paths = S::paths(&mut admitted);
+        if let Some(request) = crate::path::request(&paths, location) {
+            let Ok(Ok(resolved)) = local.call(request).await;
+            if let Some(error) = crate::path::admit(paths, resolved, location)?.unresolved {
+                return Err(error.into());
             }
-            let fallback = PartialContext::default().paths(facts);
-            let rendered = async {
-                let op = S::op(&mut admitted, &call)?;
-                let Ok(running) = local.run(op).await;
-                S::render(admitted, running, &call).await
-            };
-            rendered.await.map_err(|error| error.or(fallback))
-        };
-        run.await.map_err(|error| error.or(fallback))
-    }
-
-    /// Run the target tool `name` names on `local`, as [`run_spec`] does.
-    pub(crate) async fn run_named(
-        local: &skyhook_worker::local::Local,
-        name: &str,
-        arguments: Value,
-        call: Call,
-    ) -> Result<ProducedOutput, CallError> {
-        use crate::{builtins::*, spec::TargetTool as _};
-        match name {
-            Read::NAME => run_spec::<Read>(local, arguments, call).await,
-            WriteFile::NAME => run_spec::<WriteFile>(local, arguments, call).await,
-            ReplaceText::NAME => run_spec::<ReplaceText>(local, arguments, call).await,
-            RemoveEntry::NAME => run_spec::<RemoveEntry>(local, arguments, call).await,
-            Search::NAME => run_spec::<Search>(local, arguments, call).await,
-            Glob::NAME => run_spec::<Glob>(local, arguments, call).await,
-            RunCommand::NAME => run_spec::<RunCommand>(local, arguments, call).await,
-            Fetch::NAME => run_spec::<Fetch>(local, arguments, call).await,
-            _ => Err(CallError::unknown_tool(name)),
         }
+        let op = S::op(&mut admitted, &call)?;
+        let Ok(running) = local.run(op).await;
+        S::render(admitted, running, &call).await
     }
 
     /// A call in `root`, whose target spills what passes the saved-field limit.
@@ -378,7 +330,7 @@ pub(crate) mod tests {
         cancellation: tokio_util::sync::CancellationToken,
         inline: u64,
     ) -> Call {
-        let job = skyhook_worker::job::JobId::new(1).unwrap();
+        let job = skyhook_base::job::JobId::new(1).unwrap();
         Call::new(
             ExecutionLocation::root(crate::tests::text(root)),
             Default::default(),
@@ -388,9 +340,8 @@ pub(crate) mod tests {
         )
     }
 
-    /// A workspace the builtins run in, with the default capabilities, every
-    /// authorization allowed and their captures folded into their values. Its
-    /// machine keeps its spills in `spills`, beside the workspace's files.
+    /// A local worker with its spills beside the workspace's files and each
+    /// spec's captures folded into its result.
     pub(crate) struct Workspace {
         pub(crate) root: tempfile::TempDir,
         local: skyhook_worker::local::Local,
@@ -408,13 +359,6 @@ pub(crate) mod tests {
                 local,
                 inline,
             }
-        }
-
-        /// The workspace, with deadlines that elapse when `sleep` does.
-        pub(crate) fn with_clock(self, sleep: skyhook_worker::local::Sleep) -> Self {
-            let local = skyhook_worker::local::Local::with_clock(self.path().to_owned(), sleep);
-            let local = local.spilling_in(Some(self.path().join("spills")));
-            Self { local, ..self }
         }
 
         /// The workspace, its calls spilling what passes `inline` bytes.
@@ -436,43 +380,40 @@ pub(crate) mod tests {
             self.root.path()
         }
 
-        pub(crate) async fn run(
+        pub(crate) async fn run<S: TargetTool>(
             &self,
-            tool: &str,
             arguments: Value,
         ) -> Result<Value, OperationError<Value>> {
             let cancellation = tokio_util::sync::CancellationToken::new();
-            self.run_with(tool, arguments, &Arc::default(), cancellation)
+            self.run_with::<S>(arguments, &Arc::default(), cancellation)
                 .await
         }
 
-        /// Run `tool` with `sink` receiving its output as it runs, until `cancellation`.
-        pub(crate) async fn run_with(
+        /// Run `S` with `sink` receiving its output as it runs, until `cancellation`.
+        pub(crate) async fn run_with<S: TargetTool>(
             &self,
-            tool: &str,
             arguments: Value,
             sink: &Arc<CapturedOutput>,
             cancellation: tokio_util::sync::CancellationToken,
         ) -> Result<Value, OperationError<Value>> {
-            let result = self.produce(tool, arguments, sink, cancellation).await;
-            let fold = |output| Ok::<_, std::convert::Infallible>(sink.fold(output));
-            match result {
-                Ok(output) => Ok(sink.fold(output)),
-                Err(error) => Err(error.try_map_output(fold).unwrap()),
-            }
+            let result = self.produce::<S>(arguments, sink, cancellation).await;
+            result.map(|output| sink.fold(output)).map_err(|error| {
+                let (diagnostic, output) = error.into_facts();
+                OperationError::from_facts(diagnostic, output.map(|output| sink.fold(output)))
+            })
         }
 
         /// [`run_with`](Self::run_with), the output as produced: its captures in `sink`.
-        pub(crate) async fn produce(
+        pub(crate) async fn produce<S: TargetTool>(
             &self,
-            tool: &str,
             arguments: Value,
             sink: &Arc<CapturedOutput>,
             cancellation: tokio_util::sync::CancellationToken,
         ) -> Result<ProducedOutput, CallError> {
             let output = OutputContext::new(sink.clone());
             let call = spilling_call(self.path(), output.clone(), cancellation, self.inline);
-            let result = run_named(&self.local, tool, arguments, call).await;
+            let input = serde_json::from_value(arguments).unwrap();
+            let result = run_spec::<S>(&self.local, input, call).await;
             crate::tests::bounded(output.settle()).await.unwrap();
             result
         }

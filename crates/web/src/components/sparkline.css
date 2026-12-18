@@ -1,0 +1,5 @@
+/* Sparkline */
+.sparkline { flex: none; display: block; }
+.sparkline-history { stroke: var(--sk-ink-muted); }
+.sparkline-latest { stroke: var(--sk-meter); }
+.sparkline-point { fill: var(--sk-meter); }

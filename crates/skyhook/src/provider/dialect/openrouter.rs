@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{BaseUrl, Dialect, DialectConfig, DialectError, Wire};
+use super::{BaseUrl, Dialect, DialectConfig, Wire};
 use crate::provider::{
     codec::{
         BodyPath, CacheControl, CacheTtl, Codec, Locations, NonEmpty, StateRole, UnsignedReasoning,
@@ -165,7 +165,7 @@ impl ErrorType {
     }
 }
 
-fn transport(codec: CodecName) -> Transport {
+fn transport(codec: CodecName, routing: Option<&Routing>) -> Transport {
     let errors = match codec {
         CodecName::ChatCompletions => ErrorSignals(|status, native, retry_after| {
             statuses(status, native, retry_after).or_else(|| ErrorType::chat(native))
@@ -177,14 +177,18 @@ fn transport(codec: CodecName) -> Transport {
             statuses(status, native, retry_after).or_else(|| ErrorType::messages(native))
         }),
     };
-    // A response schema routes only to endpoints that honour it, routing or not.
-    let constrained = vec![(const { path("provider.require_parameters") }, json!(true))];
+    let mut fields = Fields::default();
+    if let Some(routing) = routing {
+        fields.every = routing.fields();
+    }
+    if routing.is_none_or(|routing| routing.provider.require_parameters.is_none()) {
+        fields
+            .constrained
+            .push((const { path("provider.require_parameters") }, json!(true)));
+    }
     Transport {
         errors,
-        fields: Fields {
-            every: Vec::new(),
-            constrained,
-        },
+        fields,
         ..Transport::plain()
     }
 }
@@ -195,31 +199,31 @@ crate::provider::settings::settings! {
     pub struct Routing => RoutingPatch {
         @flatten { pub provider: ProviderPreferences }
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub fallback_models: Vec<String> => default,
+        pub fallback_models: Vec<String> => default, label = "Fallback models",
     }
 }
 
 crate::provider::settings::settings! {
-    /// The `provider` object. `require_parameters` is forced on whenever a response
-    /// schema is sent, so no endpoint that ignores it is routed to.
+    /// The `provider` object. Requests with a response schema default
+    /// `require_parameters` to true.
     #[derive(Default)]
     pub struct ProviderPreferences => ProviderPreferencesPatch {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub order: Vec<String> => default,
+        pub order: Vec<String> => default, label = "Order",
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub only: Vec<String> => default,
+        pub only: Vec<String> => default, label = "Only",
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub ignore: Vec<String> => default,
+        pub ignore: Vec<String> => default, label = "Ignore",
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub allow_fallbacks: Option<bool> => default,
+        pub allow_fallbacks: Option<bool> => default, label = "Allow fallbacks",
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub require_parameters: Option<bool> => default,
+        pub require_parameters: Option<bool> => default, label = "Require parameters",
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub data_collection: Option<DataCollection> => default,
+        pub data_collection: Option<DataCollection> => default, label = "Data collection",
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub quantizations: Vec<String> => default,
+        pub quantizations: Vec<String> => default, label = "Quantizations",
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub zdr: Option<bool> => default,
+        pub zdr: Option<bool> => default, label = "Zero data retention",
     }
 }
 
@@ -252,24 +256,26 @@ crate::provider::settings::settings! {
     pub struct Config => Patch {
         /// Provider routing preferences and fallback models.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub routing: Option<Routing> => object(Routing),
+        pub routing: Option<Routing> => object(Routing), group = "Routing", label = "Routing",
         /// Cache breakpoint lifetime for models that take one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub cache_ttl: Option<CacheTtl> => default,
+        pub cache_ttl: Option<CacheTtl> => default, label = "Cache lifetime",
         /// The role runtime state takes: `user` (default) sends it as user content;
         /// `system` needs a server that accepts system messages mid-conversation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub state_role: Option<StateRole> => optional(StateRole),
+        pub state_role: Option<StateRole> => optional(StateRole), label = "State role",
     }
 }
 
 impl DialectConfig for Config {
+    const CODECS: &'static [CodecName] = &CodecName::ALL;
+
     fn base_url() -> BaseUrl {
         BaseUrl::Default("https://openrouter.ai/api/v1")
     }
 
-    fn admit(&self, codec: CodecName) -> Result<Wire, DialectError> {
-        let transport = transport(codec);
+    fn admit(&self, codec: CodecName) -> Wire {
+        let transport = transport(codec, self.routing.as_ref());
         // Each codec keeps its own family's conventions.
         let openai = |mut codec| {
             super::openai::conventions(&mut codec);
@@ -296,7 +302,6 @@ impl DialectConfig for Config {
         );
         wire.state_role(self.state_role, StateRole::User);
         if let Some(routing) = &self.routing {
-            wire.transport.fields.every = routing.fields();
             wire.discriminate("routing", routing);
         }
         for (name, value) in [
@@ -305,7 +310,7 @@ impl DialectConfig for Config {
         ] {
             wire.fixed(name, HeaderValue::from_static(value));
         }
-        Ok(wire)
+        wire
     }
 }
 
@@ -378,7 +383,7 @@ mod tests {
     }
 
     /// Every codec's body carries the preferences and fallbacks; a response
-    /// schema forces parameter support, with or without routing.
+    /// schema defaults to parameter support, unless routing specifies otherwise.
     #[tokio::test]
     async fn routing_rides_every_codec_body() {
         use crate::provider::dialect::tests::{request, sent};
@@ -399,10 +404,10 @@ mod tests {
             .unwrap(),
         );
         // Placements stay clear of the fields routing adds.
-        let wire = routed.admit(CodecName::Responses).unwrap();
+        let wire = routed.admit(CodecName::Responses);
         let placed: super::super::Placements =
             skyhook_config::yaml::parse("cache_key: {body: provider.sort}").unwrap();
-        let codec = placed.apply(wire.codec).unwrap();
+        let codec = placed.apply(wire.codec);
         assert_matches!(
             super::super::placements::check(&codec, &wire.transport.fields),
             Err(super::super::PlacementError::Reserved { .. })
@@ -418,14 +423,27 @@ mod tests {
             let body = sent(&routed, codec, "k", constrained.clone()).await.body;
             assert_eq!(body["provider"]["require_parameters"], true, "{codec}");
             assert_eq!(body["provider"]["only"], json!(["a", "b/turbo"]), "{codec}");
-            let body = sent(&Config::default(), codec, "k", constrained.clone())
-                .await
-                .body;
-            assert_eq!(
-                body["provider"],
-                json!({"require_parameters":true}),
-                "{codec}"
-            );
+            for (config, required) in [
+                (Config::default(), true),
+                (parse("routing: {require_parameters: true}").unwrap(), true),
+                (
+                    parse("routing: {require_parameters: false}").unwrap(),
+                    false,
+                ),
+            ] {
+                // Compaction sends a schema on a detached request without tools.
+                let mut detached = constrained.clone();
+                detached.history_lifetime =
+                    skyhook_display::provider::protocol::HistoryLifetime::Detached;
+                for request in [constrained.clone(), detached] {
+                    let body = sent(&config, codec, "k", request).await.body;
+                    assert_eq!(
+                        body["provider"],
+                        json!({"require_parameters":required}),
+                        "{codec}"
+                    );
+                }
+            }
         }
     }
 

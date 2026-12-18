@@ -1,6 +1,7 @@
 use super::events::Work;
 use super::observation::PreparedObservation;
 use super::prompts::{PromptKey, UiPrompt};
+use super::queue::Edit;
 use super::{App, Phase, TITLE_CHARS, scope};
 use crate::text::brief;
 use crate::tui::model;
@@ -8,8 +9,8 @@ use crate::tui::model::Ticket;
 use skyhook::display::Sessions;
 use skyhook_display::identity::{AgentId, SessionId};
 use skyhook_display::interaction::ApprovalMode;
+use skyhook_display::session::AgentActivity;
 use skyhook_display::session::TitleSource;
-use skyhook_display::session::{AgentActivity, TurnFailure};
 use skyhook_display::{AgentGrants, Grants, Rename, SetTitle, Title};
 use tokio::sync::mpsc;
 
@@ -226,6 +227,7 @@ impl App {
     fn unattended(&self) -> bool {
         !self.creating()
             && self.editor.is_empty()
+            && matches!(self.edit, Edit::Idle)
             && self.queue.is_empty()
             && !self.sending()
             && self.root_rows().is_empty()
@@ -247,7 +249,7 @@ impl App {
         self.content_dirty = true;
     }
     /// Another session's app, opened from `sessions`, inheriting this one's UI
-    /// preferences and sharing its approval mode.
+    /// preferences and draft catalog.
     pub fn sibling(
         &self,
         observation: Option<PreparedObservation>,
@@ -255,15 +257,18 @@ impl App {
         tx: mpsc::UnboundedSender<Work>,
     ) -> Self {
         let (workspace, prefs) = (self.workspace.clone(), self.prefs.clone());
-        let selection = (Some(&self.model), Some(&self.mode));
-        let shared = (self.approvals.clone(), self.drafts.clone());
-        Self::sharing(
+        let open = self.viewer().is_some();
+        let selection = (
+            (open || self.choice_picked).then_some(&self.choice),
+            (open || self.mode_picked).then_some(&self.mode),
+        );
+        Self::new(
             observation,
             sessions,
             workspace,
             selection,
             prefs,
-            shared,
+            self.drafts.clone(),
             tx,
         )
     }
@@ -272,15 +277,20 @@ impl App {
     /// one a new session opens in; none where it is not a choice.
     pub fn approvals(&self) -> Option<ApprovalMode> {
         match &self.phase {
-            Phase::Draft { .. } => self.approvals.get(),
+            Phase::Draft { approvals, .. } => self
+                .catalog()
+                .approvals
+                .map(|default| approvals.unwrap_or(default)),
             Phase::Open { .. } => self.snapshot.views.approvals,
         }
     }
 
-    /// Open new sessions in `mode` from now on, and switch this one's to it.
+    /// Only a draft holds a local choice. A live session reports its mode to all viewers.
     pub(super) fn choose_approvals(&mut self, mode: ApprovalMode) {
-        self.approvals.set(Some(mode));
-        self.ask(super::line::Ask::Approvals(mode));
+        match &mut self.phase {
+            Phase::Draft { approvals, .. } => *approvals = Some(mode),
+            Phase::Open { .. } => self.ask(super::line::Ask::Approvals(mode)),
+        }
     }
     /// This session as the others see it from `key`.
     pub fn peer(&mut self, key: SlotKey, current: bool) -> Peer {
@@ -323,7 +333,7 @@ impl App {
             attention: (self.prompts.iter()).any(|prompt| prompt.asked().is_some())
                 || matches!(
                     self.snapshot.activity.get(root).map(|activity| &activity.state),
-                    Some(AgentActivity::Stopped(failure)) if *failure != TurnFailure::Interrupted
+                    Some(AgentActivity::Stopped(failure)) if failure.calls_person()
                 ),
             working: self.active_work(),
         };
@@ -419,42 +429,34 @@ mod tests {
         assert_eq!(app.prompt_input().editor.text(), "Renamed");
     }
 
-    /// The approval mode chosen in a draft shows in its footer and opens its session; one
-    /// chosen while that session is being created holds for it before its first input,
-    /// and the choice holds for the next new session, whichever app made it.
+    /// A draft names only its own starting mode. Neither that nor a later
+    /// switch in its session changes another draft or the next one opened.
     #[tokio::test]
-    async fn the_chosen_approval_mode_opens_every_new_session() {
+    async fn approval_choices_belong_to_one_session() {
         let (_root, mut app) = draft_fixture().await;
-        let footer = |app: &mut App, word: &str| {
-            let screen = draw_sized(app, 120, 24);
-            let shown = format!("general · {word} · test/first");
-            assert!(screen.contains(&shown), "{screen}");
-        };
-        let choose = |app: &mut App, step: KeyCode| {
-            key(app, Char('/'), M::NONE);
-            press(app, &"approvals".chars().map(Char).collect::<Vec<_>>());
-            key(app, Enter, M::NONE);
-            press(app, &[step, Enter]);
-        };
-        footer(&mut app, "ask");
-        choose(&mut app, KeyCode::Down);
-        footer(&mut app, "allow");
+        let sibling = app.sibling(None, app.sessions.clone(), app.tx.clone());
+        app.choose_approvals(ApprovalMode::Allow);
+        assert_eq!(app.approvals(), Some(ApprovalMode::Allow));
+        assert_eq!(sibling.approvals(), Some(ApprovalMode::Ask));
         let mut work = capture_work(&mut app);
         app.submit("first".into());
-        choose(&mut app, KeyCode::Up);
-        footer(&mut app, "ask");
+        app.choose_approvals(ApprovalMode::Ask);
         let Work::Started { result } = next_lifecycle(&mut work).await else {
             panic!("the session is created");
         };
         app.session_started(*result.unwrap());
-        assert_eq!(app.snapshot.views.approvals, Some(ApprovalMode::Allow));
+        assert_eq!(app.approvals(), Some(ApprovalMode::Allow));
         bounded(app.flushed()).await;
         let viewer = app.viewer().unwrap().clone();
         let held = bounded(viewer.observe()).await.unwrap().snapshot;
         assert_eq!(held.views.approvals, Some(ApprovalMode::Ask));
-        let next = app.sibling(None, app.sessions.clone(), app.tx.clone());
         app.choose_approvals(ApprovalMode::Allow);
-        assert_eq!(next.approvals(), Some(ApprovalMode::Allow));
+        bounded(app.flushed()).await;
+        let held = bounded(viewer.observe()).await.unwrap().snapshot;
+        assert_eq!(held.views.approvals, Some(ApprovalMode::Allow));
+        let next = app.sibling(None, app.sessions.clone(), app.tx.clone());
+        assert_eq!(sibling.approvals(), Some(ApprovalMode::Ask));
+        assert_eq!(next.approvals(), Some(ApprovalMode::Ask));
         shut_down(&app).await;
     }
 }

@@ -3,9 +3,21 @@ use std::borrow::Cow;
 
 use thiserror::Error;
 
+use skyhook_base::failure::{Operation, Subject};
 use skyhook_config::target::{InvalidTarget, RouteError, TargetEdge, TargetName};
 use skyhook_tools::error::OperationError;
-use skyhook_worker::diagnostic::{Operation, Subject};
+
+/// Why a dependency prevents a target from being used. Safe to report even
+/// when the names and settings of the targets on the route are private.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum Unavailable {
+    #[error("a system route depends on a non-system target")]
+    System,
+    #[error("its `{0}` target is missing or cannot be used")]
+    Dependency(TargetEdge),
+    #[error("its `{0}` target does not fit the route")]
+    Incompatible(TargetEdge),
+}
 
 #[derive(Clone, Debug, Error)]
 pub enum TargetError {
@@ -15,6 +27,8 @@ pub enum TargetError {
     Route(#[from] RouteError),
     #[error("unknown target `{0}`")]
     Unknown(TargetName),
+    #[error("target `{0}` unavailable: {1}")]
+    Unavailable(TargetName, Unavailable),
 }
 
 impl TargetError {
@@ -24,7 +38,7 @@ impl TargetError {
         match self {
             Self::Invalid(invalid) => invalid.field(),
             Self::Route(route) => route.field().into_iter().collect(),
-            Self::Unknown(_) => Vec::new(),
+            Self::Unknown(_) | Self::Unavailable(..) => Vec::new(),
         }
     }
 }
@@ -70,6 +84,9 @@ impl<O> From<TargetError> for OperationError<O> {
                 Some(format!("{jumps}; the target it names is `{}`", kind.as_str()).into())
             }
             TargetError::Unknown(_) => fixed("unknown target"),
+            TargetError::Unavailable(_, reason) => {
+                Some(format!("target unavailable: {reason}").into())
+            }
             TargetError::Route(RouteError::UnknownReference { edge, .. }) => match edge {
                 TargetEdge::Origin => fixed("unknown origin target"),
                 TargetEdge::Via => fixed("unknown jump target"),
@@ -86,7 +103,7 @@ impl<O> From<TargetError> for OperationError<O> {
         };
         let subject = match &error {
             TargetError::Invalid(InvalidTarget::Name(_)) => Subject::argument(["name"]),
-            TargetError::Unknown(_) => Subject::argument(["target"]),
+            TargetError::Unknown(_) | TargetError::Unavailable(..) => Subject::argument(["target"]),
             TargetError::Route(
                 RouteError::Cycle(_) | RouteError::SecretsInOneConnection { .. },
             ) => Subject::Label("target route".into()),

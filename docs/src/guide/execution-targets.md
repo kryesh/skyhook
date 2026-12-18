@@ -1,7 +1,7 @@
 # Execution targets
 
 Include `"targets"` in a [mode](permissions.md#modes)'s `capabilities` to grant the target
-capability. It is not enabled by default.
+capability.
 Without it, agents cannot use target-management tools or select another target, including from
 JavaScript.
 
@@ -53,7 +53,9 @@ The built-in `root` is the machine the session is rooted on: the one running Sky
 server hosts the session and roots it elsewhere. It is not configured as a target and always
 identifies that machine, including when an agent's current target is remote. Named targets give their transport and its settings under `transport`: `ssh`, or
 `winrm` (see [WinRM targets](#winrm-targets)); an SSH target with no settings is written
-`transport: {ssh: {}}`. A target's
+`transport: {ssh: {}}`. A target's `workspace` is the directory its tools start in: an
+absolute path, `~` for the home directory of the user it connects as, or a path under `~/` or a
+relative one, which is in that home directory, as the default `.` is. A target's
 `os` declares its operating system, `"linux"` or `"windows"`, by default `"linux"` for `ssh` and
 `"windows"` for `winrm`; see [Windows targets](#windows-targets). Skyhook starts the target with
 the commands of the system declared, so declare it correctly. A target whose shell runs them and
@@ -109,14 +111,15 @@ targets:
 - A target defined anywhere of a machine's name, in a layer, the file of the machine the session
   is rooted on, or by `target_add`, takes the name in its place. An account's own machine of a
   name comes before a system machine of that name.
-- The machine the session is rooted on is `root`, and is not listed again; in that session a
-  target whose `origin` is that machine's name starts from the root while no target of the
-  session has the name, one it adds included. Where an account's own
-  machine has the name of the system machine a session is rooted on, the name is the own
-  machine's: it is listed, and an `origin` of that name means it.
+- The machine the session is rooted on is `root`, and is not listed again. An `origin` naming
+  that machine starts from the root. If an account's own machine has the name of the system
+  machine a session is rooted on, the name resolves to the account's own machine instead.
 - The machines are read as the session opens and as it is resumed: a machine granted
   meanwhile is a target from the next opening, and a renamed one is the target of its new name
-  from then on.
+  from then on. An existing `origin` follows the machine's id across a rename, not a new
+  machine given its old name. If the machine is unavailable, the route is left out. Removing
+  a target named like the root machine does not switch its dependants to the root. A new
+  session, an edited `origin` or a `target_add` resolves the name anew.
 - A call on a machine whose daemon is offline fails at once, as does one on a target whose
   `origin` it is, and so does one on a machine whose daemon has become out of date since the
   session opened; the session's own root still waits for its daemon. A machine the account may
@@ -126,11 +129,11 @@ targets:
 
 ## Targets of the machine a session is rooted on
 
-A session that a server roots on another machine, a daemon's or a tethered terminal's, also gets
-the `targets` of that machine's own configuration file: the file the tethered terminal was
-started with, or the `config.yaml` of the daemon user's [configuration
-directory](../configuration/overview.md). Only the file's `targets` are read; its other settings
-are neither applied nor checked. Those targets:
+On a server, a session gets targets from its root's own configuration file: the file the
+[tethered terminal](tethering.md) started with or the [daemon's file](daemon.md#configuration).
+A daemon reads only `targets`; a tethered terminal also reads `mcp`. The
+[workspace file](../configuration/overview.md#a-workspace-file-on-a-server) supplies targets,
+MCP servers and modes, replacing same-named entries in full. Targets from these files:
 
 - connect from that machine, like any target with no `origin`, and may use every credential
   form, which is read there;
@@ -140,26 +143,31 @@ are neither applied nor checked. Those targets:
 
 A target of a server's system layer stays part of a session only while every target it is
 routed through, as `origin` or `via`, is the system's too, a system machine among them. A
-redefinition in an account's own layer or in the file of the machine the session is rooted on,
-or an account's own machine of the name, leaves it out of the session; one a session adds with
+redefinition in an account's own layer or in either file of the machine the session is rooted
+on, or an account's own machine of the name, leaves it out of the session; one a session adds with
 `target_add` leaves it out from then on. The server's guide [describes the
 rule](server.md#targets-routed-through-an-accounts-own).
 
-A target that cannot be used, because a target its route passes through is missing, is
-another than its layer allows, or no longer fits the route, such as a jump redefined as a WinRM
-target, is not part of the session, nor is any target routed through it:
-it is not listed, and naming it fails as naming an unknown target does. The session says
-nothing of it; on a server, [the configuration API](server.md#configuration) marks such an
-entry.
+A missing or incompatible dependency makes the target and every target routed through it
+unavailable. For example, replacing a system `bastion` with `target_add` can disable a system
+`prod` that jumps through it, even with identical settings. A target using `prod` as its
+`origin` then loses its route too. The session warns which targets lost their routes and why.
+It omits them from listings and reports an unavailable route rather than an unknown name if
+selected. The server's [configuration API](server.md#configuration) also marks broken links.
 
-The machine reads the file once, as the daemon starts or the terminal tethers, and hands every
-session the targets it decoded then; an edit takes effect once the daemon is restarted or the
-terminal tethers again. A missing file gives no targets. A file that is not valid YAML,
-defines a target that does not hold by itself, or defines targets whose routes fail between
-them, such as a cycle or a WinRM target used as a jump, stops the daemon or the terminal with
-each refusal, the file and the place in it first. A route that reaches a target the file does
-not define is judged per session, as a server layer's is: a target whose route does not hold
-beside the server's targets is left out of the session, as is any target routed through it.
+The root reads its own file at daemon startup or when the terminal tethers. Restart the
+daemon or tether again to pick up edits. A missing optional file gives no targets. An invalid
+file, including an invalid route within it such as a cycle or a WinRM jump, stops startup.
+
+The workspace file is read for each draft, opening and reopening. An error in a setting the
+server reads stops that operation, not sessions already running. Routes across layers are
+checked per session. If replacing a target breaks such a route, unrelated settings, including
+workspace modes, still apply.
+
+```text
+could not load the workspace config.yaml
+  /home/build/project/.skyhook/config.yaml:3:11: `targets.db.host`: invalid target hostname `a b`
+```
 
 Registering targets never connects to them; registrations are session-wide.
 
@@ -183,6 +191,9 @@ target's `options` set `ConnectTimeout`.
 | `forward_agent` | Forward the agent the connection authenticated with, so remote commands receive `SSH_AUTH_SOCK`. Default `false`. See [agents](#agents). |
 | `options` | Extra `ssh_config` options, written verbatim as in an ssh_config file, e.g. `{ ProxyCommand: "sudo -n -u deploy ssh -W %h:%p gateway.internal" }` to reach the host through a gateway with another user's SSH key (commands run without a terminal, so `sudo` must not prompt). Use `%h` for the target host; `%n` is Skyhook's internal host alias. Skyhook-managed settings cannot be overridden. These are rejected: `Host`, `Match`, `Include`, `HostName`, `User`, `Port`, `IdentityFile`, `IdentityAgent`, `AddKeysToAgent`, `BatchMode`, `KbdInteractiveAuthentication`, `ChallengeResponseAuthentication`, `ProxyJump`, `ControlMaster`, `ControlPath`, `ControlPersist`, `ForwardAgent`, `RemoteCommand`, `RequestTTY`, `SessionType`, `CanonicalizeHostname`, `SendEnv`, `SetEnv`, `ForwardX11`, and `ForwardX11Trusted`. `ProxyCommand` cannot be combined with `via`. |
 
+`options: {LogLevel: DEBUG3}` sets OpenSSH's diagnostic level for that hop. The default is
+`ERROR`. Only the first 8 KiB of error output is kept to explain an SSH failure.
+
 How a target authenticates follows from `key` and `password`:
 
 - `password` without `key`: OpenSSH's password authentication; no keys are offered. A server
@@ -190,8 +201,8 @@ How a target authenticates follows from `key` and `password`:
   with a password.
 - `key`, with an optional `password` for an encrypted key: that key alone.
 - neither, including a target with no SSH settings at all: only keys already in the origin's SSH
-  agent: the one it inherited or was forwarded, otherwise Skyhook's private agent there if an
-  earlier connection started it, or on Windows the agent service. The connection fails if there
+  agent: the one it inherited or was forwarded, otherwise Skyhook's private agent there if
+  running, or on Windows the agent service. The connection fails if there
   is none; see [agents](#agents).
 
 OpenSSH's default key files (`~/.ssh/id_*`) are never offered.
@@ -325,22 +336,26 @@ targets:
 ```
 
 Paths on a Windows target are Windows paths, such as `C:\src\main.rs`, and tools accept `/` or
-`\` between their parts. A relative `workspace` is in the user's profile directory
-(`%USERPROFILE%`). An `exec` command given as a string runs in Windows PowerShell 5.1 without a
+`\` between their parts. A `workspace`'s home directory is the user's profile directory
+(`%USERPROFILE%`), and one under `~\` is in it as one under `~/` is. An `exec` command given as a string runs in Windows PowerShell 5.1 without a
 profile; an argument list runs its program directly.
 
 ## Agents
 
 Each origin authenticates with the SSH agent it already has: on root, the one Skyhook inherited in
 `SSH_AUTH_SOCK`; on a remote origin, the agent forwarded to it, if its own connection forwards one.
-Only an origin without one gets a private agent that Skyhook starts there when a connection needs
-it, and keys from `key` targets are loaded into that private agent as they are used. An inherited
-or forwarded agent is never modified: a key is offered directly and not added to it. On root,
-`exec` receives the private agent's `SSH_AUTH_SOCK` only when Skyhook inherited none; where
-`ssh-agent` is not installed, commands run with no agent, and `ssh-add` there has none to load
-into. Private
-agent state is discarded when its origin's session or connection ends and is not restored when
-resuming a session.
+An inherited or forwarded agent is never modified: a key is offered directly and not added to it.
+
+On Unix without such an agent, a connection using a `key` file directly, with or without a
+passphrase, does not need `ssh-agent` installed. Skyhook starts a private agent for forwarding
+or when a later hop in the same connection needs agent keys after a file-key hop. If a private
+agent is running, OpenSSH adds file keys to it as it uses them. Otherwise a file key used for
+one connection is not available as an agent key for the next.
+
+On a Unix root without an inherited agent, `exec` with the `targets` capability starts the
+private agent if needed and receives its `SSH_AUTH_SOCK`. Where `ssh-agent` is not installed,
+commands run without it, and `ssh-add` has no agent to load keys into. Private agent state is
+discarded when its origin's session or connection ends and is not restored on resume.
 
 A Windows origin uses the agent in its `SSH_AUTH_SOCK`, or else the OpenSSH Authentication Agent
 service while it runs, and never starts a private agent there: that service keeps the keys added to
@@ -376,20 +391,22 @@ Use `targets` to list each target's type, `os` and workspace, and for an SSH or 
 host, `via`, `origin` and how it authenticates, without connecting.
 Registering a target does not change the agent's location.
 
-Target-aware tools, including `agent`, use these rules:
+With the `targets` capability, `read`, `glob`, `search`, `write`, `replace`, `remove`, `exec`,
+`fetch` and `agent` accept an optional `target`:
 
 - Omitting `target` uses the calling agent's target and current workspace.
 - Setting `target: "root"` uses the session's root and its configured session workspace.
 - Setting another named target uses its configured workspace, except that explicitly selecting the
   calling agent's current named target retains that agent's workspace override.
 
-Workspace-inheriting tools such as `write`, `replace`, and `remove` use the calling agent's
-target and workspace without accepting a target selector; a `write` source names its own target,
-so a file can be copied between machines. Host/session tools such as `jobs`,
-`todo`, `wait`, and `targets` still run on the session host. `agent` selects a
-child's future execution location; launching the child and running its provider remain host
-operations. An explicit `agent.workspace` takes precedence over the selected base; relative
-overrides resolve against that base.
+On a [file copy](../reference/tools.md#creating-files-with-write), `write` applies these rules
+independently to `target` (the destination) and `source.target`. Omitting `source.target`
+reads from the caller's location even when the destination is another machine.
+
+Host/session tools such as `jobs`, `todo`, `wait`, and `targets` still run on the session host.
+`agent` selects a child's future execution location; launching the child and running its provider
+remain host operations. An explicit `agent.workspace` takes precedence over the selected base;
+relative overrides resolve against that base.
 
 Diagnostics identify the operation and its subject, with the execution target when applicable.
 A working-directory override is separate from the target's configured workspace: an absolute
@@ -409,8 +426,15 @@ any further approval it asks for is refused.
 
 Tools run on a target through Skyhook's shim, a program the first connection installs there as
 `~/.cache/skyhook/shims/<sha256>`, or under `$XDG_CACHE_HOME` when that is set (on Windows, `%LOCALAPPDATA%\skyhook\shims\<sha256>.exe`). A
-shim that starts removes the others there that nothing has used for a day. A session keeps one
-connection to each target, shared by every call there.
+shim that starts removes other shims unused for more than a day and unfinished uploads older
+than a day. Only names matching its platform's shim or upload format qualify. A session keeps
+one connection to each target, shared by every call there.
+
+The connection keeps the resolved path for each workspace. For example, if `/srv/current`
+pointed to `/srv/release-a` when first used, switching the link to `/srv/release-b` does not
+move calls using that same workspace. Use the new release path explicitly or open a new
+connection (for example, in a new session) to resolve the link again. This pins the path,
+not the contents of the directory.
 
 JavaScript orchestration and the session log stay on the host; nested tool calls use the
 selected target and workspace. For remote execution internals and shim builds, see

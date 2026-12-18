@@ -253,7 +253,7 @@ pub(super) mod tests {
     use super::*;
     use crate::store::tests::{
         access, begun, child_agent, end_job, fixture, location, path, premise, serve, sweep, text,
-        within,
+        upserted, within,
     };
     use crate::store::work::queues::tests::queued;
 
@@ -268,7 +268,7 @@ pub(super) mod tests {
             interfaces: Listed::of([format!("{name}-api").parse().unwrap()]),
         };
         let created = store.upsert(actor, &Upsert::Create(NewNode::Component(new)));
-        ComponentId::of(created.unwrap())
+        upserted(created.unwrap())
     }
 
     /// Mark `component` inventoried within a look of it.
@@ -311,7 +311,7 @@ pub(super) mod tests {
             trust: Trust::Untrusted,
         });
         let created = store.upsert(actor, &Upsert::Create(NewNode::State(new)));
-        StateId::of(created.unwrap())
+        upserted(created.unwrap())
     }
 
     /// A mapped component receiving external input owes a look, and one that receives none, is

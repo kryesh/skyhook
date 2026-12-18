@@ -1,15 +1,17 @@
 //! Running a process on this machine until it exits or its deadline elapses.
-use std::process::Stdio;
+use std::{process::Stdio, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::time::{sleep, timeout};
 
-use crate::diagnostic::{Effects, Failure, Fault, Operation, Subject};
 use crate::fs::spill::SpillName;
 use crate::fs::{CommitMode, PermissionPolicy, StagedWriter};
-use crate::op::{
-    Events, Exec, ExecEnd, ExecEvent, ExecStatus, Extent, OsError, Pipe, SpilledStream, StreamRest,
-};
+use crate::op::{Events, Exec, ExecEnd, ExecEvent, ExecStatus, Extent, SpilledStream, StreamRest};
 use crate::process::{ProcessGroup, Shell};
+use skyhook_base::{
+    failure::{Effects, Failure, Fault, Operation, OsError, Subject},
+    process::Pipe,
+};
 
 const PROCESS_CHUNK: usize = 8 * 1024;
 
@@ -19,7 +21,7 @@ impl crate::op::Operation for Exec {
     type End = ExecEnd;
     type Error = Failure;
 
-    fn paths(&mut self) -> Vec<&mut crate::op::TargetPath> {
+    fn paths(&mut self) -> Vec<&mut skyhook_base::path::TargetPath> {
         vec![&mut self.cwd]
     }
 
@@ -72,15 +74,6 @@ impl crate::op::Operation for Exec {
         let stdout = child.stdout.take().expect("stdout was requested as a pipe");
         let stderr = child.stderr.take().expect("stderr was requested as a pipe");
         let _ = events.send(ExecEvent::Started).await;
-        let deadline = async {
-            match exec.timeout {
-                Some(timeout) => {
-                    local.sleep(timeout).await;
-                    timeout
-                }
-                None => std::future::pending().await,
-            }
-        };
         let (inline, tail, live) = (exec.spill.inline, exec.spill.tail, exec.spill.live);
         let stream = |pipe, name| Stream {
             pipe,
@@ -91,9 +84,6 @@ impl crate::op::Operation for Exec {
             events: &events,
             decoder: LossyText::default(),
             output: Output::Sending(Vec::new()),
-            live,
-            due: local.sleep(live),
-            reported: Extent::default(),
         };
         let mut out = stream(Pipe::Stdout, exec.spill.stdout);
         let mut err = stream(Pipe::Stderr, exec.spill.stderr);
@@ -101,20 +91,17 @@ impl crate::op::Operation for Exec {
         let execution = async {
             let (status, (), ()) = tokio::try_join!(
                 async { child.wait().await.map_err(started(Operation::Wait)) },
-                out.forward(stdout),
-                err.forward(stderr),
+                out.forward(stdout, live),
+                err.forward(stderr, live),
             )?;
             Ok::<_, Failure>(status)
         };
-        let exited = {
-            tokio::pin!(execution);
-            tokio::select! {
-                status = &mut execution => Ok(status?),
-                after = deadline => Err(after),
-            }
+        let exited = match exec.timeout {
+            Some(after) => timeout(after, execution).await.map_err(|_| after),
+            None => Ok(execution.await),
         };
         let status = match exited {
-            Ok(status) => ExecStatus::Exited(status.into()),
+            Ok(status) => ExecStatus::Exited(status?.into()),
             Err(after) => {
                 group.kill();
                 child.kill().await.map_err(started(Operation::Terminate))?;
@@ -153,16 +140,12 @@ struct Stream<'a> {
     events: &'a Events<ExecEvent>,
     decoder: LossyText,
     output: Output,
-    /// How often at most the latest of a stream being kept is reported, when the
-    /// next report is due, and how much of the stream the last one told of.
-    live: std::time::Duration,
-    due: futures_util::future::BoxFuture<'static, ()>,
-    reported: Extent,
 }
 
 /// Where a stream's text goes.
 enum Output {
-    /// To its events, with what was sent kept for the file a longer stream needs.
+    /// To its events while within the limit, all of it kept until a longer stream's
+    /// file holds it: a reader dropped meanwhile leaves it for the stream's end.
     Sending(Vec<u8>),
     Spilling(Spill),
     /// Nowhere: its file could not be kept.
@@ -170,23 +153,41 @@ enum Output {
 }
 
 impl Stream<'_> {
-    /// Take `stream`'s output until it ends.
-    async fn forward(&mut self, mut stream: impl AsyncRead + Unpin) -> Result<(), Failure> {
+    /// Report a spilled stream at most once per `live`, then any outstanding tail at EOF.
+    async fn forward(
+        &mut self,
+        mut stream: impl AsyncRead + Unpin,
+        live: Duration,
+    ) -> Result<(), Failure> {
+        let mut due = std::pin::pin!(sleep(live));
+        let mut reported = Extent::default();
         let mut buffer = vec![0_u8; PROCESS_CHUNK];
         loop {
-            let unreported = self.unreported().is_some();
-            let read = tokio::select! {
-                read = stream.read(&mut buffer) => read,
-                () = &mut self.due, if unreported => {
-                    self.report();
-                    continue;
+            let unreported = match &self.output {
+                Output::Spilling(spill) if spill.extent != reported => Some(spill),
+                _ => None,
+            };
+            let read = stream.read(&mut buffer);
+            let read = if let Some(spill) = unreported {
+                tokio::select! {
+                    read = read => read,
+                    () = &mut due => {
+                        // A stream still running never waits for its reader.
+                        if self.events.offer(self.latest(spill)) {
+                            reported = spill.extent;
+                        }
+                        due.set(sleep(live));
+                        continue;
+                    }
                 }
+            } else {
+                read.await
             };
             let read = read.map_err(|error| pipe(self.pipe, error))?;
             if read == 0 {
                 // Nothing follows an ended stream for its reader to hold up, so its
                 // latest waits to be taken; the command may run on long after.
-                if let Some(spill) = self.unreported() {
+                if let Some(spill) = unreported {
                     let _ = self.events.send(self.latest(spill)).await;
                 }
                 return Ok(());
@@ -197,8 +198,8 @@ impl Stream<'_> {
     }
 
     async fn take(&mut self, text: &str) {
-        let sent = match &mut self.output {
-            Output::Sending(sent) => sent,
+        let kept = match &mut self.output {
+            Output::Sending(kept) => kept,
             Output::Spilling(spill) => {
                 if let Err(lost) = spill.write(text.as_bytes(), self.tail).await {
                     self.output = Output::Lost(lost);
@@ -207,38 +208,32 @@ impl Stream<'_> {
             }
             Output::Lost(_) => return,
         };
-        let room = usize::try_from(self.inline.saturating_sub(sent.len() as u64));
-        let (head, rest) = text.split_at(text.floor_char_boundary(room.unwrap_or(usize::MAX)));
+        let room = usize::try_from(self.inline.saturating_sub(kept.len() as u64));
+        let head = &text[..text.floor_char_boundary(room.unwrap_or(usize::MAX))];
+        kept.extend_from_slice(text.as_bytes());
         if !head.is_empty() {
-            sent.extend_from_slice(head.as_bytes());
             let (pipe, text) = (self.pipe, head.to_owned());
             // Nobody reads the output any more: the call is being dropped.
             if (self.events.send(ExecEvent::Output { pipe, text }).await).is_err() {
                 return std::future::pending().await;
             }
         }
-        if rest.is_empty() {
+        self.spill().await;
+    }
+
+    /// Keep the stream in its file once it has passed the limit.
+    async fn spill(&mut self) {
+        let Output::Sending(kept) = &self.output else {
+            return;
+        };
+        if kept.len() as u64 <= self.inline {
             return;
         }
-        let sent = std::mem::take(sent);
-        let spilling = async {
-            let mut spill = Spill::start(self.local, self.name.clone()).await?;
-            spill.write(&sent, self.tail).await?;
-            spill.write(rest.as_bytes(), self.tail).await?;
-            Ok(spill)
-        };
-        self.output = match spilling.await {
+        let spill = Spill::start(self.local, self.name.clone(), kept, self.tail).await;
+        self.output = match spill {
             Ok(spill) => Output::Spilling(spill),
             Err(lost) => Output::Lost(lost),
         };
-    }
-
-    /// The stream being kept, when it holds more than the last report told of.
-    fn unreported(&self) -> Option<&Spill> {
-        match &self.output {
-            Output::Spilling(spill) if spill.extent != self.reported => Some(spill),
-            _ => None,
-        }
     }
 
     /// The latest of the stream `spill` keeps.
@@ -246,18 +241,6 @@ impl Stream<'_> {
         let (pipe, extent) = (self.pipe, spill.extent);
         let text = String::from_utf8_lossy(spill.end(self.tail)).into_owned();
         ExecEvent::Latest { pipe, extent, text }
-    }
-
-    /// Tell of the latest of the stream being kept, unless the last report still
-    /// waits to be taken: a stream that goes on never waits for its reader.
-    fn report(&mut self) {
-        if let Some(spill) = self.unreported() {
-            let extent = spill.extent;
-            if self.events.offer(self.latest(spill)) {
-                self.reported = extent;
-            }
-        }
-        self.due = self.local.sleep(self.live);
     }
 
     /// What became of the stream past its events, its file committed whole.
@@ -275,24 +258,32 @@ impl Stream<'_> {
 /// A stream being kept in a staged file, which dropping it removes.
 struct Spill {
     staged: StagedWriter,
-    path: crate::op::TargetPath,
+    path: skyhook_base::path::TargetPath,
     extent: Extent,
     /// Its last bytes, trimmed to those reported once twice as many are held.
     tail: Vec<u8>,
 }
 
 impl Spill {
-    async fn start(local: &super::Local, name: SpillName) -> Result<Self, StreamRest> {
+    /// The file `name`, holding `text`.
+    async fn start(
+        local: &super::Local,
+        name: SpillName,
+        text: &[u8],
+        tail: u64,
+    ) -> Result<Self, StreamRest> {
         let local = local.clone();
         let placed = skyhook_base::blocking(move || local.spill(&name)).await;
         let path = (placed.map_err(|failed| StreamRest::Lost(failed.fault()))?).path;
         let staged = StagedWriter::create(path.native(), PermissionPolicy::Private).await;
-        Ok(Self {
+        let mut spill = Self {
             staged: staged.map_err(lost)?,
             path,
             extent: Extent::default(),
             tail: Vec::new(),
-        })
+        };
+        spill.write(text, tail).await?;
+        Ok(spill)
     }
 
     /// Count `text` as its file takes it, so the two agree whenever this is dropped.
@@ -419,59 +410,115 @@ mod tests {
         }
     }
 
-    /// A deadline drops a stream's reader while its file is taking text. The stream
-    /// ends once that write has: kept with the text counted in it, or lost as the
-    /// write failed.
+    /// The stdout of `local` past `inline` bytes, its events in `events`, its text so
+    /// far in `output`.
+    fn stream<'a>(
+        local: &'a crate::local::Local,
+        events: &'a Events<ExecEvent>,
+        inline: u64,
+        output: Output,
+    ) -> Stream<'a> {
+        Stream {
+            pipe: Pipe::Stdout,
+            inline,
+            tail: 10,
+            name: SpillName::unique(&"session", "stdout"),
+            local,
+            events,
+            decoder: LossyText::default(),
+            output,
+        }
+    }
+
+    /// EOF reports the latest before the next interval, waiting even for a reader
+    /// that has not taken the inline output yet.
     #[tokio::test]
-    async fn a_stream_dropped_while_its_file_takes_text_ends_as_that_write_does() {
+    async fn eof_waits_to_report_a_spilled_stream_before_the_next_interval() {
         use crate::tests::bounded;
-        // More than a pipe holds: its write waits for the pipe's reader.
-        let text = "line\n".repeat(1 << 18);
-        for kept in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let local = crate::local::Local::new(root.path().to_owned())
+            .spilling_in(Some(root.path().join("spills")));
+        let (sender, mut reader) = tokio::sync::mpsc::channel(1);
+        let events = Events::new(sender);
+        let mut stream = stream(&local, &events, 4, Output::Sending(Vec::new()));
+        bounded(stream.take("123456789")).await;
+        let mut ended = std::pin::pin!(stream.forward(tokio::io::empty(), Duration::MAX));
+        assert!(futures_util::poll!(&mut ended).is_pending());
+        assert!(matches!(reader.try_recv(), Ok(ExecEvent::Output { .. })));
+        bounded(ended).await.unwrap();
+        assert!(
+            matches!(reader.try_recv(), Ok(ExecEvent::Latest { extent, text, .. })
+            if extent.bytes == 9 && text == "123456789")
+        );
+    }
+
+    /// A deadline drops a stream's reader while its file is starting or taking text.
+    /// A file not yet started starts as the stream ends, with all of the stream; one
+    /// taking text ends once that write has: kept with the text counted in it, or lost
+    /// as the write failed.
+    #[test]
+    fn a_stream_dropped_while_its_file_takes_text_ends_as_that_write_does() {
+        // A file starts on the one blocking thread, which the first case holds.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use crate::tests::bounded;
             let root = tempfile::tempdir().unwrap();
-            let local = crate::local::Local::new(root.path().to_owned());
+            let spills = root.path().join("spills");
+            let local = crate::local::Local::new(root.path().to_owned()).spilling_in(Some(spills));
             let (events, _events) = tokio::sync::mpsc::channel(1);
-            let (reader, writer) = std::io::pipe().unwrap();
-            let file = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
-            let path = root.path().join("stdout");
-            let mut stream = Stream {
-                pipe: Pipe::Stdout,
-                inline: 0,
-                tail: 10,
-                name: SpillName::unique(&"session", "stdout"),
-                local: &local,
-                events: &Events::new(events),
-                decoder: LossyText::default(),
-                output: Output::Spilling(Spill {
-                    staged: StagedWriter::writing_to(file, &path),
-                    path: crate::op::TargetPath::new(path.to_str().unwrap()),
-                    extent: Extent::default(),
-                    tail: Vec::new(),
-                }),
-                live: std::time::Duration::MAX,
-                due: Box::pin(std::future::pending()),
-                reported: Extent::default(),
-            };
+            let events = Events::new(events);
+            let mut starting = stream(&local, &events, 4, Output::Sending(Vec::new()));
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let _held = tokio::task::spawn_blocking(move || held.recv());
             {
-                let taking = stream.take(&text);
+                let taking = starting.take("123456789");
                 tokio::pin!(taking);
                 assert!(futures_util::poll!(taking).is_pending());
             }
-            if kept {
-                let read = std::thread::spawn(move || std::io::read_to_string(reader));
-                let StreamRest::Spilled(spilled) = bounded(stream.finish()).await else {
-                    panic!("the stream is kept")
+            drop(release);
+            let StreamRest::Spilled(spilled) = bounded(starting.finish()).await else {
+                panic!("the stream is kept")
+            };
+            assert_eq!(std::fs::read(spilled.path.native()).unwrap(), b"123456789");
+
+            // More than a pipe holds: its write waits for the pipe's reader.
+            let text = "line\n".repeat(1 << 18);
+            for kept in [true, false] {
+                let (reader, writer) = std::io::pipe().unwrap();
+                let file = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
+                let path = root.path().join(format!("stdout-{kept}"));
+                let spill = Spill {
+                    staged: StagedWriter::writing_to(file, &path),
+                    path: skyhook_base::path::TargetPath::new(path.to_str().unwrap()),
+                    extent: Extent::default(),
+                    tail: Vec::new(),
                 };
-                assert_eq!(read.join().unwrap().unwrap(), text);
-                assert_eq!(spilled.extent, Extent::default().after(text.as_bytes()));
-                assert_eq!(spilled.tail, b"line\nline\n");
-            } else {
-                drop(reader);
-                let StreamRest::Lost(Fault::Os(error)) = bounded(stream.finish()).await else {
-                    panic!("the stream is lost")
-                };
-                assert_eq!(error.kind, crate::op::IoKind::BrokenPipe);
+                let mut stream = stream(&local, &events, 0, Output::Spilling(spill));
+                {
+                    let taking = stream.take(&text);
+                    tokio::pin!(taking);
+                    assert!(futures_util::poll!(taking).is_pending());
+                }
+                if kept {
+                    let read = std::thread::spawn(move || std::io::read_to_string(reader));
+                    let StreamRest::Spilled(spilled) = bounded(stream.finish()).await else {
+                        panic!("the stream is kept")
+                    };
+                    assert_eq!(read.join().unwrap().unwrap(), text);
+                    assert_eq!(spilled.extent, Extent::default().after(text.as_bytes()));
+                    assert_eq!(spilled.tail, b"line\nline\n");
+                } else {
+                    drop(reader);
+                    let StreamRest::Lost(Fault::Os(error)) = bounded(stream.finish()).await else {
+                        panic!("the stream is lost")
+                    };
+                    assert_eq!(error.kind, skyhook_base::failure::IoKind::BrokenPipe);
+                }
             }
-        }
+        });
     }
 }

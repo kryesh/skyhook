@@ -10,7 +10,7 @@ use std::time::Duration;
 
 mod sse;
 use sse::response_stream;
-pub(crate) use sse::{Batches, SseEvent, SseStream, flatten};
+pub(crate) use sse::{SseEvent, SseStream};
 
 const MAX_ERROR_BYTES: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -287,20 +287,27 @@ pub(crate) mod tests {
         error
     }
 
+    /// A request says it is Skyhook, once, unless its headers name another user agent.
     #[tokio::test]
     async fn wire_headers_body_and_eof() {
         // An unlabelled event stream is accepted as readily as a labelled one.
-        for content_type in ["Content-Type: text/event-stream; charset=utf-8\r\n", ""] {
-            wire_round_trip(content_type).await;
+        for (content_type, agent) in [
+            ("Content-Type: text/event-stream; charset=utf-8\r\n", None),
+            ("", Some("Proxy-Client/1")),
+        ] {
+            wire_round_trip(content_type, agent).await;
         }
     }
 
-    async fn wire_round_trip(content_type: &str) {
+    async fn wire_round_trip(content_type: &str, agent: Option<&str>) {
         let body = "data: one\r\n\r\ndata: two";
         let server = Server::start(vec![Plan::reply(reply("200 OK", content_type, body))]).await;
         let body = serde_json::json!({"model":"literal-model", "stream":true});
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer test-key".parse().unwrap());
+        if let Some(agent) = agent {
+            headers.insert(reqwest::header::USER_AGENT, agent.parse().unwrap());
+        }
         let (_, events) = post_sse(
             &client().unwrap(),
             &server.url,
@@ -321,6 +328,16 @@ pub(crate) mod tests {
         let requests = server.finish().await;
         assert_eq!(requests.len(), 1);
         assert!(requests[0].contains("authorization: Bearer test-key"));
+        let agent = format!(
+            "user-agent: {}\r\n",
+            agent.unwrap_or(skyhook_base::USER_AGENT)
+        );
+        let agents = requests[0].matches("user-agent: ").count();
+        assert!(
+            requests[0].contains(&agent) && agents == 1,
+            "{}",
+            requests[0]
+        );
         let wire: Value =
             serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(wire, body);

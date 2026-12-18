@@ -24,6 +24,7 @@ use std::{
 };
 
 pub mod account;
+mod binaries;
 mod config;
 mod error;
 mod http;
@@ -34,25 +35,27 @@ mod notices;
 pub mod oidc;
 mod sessions;
 pub mod settings;
-mod shims;
 mod skills;
 mod store;
 mod token;
+mod turns;
 
+pub use binaries::Unlisted;
 pub use config::SeedError;
+pub use http::WebClient;
 pub use settings::Settings;
-pub use shims::ShimsError;
 pub use store::StoreError;
 
 use account::{AccountId, Accounts};
+use binaries::Daemons;
 use config::Configs;
 use error::Error;
 use layer::Layers;
 use link::Links;
 use logins::Logins;
-use oidc::{OidcSettings, Provider};
+use oidc::Provider;
 use sessions::Held;
-use settings::{FirstAdmin, PublicUrl, SettingsError, Variable};
+use settings::{FirstAdmin, PublicUrl, SettingsError, SignInMethods, Variable};
 use skyhook::{product::Products, remote::EmbeddedShimCatalog};
 use store::Database;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -76,14 +79,14 @@ pub enum RunError {
     FirstAdmin(#[from] SettingsError),
     #[error("the first start: {0}")]
     FirstStart(Box<dyn std::error::Error + Send + Sync>),
-    #[error(transparent)]
-    Skills(#[from] layer::Apart),
     #[error("the seed configuration: {0}")]
     Seed(#[from] SeedError),
     #[error("the shims directory {0}")]
-    Shims(#[from] ShimsError),
-    #[error("what an earlier run was deleting: {0}")]
-    Deletions(skyhook::db::DbError),
+    Shims(Unlisted),
+    #[error("the daemons directory {0}")]
+    Daemons(Unlisted),
+    #[error("what an earlier run left unfinished: {0}")]
+    Unfinished(skyhook::db::DbError),
     #[error("listening at {address}: {source}")]
     Listen {
         address: SocketAddr,
@@ -102,9 +105,13 @@ struct Server {
     /// The shims targets reached from a session's root are bootstrapped with.
     shims: EmbeddedShimCatalog,
     held: Mutex<HashMap<AccountId, Held>>,
+    /// The list rows the sessions told that are not yet in the index.
+    listing: Mutex<sessions::Listing>,
     public_url: PublicUrl,
-    /// Where the daemon binaries it hands out are, if it carries any.
-    daemons: Option<PathBuf>,
+    /// The daemon binaries it hands out.
+    daemons: Daemons,
+    /// The web client its pages are.
+    web: http::Site,
     /// The provider browsers sign in with, if any.
     oidc: Option<Provider>,
     /// The connections requests were switched to.
@@ -123,25 +130,38 @@ impl Server {
         data: &Path,
         products: Products,
         public_url: PublicUrl,
-        daemons: Option<PathBuf>,
-        shims: EmbeddedShimCatalog,
-        oidc: Option<OidcSettings>,
+        (daemons, shims, web): (Daemons, EmbeddedShimCatalog, WebClient),
+        sign_in: SignInMethods,
     ) -> Self {
         let system = Arc::new(system);
         let layers = Arc::new(Layers::new(system.clone(), data));
         let (tasks, stopping) = (TaskTracker::new(), CancellationToken::new());
-        let logins = Logins::new(layers.clone(), tasks.clone(), stopping.clone());
-        let links = Arc::new(Links::new(system.clone(), public_url.server().clone()));
+        let routing = config::Routing::new(&products);
+        let links = Links::new(
+            system.clone(),
+            public_url.required_server().cloned(),
+            routing,
+        );
+        let links = Arc::new(links);
+        let told = (links.notices.clone(), products.capabilities());
+        let logins = Logins::new(layers.clone(), told, tasks.clone(), stopping.clone());
         let configs = Configs::new(layers.clone(), products, logins.clone(), links.clone());
         Self {
-            accounts: Accounts::new(system, links.online.clone()),
+            accounts: Accounts::new(
+                system,
+                links.online.clone(),
+                links.notices.clone(),
+                &sign_in,
+            ),
             links,
             configs: Arc::new(configs),
             logins,
             layers,
             shims,
             held: Mutex::default(),
-            oidc: oidc.map(|oidc| Provider::new(oidc, &public_url)),
+            listing: Mutex::default(),
+            oidc: (sign_in.into_oidc()).map(|oidc| Provider::new(oidc, &public_url)),
+            web: http::Site::new(web, &public_url),
             public_url,
             daemons,
             connections: http::Connections::default(),
@@ -158,6 +178,7 @@ impl Server {
         settings: Settings,
         read: impl Fn(&str) -> Option<OsString>,
         products: Products,
+        web: WebClient,
     ) -> Result<(Arc<Self>, File), RunError> {
         let Settings {
             data_dir,
@@ -165,7 +186,7 @@ impl Server {
             daemons_dir,
             public_url,
             seed_config,
-            oidc,
+            sign_in,
             ..
         } = settings;
         let data = data_dir.clone();
@@ -179,11 +200,8 @@ impl Server {
             match made {
                 Ok(()) => {
                     let held = hold(&data_dir)?;
-                    layer::skills_beside(&data_dir)?;
-                    if let Err(error) = layer::abandon_staged(&data_dir) {
-                        tracing::warn!(%error, "files an earlier run staged were not all removed");
-                    }
                     let system = Database::open(data_dir.join("system.db"))?;
+                    layer::abandon_staged(&data_dir);
                     Ok((system, held))
                 }
                 Err(source) => Err(RunError::DataDir {
@@ -192,26 +210,36 @@ impl Server {
                 }),
             }
         });
-        let (system, held) = system.await?;
+        let (mut system, held) = system.await?;
+        let first = system.first_start.take();
         let shims = match shims_dir {
-            Some(directory) => skyhook_base::blocking(move || shims::catalog(directory)).await?,
-            None => EmbeddedShimCatalog::default(),
+            Some(directory) => skyhook_base::blocking(move || binaries::shims(directory)).await,
+            None => Ok(EmbeddedShimCatalog::default()),
         };
+        let shims = shims.map_err(RunError::Shims)?;
         for platform in shims.platforms() {
             tracing::info!(%platform, "offering a shim");
+        }
+        let daemons = match daemons_dir {
+            Some(directory) => skyhook_base::blocking(move || Daemons::listed(directory)).await,
+            None => Ok(Daemons::default()),
+        };
+        let daemons = daemons.map_err(RunError::Daemons)?;
+        for platform in daemons.platforms() {
+            tracing::info!(%platform, "offering a daemon");
         }
         let server = Arc::new(Self::over(
             system,
             &data,
             products,
             public_url,
-            daemons_dir,
-            shims,
-            oidc,
+            (daemons, shims, web),
+            sign_in,
         ));
-        server.first_start(&data, read, seed_config).await?;
+        server.first_start(first, &data, read, seed_config).await?;
         let finishing = server.finish_deletions().await;
-        finishing.map_err(RunError::Deletions)?;
+        finishing.map_err(RunError::Unfinished)?;
+        server.settle_rows().await.map_err(RunError::Unfinished)?;
         Ok((server, held))
     }
 
@@ -222,14 +250,14 @@ impl Server {
     /// and takes nothing.
     async fn first_start(
         &self,
+        first: Option<store::FirstStart>,
         data: &Path,
         read: impl Fn(&str) -> Option<OsString>,
         seed: Option<PathBuf>,
     ) -> Result<(), RunError> {
         let failed = |error: Error| RunError::FirstStart(error.into());
         let system = &self.layers.system;
-        let first = system.first_start().await;
-        let Some(first) = first.map_err(|error| failed(error.into()))? else {
+        let Some(first) = first else {
             if let Some(seed) = seed {
                 tracing::info!(
                     seed = %seed.display(),
@@ -253,6 +281,14 @@ impl Server {
         let (admin, seed) = first.write(system, write).await.map_err(failed)?;
         if let Some(admin) = admin {
             tracing::info!(account = %admin.name, "created the first admin");
+        } else if !self.oidc.as_ref().is_some_and(Provider::decides_roles) {
+            tracing::warn!(
+                "first start completed with no admin: {} is unset, so OIDC creates only users; \
+                 later starts will not read {} or {} to create a local admin",
+                Variable::OidcAdminRole,
+                Variable::AdminName,
+                Variable::AdminPassword
+            );
         }
         seed.imported();
         Ok(())
@@ -281,21 +317,29 @@ fn hold(data: &Path) -> Result<File, RunError> {
 }
 
 /// Serve the deployment `settings` describe, which the environment `read` reads gives its
-/// first admin, hosting `products`, until `stop` completes, then stop as [`serve`] does.
+/// first admin, hosting `products` and serving `web` as its pages, until `stop` completes,
+/// then stop as [`serve`] does.
 pub async fn run(
     settings: Settings,
     read: impl Fn(&str) -> Option<OsString>,
     products: Products,
+    web: WebClient,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), RunError> {
     let address = settings.listen;
-    let (server, held) = Server::start(settings, read, products).await?;
+    let (server, held) = Server::start(settings, read, products, web).await?;
     let listener = tokio::net::TcpListener::bind(address).await;
     let listener = listener.map_err(|source| RunError::Listen { address, source })?;
     if server.public_url.is_plain() {
         tracing::warn!(
             "the public URL is plain http: sign-ins, enrolment tokens, passwords and everything \
              sessions read and run cross the network unencrypted"
+        );
+    }
+    if !server.web.has_page() {
+        tracing::warn!(
+            "no web client is staged, so no page is served: a debug server reads target/web as \
+             it starts, which `just build-web` stages"
         );
     }
     tracing::info!(%address, url = %server.public_url.server(), "listening");
@@ -342,6 +386,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::account::tests::account;
 
+    // The hash of `root`, at the least cost Argon2 has.
+    pub(crate) const ROOT_PASSWORD: (&str, &str) = (
+        "SKYHOOK_ADMIN_PASSWORD",
+        "$argon2id$v=19$m=8,t=1,p=1$WNWSXxyLzSXfbvmSIGMaFg$ffJy7UyUC4OzmV6WgNVGx45klzTINU0YZ8MLU8hZtV8",
+    );
+
     /// Await `future`, failing the test at the caller if it stalls.
     #[track_caller]
     pub(crate) fn bounded<T>(future: impl Future<Output = T>) -> impl Future<Output = T> {
@@ -373,13 +423,17 @@ pub(crate) mod tests {
     /// [fixture products](crate::config::tests::products).
     pub(crate) async fn server(data: &Path, public_url: &str, daemons: Option<PathBuf>) -> Server {
         let shims = EmbeddedShimCatalog::default();
-        let system = Database::open(data.join("system.db")).unwrap();
-        let first = system.first_start().await.unwrap().unwrap();
+        let mut system = Database::open(data.join("system.db")).unwrap();
+        let first = system.first_start.take().unwrap();
         let started = first.write(&system, |_| Ok::<_, skyhook::db::DbError>(()));
         started.await.unwrap();
         let products = crate::config::tests::products();
         let url = public_url.parse().unwrap();
-        let server = Server::over(system, data, products, url, daemons, shims, None);
+        let daemons = daemons.map(|daemons| Daemons::listed(daemons).unwrap());
+        let (daemons, passwords) = (daemons.unwrap_or_default(), SignInMethods::Passwords(None));
+        let web = WebClient::default();
+        let files = (daemons, shims, web);
+        let server = Server::over(system, data, products, url, files, passwords);
         account(&server.accounts, "root", account::Role::Admin).await;
         account(&server.accounts, "alice", account::Role::User).await;
         server
@@ -394,7 +448,7 @@ pub(crate) mod tests {
             listen: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
             public_url: "http://skyhook.example".parse().unwrap(),
             seed_config: None,
-            oidc: None,
+            sign_in: SignInMethods::Passwords(None),
         }
     }
 
@@ -429,7 +483,7 @@ pub(crate) mod tests {
         assert_eq!(missed, Missed::Closed(Closure::Stopping));
         let open = skyhook::session::SessionStore::is_open(&sessions, session).await;
         assert!(!open.unwrap());
-        assert!(bounded(alice.call(List)).await.is_err());
+        assert!(bounded(alice.call(List::newest())).await.is_err());
         hold(&hosted.data).unwrap();
     }
 
@@ -443,11 +497,6 @@ pub(crate) mod tests {
         use crate::account::tests::password;
         const NAME: (&str, &str) = ("SKYHOOK_ADMIN_NAME", "root");
         const MALFORMED: (&str, &str) = ("SKYHOOK_ADMIN_NAME", "Root");
-        // The hash of `root`, at the least cost Argon2 has.
-        const HASH: (&str, &str) = (
-            "SKYHOOK_ADMIN_PASSWORD",
-            "$argon2id$v=19$m=8,t=1,p=1$WNWSXxyLzSXfbvmSIGMaFg$ffJy7UyUC4OzmV6WgNVGx45klzTINU0YZ8MLU8hZtV8",
-        );
         const PLAIN: (&str, &str) = ("SKYHOOK_ADMIN_PASSWORD", "root");
         let data = tempfile::tempdir().unwrap();
         let seed = data.path().join("config.yaml");
@@ -457,22 +506,45 @@ pub(crate) mod tests {
             let variables = variables.to_vec();
             let read = move |name: &str| match name {
                 "SKYHOOK_DATA_DIR" => Some(directory.clone().into()),
-                "SKYHOOK_PUBLIC_URL" => Some("http://skyhook.example".into()),
                 "SKYHOOK_SEED_CONFIG" => Some(seed.clone().into()),
                 name => (variables.iter())
                     .find(|(variable, _)| *variable == name)
                     .map(|(_, value)| value.into()),
             };
             let settings = Settings::from_environment(&read).unwrap();
-            Server::start(settings, read, crate::config::tests::products())
+            let products = crate::config::tests::products();
+            Server::start(settings, read, products, WebClient::default())
         };
+        // With an account's files but no inventory, even a valid first admin
+        // must not let recovery start treating those files as abandoned.
+        let lost = data.path().join("lost");
+        let sessions = lost.join("users/7/sessions");
+        let staging = lost.join(layer::STAGING);
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        let path = lost.join("system.db");
+        let refused = || async {
+            let result = start("lost", &[NAME, ROOT_PASSWORD], 2).await;
+            assert!(matches!(result, Err(RunError::Store(_))));
+            assert!(sessions.is_dir() && staging.is_dir());
+        };
+        refused().await;
+        assert!(!path.exists());
+        File::create(&path).unwrap();
+        refused().await;
+        assert_eq!(path.metadata().unwrap().len(), 0);
+        let blank = data.path().join("blank.db");
+        drop(Database::open(blank.clone()).unwrap());
+        std::fs::rename(blank, &path).unwrap();
+        refused().await;
+
         for variables in [&[][..], &[NAME]] {
             let refused = start("local", variables, 2).await.err().unwrap();
             assert!(matches!(refused, RunError::Unreachable(_)), "{refused}");
         }
         use Variable::{AdminName, AdminPassword};
         for (variables, at_fault) in [
-            ([MALFORMED, HASH], AdminName),
+            ([MALFORMED, ROOT_PASSWORD], AdminName),
             ([NAME, PLAIN], AdminPassword),
         ] {
             let refused = start("local", &variables, 2).await.err().unwrap();
@@ -484,8 +556,11 @@ pub(crate) mod tests {
             );
             assert!(named, "{refused}");
         }
-        drop(start("local", &[NAME, HASH], 3).await.unwrap());
-        let later = [&[("SKYHOOK_ADMIN_NAME", "admin"), HASH][..], &[NAME]];
+        drop(start("local", &[NAME, ROOT_PASSWORD], 3).await.unwrap());
+        let later = [
+            &[("SKYHOOK_ADMIN_NAME", "admin"), ROOT_PASSWORD][..],
+            &[NAME],
+        ];
         for variables in later {
             drop(start("local", variables, 4).await.unwrap());
         }
@@ -510,8 +585,48 @@ pub(crate) mod tests {
             ("SKYHOOK_OIDC_CLIENT_SECRET", "secret"),
             NAME,
         ];
-        let (server, _held) = start("oidc", &oidc, 2).await.unwrap();
+        // OIDC without an admin role still starts, but warns once that the
+        // opportunity to create a local admin at startup has passed.
+        let log = data.path().join("warnings");
+        let warnings = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(File::create(&log).unwrap())
+            .finish();
+        let capture = tracing::subscriber::set_default(warnings);
+        drop(start("oidc", &oidc, 2).await.unwrap());
+        let warning = std::fs::read_to_string(&log).unwrap();
+        assert!(warning.contains("no admin"), "{warning}");
+        assert!(warning.contains("SKYHOOK_OIDC_ADMIN_ROLE"), "{warning}");
+        assert!(warning.contains("later starts"), "{warning}");
+
+        let mut later = oidc.to_vec();
+        later.push(ROOT_PASSWORD);
+        let (server, held) = start("oidc", &later, 2).await.unwrap();
         assert!(server.accounts.list().await.unwrap().is_empty());
+        drop((server, held));
+        let mut mapped = oidc.to_vec();
+        mapped.push(("SKYHOOK_OIDC_ADMIN_ROLE", "admins"));
+        drop(start("mapped", &mapped, 2).await.unwrap());
+        drop(capture);
+        let warnings = std::fs::read_to_string(log).unwrap();
+        assert_eq!(warnings.matches("no admin").count(), 1, "{warnings}");
+        // First start completed, but nobody has signed in yet. Restoring just
+        // this store over another installation's files is no safer than a blank.
+        std::fs::rename(data.path().join("oidc/system.db"), &path).unwrap();
+        refused().await;
+
+        // A committed last-account deletion, on the other hand, can leave its
+        // directory for the next startup to finish removing.
+        let db = skyhook::db::Db::connect(&path, skyhook::db::OpenMode::Open).unwrap();
+        db.batch(
+            "INSERT INTO account (id, name, role, kind, created, enrolment_token, enrolment_token_hash)
+             VALUES (7, 'alice', 'user', 'local', 0, randomblob(32), randomblob(32));
+             INSERT INTO account_deleting VALUES (7);
+             DELETE FROM account;",
+        ).unwrap();
+        drop(db);
+        drop(start("lost", &oidc, 2).await.unwrap());
+        assert!(!sessions.exists());
     }
 
     /// A server holds its data directory while it runs: another started on it is
@@ -522,7 +637,12 @@ pub(crate) mod tests {
         drop(server(data.path(), "http://skyhook.example", None).await);
         let start = || {
             let products = crate::config::tests::products();
-            Server::start(settings(data.path()), |_| None, products)
+            Server::start(
+                settings(data.path()),
+                |_| None,
+                products,
+                WebClient::default(),
+            )
         };
         let _running = start().await.unwrap();
         let refused = start().await.err().unwrap();

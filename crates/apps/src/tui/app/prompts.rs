@@ -1,11 +1,12 @@
 use super::{App, Pane, Work};
-use crate::tui::editor::{Editor, TextField};
+use crate::tui::editor::{EditOutcome, Editor, TextField};
 use crate::tui::viewport::Viewport;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
 use skyhook_display::Answer;
-use skyhook_display::agent::{Question, QuestionAnswer, QuestionReply};
+use skyhook_display::agent::{Question, QuestionAnswer, QuestionReply, Written};
+use skyhook_display::identity::AgentId;
 use skyhook_display::interaction::{ApprovalReply, Asked, Dismissed, PromptAnswer, PromptId};
-use std::collections::VecDeque;
+use skyhook_display::tool::policy::AuthorizationRequest;
 use std::sync::Arc;
 
 /// Editor and view travel with their prompt (and with each question page).
@@ -39,6 +40,7 @@ fn summary(answer: &QuestionAnswer) -> String {
 }
 
 struct QuestionDraft {
+    question: Question,
     input: PromptInput,
     /// Which options a question taking several has ticked, by index.
     ticked: Vec<bool>,
@@ -47,113 +49,78 @@ struct QuestionDraft {
 
 impl QuestionDraft {
     /// A page with nothing chosen yet: a recommendation is only tagged.
-    fn new(question: &Question) -> Self {
+    fn new(question: Question) -> Self {
         Self {
             input: PromptInput::default(),
             ticked: vec![false; question.options.len()],
             answer: None,
+            question,
         }
     }
 
-    /// The answer the page gives `question` as it stands: the focused suggestion or the
-    /// written text, or for a question taking several the ticked suggestions and any
-    /// written text. Text typed while a suggestion is focused comments on it.
-    fn answer(&self, question: &Question) -> Option<QuestionAnswer> {
-        let text = self.input.editor.text();
-        let written = !text.trim().is_empty();
-        let focused = question.options.get(self.input.choice);
-        if !question.multiple {
-            return Some(match focused {
-                Some(option) if !written => QuestionAnswer::Text(option.label.to_string()),
-                Some(option) => QuestionAnswer::Commented {
-                    answer: option.label.to_string(),
-                    comment: text.to_owned(),
-                },
-                None if !written => return None,
-                None => QuestionAnswer::Text(text.to_owned()),
-            });
-        }
-        let ticked = (question.options.iter().zip(&self.ticked)).filter(|(_, ticked)| **ticked);
-        let mut answers: Vec<_> = ticked.map(|(option, _)| option.label.to_string()).collect();
-        if focused.is_none() && written {
-            answers.push(text.to_owned());
-        }
-        if answers.is_empty() {
-            return None;
-        }
-        Some(match focused {
-            Some(_) if written => QuestionAnswer::SelectedCommented {
-                answers,
-                comment: text.to_owned(),
-            },
-            _ => QuestionAnswer::Selected(answers),
-        })
+    fn page(&self) -> QuestionPage<'_> {
+        QuestionPage::Question(&self.question, &self.input, &self.ticked)
     }
-}
 
-/// A question batch's pages: its questions, then review.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BatchPage {
-    Question(usize),
-    Review,
+    /// The answer the page gives `question` as it stands: the focused suggestion, or for a
+    /// question taking several the ticked ones, and the written text. Text typed while a
+    /// suggestion is focused comments on what is picked; typed on the last choice it is an
+    /// answer.
+    fn answer(&self) -> Option<QuestionAnswer> {
+        let question = &self.question;
+        let focused = self.input.choice < question.options.len();
+        let picked: Vec<usize> = match question.multiple {
+            true => (self.ticked.iter().enumerate())
+                .filter_map(|(at, ticked)| ticked.then_some(at))
+                .collect(),
+            false => focused.then_some(self.input.choice).into_iter().collect(),
+        };
+        let written = match focused {
+            true => Written::Comment,
+            false => Written::Answer,
+        };
+        QuestionAnswer::chosen(question, &picked, self.input.editor.text(), written)
+    }
 }
 
 struct Batch {
-    page: BatchPage,
     drafts: Vec<QuestionDraft>,
+    /// The review page follows the last question.
+    index: usize,
     review: PromptInput,
     editing: bool,
 }
 impl Batch {
-    fn new(questions: &[Question]) -> Self {
-        let drafts: Vec<_> = questions.iter().map(QuestionDraft::new).collect();
-        let page = if drafts.is_empty() {
-            BatchPage::Review
-        } else {
-            BatchPage::Question(0)
-        };
-        Self {
-            page,
-            drafts,
-            review: PromptInput::default(),
-            editing: false,
-        }
+    fn current(&self) -> Option<&QuestionDraft> {
+        self.drafts.get(self.index)
     }
-    /// Pages before the review page.
-    fn answerable(&self) -> usize {
-        self.drafts.len()
-    }
-    fn page_at(&self, index: usize) -> BatchPage {
-        if index < self.drafts.len() {
-            BatchPage::Question(index)
-        } else {
-            BatchPage::Review
+    fn page(&self) -> QuestionPage<'_> {
+        if let Some(draft) = self.current() {
+            return draft.page();
         }
-    }
-    fn index(&self) -> usize {
-        match self.page {
-            BatchPage::Question(index) => index,
-            BatchPage::Review => self.answerable(),
-        }
-    }
-    fn input(&self) -> &PromptInput {
-        match self.page {
-            BatchPage::Question(index) => &self.drafts[index].input,
-            BatchPage::Review => &self.review,
-        }
+        let lines = self.drafts.iter().map(|draft| {
+            let answer = draft
+                .answer
+                .as_ref()
+                .map_or_else(|| "*unanswered*".to_owned(), summary);
+            format!("- **{}**: {answer}", draft.question.header)
+        });
+        QuestionPage::Review(format!(
+            "Review answers\n\n{}",
+            lines.collect::<Vec<_>>().join("\n")
+        ))
     }
     fn input_mut(&mut self) -> &mut PromptInput {
-        match self.page {
-            BatchPage::Question(index) => &mut self.drafts[index].input,
-            BatchPage::Review => &mut self.review,
-        }
+        self.drafts
+            .get_mut(self.index)
+            .map_or(&mut self.review, |draft| &mut draft.input)
     }
     fn select(&mut self, index: usize) {
-        if index > self.answerable() || index == self.index() {
+        if index > self.drafts.len() || index == self.index {
             return;
         }
-        self.page = self.page_at(index);
-        if self.page == BatchPage::Review {
+        self.index = index;
+        if self.current().is_none() {
             self.review.choice = 0;
         }
         self.editing = false;
@@ -162,14 +129,33 @@ impl Batch {
     fn missing(&self) -> Option<usize> {
         self.drafts.iter().position(|draft| draft.answer.is_none())
     }
-    fn reply(&mut self, questions: &[Question]) -> QuestionReply {
-        (questions.iter().zip(&mut self.drafts))
-            .map(|(question, draft)| {
-                (
-                    question.header.clone(),
-                    draft.answer.take().expect("confirmed answer"),
-                )
-            })
+    /// Confirm this page. A single question submits at once; several go through review.
+    fn confirm(&mut self) -> Option<QuestionReply> {
+        if let Some(draft) = self.drafts.get_mut(self.index) {
+            draft.answer = Some(draft.answer()?);
+            let count = self.drafts.len();
+            if count > 1 {
+                let next = if self.index + 1 < count {
+                    self.index + 1
+                } else {
+                    self.missing().unwrap_or(count)
+                };
+                self.select(next);
+                return None;
+            }
+        } else {
+            let next = match REVIEW_ITEMS.get(self.review.choice)?.0 {
+                ReviewAction::Review => Some(0),
+                ReviewAction::Submit => self.missing(),
+            };
+            if let Some(index) = next {
+                self.select(index);
+                return None;
+            }
+        }
+        self.drafts
+            .iter_mut()
+            .map(|draft| Some((draft.question.header.clone(), draft.answer.take()?)))
             .collect()
     }
 }
@@ -183,31 +169,22 @@ pub enum PromptKey {
     Rename,
 }
 
-enum Asker {
-    /// The session, of whoever attends it.
-    Session(PromptId, Arc<Asked>),
-    /// The user, renaming the session.
-    User,
-}
-
-impl Asker {
-    /// What the session asks; none for the terminal's own prompt.
-    fn asked(&self) -> Option<&Asked> {
-        match self {
-            Self::Session(_, asked) => Some(asked),
-            Self::User => None,
-        }
-    }
-}
-
-enum PromptState {
-    Approval(PromptInput),
-    Questions(Box<Batch>),
+enum Prompt {
+    Approval {
+        id: PromptId,
+        request: Box<AuthorizationRequest>,
+        input: PromptInput,
+    },
+    Questions {
+        id: PromptId,
+        agent: AgentId,
+        background: bool,
+        batch: Batch,
+    },
     Rename(PromptInput),
 }
 pub struct UiPrompt {
-    asker: Asker,
-    state: PromptState,
+    kind: Prompt,
     /// In view in place of the composer; dismissing it keeps it pending.
     shown: bool,
     /// The focus of an ordinary prompt suspended by a preempting one.
@@ -216,15 +193,30 @@ pub struct UiPrompt {
 impl UiPrompt {
     /// The session's prompt `id`, with nothing answered yet.
     fn session(id: PromptId, asked: Arc<Asked>, shown: bool) -> Self {
-        let state = match &*asked {
-            Asked::Approval(_) => PromptState::Approval(PromptInput::default()),
-            Asked::Questions { questions, .. } => {
-                PromptState::Questions(Box::new(Batch::new(questions)))
-            }
+        let kind = match Arc::unwrap_or_clone(asked) {
+            Asked::Approval(request) => Prompt::Approval {
+                id,
+                request: Box::new(request),
+                input: PromptInput::default(),
+            },
+            Asked::Questions {
+                questions,
+                agent,
+                background,
+            } => Prompt::Questions {
+                id,
+                agent,
+                background,
+                batch: Batch {
+                    drafts: questions.into_iter().map(QuestionDraft::new).collect(),
+                    index: 0,
+                    review: PromptInput::default(),
+                    editing: false,
+                },
+            },
         };
         Self {
-            asker: Asker::Session(id, asked),
-            state,
+            kind,
             shown,
             resume: None,
         }
@@ -233,67 +225,66 @@ impl UiPrompt {
         let mut input = PromptInput::default();
         input.editor.set(current);
         Self {
-            asker: Asker::User,
-            state: PromptState::Rename(input),
+            kind: Prompt::Rename(input),
             shown: false,
             resume: None,
         }
     }
     pub fn key(&self) -> PromptKey {
-        match &self.asker {
-            Asker::Session(id, _) => PromptKey::Session(*id),
-            Asker::User => PromptKey::Rename,
+        match self.kind {
+            Prompt::Approval { id, .. } | Prompt::Questions { id, .. } => PromptKey::Session(id),
+            Prompt::Rename(_) => PromptKey::Rename,
         }
     }
-    /// What the session asks with it; none for the terminal's own prompt.
-    pub fn asked(&self) -> Option<&Asked> {
-        self.asker.asked()
+    /// The session's prompt, as opposed to the terminal's own rename prompt.
+    pub(super) fn asked(&self) -> Option<PromptId> {
+        match self.key() {
+            PromptKey::Session(id) => Some(id),
+            PromptKey::Rename => None,
+        }
+    }
+    /// Escape hides these prompts without answering them.
+    pub(crate) fn dismisses(&self) -> bool {
+        matches!(
+            self.kind,
+            Prompt::Approval { .. }
+                | Prompt::Questions {
+                    background: false,
+                    ..
+                }
+        )
     }
     fn input(&self) -> &PromptInput {
-        match &self.state {
-            PromptState::Approval(input) | PromptState::Rename(input) => input,
-            PromptState::Questions(batch) => batch.input(),
+        match &self.kind {
+            Prompt::Approval { input, .. } | Prompt::Rename(input) => input,
+            Prompt::Questions { batch, .. } => {
+                batch.current().map_or(&batch.review, |draft| &draft.input)
+            }
         }
     }
     fn input_mut(&mut self) -> &mut PromptInput {
-        match &mut self.state {
-            PromptState::Approval(input) | PromptState::Rename(input) => input,
-            PromptState::Questions(batch) => batch.input_mut(),
+        match &mut self.kind {
+            Prompt::Approval { input, .. } | Prompt::Rename(input) => input,
+            Prompt::Questions { batch, .. } => batch.input_mut(),
         }
     }
-    fn batch(&self) -> Option<(&[Question], &Batch)> {
-        match (self.asked(), &self.state) {
-            (Some(Asked::Questions { questions, .. }), PromptState::Questions(state)) => {
-                Some((questions, state))
-            }
+    fn batch(&self) -> Option<&Batch> {
+        match &self.kind {
+            Prompt::Questions { batch, .. } => Some(batch),
             _ => None,
         }
     }
     fn batch_mut(&mut self) -> Option<&mut Batch> {
-        match &mut self.state {
-            PromptState::Questions(batch) => Some(batch),
+        match &mut self.kind {
+            Prompt::Questions { batch, .. } => Some(batch),
             _ => None,
         }
     }
-    /// The page shown when this question prompt is in view.
-    fn page(&self) -> Option<QuestionPage<'_>> {
-        let (questions, state) = self.batch()?;
-        Some(match state.page {
-            BatchPage::Question(index) => {
-                let draft = &state.drafts[index];
-                QuestionPage::Question(&questions[index], &draft.input, &draft.ticked)
-            }
-            BatchPage::Review => QuestionPage::Review(review(questions, state)),
-        })
-    }
-    /// Whether typed text is part of the answer on the current page: a choice's
-    /// comment or written answer, or a title. Approvals and the review page are
-    /// answered by choice alone.
     pub fn takes_text(&self) -> bool {
-        match &self.state {
-            PromptState::Rename(_) => true,
-            PromptState::Approval(_) => false,
-            PromptState::Questions(_) => matches!(self.page(), Some(QuestionPage::Question(..))),
+        match &self.kind {
+            Prompt::Rename(_) => true,
+            Prompt::Approval { .. } => false,
+            Prompt::Questions { batch, .. } => batch.current().is_some(),
         }
     }
     /// Clear the typed text as one undoable edit.
@@ -358,14 +349,17 @@ impl QuestionPage<'_> {
             .any(Option::is_some)
             .then_some((previews, input.choice))
     }
-    /// Whether the focused choice is a suggestion a question taking several ticks.
-    pub fn tickable(&self) -> bool {
-        matches!(self, Self::Question(question, input, _)
-            if question.multiple && input.choice < question.options.len())
-    }
     /// What the editor under the choices collects.
     pub fn input_label(&self) -> &'static str {
         match self {
+            // With nothing ticked there is nothing to comment on: the words are the answer.
+            Self::Question(question, input, ticked)
+                if question.multiple
+                    && input.choice < question.options.len()
+                    && !ticked.contains(&true) =>
+            {
+                "Answer:"
+            }
             Self::Question(question, input, _) if input.choice < question.options.len() => {
                 "Comment (optional):"
             }
@@ -392,7 +386,7 @@ fn approval_items(
         (ApprovalAction::Details, "Details"),
     ];
     if request.permissions.iter().any(|p| p.proposed.is_some()) {
-        items.push((ApprovalAction::Grant, "Allow proposed scope"));
+        items.push((ApprovalAction::Grant, "Allow proposed scope until unload"));
     }
     items
 }
@@ -401,12 +395,15 @@ fn approval_items(
 /// the call connects along shows.
 fn approval_preview(document: &serde_json::Value) -> String {
     use crate::{text::brief, tui::format::pretty};
-    let mut parts = document.as_object().cloned().unwrap_or_default();
+    let Some(parts) = document.as_object() else {
+        return String::new();
+    };
     let arguments = parts
-        .shift_remove("tool")
-        .map(|arguments| brief(&pretty(&arguments), 240));
+        .get("tool")
+        .map(|arguments| brief(&pretty(arguments), 240));
     let context = parts
         .iter()
+        .filter(|(part, _)| *part != "tool")
         .map(|(part, value)| format!("{part}: {}", brief(&pretty(value), usize::MAX)));
     let text: Vec<_> = arguments.into_iter().chain(context).collect();
     text.join("\n")
@@ -431,16 +428,15 @@ impl App {
         let multiple = self.multiple_pages();
         let editing_page = multiple && self.page_index() < self.question_count();
         let old_choice = self.prompt_input().choice;
-        let mut text_changed = false;
+        let mut answer_changed = false;
         let old_index = self.page_index();
-        // Space ticks the focused suggestion of a question taking several until text
-        // is typed, after which it is text.
-        let ticks = key.code == KeyCode::Char(' ')
-            && self.prompt_input().editor.text().is_empty()
-            && self.question_page().is_some_and(|page| page.tickable());
+        let tickable = self.tickable();
         match key.code {
-            _ if ticks => {
-                text_changed = self.toggle_choice();
+            KeyCode::Char(' ') if tickable && !self.page_editing() => {
+                let batch = self.batch_mut().expect("checkbox on a question");
+                let ticked = &mut batch.drafts[old_index].ticked[old_choice];
+                *ticked = !*ticked;
+                answer_changed = true;
             }
             KeyCode::Esc => {
                 self.cancel_prompt();
@@ -453,7 +449,7 @@ impl App {
                         .front_mut()
                         .expect("active prompt")
                         .clear_input();
-                    text_changed = true;
+                    answer_changed = true;
                 } else {
                     self.cancel_prompt();
                     return;
@@ -466,7 +462,7 @@ impl App {
             KeyCode::Left | KeyCode::Right if multiple && !self.page_editing() => {
                 self.switch_page(if key.code == KeyCode::Left { -1 } else { 1 });
             }
-            KeyCode::Tab | KeyCode::BackTab if editing_page => {
+            KeyCode::Tab | KeyCode::BackTab if editing_page || tickable => {
                 self.set_page_editing(!self.page_editing());
             }
             KeyCode::Up | KeyCode::BackTab | KeyCode::Down | KeyCode::Tab => {
@@ -483,21 +479,17 @@ impl App {
             // A choice-only prompt has no text to edit.
             _ if !takes_text => {}
             _ => {
-                if editing_page
-                    && matches!(
-                        key.code,
-                        KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
-                    )
-                {
+                let edit = self.prompt_input_mut().editor.handle(key);
+                if edit != EditOutcome::Ignored {
                     self.set_page_editing(true);
                 }
-                text_changed = self.prompt_input_mut().editor.handle(key).text_changed();
+                answer_changed = edit.text_changed();
             }
         }
         if editing_page
             && key.code != KeyCode::Enter
             && self.page_index() == old_index
-            && (self.prompt_input().choice != old_choice || text_changed)
+            && (self.prompt_input().choice != old_choice || answer_changed)
         {
             self.invalidate_page();
         }
@@ -511,31 +503,26 @@ impl App {
     pub fn prompt_input_mut(&mut self) -> &mut PromptInput {
         self.prompts.front_mut().expect("active prompt").input_mut()
     }
-    /// The question page in view, if the front prompt asks questions.
+    fn batch(&self) -> Option<&Batch> {
+        self.prompts.front()?.batch()
+    }
+    fn batch_mut(&mut self) -> Option<&mut Batch> {
+        self.prompts.front_mut()?.batch_mut()
+    }
     pub fn question_page(&self) -> Option<QuestionPage<'_>> {
-        self.prompts.front().and_then(UiPrompt::page)
+        self.batch().map(Batch::page)
     }
     pub fn page_index(&self) -> usize {
-        self.prompts
-            .front()
-            .and_then(UiPrompt::batch)
-            .map_or(0, |(_, state)| state.index())
+        self.batch().map_or(0, |batch| batch.index)
     }
-    /// Pages the user answers, before review; more than one lets ←→ switch.
     pub fn question_count(&self) -> usize {
-        self.prompts
-            .front()
-            .and_then(UiPrompt::batch)
-            .map_or(0, |(_, state)| state.answerable())
+        self.batch().map_or(0, |batch| batch.drafts.len())
     }
     pub fn page_editing(&self) -> bool {
-        self.prompts
-            .front()
-            .and_then(UiPrompt::batch)
-            .is_some_and(|(_, state)| state.editing)
+        self.batch().is_some_and(|batch| batch.editing)
     }
     pub(super) fn set_page_editing(&mut self, editing: bool) {
-        if let Some(batch) = self.prompts.front_mut().and_then(UiPrompt::batch_mut) {
+        if let Some(batch) = self.batch_mut() {
             batch.editing = editing;
         }
     }
@@ -579,45 +566,29 @@ impl App {
     pub(super) fn sync_prompts(&mut self) {
         let held = self.snapshot.views.prompts.clone();
         let closed = |prompt: &UiPrompt| matches!(prompt.key(), PromptKey::Session(id) if !held.contains_key(&id));
-        self.take_prompts(closed);
+        self.remove_prompts(closed);
         for (id, asked) in held {
             self.asked(id, asked);
         }
     }
-    pub(super) fn observe_prompt(&mut self, event: &skyhook_display::session::RuntimeEvent) {
-        use skyhook_display::session::RuntimeEvent;
-        match event {
-            RuntimeEvent::Asked { prompt, asked } => self.asked(*prompt, asked.clone()),
-            RuntimeEvent::Unasked(prompt) => {
-                let key = PromptKey::Session(*prompt);
-                self.take_prompts(|prompt| prompt.key() == key);
-            }
-            _ => {}
-        }
-    }
-    /// Take out the prompts `remove` picks. A new front prompt restores the
-    /// focus it was suspended with, or else stays in view if the old one was.
-    pub(super) fn take_prompts(
-        &mut self,
-        remove: impl Fn(&UiPrompt) -> bool,
-    ) -> VecDeque<UiPrompt> {
-        let front = (self.prompts.front()).map(|prompt| (prompt.key(), prompt.shown));
-        let prompts = std::mem::take(&mut self.prompts).into_iter();
-        let (removed, kept): (VecDeque<_>, _) = prompts.partition(|prompt| remove(prompt));
-        self.prompts = kept;
-        let Some((key, shown)) = front else {
-            return removed;
+    /// A new front prompt restores the focus it was suspended with, or else
+    /// stays in view if the old one was.
+    pub(super) fn remove_prompts(&mut self, remove: impl Fn(&UiPrompt) -> bool) {
+        let Some(front) = self.prompts.front() else {
+            return;
         };
-        match self.prompts.front_mut() {
-            Some(prompt) if prompt.key() == key => return removed,
-            Some(prompt) => match prompt.resume.take() {
+        let (key, shown) = (front.key(), front.shown);
+        self.prompts.retain(|prompt| !remove(prompt));
+        if let Some(next) = self.prompts.front_mut() {
+            if next.key() == key {
+                return;
+            }
+            match next.resume.take() {
                 Some(focus) => self.focus = focus,
-                None => prompt.shown = shown,
-            },
-            None => {}
+                None => next.shown = shown,
+            }
         }
         self.dirty = true;
-        removed
     }
     /// Give the session's prompt `prompt` its answer. The session takes the first
     /// answer to reach it from any of its viewers: one it refuses, as another reached
@@ -632,27 +603,14 @@ impl App {
             return;
         };
         let key = front.key();
-        let cancels = match front.asked() {
-            None => true,
-            Some(Asked::Questions { background, .. }) => *background,
-            Some(Asked::Approval(_)) => false,
-        };
-        if !cancels {
+        if front.dismisses() {
             // Dismissal is not cancellation: request and owned draft persist.
             self.prompts[0].shown = false;
             return;
         }
-        self.take_prompts(|prompt| prompt.key() == key);
+        self.remove_prompts(|prompt| prompt.key() == key);
         if let PromptKey::Session(id) = key {
             self.send_answer(id, PromptAnswer::Dismiss(Dismissed::Questions));
-        }
-    }
-    pub(super) fn reject_pending_questions(&mut self) {
-        let questions = |prompt: &UiPrompt| matches!(prompt.asked(), Some(Asked::Questions { .. }));
-        for prompt in self.take_prompts(questions) {
-            if let PromptKey::Session(id) = prompt.key() {
-                self.send_answer(id, PromptAnswer::Dismiss(Dismissed::Superseded));
-            }
         }
     }
     pub(super) fn activate_prompt(&mut self) {
@@ -688,17 +646,19 @@ impl App {
         fn labels<T>(items: Vec<(T, &str)>) -> Vec<&str> {
             items.into_iter().map(|(_, label)| label).collect()
         }
-        match prompt.asked() {
-            Some(Asked::Approval(request)) => labels(approval_items(request)),
-            Some(Asked::Questions { .. }) => match prompt.page() {
-                Some(QuestionPage::Question(question, ..)) => (question.options.iter())
+        match &prompt.kind {
+            Prompt::Approval { request, .. } => labels(approval_items(request)),
+            Prompt::Questions { batch, .. } => match batch.current() {
+                Some(draft) => draft
+                    .question
+                    .options
+                    .iter()
                     .map(|option| option.label.as_str())
                     .chain([WRITE_ANSWER])
                     .collect(),
-                Some(QuestionPage::Review(_)) => labels(REVIEW_ITEMS.to_vec()),
-                None => unreachable!("a question prompt has a page"),
+                None => labels(REVIEW_ITEMS.to_vec()),
             },
-            None => vec![],
+            Prompt::Rename(_) => vec![],
         }
     }
     /// The prompt's plain text; a question page's own prompt is Markdown the panel
@@ -707,8 +667,8 @@ impl App {
         let Some(prompt) = self.prompts.front() else {
             return String::new();
         };
-        match prompt.asked() {
-            Some(Asked::Approval(r)) => {
+        match &prompt.kind {
+            Prompt::Approval { request: r, .. } => {
                 let declared = &self.catalog().profile.capabilities;
                 let header = format!("Permission · agent {} · {}", r.agent.label(), r.tool);
                 let asks = r
@@ -720,201 +680,120 @@ impl App {
                     .collect();
                 lines.join("\n")
             }
-            Some(Asked::Questions { agent, .. }) => question_header(agent),
-            None => "Rename session\nLeave empty to use the automatic title".into(),
+            Prompt::Questions { agent, .. } => format!("Agent {}", agent.label()),
+            Prompt::Rename(_) => "Rename session\nLeave empty to use the automatic title".into(),
         }
     }
-    /// What heads the front question batch's pages.
-    pub fn question_header(&self) -> Option<String> {
-        match self.prompts.front()?.asked()? {
-            Asked::Questions { agent, .. } => Some(question_header(agent)),
-            Asked::Approval(_) => None,
-        }
+    /// The other questions, whose heights keep the panel stable when switching tabs.
+    pub fn other_questions(&self) -> impl Iterator<Item = QuestionPage<'_>> {
+        self.batch().into_iter().flat_map(|batch| {
+            batch
+                .drafts
+                .iter()
+                .enumerate()
+                .filter(move |(i, _)| *i != batch.index)
+                .map(|(_, draft)| draft.page())
+        })
     }
-    /// The front question batch's question pages, as each would be shown.
-    pub fn question_pages(&self) -> Vec<QuestionPage<'_>> {
-        let Some((questions, batch)) = self.prompts.front().and_then(UiPrompt::batch) else {
-            return Vec::new();
-        };
-        (questions.iter().zip(&batch.drafts))
-            .map(|(question, draft)| QuestionPage::Question(question, &draft.input, &draft.ticked))
-            .collect()
-    }
-    /// The front question batch's tabs: each question's header, then review when there
-    /// are several, each with where it stands.
+    /// Each question's tab, then review when there are several.
     pub fn question_tabs(&self) -> Vec<(String, TabState)> {
-        let Some((questions, batch)) = self.prompts.front().and_then(UiPrompt::batch) else {
+        let Some(batch) = self.batch() else {
             return Vec::new();
         };
-        let state = |page, answered| match (batch.page == page, answered) {
+        let state = |index, answered| match (batch.index == index, answered) {
             (true, _) => TabState::Current,
             (false, true) => TabState::Answered,
             (false, false) => TabState::Open,
         };
-        let pages = (questions.iter().zip(&batch.drafts)).enumerate();
-        let mut tabs: Vec<_> = pages
-            .map(|(index, (question, draft))| {
-                let state = state(BatchPage::Question(index), draft.answer.is_some());
-                (question.header.to_string(), state)
+        let mut tabs: Vec<_> = batch
+            .drafts
+            .iter()
+            .enumerate()
+            .map(|(index, draft)| {
+                (
+                    draft.question.header.to_string(),
+                    state(index, draft.answer.is_some()),
+                )
             })
             .collect();
-        if questions.len() > 1 {
-            tabs.push(("Review".to_owned(), state(BatchPage::Review, false)));
+        if batch.drafts.len() > 1 {
+            tabs.push(("Review".to_owned(), state(batch.drafts.len(), false)));
         }
         tabs
     }
-    /// Tick or untick the focused suggestion of a question taking several; false when
-    /// the focus is on no such suggestion.
-    pub(super) fn toggle_choice(&mut self) -> bool {
-        if !self.question_page().is_some_and(|page| page.tickable()) {
-            return false;
-        }
-        let Some(batch) = self.prompts.front_mut().and_then(UiPrompt::batch_mut) else {
-            return false;
-        };
-        let BatchPage::Question(index) = batch.page else {
-            return false;
-        };
-        let draft = &mut batch.drafts[index];
-        let Some(ticked) = draft.ticked.get_mut(draft.input.choice) else {
-            return false;
-        };
-        *ticked = !*ticked;
-        true
+    /// Whether the current row has a checkbox, even while editing its comment.
+    pub fn tickable(&self) -> bool {
+        self.batch()
+            .and_then(Batch::current)
+            .is_some_and(|draft| draft.question.multiple && draft.input.choice < draft.ticked.len())
     }
     /// Whether the front prompt asks questions on pages to switch between.
     pub fn multiple_pages(&self) -> bool {
         self.question_count() > 1
     }
-    pub(crate) fn select_page(&mut self, index: usize) {
-        if let Some(batch) = self.prompts.front_mut().and_then(UiPrompt::batch_mut) {
-            batch.select(index);
-        }
-    }
-    pub(super) fn switch_page(&mut self, delta: isize) {
-        let Some((_, batch)) = self.prompts.front().and_then(UiPrompt::batch) else {
+    pub(crate) fn switch_page(&mut self, delta: isize) {
+        let Some(batch) = self.batch_mut() else {
             return;
         };
         // Review follows the last question, open however many are answered.
-        let count = batch.answerable();
+        let count = batch.drafts.len();
         if count > 1 {
-            let index = batch.index();
-            self.select_page(index.saturating_add_signed(delta).min(count));
+            batch.select(batch.index.saturating_add_signed(delta).min(count));
         }
     }
     /// An edited page must be confirmed again before submission.
     pub(super) fn invalidate_page(&mut self) {
-        if let Some(batch) = self.prompts.front_mut().and_then(UiPrompt::batch_mut)
-            && let BatchPage::Question(index) = batch.page
+        if let Some(batch) = self.batch_mut()
+            && let Some(draft) = batch.drafts.get_mut(batch.index)
         {
-            batch.drafts[index].answer = None;
+            draft.answer = None;
         }
     }
     pub(super) fn answer(&mut self) {
         let Some(prompt) = self.prompts.front_mut() else {
             return;
         };
-        // Readiness changes only this prompt. A ready prompt is then removed,
-        // and answered once below.
-        let UiPrompt { asker, state, .. } = prompt;
-        match (asker.asked(), state) {
-            (Some(Asked::Approval(request)), PromptState::Approval(input)) => {
+        let key = prompt.key();
+        let (id, answer) = match &mut prompt.kind {
+            Prompt::Approval { id, request, input } => {
                 let Some(&(action, _)) = approval_items(request).get(input.choice) else {
                     return;
                 };
-                if action == ApprovalAction::Details {
-                    // The prompt is borrowed, so the catalog is read beside it.
-                    let catalog = self.phase.catalog(&self.drafts);
-                    let declared = &catalog.profile.capabilities;
-                    let permissions = (request.permissions.iter())
-                        .map(|permission| format!("- {}", permission.detail(declared)));
-                    let text = format!(
-                        "Agent {}\nTool {}\nArguments\n{}\nPermissions\n{}",
-                        request.agent,
-                        request.tool,
-                        crate::tui::format::pretty(&request.arguments),
-                        permissions.collect::<Vec<_>>().join("\n")
-                    );
-                    self.info("Permission details", text);
-                    return;
-                }
-            }
-            (Some(Asked::Questions { questions, .. }), PromptState::Questions(state)) => {
-                match state.page {
-                    BatchPage::Question(index) => {
-                        let draft = &mut state.drafts[index];
-                        let Some(answer) = draft.answer(&questions[index]) else {
-                            return;
-                        };
-                        draft.answer = Some(answer);
-                    }
-                    BatchPage::Review => match REVIEW_ITEMS.get(state.review.choice) {
-                        Some((ReviewAction::Review, _)) => {
-                            state.select(0);
-                            return;
-                        }
-                        Some((ReviewAction::Submit, _)) => {
-                            if let Some(index) = state.missing() {
-                                state.select(index);
-                                return;
-                            }
-                        }
-                        None => return,
-                    },
-                }
-                // A single page submits at once; several go through review.
-                if state.page != BatchPage::Review && state.answerable() > 1 {
-                    let next = if state.index() + 1 < state.answerable() {
-                        state.index() + 1
-                    } else {
-                        state.missing().unwrap_or(state.answerable())
-                    };
-                    state.select(next);
-                    return;
-                }
-            }
-            (None, PromptState::Rename(_)) => {}
-            _ => unreachable!("what a prompt asks and its draft are made together"),
-        }
-        let front = self.prompts[0].key();
-        let removed = self.take_prompts(|prompt| prompt.key() == front);
-        let UiPrompt {
-            asker, mut state, ..
-        } = removed.into_iter().next().unwrap();
-        let answer = match (asker.asked(), &mut state) {
-            (Some(Asked::Approval(request)), PromptState::Approval(input)) => {
-                PromptAnswer::Approval(match approval_items(request)[input.choice].0 {
+                let reply = match action {
                     ApprovalAction::Allow => ApprovalReply::Allow,
-                    ApprovalAction::Deny => ApprovalReply::Deny,
+                    ApprovalAction::Deny => ApprovalReply::Deny { reason: None },
                     ApprovalAction::Grant => ApprovalReply::Grant,
-                    ApprovalAction::Details => unreachable!("details does not finish a prompt"),
-                })
+                    ApprovalAction::Details => {
+                        let catalog = self.phase.catalog(&self.drafts);
+                        let declared = &catalog.profile.capabilities;
+                        let permissions = request
+                            .permissions
+                            .iter()
+                            .map(|permission| format!("- {}", permission.detail(declared)));
+                        let text = format!(
+                            "Agent {}\nTool {}\nArguments\n{}\nPermissions\n{}",
+                            request.agent,
+                            request.tool,
+                            crate::tui::format::pretty(&request.arguments),
+                            permissions.collect::<Vec<_>>().join("\n")
+                        );
+                        return self.info("Permission details", text);
+                    }
+                };
+                (*id, PromptAnswer::Approval(reply))
             }
-            (Some(Asked::Questions { questions, .. }), PromptState::Questions(state)) => {
-                PromptAnswer::Questions(state.reply(questions))
+            Prompt::Questions { id, batch, .. } => {
+                let Some(reply) = batch.confirm() else { return };
+                (*id, PromptAnswer::Questions(reply))
             }
-            (None, PromptState::Rename(input)) => return self.rename(input.editor.text()),
-            _ => unreachable!("what a prompt asks and its draft are made together"),
+            Prompt::Rename(_) => {
+                self.rename(self.prompt_input().editor.text());
+                return self.remove_prompts(|prompt| prompt.key() == key);
+            }
         };
-        if let PromptKey::Session(id) = front {
-            self.send_answer(id, answer);
-        }
+        self.remove_prompts(|prompt| prompt.key() == key);
+        self.send_answer(id, answer);
     }
-}
-
-/// Every question's answer so far, unanswered ones marked so.
-fn review(questions: &[Question], batch: &Batch) -> String {
-    let line = |(question, draft): (&Question, &QuestionDraft)| {
-        let answer = (draft.answer.as_ref()).map_or_else(|| "*unanswered*".to_owned(), summary);
-        format!("- **{}**: {answer}", question.header)
-    };
-    let lines: Vec<_> = questions.iter().zip(&batch.drafts).map(line).collect();
-    format!("Review answers\n\n{}", lines.join("\n"))
-}
-
-/// What heads a question batch from `agent`.
-fn question_header(agent: &skyhook_display::identity::AgentId) -> String {
-    format!("Agent {}", agent.label())
 }
 
 /// Where a question batch's tab stands.
@@ -928,16 +807,15 @@ pub enum TabState {
 
 #[cfg(test)]
 mod tests {
-    use super::super::played::observe_until;
+    use super::super::tests::observe_until;
     use super::super::tests::*;
     use super::*;
     use crate::tui::app::input::InputTarget;
-    use crate::tui::app::queue::Paused;
     use KeyCode::{Char, Down, Enter, Esc, Left, Right, Tab, Up};
     use crossterm::event::Event;
     use crossterm::event::KeyCode;
     use crossterm::event::KeyModifiers as M;
-    use skyhook_display::session::{SessionEvent, TitleSource};
+    use skyhook_display::session::{AgentDisplayState, SessionEvent, TitleSource, WaitReason};
 
     /// A root agent's request to run `true` in the workspace.
     fn approval_request() -> skyhook_display::tool::policy::AuthorizationRequest {
@@ -946,7 +824,7 @@ mod tests {
         let item = ResourceId::workspace(&"root".parse().unwrap(), &"item".into());
         skyhook_display::tool::policy::AuthorizationRequest {
             agent: skyhook_display::identity::AgentId::root(session),
-            job: skyhook_worker::job::JobId::new(1).unwrap(),
+            job: skyhook_base::job::JobId::new(1).unwrap(),
             parent: None,
             tool: "exec".into(),
             permissions: vec![PermissionUse::exact(Capability::Exec, item)],
@@ -955,11 +833,10 @@ mod tests {
     }
 
     fn confirmed_answers(app: &App) -> QuestionReply {
-        let Some((questions, state)) = app.prompts.front().and_then(UiPrompt::batch) else {
-            return QuestionReply::new();
-        };
-        (questions.iter().zip(&state.drafts))
-            .filter_map(|(question, draft)| Some((question.header.clone(), draft.answer.clone()?)))
+        app.batch()
+            .into_iter()
+            .flat_map(|batch| &batch.drafts)
+            .filter_map(|draft| Some((draft.question.header.clone(), draft.answer.clone()?)))
             .collect()
     }
     fn has_suspended_prompt(app: &App) -> bool {
@@ -998,9 +875,8 @@ mod tests {
         }
     }
 
-    /// Space ticks the focused suggestion of a question taking several until text is
-    /// typed. Text written on the last choice is another answer; text written on a
-    /// suggestion comments on the ticked ones.
+    /// Space ticks a suggestion while choosing and inserts a space while writing.
+    /// The last choice makes the text another answer rather than a comment.
     #[tokio::test]
     async fn space_ticks_several() {
         let (_root, mut app, asks) = asking_fixture().await;
@@ -1029,18 +905,26 @@ mod tests {
         // Nothing ticked or written answers nothing.
         key(&mut app, Enter, M::NONE);
         assert!(app.prompt_shown());
-        press(&mut app, &[Char(' '), Down, Char(' '), Down, Down]);
-        paste(&mut app, "d e");
-        key(&mut app, Enter, M::NONE);
+        key(&mut app, Char(' '), M::NONE);
+        paste(&mut app, "d");
+        press(&mut app, &[Char(' '), Char('e')]);
+        press(&mut app, &[Down, Char(' '), Down, Down, Enter]);
         let expected = QuestionAnswer::Selected(selected(&["a", "b", "d e"]));
         assert_eq!(answer.await.unwrap().unwrap(), reply(expected));
-        // Typed on a suggestion, text is a comment, and Space is part of it.
+        // Comment on a and b, replace b with c, then continue the comment.
         let answer = asking(&mut app, &asks, false, vec![several()]).await;
-        press(&mut app, &[Char(' '), Char('n'), Char(' '), Char('b')]);
-        key(&mut app, Enter, M::NONE);
+        press(&mut app, &[Char(' '), Down, Char(' ')]);
+        press(&mut app, &[Char('n'), Char(' '), Char('b')]);
+        let screen = draw(&mut app);
+        assert!(screen.contains("Tab options"), "{screen}");
+        key(&mut app, Tab, M::NONE);
+        let screen = draw(&mut app);
+        assert!(screen.contains("Space tick"), "{screen}");
+        press(&mut app, &[Char(' '), Down, Char(' ')]);
+        press(&mut app, &[Tab, Char(' '), Char('c'), Enter]);
         let expected = QuestionAnswer::SelectedCommented {
-            answers: selected(&["a"]),
-            comment: "n b".into(),
+            answers: selected(&["a", "c"]),
+            comment: "n b c".into(),
         };
         assert_eq!(answer.await.unwrap().unwrap(), reply(expected));
     }
@@ -1132,7 +1016,7 @@ mod tests {
         let batch = vec![("answer", "First", vec![]), ("last", "Last", vec![])];
         let response = questions(&mut app, &asks, false, batch).await;
 
-        app.select_page(2); // Review is a bounded page, not an invalid question index.
+        app.switch_page(2); // Review is a bounded page, not an invalid question index.
         app.prompt_input_mut().choice = 2;
         app.answer();
         assert_eq!(app.page_index(), 2);
@@ -1391,7 +1275,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_suspended_questions_do_not_leak_into_later_prompts() {
-        let (_root, mut app, asks) = asking_fixture().await;
+        let (_root, mut app, mut model, asks) = played_fixture().await;
         let answer = question(&mut app, &asks, "Question".into(), vec![]).await;
         paste(&mut app, "abandoned answer");
         app.rename_session();
@@ -1421,14 +1305,27 @@ mod tests {
         assert!(confirmed_answers(&app).is_empty());
         chord(&mut app, KeyCode::Char('r'));
         assert!(!app.prompt_shown());
-        let rejected = question(&mut app, &asks, "Next question".into(), vec![]).await;
+        let earlier = question(&mut app, &asks, "Next question".into(), vec![]).await;
         assert!(app.prompt_input_mut().editor.text().is_empty());
         key(&mut app, Esc, M::NONE);
-        app.paused = Some(Paused::Stopped);
+        app.queue_stopped = true;
         app.submit("A new direction".into());
-        assert!(rejected.await.unwrap().is_err());
-        assert!(app.prompts.is_empty());
         assert_eq!(app.queue.len(), 1);
+        chord(&mut app, KeyCode::Char('r'));
+        assert!(app.prompt_shown());
+        let later = question(&mut app, &asks, "Later?".into(), vec![]).await;
+        assert!(app.resume_stopped_queue());
+        // Once the session takes the queued message, questions asked before
+        // and after its submission are both still answerable.
+        let turn = model.turn().await;
+        for (question, text) in [(earlier, "first answer"), (later, "second answer")] {
+            assert!(app.prompt_shown());
+            paste(&mut app, text);
+            key(&mut app, Enter, M::NONE);
+            let reply = bounded(async { question.await }).await.unwrap().unwrap();
+            assert_eq!(reply, texts(&[("answer", text)]));
+        }
+        turn.answer("done");
         chord(&mut app, KeyCode::Char('r'));
         assert!(!app.prompt_shown());
     }
@@ -1456,29 +1353,30 @@ mod tests {
     /// not.
     #[tokio::test]
     async fn approval_dispatch_uses_checked_actions_and_only_offers_proposed_grants() {
-        let (_root, mut app, _model, session) = super::super::played::attended_fixture().await;
+        let (_root, mut app, _model, session) = super::super::tests::attended_fixture().await;
         let outside = tempfile::tempdir().unwrap();
         let path = outside.path().join("written");
         let write = format!("return await tool.write({{path: {path:?}, content: ''}});");
-        for proposed in [false, true] {
-            let source = match proposed {
-                true => write.clone(),
-                false => "return await tool.exec({command: ['true']});".to_owned(),
-            };
-            let session = session.clone();
-            let ran = tokio::spawn(async move { session.run_script(source).await });
-            asked(&mut app).await;
-            assert_eq!(app.prompt_options().len(), if proposed { 4 } else { 3 });
-            app.prompt_input_mut().choice = 2;
-            app.answer();
-            assert!(app.menu.is_some());
-            assert_eq!(app.prompts.len(), 1);
-            app.menu = None;
-            app.prompt_input_mut().choice = if proposed { 3 } else { 1 };
-            app.answer();
-            bounded(ran).await.unwrap().unwrap();
-            assert_eq!(path.exists(), proposed);
-            assert!(app.prompts.is_empty());
-        }
+        let mut request = approval_request();
+        request.permissions[0].proposed = None;
+        assert_eq!(approval_items(&request).len(), 3);
+
+        let ran = tokio::spawn(async move { session.run_script(write).await });
+        asked(&mut app).await;
+        assert_eq!(app.prompt_options().len(), 4);
+        let pending = app.agent_status(&app.projection.agents[0]);
+        assert_eq!(pending, AgentDisplayState::Waiting(WaitReason::Permission));
+        app.prompt_input_mut().choice = 2;
+        app.answer();
+        assert!(app.menu.is_some());
+        assert_eq!(app.prompts.len(), 1);
+        app.menu = None;
+        app.prompt_input_mut().choice = 3;
+        app.answer();
+        // The prompt stops counting before the session acknowledges the answer.
+        assert_ne!(app.agent_status(&app.projection.agents[0]), pending);
+        bounded(ran).await.unwrap().unwrap();
+        assert!(path.exists());
+        assert!(app.prompts.is_empty());
     }
 }

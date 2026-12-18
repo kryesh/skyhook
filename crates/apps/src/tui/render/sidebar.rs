@@ -102,9 +102,7 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, sidebar: Sidebar, r
     }
     sections.push(section);
 
-    let todos = (app.projection.agents.iter())
-        .find(|agent| agent.id == app.selected)
-        .map(|agent| &agent.outline.todos);
+    let todos = (app.projection.outline(&app.selected)).map(|outline| &outline.todos);
     let todos = todos.map(Vec::as_slice).unwrap_or_default();
     let done = todos
         .iter()
@@ -225,10 +223,10 @@ impl<'a> Grants<'a> {
         if app.viewer().is_none() {
             let catalog = app.catalog();
             let mode = catalog.modes.get(&app.mode);
-            let new_root = mode.map_or(&NONE, |mode| &mode.new_root);
+            let root_grants = mode.map_or(&NONE, |mode| &mode.root_grants);
             return Self {
                 running: None,
-                pending: Some(std::borrow::Cow::Owned(new_root.clone())),
+                pending: Some(std::borrow::Cow::Owned(root_grants.clone())),
             };
         }
         match app.grants() {
@@ -239,9 +237,9 @@ impl<'a> Grants<'a> {
             // Until the session answers: what the journal recorded, which can
             // overstate a reopened session's agents.
             None => {
-                let agent = app.projection.agents.iter().find(|a| a.id == app.selected);
+                let outline = app.projection.outline(&app.selected);
                 Self {
-                    running: agent.map(|agent| &agent.outline.capabilities),
+                    running: outline.map(|outline| &outline.capabilities),
                     pending: None,
                 }
             }

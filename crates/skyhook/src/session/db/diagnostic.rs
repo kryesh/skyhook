@@ -9,13 +9,15 @@ use super::{
     decode::{Events, grouped, job_at, keyed, take},
     enum_column, optional_enum_column, params,
 };
+use skyhook_base::{
+    failure::{IoKind, OsError, PathFact, Subject, SubjectKind},
+    job::JobId,
+    path::TargetPath,
+};
 use skyhook_tools::diagnostic::{
     Cause, CauseKind, ConnectionFault, Diagnostic, DiagnosticContext, FailureSite, SiteKind,
 };
 use skyhook_tools::target::ExecutionLocation;
-use skyhook_worker::diagnostic::{PathFact, Subject, SubjectKind};
-use skyhook_worker::job::JobId;
-use skyhook_worker::op::{IoKind, OsError, TargetPath};
 
 /// The columns a [`Subject`] or [`Cause`] stores its fields in.
 #[derive(Default)]
@@ -243,7 +245,7 @@ pub(super) fn load(events: &Events) -> DbResult<HashMap<i64, Diagnostic>> {
         events.scoped(
             "SELECT finish, role, path FROM diagnostic_path {scope} ORDER BY finish, position",
             "finish",
-        )?,
+        ),
         |row| {
             Ok(PathFact {
                 role: enum_column(row, 1)?,
@@ -259,7 +261,7 @@ pub(super) fn load(events: &Events) -> DbResult<HashMap<i64, Diagnostic>> {
          FROM job_finish_diagnostic d \
          LEFT JOIN target t ON t.id = d.location_target {scope}",
         "d.finish",
-    )?;
+    );
     keyed(events.db, query, |row| {
         decode(row, take(&mut paths, row.get(0)?))
     })
@@ -269,10 +271,10 @@ pub(super) fn load(events: &Events) -> DbResult<HashMap<i64, Diagnostic>> {
 mod tests {
     use super::*;
     use crate::session::db::tests::Fixture;
+    use skyhook_base::failure::IoKind;
+    use skyhook_base::failure::{Effects, Operation, PathRole};
     use skyhook_display::{job::JobEnd, session::SessionEvent};
     use skyhook_tools::diagnostic::{PartialContext, RequestEffects};
-    use skyhook_worker::diagnostic::{Effects, Operation, PathRole};
-    use skyhook_worker::op::IoKind;
 
     fn finish(fixture: &mut Fixture, diagnostic: Option<Diagnostic>) {
         let root = fixture.records[0].agent.clone();
@@ -290,6 +292,7 @@ mod tests {
                 state: JobEnd::Completed,
                 diagnostic,
                 images: Vec::new(),
+                outcome: None,
             },
         );
     }

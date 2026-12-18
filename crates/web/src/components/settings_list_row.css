@@ -1,0 +1,27 @@
+/* SettingsListRow */
+.settings-list-row {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; align-items: center; gap: 4px;
+  border-radius: var(--sk-radius-control); background: transparent; font-family: var(--sk-font-body);
+  font-size: var(--sk-text-small); line-height: var(--sk-leading-body);
+}
+.settings-list-row-on { background: var(--sk-current); }
+.settings-list-row-pick {
+  box-sizing: border-box; flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px; min-height: var(--sk-h-table);
+  padding: 0 8px; background: transparent; border: 0; border-radius: var(--sk-radius-control); text-align: left;
+  font-family: inherit; font-size: inherit; line-height: inherit; color: var(--sk-ink); cursor: pointer;
+}
+.settings-list-row-on .settings-list-row-pick { color: var(--sk-ink-strong); }
+.settings-list-row-unnamed { color: var(--sk-ink-muted); }
+.settings-list-row-name {
+  flex: 0 0 auto; max-width: 62%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--sk-font-body); font-size: var(--sk-text-code); font-weight: 400;
+}
+.settings-list-row-mono { font-family: var(--sk-font-mono); }
+.settings-list-row-name + .product-badge { flex: none; margin-left: -3px; }
+.settings-list-row-on .settings-list-row-name { font-weight: 500; }
+.settings-list-row-gap { flex: 1 1 0; }
+.settings-list-row-detail { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--sk-ink-muted); }
+.settings-list-row-kind, .settings-list-row-owner {
+  flex: 0 0 auto; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--sk-ink-muted);
+}
+.settings-list-row-switch { flex: 0 0 auto; display: flex; align-items: center; padding-right: 6px; }

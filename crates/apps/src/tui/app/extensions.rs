@@ -2,17 +2,12 @@ use super::events::Work;
 use super::{App, Pane};
 use crate::tui::model::Tab;
 use crate::tui::render::PageView;
-#[cfg(test)]
-use ratatui::layout::Rect;
 use skyhook_display::identity::AgentId;
 use skyhook_display::product::page::{Disclosed, Page, Toggle};
-use skyhook_display::{PageRead, PageRev, Paged, Refusal};
+use skyhook_display::{Refusal, Supplied};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio_util::task::AbortOnDropHandle;
-
-const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The built-in inspector keeps its own tab/scroll state while a host view is shown.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -23,22 +18,54 @@ pub enum Shown {
     Extension(usize),
 }
 
-/// A view's page as last read, with the revision the session sent it under, or why it
-/// could not be read.
-pub(crate) type Loaded = Result<(PageRev, Arc<Page>), Refusal>;
+/// A view's page as its product last supplied it, or why it could not.
+pub(crate) type Loaded = Result<Arc<Page>, Refusal>;
 
-/// One refresh at a time; the task ends with the app.
+/// The shown view's page, followed as its product supplies it again.
 #[derive(Default)]
 pub(crate) struct Extensions {
-    /// Each view as last loaded, or why it failed.
+    /// Each view as last supplied, or why it failed.
     cache: HashMap<usize, Loaded>,
     /// What the viewer opened and last chose on each view.
     open: HashMap<usize, Disclosed>,
     selected: HashMap<usize, Toggle>,
     /// The shown view as last laid out and scrolled.
     page: PageView,
-    refresh: Option<AbortOnDropHandle<()>>,
-    next_refresh: Option<Instant>,
+    /// The subscription to the shown view's page, as what is open on it was.
+    following: Option<Following>,
+}
+
+/// A subscription to a view's page with what `open` shows, which hands each page it is
+/// supplied to the app until it ends or is dropped.
+struct Following {
+    view: usize,
+    open: Disclosed,
+    task: AbortOnDropHandle<()>,
+}
+
+impl Extensions {
+    /// Keep the user's choices, not the product pages, while another session shows.
+    pub(super) fn release(&mut self) {
+        self.following = None;
+        self.page.release();
+        self.cache.clear();
+    }
+
+    /// Whether the page followed is view `view` with what `open` shows.
+    fn follows(&self, view: usize, open: &Disclosed) -> bool {
+        (self.following.as_ref())
+            .is_some_and(|following| following.view == view && following.open == *open)
+    }
+
+    /// Let go of a following whose subscription ended, so the page is followed afresh;
+    /// whether there was one.
+    fn ended(&mut self) -> bool {
+        let ended = (self.following.as_ref()).is_some_and(|following| following.task.is_finished());
+        if ended {
+            self.following = None;
+        }
+        ended
+    }
 }
 
 impl App {
@@ -48,7 +75,8 @@ impl App {
     }
 
     /// Show extension view `view`, a page that shows no conversation: the root agent is
-    /// viewed again, so the status beside it is the session's own.
+    /// viewed again, so the status beside it is the session's own. Its page is subscribed
+    /// to afresh.
     pub fn select_extension(&mut self, view: usize) {
         if view >= self.extension_views().len() {
             return;
@@ -60,7 +88,7 @@ impl App {
         self.panel = Shown::Extension(view);
         self.selection = None;
         self.focus = Pane::Content;
-        self.extensions.next_refresh = None;
+        self.extensions.following = None;
         self.extensions.page.reset();
         self.dirty = true;
     }
@@ -81,24 +109,11 @@ impl App {
         let Shown::Extension(view) = self.panel else {
             return;
         };
-        // A record's detail rows toggle it too: the record is one stop.
-        let mut toggles: Vec<&Toggle> = (self.extensions.page.lines().iter())
-            .filter_map(|line| line.toggle.as_ref())
-            .collect();
-        toggles.dedup();
-        if toggles.is_empty() {
+        let current = self.extensions.selected.get(&view);
+        let Some(next) = self.extensions.page.step(current, up) else {
             return self.scroll_extension(if up { -1 } else { 1 });
-        }
-        let current = (self.extensions.selected.get(&view))
-            .and_then(|selected| toggles.iter().position(|toggle| *toggle == selected));
-        let next = match (current, up) {
-            (Some(index), true) => index.saturating_sub(1),
-            (Some(index), false) => (index + 1).min(toggles.len() - 1),
-            (None, true) => toggles.len() - 1,
-            (None, false) => 0,
         };
-        let toggle = toggles[next].clone();
-        self.extensions.selected.insert(view, toggle);
+        self.extensions.selected.insert(view, next);
         self.extensions.page.reveal();
         self.dirty = true;
     }
@@ -112,13 +127,11 @@ impl App {
         let Some(toggle) = toggle.or_else(|| self.extensions.selected.get(&view).cloned()) else {
             return;
         };
-        if !(self.extensions.page.lines().iter()).any(|line| line.toggle.as_ref() == Some(&toggle))
-        {
+        if !self.extensions.page.toggles().any(|shown| *shown == toggle) {
             return;
         }
         self.extensions.open.entry(view).or_default().apply(&toggle);
         self.extensions.selected.insert(view, toggle);
-        self.extensions.next_refresh = None;
         self.dirty = true;
     }
 
@@ -138,65 +151,78 @@ impl App {
         }
     }
 
-    pub(super) fn extension_due(&self) -> bool {
-        !self.stopping()
-            && matches!(self.panel, Shown::Extension(_))
-            && self.extensions.refresh.is_none()
-            && self
-                .extensions
-                .next_refresh
-                .is_none_or(|next| Instant::now() >= next)
-    }
-
-    /// Called before painting, but the page is read in the owned asynchronous task.
-    pub fn refresh_extension(&mut self) {
-        if !self.extension_due() {
-            return;
-        }
-        let Shown::Extension(view) = self.panel else {
+    /// Follow the shown view's page with what is open on it, before painting: subscribe
+    /// to it where nothing follows it as it is open, and let go of what follows a page no
+    /// longer shown. The page arrives as work.
+    pub fn follow_extension(&mut self) {
+        let shown = match self.panel {
+            Shown::Extension(view) if !self.stopping() => self.viewer().cloned().map(|v| (view, v)),
+            _ => None,
+        };
+        let Some((view, viewer)) = shown else {
+            self.extensions.following = None;
             return;
         };
         let open = self.extensions.open.get(&view).cloned().unwrap_or_default();
-        let known = match self.extensions.cache.get(&view) {
-            Some(Ok((rev, _))) => Some(*rev),
-            Some(Err(_)) | None => None,
+        if self.extensions.follows(view, &open) {
+            return;
+        }
+        let tx = self.tx.clone();
+        let followed = open.clone();
+        let following = async move {
+            let hand = |supplied| {
+                let open = followed.clone();
+                let work = Work::ExtensionView {
+                    view,
+                    open,
+                    supplied,
+                };
+                tx.send(work).is_ok()
+            };
+            let (first, mut subscription) =
+                match viewer.subscribe_page(view, followed.clone()).await {
+                    Ok(subscribed) => subscribed,
+                    Err(refusal) => {
+                        hand(Supplied::Failed(refusal));
+                        return;
+                    }
+                };
+            let mut handed = hand(first);
+            while handed && let Ok(supplied) = subscription.recv().await {
+                handed = hand(supplied);
+            }
         };
-        let paged = Paged {
-            view,
-            open: open.clone(),
-            known,
-        };
-        let task = self.call(paged, move |result| {
-            Some(Work::ExtensionView { view, open, result })
-        });
-        self.extensions.refresh = task.map(AbortOnDropHandle::new);
+        let task = AbortOnDropHandle::new(tokio::spawn(following));
+        self.extensions.following = Some(Following { view, open, task });
     }
 
-    /// A page read for `open`: one opened or closed since is read again at once.
-    pub(super) fn extension_loaded(
-        &mut self,
-        view: usize,
-        open: Disclosed,
-        result: Result<PageRead, Refusal>,
-    ) {
-        self.extensions.refresh = None;
-        let current = self.extensions.open.get(&view).cloned().unwrap_or_default();
-        self.extensions.next_refresh = (self.panel == Shown::Extension(view) && current == open)
-            .then(|| Instant::now() + REFRESH_INTERVAL);
-        let loaded = match result {
-            Ok(PageRead::Unchanged) => None,
-            Ok(PageRead::Changed { rev, page }) => Some(Ok((rev, page))),
-            // The same failure again keeps its layout.
-            Err(error) => match self.extensions.cache.get(&view) {
-                Some(Err(cached)) if *cached == error => None,
-                _ => Some(Err(error)),
-            },
+    /// Follow the shown page afresh once what followed it ended, as the session's
+    /// observation is retried.
+    pub(super) fn retry_extension(&mut self) {
+        self.dirty |= self.extensions.ended();
+    }
+
+    /// A page supplied for view `view` with what `open` shows, which is passed over once
+    /// that is no longer what is followed; the page or failure it already holds keeps its
+    /// layout.
+    pub(super) fn extension_loaded(&mut self, view: usize, open: Disclosed, supplied: Supplied) {
+        if !self.extensions.follows(view, &open) {
+            return;
+        }
+        let loaded = match supplied {
+            Supplied::Page(page) => Ok(page),
+            Supplied::Failed(refusal) => Err(refusal),
         };
-        if let Some(loaded) = loaded {
+        let held = match (&loaded, self.extensions.cache.get(&view)) {
+            (Ok(page), Some(Ok(held))) => Arc::ptr_eq(page, held),
+            (Err(refusal), Some(Err(held))) => refusal == held,
+            _ => false,
+        };
+        if !held {
             self.extensions.cache.insert(view, loaded);
             self.extensions.page.stale();
+            self.dirty = true;
         }
-        self.dirty = true;
     }
 }
 
@@ -218,16 +244,17 @@ impl Extensions {
 
 #[cfg(test)]
 mod tests {
-    use super::super::played::{observe_until, played_fixture_under, spawn_children};
     use super::super::tests::{
         capture_work, click, draw, draw_sized, draw_sized_buffer, key, mouse, recv, shut_down,
     };
+    use super::super::tests::{observe_until, played_fixture_under, spawn_children};
     use super::*;
     use crate::tests::bounded;
     use crate::tui::app::events::Hit;
     use crate::tui::commands::Command;
     use crate::tui::editor::TextField;
     use crossterm::event::{KeyCode, KeyModifiers as M, MouseEventKind};
+    use ratatui::layout::Rect;
     use skyhook::product::{HookFuture, SessionExtension};
     use skyhook_display::product::page::{
         Align, Block, Cell, Column, Detail, Fact, Record, RecordKey, Section, SectionKey,
@@ -279,12 +306,12 @@ mod tests {
                     .collect();
                 let mut blocks = vec![Block::Facts(vec![Fact {
                     label: "view".to_owned(),
-                    value: view.to_string().into(),
+                    value: Cell::from(view.to_string()).into(),
                 }])];
                 blocks.extend((0..30).map(|row| {
                     Block::Facts(vec![Fact {
                         label: "row".to_owned(),
-                        value: row.to_string().into(),
+                        value: Cell::from(row.to_string()).into(),
                     }])
                 }));
                 blocks.push(Block::Section(Section {
@@ -297,11 +324,13 @@ mod tests {
                             title: "id".to_owned(),
                             priority: 0,
                             align: Align::Left,
+                            sort: None,
                         },
                         Column {
                             title: "title".to_owned(),
                             priority: 0,
                             align: Align::Left,
+                            sort: None,
                         },
                     ],
                     records,
@@ -315,7 +344,7 @@ mod tests {
     async fn installed() -> (
         tempfile::TempDir,
         App,
-        super::super::played::Model,
+        super::super::tests::Model,
         Arc<MockExtension>,
         mpsc::UnboundedReceiver<(usize, Disclosed)>,
     ) {
@@ -338,17 +367,6 @@ mod tests {
             }
         }
     }
-    /// Let the next read through, apply it and lay it out.
-    async fn load(
-        app: &mut App,
-        extension: &MockExtension,
-        work: &mut mpsc::UnboundedReceiver<Work>,
-    ) {
-        draw(app);
-        extension.gate.add_permits(1);
-        app.work(refreshed(work).await);
-        draw_sized(app, 90, 30);
-    }
     fn hit(app: &App, wanted: &Toggle) -> Rect {
         (app.render.hits.iter())
             .find_map(|(rect, hit)| {
@@ -358,8 +376,9 @@ mod tests {
     }
 
     /// Drawing shows the placeholder until the one in-flight read completes, never
-    /// waiting for it or starting another; a loaded page is laid out and scrolls; headers
-    /// click and cycle with the built-in tabs.
+    /// waiting for it or starting another; another view shows its own page, and one shown
+    /// before keeps its page while it is followed again; a loaded page is laid out and
+    /// scrolls; headers click and cycle with the built-in tabs.
     #[tokio::test]
     async fn extension_views_load_off_render_and_cycle_with_builtin_tabs() {
         let (_root, mut app, _model, extension, mut reads) = installed().await;
@@ -371,11 +390,12 @@ mod tests {
         assert_eq!(bounded(reads.recv()).await.map(|read| read.0), Some(0));
         assert!(draw_sized(&mut app, 90, 30).contains("Loading view"));
         assert!(reads.try_recv().is_err());
-        app.command(Command::NextTab);
         extension.gate.add_permits(1);
         app.work(refreshed(&mut work).await);
+        app.command(Command::NextTab);
         assert!(app.panel == Shown::Extension(1));
         assert!(!draw(&mut app).contains("view 0"));
+        assert_eq!(bounded(reads.recv()).await.map(|read| read.0), Some(1));
         app.command(Command::PreviousTab);
         let screen = draw(&mut app);
         assert!(screen.contains("view 0") && !screen.contains("Items"));
@@ -445,30 +465,40 @@ mod tests {
 
     /// Clicking a section, Enter on a record and clicking "more" each change what the
     /// next read asks for, which is read at once; what is open and chosen is kept by key
-    /// while a refresh adds records above it.
+    /// while a refresh adds records above it and across a switch of sessions.
     #[tokio::test]
     async fn page_toggles_open_what_the_next_read_supplies_and_survive_new_records() {
         let (_root, mut app, _model, extension, mut reads) = installed().await;
         let mut work = capture_work(&mut app);
+        // Let the next read through, apply it and lay out the page.
+        let mut load = async |app: &mut App| {
+            draw(app);
+            extension.gate.add_permits(1);
+            app.work(refreshed(&mut work).await);
+            draw_sized(app, 90, 30);
+            let (view, open) = bounded(reads.recv()).await.unwrap();
+            assert_eq!(view, 0);
+            open
+        };
         app.select_extension(0);
-        load(&mut app, &extension, &mut work).await;
-        assert_eq!(bounded(reads.recv()).await, Some((0, Disclosed::default())));
+        assert_eq!(load(&mut app).await, Disclosed::default());
         app.scroll(isize::MAX / 2);
         draw_sized(&mut app, 90, 30);
         let section = hit(&app, &Toggle::Section(ITEMS));
         click(&mut app, section);
-        assert!(app.extension_due(), "a toggle reads the page again at once");
-        load(&mut app, &extension, &mut work).await;
-        let (_, open) = bounded(reads.recv()).await.unwrap();
+        let open = app.extensions.open[&0].clone();
+        assert!(
+            !app.extensions.follows(0, &open),
+            "a toggle reads the page again at once"
+        );
+        let open = load(&mut app).await;
         assert_eq!(open.limit(&ITEMS), Some(Disclosed::PAGE));
 
         let record = Toggle::Record(ITEMS, RecordKey("59".to_owned()));
-        app.extensions.selected.insert(0, Toggle::Section(ITEMS));
         key(&mut app, KeyCode::Down, M::NONE);
         assert_eq!(app.extensions.selected.get(&0), Some(&record));
         key(&mut app, KeyCode::Enter, M::NONE);
-        load(&mut app, &extension, &mut work).await;
-        let (_, open) = bounded(reads.recv()).await.unwrap();
+        let open = load(&mut app).await;
         assert!(open.detail(&ITEMS, &RecordKey("59".to_owned())).is_some());
         assert!(draw_sized(&mut app, 90, 30).contains("detail of 59"));
 
@@ -477,61 +507,66 @@ mod tests {
         assert!(screen.contains("50 of 60 · more"), "{screen}");
         let more = hit(&app, &Toggle::More(ITEMS));
         click(&mut app, more);
-        load(&mut app, &extension, &mut work).await;
-        let (_, open) = bounded(reads.recv()).await.unwrap();
+        let open = load(&mut app).await;
         assert_eq!(open.limit(&ITEMS), Some(2 * Disclosed::PAGE));
 
+        // A following that ends is followed afresh, which reads the page again.
         extension
             .total
             .store(61, std::sync::atomic::Ordering::SeqCst);
-        app.extensions.next_refresh = None;
-        load(&mut app, &extension, &mut work).await;
+        let following = &mut app.extensions.following.as_mut().unwrap().task;
+        following.abort();
+        assert!(bounded(following).await.unwrap_err().is_cancelled());
+        app.tick();
+        assert!(app.extensions.following.is_none());
+        assert_eq!(load(&mut app).await, open);
         assert_eq!(app.extensions.selected.get(&0), Some(&Toggle::More(ITEMS)));
-        let newest = Toggle::Record(ITEMS, RecordKey("60".to_owned()));
-        assert!(
-            (app.extensions.page.lines().iter()).any(|line| line.toggle.as_ref() == Some(&newest))
-        );
-        app.extensions.selected.insert(0, record);
-        app.extensions.page.reveal();
-        let screen = draw_sized(&mut app, 90, 30);
-        assert!(
-            screen.contains("detail of 59"),
-            "the open record stays open: {screen}"
-        );
-        shut_down(&app).await;
-    }
+        // The selected "more" row has disappeared. Enter must not open another page.
+        key(&mut app, KeyCode::Enter, M::NONE);
+        assert_eq!(app.extensions.open[&0], open);
+        // From a missing choice Down starts at the section, then the new record, then 59.
+        key(&mut app, KeyCode::Down, M::NONE);
+        for (code, id) in [
+            (KeyCode::Down, "60"),
+            (KeyCode::Down, "59"),
+            (KeyCode::Down, "58"),
+            (KeyCode::Up, "59"),
+        ] {
+            key(&mut app, code, M::NONE);
+            assert_eq!(
+                app.extensions.selected[&0],
+                Toggle::Record(ITEMS, RecordKey(id.into()))
+            );
+        }
 
-    /// An open record's detail rows close it on click, as an open entry's body does in
-    /// the conversation, and the next read no longer asks for its detail.
-    #[tokio::test]
-    async fn clicking_an_open_records_detail_closes_it() {
-        let (_root, mut app, _model, extension, mut reads) = installed().await;
-        let mut work = capture_work(&mut app);
-        let record = Toggle::Record(ITEMS, RecordKey("59".to_owned()));
-        let open = app.extensions.open.entry(0).or_default();
-        open.apply(&Toggle::Section(ITEMS));
-        open.apply(&record);
-        app.select_extension(0);
-        load(&mut app, &extension, &mut work).await;
-        bounded(reads.recv()).await.unwrap();
-        app.extensions.selected.insert(0, record.clone());
-        app.extensions.page.reveal();
+        // Switch away before the pending reveal, then again after scrolling. Neither
+        // drawing nor scrolling the placeholder should change the reading position.
+        let mut restore = async |app: &mut App| {
+            app.release();
+            assert!(app.extensions.following.is_none());
+            assert!(app.extensions.page.toggles().next().is_none());
+            assert!(draw(app).contains("Loading view"));
+            app.scroll(1);
+            assert_eq!(load(app).await, open);
+            assert_eq!(app.extensions.selected.get(&0), Some(&record));
+        };
+        restore(&mut app).await;
+        app.scroll(-4);
         draw_sized(&mut app, 90, 30);
-        app.scroll_extension(4);
-        let screen = draw_sized(&mut app, 90, 30);
-        assert!(screen.contains("detail of 59"), "{screen}");
+        let header = hit(&app, &record);
+        restore(&mut app).await;
+        assert_eq!(hit(&app, &record), header);
+        assert!(draw_sized(&mut app, 90, 30).contains("detail of 59"));
+
+        // Clicking the detail row itself closes the record on the next read.
         let detail = (app.render.hits.iter())
             .filter(|(_, hit)| matches!(hit, Hit::Page(toggle) if *toggle == record))
             .map(|(rect, _)| *rect)
             .max_by_key(|rect| rect.y)
             .unwrap();
-        assert!(
-            detail.y > hit(&app, &record).y,
-            "the detail row is a hit of its own"
-        );
+        assert!(detail.y > header.y, "the detail row is a hit of its own");
         click(&mut app, detail);
-        load(&mut app, &extension, &mut work).await;
-        let (_, open) = bounded(reads.recv()).await.unwrap();
+        let open = load(&mut app).await;
         assert!(open.detail(&ITEMS, &RecordKey("59".to_owned())).is_none());
         assert!(!draw_sized(&mut app, 90, 30).contains("detail of 59"));
         shut_down(&app).await;
@@ -546,11 +581,23 @@ mod tests {
     async fn page_agents_sit_beside_wide_pages_and_below_narrow_ones() {
         let (_root, mut app, mut model, ..) = installed().await;
         let (children, turns) = spawn_children(&mut app, &mut model, 3).await;
-        for (child, mode) in children.iter().zip(["component", "question", "validate"]) {
-            let agent = (app.projection.agents.iter_mut())
-                .find(|agent| &agent.id == child)
-                .unwrap();
-            agent.outline.mode = Some(mode.parse().unwrap());
+        let last = app.snapshot.applied.get();
+        let modes = ["component", "question", "validate"];
+        for (at, (child, mode)) in children.iter().zip(modes).enumerate() {
+            use skyhook_display::session::{EventRecord, RecordSeq, SessionEvent};
+            let changed = EventRecord {
+                sequence: RecordSeq::new(last + 1 + at as u64),
+                timestamp_millis: 0,
+                agent: child.clone(),
+                event: SessionEvent::ModeChanged {
+                    mode: skyhook_display::session::Edited {
+                        name: mode.parse().unwrap(),
+                        definition: None,
+                    },
+                    capabilities: Default::default(),
+                },
+            };
+            app.projection.observe(&changed, &app.snapshot);
         }
         app.select_extension(0);
         let screen = draw_sized(&mut app, 110, 40);
@@ -629,7 +676,7 @@ mod tests {
         key(&mut app, KeyCode::Left, M::NONE);
         let first = (app.projection.agents.iter()).position(|agent| agent.id == children[0]);
         app.projection.agents[first.unwrap()].lifecycle =
-            crate::tui::model::AgentLifecycle::Terminal {
+            crate::tui::model::tests::AgentLifecycle::Terminal {
                 until: None,
                 grace_started: None,
             };
@@ -663,17 +710,5 @@ mod tests {
         key(&mut app, KeyCode::Enter, M::NONE);
         assert!(matches!(app.panel, Shown::Transcript));
         assert_eq!(app.selected, children[0]);
-    }
-
-    /// The host applies only a toggle its page still shows.
-    #[tokio::test]
-    async fn a_toggle_the_page_no_longer_shows_opens_nothing() {
-        let record = Toggle::Record(ITEMS, RecordKey("1".to_owned()));
-        let (_root, mut app, ..) = installed().await;
-        app.select_extension(0);
-        draw(&mut app);
-        app.extensions.selected.insert(0, record);
-        app.toggle_page(None);
-        assert_eq!(app.extensions.open.get(&0), None);
     }
 }

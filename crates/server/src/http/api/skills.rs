@@ -1,26 +1,33 @@
 //! The management API's part for skills and instruction text: each layer's, read by any
-//! signed-in caller for the system's and by its holder for an account's, and changed one
-//! file at a time; and an account's effective set of both.
+//! signed-in caller for the system's and by its holder for an account's, an account's
+//! skill files by an admin's sign-in too, and changed one file at a time with optional
+//! preconditions; and an account's effective set of both. A directory discovery skipped
+//! is read and changed only by whoever may change its layer.
 
 use axum::{
     Json, Router,
     body::Body as Raw,
     extract::{DefaultBodyLimit, State},
-    http::{StatusCode, header::CONTENT_TYPE},
+    http::{
+        HeaderMap, StatusCode,
+        header::{CONTENT_TYPE, ETAG},
+    },
     routing::get,
 };
 use futures_util::TryStreamExt as _;
-use skyhook::tool::builtins::SkillName;
+use serde::Deserialize;
 use skyhook_base::limits::MAX_TEXT_BYTES;
+use skyhook_display::config::Revision;
+use skyhook_display::config::skill::SkillDirectory;
+use skyhook_display::config::skill::SkillName;
 use tokio_util::io::{ReaderStream, StreamReader};
 
-use super::{App, Body, Done, Named, SignedIn, Text};
+use super::{Admin, App, Body, Done, Named, SignedIn, Text, expected};
 use crate::{
     Error,
-    account::Caller,
-    config::Change,
+    account::{AccountName, Caller},
     layer::Layer,
-    skills::{Instruction, Listed, Skill},
+    skills::{Directory, Instruction, Listed, Offered},
 };
 
 pub(super) fn routes() -> Router<App> {
@@ -30,10 +37,20 @@ pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/skills", get(effective))
         .route("/skills/{layer}", get(list))
-        .route("/skills/{layer}/{skill}", get(skill).delete(delete_skill))
+        .route(
+            "/skills/{layer}/{skill}",
+            get(skill).delete(delete_skill).patch(rename_skill),
+        )
         .route(
             "/skills/{layer}/{skill}/{*path}",
-            get(file).put(put_file).delete(delete_file),
+            get(file)
+                .put(put_file)
+                .delete(delete_file)
+                .patch(rename_file),
+        )
+        .route(
+            "/accounts/{account}/skills/{skill}/{*path}",
+            get(their_file),
         )
         .route("/instructions", get(effective_instructions))
         .route(
@@ -41,11 +58,11 @@ pub(super) fn routes() -> Router<App> {
             get(instructions)
                 .put(
                     |State(app), SignedIn(caller), Named(layer), Body(Text { body })| {
-                        change_instructions(app, caller, layer, Change::Put(body))
+                        change_instructions(app, caller, layer, Some(body))
                     },
                 )
                 .delete(|State(app), SignedIn(caller), Named(layer)| {
-                    change_instructions(app, caller, layer, Change::Delete)
+                    change_instructions(app, caller, layer, None)
                 })
                 .layer(text_limit),
         )
@@ -54,8 +71,22 @@ pub(super) fn routes() -> Router<App> {
 /// What a [`Text`] adds to its text, written compactly.
 const TEXT_ENVELOPE: &str = r#"{"body":""}"#;
 
-async fn effective(State(app): State<App>, SignedIn(caller): SignedIn) -> Json<Listed> {
+async fn effective(State(app): State<App>, SignedIn(caller): SignedIn) -> Json<Offered> {
     Json(app.layers.effective(caller.account.id).await)
+}
+
+/// A skill directory's new name.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Renamed {
+    name: SkillName,
+}
+
+/// A file's new path within its skill directory.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Moved {
+    path: String,
 }
 
 async fn list(
@@ -69,51 +100,112 @@ async fn list(
 async fn skill(
     State(app): State<App>,
     SignedIn(caller): SignedIn,
-    Named((layer, name)): Named<(Layer, SkillName)>,
-) -> Result<Json<Skill>, Error> {
-    Ok(Json(
-        app.layers.skill(layer, caller.account.id, name).await?,
-    ))
+    Named((layer, name)): Named<(Layer, Directory)>,
+) -> Result<Json<SkillDirectory>, Error> {
+    Ok(Json(app.layers.skill(&caller, layer, name).await?))
 }
 
 async fn delete_skill(
     State(app): State<App>,
     SignedIn(caller): SignedIn,
-    Named((layer, name)): Named<(Layer, SkillName)>,
+    Named((layer, name)): Named<(Layer, Directory)>,
 ) -> Done {
-    app.layers.delete(&caller, layer, name).await?;
+    app.delete_skill(&caller, (layer, name)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn rename_skill(
+    State(app): State<App>,
+    SignedIn(caller): SignedIn,
+    Named((layer, name)): Named<(Layer, Directory)>,
+    Body(Renamed { name: to }): Body<Renamed>,
+) -> Done {
+    app.rename_skill(&caller, (layer, name), to).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The file's bytes, and as its `ETag` its revision, which a save of it names.
 async fn file(
     State(app): State<App>,
     SignedIn(caller): SignedIn,
-    Named((layer, name, path)): Named<(Layer, SkillName, String)>,
-) -> Result<([(axum::http::HeaderName, &'static str); 1], Raw), Error> {
-    let file = app.layers.file(layer, caller.account.id, name, path);
-    let body = Raw::from_stream(ReaderStream::new(file.await?));
-    Ok(([(CONTENT_TYPE, "application/octet-stream")], body))
+    Named((layer, name, path)): Named<(Layer, Directory, String)>,
+) -> Result<([(axum::http::HeaderName, String); 2], Raw), Error> {
+    let (file, revision) = app.layers.file(&caller, layer, name, path).await?;
+    Ok(read_file(file, &revision))
 }
 
+/// A file of another account's own skill, to an admin's sign-in alone: its bytes, and as
+/// its `ETag` its revision.
+async fn their_file(
+    State(app): State<App>,
+    Admin(_): Admin,
+    Named((account, name, path)): Named<(AccountName, Directory, String)>,
+) -> Result<([(axum::http::HeaderName, String); 2], Raw), Error> {
+    let (file, revision) = app.layers.their_file(account, name, path).await?;
+    Ok(read_file(file, &revision))
+}
+
+/// A skill file's bytes, and as its `ETag` its revision.
+fn read_file(
+    file: skyhook_worker::fs::AsyncFile,
+    revision: &Revision,
+) -> ([(axum::http::HeaderName, String); 2], Raw) {
+    let body = Raw::from_stream(ReaderStream::new(file));
+    let headers = [
+        (CONTENT_TYPE, "application/octet-stream".to_owned()),
+        etag(revision),
+    ];
+    (headers, body)
+}
+
+/// Answers, as its `ETag`, the revision it wrote, which the next save of the file names.
 async fn put_file(
     State(app): State<App>,
     SignedIn(caller): SignedIn,
-    Named((layer, name, path)): Named<(Layer, SkillName, String)>,
+    Named((layer, name, path)): Named<(Layer, Directory, String)>,
+    headers: HeaderMap,
     body: Raw,
-) -> Done {
+) -> Result<(StatusCode, [(axum::http::HeaderName, String); 1]), Error> {
+    let expected = expected(&headers, &path)?;
     let body = body.into_data_stream().map_err(std::io::Error::other);
-    app.layers
-        .put(&caller, layer, name, path, StreamReader::new(body))
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
+    let at = (layer, name, path);
+    let put = app.put_skill_file(&caller, at, expected, StreamReader::new(body));
+    let written = put.await?;
+    Ok((StatusCode::NO_CONTENT, [etag(&written)]))
+}
+
+/// A revision as the `ETag` that names it.
+fn etag(revision: &Revision) -> (axum::http::HeaderName, String) {
+    (ETAG, format!("\"{}\"", revision.as_str()))
+}
+
+/// Answers, as its `ETag`, the revision of a file moved, which its next save names.
+async fn rename_file(
+    State(app): State<App>,
+    SignedIn(caller): SignedIn,
+    Named((layer, name, path)): Named<(Layer, Directory, String)>,
+    headers: HeaderMap,
+    Body(Moved { path: to }): Body<Moved>,
+) -> Result<axum::response::Response, Error> {
+    use axum::response::IntoResponse as _;
+    let expected = expected(&headers, &path)?;
+    let at = (layer, name, path);
+    let written = app.rename_skill_file(&caller, at, to, expected);
+    Ok(match written.await? {
+        Some(written) => (StatusCode::NO_CONTENT, [etag(&written)]).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }
 
 async fn delete_file(
     State(app): State<App>,
     SignedIn(caller): SignedIn,
-    Named((layer, name, path)): Named<(Layer, SkillName, String)>,
+    Named((layer, name, path)): Named<(Layer, Directory, String)>,
+    headers: HeaderMap,
 ) -> Done {
-    app.layers.delete_file(&caller, layer, name, path).await?;
+    let expected = expected(&headers, &path)?;
+    app.delete_skill_file(&caller, (layer, name, path), expected)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -134,15 +226,21 @@ async fn instructions(
     Ok(Json(Text { body }))
 }
 
-async fn change_instructions(app: App, caller: Caller, layer: Layer, change: Change) -> Done {
+async fn change_instructions(app: App, caller: Caller, layer: Layer, text: Option<String>) -> Done {
     let leave = caller.leave_in(layer)?;
-    app.layers.change_instructions(leave, layer, change).await?;
+    let notices = &app.links.notices;
+    app.layers
+        .change_instructions(leave, layer, text, notices)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::http::{Method, Request};
+    use axum::http::{
+        Method, Request,
+        header::{IF_MATCH, IF_NONE_MATCH},
+    };
     use serde_json::json;
     use tower::ServiceExt as _;
 
@@ -164,8 +262,28 @@ mod tests {
         served.exchange(Method::PUT, &path, headers, body).await
     }
 
+    /// The path and size of each file a listing of a skill directory lists.
+    fn files(skill: &serde_json::Value) -> Vec<(String, u64)> {
+        let files = skill["files"].as_array().unwrap().iter();
+        let file = |file: &serde_json::Value| {
+            (
+                file["path"].as_str().unwrap().to_owned(),
+                file["bytes"].as_u64().unwrap(),
+            )
+        };
+        files.map(file).collect()
+    }
+
+    /// `headers` with `If-Match` naming `revision`.
+    fn matching(headers: &[Header], revision: &str) -> Vec<Header> {
+        let mut matching = headers.to_vec();
+        matching.push((IF_MATCH, revision.to_owned()));
+        matching
+    }
+
     /// Every account reads the system's skills and instruction text, which only an admin
-    /// changes, and its own, which no other account reads.
+    /// changes, and its own, which no other account reads but an admin's sign-in, which
+    /// reads the files of those of them that are skills.
     #[tokio::test]
     async fn an_account_reads_the_systems_skills_and_its_own_alone() {
         let served = Served::at("http://skyhook.example").await;
@@ -180,6 +298,11 @@ mod tests {
             let asset = put(&served, &path, &root, bytes.as_bytes()).await;
             assert_eq!(asset.status, StatusCode::NO_CONTENT);
         }
+        // An admin may inspect skipped directories, but not staged uploads, even
+        // by spelling the reserved entry with escapes.
+        let staging = "/api/v1/skills/system/.skyhook%252Bstaging";
+        let refused = served.send(Method::GET, staging, &root, None).await;
+        assert_eq!(refused.refusal(), (StatusCode::BAD_REQUEST, "request"));
         let refused = put(&served, "system/own/SKILL.md", &alice, instructions);
         assert_eq!(
             refused.await.refusal(),
@@ -192,27 +315,34 @@ mod tests {
         let changed = served.send(Method::PUT, path, &root, Some(&text)).await;
         assert_eq!(changed.status, StatusCode::NO_CONTENT);
 
-        let skill = json!({"name": "shared", "description": "Shared"});
+        let usable = json!({"usable": {"description": "Shared"}});
         let listed = served.read("/api/v1/skills/system", &alice).await;
-        assert_eq!(listed, json!({"skills": [skill]}));
+        let skills = listed["skills"].as_array().unwrap();
+        let named = skills.iter().map(|skill| (&skill["name"], &skill["state"]));
+        assert_eq!(Vec::from_iter(named), [(&json!("shared"), &usable)]);
         let shown = served.read("/api/v1/skills/system/shared", &bob).await;
-        let files = [
-            json!({"path": "SKILL.md", "bytes": instructions.len()}),
-            json!({"path": "LICENSE", "bytes": 3}),
-            json!({"path": "refs/a.md", "bytes": 5}),
+        let held = [
+            ("SKILL.md".to_owned(), instructions.len() as u64),
+            ("LICENSE".to_owned(), 3),
+            ("refs/a.md".to_owned(), 5),
         ];
+        assert_eq!(files(&shown), held);
         assert_eq!(
-            shown,
-            json!({"name": "shared", "description": "Shared", "files": files})
+            (&shown["layer"], &shown["state"]),
+            (&json!("system"), &usable)
         );
         let path = "/api/v1/skills/system/shared/SKILL.md";
         let file = served.send(Method::GET, path, &alice, None).await;
         assert_eq!(file.headers[CONTENT_TYPE], "application/octet-stream");
         assert_eq!(file.body.as_str().unwrap().as_bytes(), instructions);
         assert_eq!(served.read("/api/v1/instructions/system", &bob).await, text);
+        let offered = |name, description, layer| json!({"name": name, "description": description, "layer": layer, "replaces": false});
         assert_eq!(
             served.read("/api/v1/skills", &alice).await["skills"],
-            json!([{"name": "own", "description": "Mine"}, skill])
+            json!([
+                offered("own", "Mine", "user"),
+                offered("shared", "Shared", "system")
+            ])
         );
         assert_eq!(
             served.read("/api/v1/skills/user", &bob).await["skills"],
@@ -225,6 +355,16 @@ mod tests {
             let theirs = served.send(Method::GET, path, &bob, None);
             assert_eq!(theirs.await.refusal(), (StatusCode::NOT_FOUND, "no_skill"));
         }
+        let skipped = put(&served, "user/aside/notes.md", &alice, b"aside");
+        assert_eq!(skipped.await.status, StatusCode::NO_CONTENT);
+        let path = "/api/v1/accounts/alice/skills/own/SKILL.md";
+        let file = served.send(Method::GET, path, &root, None).await;
+        assert_eq!(file.body.as_str().unwrap(), "# Own\n\nMine");
+        let refused = served.send(Method::GET, path, &bob, None).await;
+        assert_eq!(refused.refusal(), (StatusCode::FORBIDDEN, "not_admin"));
+        let path = "/api/v1/accounts/alice/skills/aside/notes.md";
+        let skipped = served.send(Method::GET, path, &root, None).await;
+        assert_eq!(skipped.refusal(), (StatusCode::NOT_FOUND, "no_skill"));
     }
 
     /// No path a request names reaches outside its skill's directory: not by `..`
@@ -242,11 +382,8 @@ mod tests {
         std::os::unix::fs::symlink("../..", skills.join("demo/up")).unwrap();
         std::os::unix::fs::symlink("SKILL.md", skills.join("demo/inside")).unwrap();
         let shown = served.read("/api/v1/skills/system/demo", &root).await;
-        let bytes = instructions.len();
-        assert_eq!(
-            shown["files"],
-            json!([{"path": "SKILL.md", "bytes": bytes}])
-        );
+        let bytes = instructions.len() as u64;
+        assert_eq!(files(&shown), [("SKILL.md".to_owned(), bytes)]);
         for path in [
             "../SKILL.md",
             "%2e%2e/x",
@@ -312,6 +449,131 @@ mod tests {
         assert!(!account.join("skills/fresh").exists());
     }
 
+    /// Conditions are optional. A refused save or deletion leaves both the current
+    /// contents and the revision that a successful save returned.
+    #[tokio::test]
+    async fn skill_file_saves_and_deletions_honour_their_preconditions() {
+        let served = Served::at("http://skyhook.example").await;
+        let alice = served.bearer("alice").await;
+        let path = "user/demo/notes.md";
+        let file = "/api/v1/skills/user/demo/notes.md";
+        let save =
+            async |headers: &[Header], bytes: &[u8]| put(&served, path, headers, bytes).await;
+        let delete =
+            async |headers: &[Header]| served.send(Method::DELETE, file, headers, None).await;
+        let stale = |answer: Answer| {
+            assert_eq!(answer.refusal(), (StatusCode::PRECONDITION_FAILED, "stale"));
+        };
+        let mut absent = alice.to_vec();
+        absent.push((IF_NONE_MATCH, "*".to_owned()));
+        let any = matching(&alice, "*");
+        stale(save(&any, b"not there").await);
+        assert_eq!(save(&absent, b"first").await.status, StatusCode::NO_CONTENT);
+        let read = served.send(Method::GET, file, &alice, None).await;
+        let first = matching(&alice, read.headers[ETAG].to_str().unwrap());
+        let saved = save(&first, b"second").await;
+        assert_eq!(saved.status, StatusCode::NO_CONTENT);
+        let second = matching(&alice, saved.headers[ETAG].to_str().unwrap());
+        for headers in [
+            first,
+            absent.clone(),
+            matching(&absent, "*"),
+            matching(&second, "*"),
+        ] {
+            stale(save(&headers, b"third").await);
+            stale(delete(&headers).await);
+        }
+        let read = served.send(Method::GET, file, &alice, None).await;
+        assert_eq!(read.body.as_str().unwrap(), "second");
+        assert_eq!(read.headers[ETAG], saved.headers[ETAG]);
+        assert_eq!(save(&any, b"third").await.status, StatusCode::NO_CONTENT);
+        assert_eq!(save(&alice, b"fourth").await.status, StatusCode::NO_CONTENT);
+        let read = served.send(Method::GET, file, &alice, None).await;
+        let current = matching(&alice, read.headers[ETAG].to_str().unwrap());
+        assert_eq!(delete(&current).await.status, StatusCode::NO_CONTENT);
+        assert_eq!(save(&absent, b"new").await.status, StatusCode::NO_CONTENT);
+        assert_eq!(delete(&alice).await.status, StatusCode::NO_CONTENT);
+    }
+
+    /// The API keeps an edited script executable without granting anyone else
+    /// read or write access. A new file starts private and non-executable.
+    #[tokio::test]
+    async fn a_skill_file_edit_keeps_execute_bits() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let served = Served::at("http://skyhook.example").await;
+        let root = served.bearer("root").await;
+        let file = served.data().join("skills/demo/run");
+        let mode = || file.metadata().unwrap().permissions().mode() & 0o7777;
+        let save = async |bytes: &[u8]| {
+            let saved = put(&served, "system/demo/run", &root, bytes).await;
+            assert_eq!(saved.status, StatusCode::NO_CONTENT);
+        };
+        save(b"first").await;
+        assert_eq!(mode(), 0o600);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o754)).unwrap();
+        save(b"second").await;
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
+        assert_eq!(mode(), 0o710);
+    }
+
+    /// A file renamed within its skill keeps its bytes and leaves nothing at its old
+    /// path; a skill renamed keeps its files; neither takes a path or name that is there,
+    /// nor moves its `SKILL.md`, and no directory moves into itself.
+    #[tokio::test]
+    async fn a_renamed_file_keeps_its_bytes_and_leaves_no_old_path() {
+        let served = Served::at("http://skyhook.example").await;
+        let alice = served.bearer("alice").await;
+        let made = put(
+            &served,
+            "user/demo/SKILL.md",
+            &alice,
+            b"# Demo
+
+Does",
+        )
+        .await;
+        assert_eq!(made.status, StatusCode::NO_CONTENT);
+        for path in ["notes.md", "kept.md"] {
+            let path = format!("user/demo/{path}");
+            let made = put(&served, &path, &alice, path.as_bytes()).await;
+            assert_eq!(made.status, StatusCode::NO_CONTENT);
+        }
+        let patch = async |path: &str, body: serde_json::Value| {
+            let path = format!("/api/v1/skills/user/{path}");
+            served.send(Method::PATCH, &path, &alice, Some(&body)).await
+        };
+        let moved = patch("demo/notes.md", json!({"path": "refs/notes.md"})).await;
+        assert_eq!(moved.status, StatusCode::NO_CONTENT, "{}", moved.body);
+        // It answers the revision the file is at under its new path.
+        let file = "/api/v1/skills/user/demo/refs/notes.md";
+        let read = served.send(Method::GET, file, &alice, None).await;
+        assert_eq!(moved.headers[ETAG], read.headers[ETAG]);
+        let taken = patch("demo/kept.md", json!({"path": "refs/notes.md"})).await;
+        assert_eq!(taken.refusal(), (StatusCode::CONFLICT, "taken"));
+        let instructions = patch("demo/SKILL.md", json!({"path": "README.md"})).await;
+        assert_eq!(
+            instructions.refusal(),
+            (StatusCode::UNPROCESSABLE_ENTITY, "invalid_skill")
+        );
+        let into = patch("demo/refs", json!({"path": "refs/inner"})).await;
+        assert_eq!(into.refusal(), (StatusCode::BAD_REQUEST, "request"));
+        let other = put(&served, "user/other/SKILL.md", &alice, b"# Other\n\nElse").await;
+        assert_eq!(other.status, StatusCode::NO_CONTENT);
+        let onto = patch("other", json!({"name": "demo"})).await;
+        assert_eq!(onto.refusal(), (StatusCode::CONFLICT, "taken"));
+        let renamed = patch("demo", json!({"name": "kit"})).await;
+        assert_eq!(renamed.status, StatusCode::NO_CONTENT, "{}", renamed.body);
+        let shown = served.read("/api/v1/skills/user/kit", &alice).await;
+        let held = [("SKILL.md", 12), ("kept.md", 17), ("refs/notes.md", 18)];
+        let held = held.map(|(path, bytes)| (path.to_owned(), bytes));
+        assert_eq!(files(&shown), held);
+        let file = "/api/v1/skills/user/kit/refs/notes.md";
+        let read = served.send(Method::GET, file, &alice, None).await;
+        assert_eq!(read.body.as_str().unwrap(), "user/demo/notes.md");
+        let gone = served.send(Method::GET, "/api/v1/skills/user/demo", &alice, None);
+        assert_eq!(gone.await.refusal(), (StatusCode::NOT_FOUND, "no_skill"));
+    }
+
     /// An upload whose caller's sign-in ends while its body arrives leaves no file, and
     /// nothing it made for the file.
     #[tokio::test]
@@ -331,7 +593,10 @@ mod tests {
         let request = request.body(body).unwrap();
         let answered = tokio::spawn(router(served.app.clone()).oneshot(request));
         sender.send(Ok(b"first".to_vec())).await.unwrap();
-        let (users, staging) = (served.data().join("users"), served.data().join("staging"));
+        let (users, staging) = (
+            served.data().join("users"),
+            served.data().join(crate::layer::STAGING),
+        );
         // The body is being staged once its file is there.
         until(async || walk(&staging).pop()).await;
         let ended = served.send(Method::POST, "/api/v1/sign-out", &alice, None);

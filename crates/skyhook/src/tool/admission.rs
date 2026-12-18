@@ -1,17 +1,17 @@
 //! Admission: the permissions a call needs, its paths resolved on the target it
 //! runs on.
+use skyhook_base::failure::PathFact;
+use skyhook_base::path::TargetPath;
+use skyhook_base::path::{Resolved, ResolvedPath};
 use skyhook_config::target::TargetRef;
+use skyhook_display::session::{ChangeKind, FileChange};
 use skyhook_display::tool::policy::{Capability, CapabilitySet, PermissionUse, ResourceId};
 use skyhook_tools::target::ExecutionLocation;
 use skyhook_tools::{
     error::AdmissionError,
     path::{JobWorkspace, PathAccess, PathArgument, PathNeed, PathScope},
 };
-use skyhook_worker::diagnostic::PathFact;
-use skyhook_worker::{
-    op::{Resolved, TargetPath},
-    target::Target,
-};
+use skyhook_worker::{op::PathKind, target::Target};
 
 use crate::tool::catalog::RegisteredTool;
 
@@ -26,12 +26,11 @@ pub(crate) fn assemble_permissions(
     arguments: Vec<PermissionUse>,
     path: &PathPreflight,
 ) -> Result<Vec<PermissionUse>, AdmissionError> {
-    let mut covered = arguments.iter().collect::<Vec<_>>();
-    covered.extend(&path.permissions);
     let mut capabilities = tool.capabilities();
     capabilities.retain(|capability| {
-        !covered
+        !arguments
             .iter()
+            .chain(&path.permissions)
             .any(|permission| permission.capability == *capability)
     });
     let resource = tool.permission_resource();
@@ -119,19 +118,51 @@ fn permission(need: &PathNeed, target: &TargetRef) -> Option<PermissionUse> {
         scope,
         path: resolved,
     } = need;
-    let capability = access_capability(*access);
     if !resolved.outside && *scope == PathScope::Workspace {
         return None;
     }
+    Some(path_permission(
+        access_capability(*access),
+        target,
+        resolved,
+    ))
+}
+
+/// The permission `capability` over `resolved`, a path of `target`, needs: over a
+/// directory's descendants or the exact file.
+pub(crate) fn path_permission(
+    capability: Capability,
+    target: &TargetRef,
+    resolved: &ResolvedPath,
+) -> PermissionUse {
     let resource = ResourceId::Path {
         target: target.clone(),
         components: resolved.components.clone(),
     };
-    Some(if resolved.directory {
+    if resolved.directory {
         PermissionUse::descendants(capability, resource)
     } else {
         PermissionUse::exact(capability, resource)
-    })
+    }
+}
+
+/// What a call may change of its admitted `arguments`: each path it may write is
+/// written, or removed where it names an entry to remove.
+pub(crate) fn changes(arguments: Vec<PathArgument<'_>>) -> Vec<FileChange> {
+    let change = |(path, kind): (&TargetPath, PathKind)| FileChange {
+        path: path.clone(),
+        kind: match kind {
+            PathKind::Removable => ChangeKind::Removed,
+            PathKind::Existing
+            | PathKind::Writable
+            | PathKind::WorkingDirectory
+            | PathKind::Workspace => ChangeKind::Written,
+        },
+    };
+    (arguments.iter())
+        .filter_map(PathArgument::written)
+        .map(change)
+        .collect()
 }
 
 /// The capability an access to a path needs.

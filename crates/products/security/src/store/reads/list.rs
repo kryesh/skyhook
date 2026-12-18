@@ -53,6 +53,10 @@ pub(crate) enum ListQuery {
         root: Option<FlawId>,
         state: Option<Status>,
     },
+    /// The root's reportable candidates, even before its first report
+    Scenario {
+        root: FlawId,
+    },
     Finding {},
     Environment {},
     Task {},
@@ -318,6 +322,15 @@ fn candidates(root: Option<FlawId>, state: Option<Status>) -> Select {
     (NodeKind::Candidate, sql, params![root, state])
 }
 
+fn scenarios(root: FlawId) -> Select {
+    let sql = list_sql!(
+        "s.state",
+        "JOIN finding_scenario s ON s.candidate=n.id",
+        "s.root=?3"
+    );
+    (NodeKind::Candidate, sql, params![root])
+}
+
 fn findings() -> Select {
     (NodeKind::Finding, list_sql!("NULL", "", "1"), params![])
 }
@@ -369,6 +382,7 @@ impl ListQuery {
             | Self::Premise { .. }
             | Self::Flaw { .. }
             | Self::Candidate { .. }
+            | Self::Scenario { .. }
             | Self::Finding {}
             | Self::Environment {}
             | Self::Task {} => {}
@@ -400,6 +414,7 @@ impl Store {
             ListQuery::Premise { scope, status } => premises(*scope, *status),
             ListQuery::Flaw { status, component } => flaws(*status, *component),
             ListQuery::Candidate { root, state } => candidates(*root, *state),
+            ListQuery::Scenario { root } => scenarios(*root),
             ListQuery::Finding {} => findings(),
         };
         let bound = [params![page.after, kind], filters].concat();

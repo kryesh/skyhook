@@ -175,14 +175,6 @@ fn message_size(message: &AgentMessage) -> usize {
         .map_or(MESSAGE_BATCH_BYTES, |bytes| bytes.len().saturating_add(18))
 }
 
-/// Presented size of a whole reply batch.
-#[cfg(test)]
-pub(super) fn batch_size(messages: &[AgentMessage]) -> usize {
-    messages.iter().fold(0_usize, |bytes, message| {
-        bytes.saturating_add(message_size(message))
-    })
-}
-
 /// Replies in sequence order, bounded by count and by their own byte budget.
 pub(super) fn pending_messages(jobs: &Jobs, owner: &AgentId) -> Vec<AgentMessage> {
     let mut messages: Vec<_> = jobs
@@ -208,13 +200,19 @@ pub(super) fn pending_messages(jobs: &Jobs, owner: &AgentId) -> Vec<AgentMessage
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::job::tests::{commit, job_events};
+    use crate::job::tests::commit;
     use crate::tests::TestRuntime;
     use skyhook_display::provider::protocol::AssistantItem;
-    use skyhook_display::session::JobEvent;
     use skyhook_tools::output::FieldPointer;
 
-    use crate::job::delivery::LIFECYCLE_BATCH_BYTES;
+    use crate::job::delivery::{LIFECYCLE_BATCH_BYTES, Notification};
+
+    /// Presented size of a whole reply batch.
+    fn batch_size(messages: &[AgentMessage]) -> usize {
+        messages.iter().fold(0_usize, |bytes, message| {
+            bytes.saturating_add(message_size(message))
+        })
+    }
 
     async fn child_job(background: bool) -> (TestRuntime, JobManager, AgentId, AgentId, JobId) {
         let (session, manager, owner) = owner_session().await;
@@ -253,11 +251,7 @@ mod tests {
     }
 
     fn envelope_ids(receipt: &Notification) -> Vec<JobId> {
-        receipt
-            .envelopes()
-            .iter()
-            .map(|envelope| envelope.id)
-            .collect()
+        receipt.views().map(|view| view.id.unwrap()).collect()
     }
 
     fn assistant(text: &str) -> Message {
@@ -273,18 +267,9 @@ mod tests {
             .unwrap()
     }
 
-    fn notification(messages: &[AgentMessage], envelopes: &[JobEnvelope]) -> Message {
-        let messages = messages.iter().cloned().map(JobEvent::Message);
-        let envelopes = envelopes
-            .iter()
-            .map(|envelope| crate::job::tests::job_view(envelope.id, envelope.state));
-        job_events(messages.chain(envelopes).collect())
-    }
-
     /// Acknowledge everything the receipt presents.
     async fn ack(receipt: Notification) {
-        let message = notification(receipt.messages(), receipt.envelopes());
-        receipt.commit(Vec::new(), message).await.unwrap();
+        receipt.commit(&[]).await.unwrap().unwrap();
     }
 
     async fn finish(manager: &JobManager, job: JobId) {
@@ -302,7 +287,7 @@ mod tests {
     }
 
     async fn first_pending(manager: &JobManager, owner: &AgentId) -> AgentMessage {
-        manager.pending_delivery(owner).await.unwrap().messages()[0].clone()
+        manager.pending_delivery(owner).await.messages()[0].clone()
     }
 
     /// More replies from a foreground child than a preview samples, each longer
@@ -318,7 +303,7 @@ mod tests {
             commit(manager, child, job, &text).await;
             texts.push(text);
         }
-        let receipt = manager.pending_delivery(owner).await.unwrap();
+        let receipt = manager.pending_delivery(owner).await;
         assert!(receipt.messages().is_empty());
         texts
     }
@@ -365,37 +350,74 @@ mod tests {
         }
     }
 
+    /// A reply is identified and timed by its source turn, even one committed
+    /// outside the manager. Only acknowledged replies appear in the job's history.
     #[tokio::test]
-    async fn replay_derives_publication_and_ack_from_source_history_only() {
-        let (_root, manager, owner, child, job) = child_job(true).await;
-        let items = vec![
-            AssistantItem::text("visible", 0, "visible"),
-            AssistantItem::reasoning("secret", 1, "private reasoning", None),
-        ];
-        // History committed outside the manager publishes as its own commits do.
-        let message = Message::Assistant(items);
-        let source = manager
-            .test_append(child.clone(), SessionEvent::MessageCommitted { message })
-            .await
-            .message();
+    async fn delivered_replies_follow_their_sources_in_order() {
+        let (session, manager, owner, child, job) = child_job(true).await;
+        let turn = |text| {
+            Message::Assistant(vec![
+                AssistantItem::reasoning("thought", 0, "private reasoning", None),
+                AssistantItem::text("visible", 1, text),
+            ])
+        };
+        let before = session.store.records().len();
+        for blank in ["", " \t\n"] {
+            manager
+                .commit_child_message(&child, job, turn(blank), |_| Vec::new())
+                .await
+                .unwrap();
+            assert!(!manager.has_pending(&owner));
+        }
+        assert_eq!(session.store.records().len(), before + 2);
+        let event = SessionEvent::MessageCommitted {
+            message: turn("visible"),
+        };
+        let first = manager.test_append(child.clone(), event).await.message();
         commit(&manager, &child, job, "").await;
-        finish(&manager, job).await;
-        let expected = [AgentMessage {
+        let second = commit(&manager, &child, job, "progress").await;
+        let reply = |message, text: &str| AgentMessage {
             id: job,
             name: None,
-            message: source,
-            text: "visible".into(),
-        }];
-        let restored = manager.test_replay();
-        let replayed = restored.pending_delivery(&owner).await.unwrap();
-        assert_eq!(replayed.messages(), &expected);
-        let receipt = manager.pending_delivery(&owner).await.unwrap();
-        assert_eq!(receipt.messages(), &expected);
-        // The notification and its acknowledgement rows commit together.
-        let message = notification(receipt.messages(), &[]);
-        receipt.commit(Vec::new(), message).await.unwrap();
-        let restored = manager.test_replay();
-        assert!(!restored.has_pending(&owner));
+            message,
+            text: text.into(),
+        };
+        let expected = [reply(first, "visible"), reply(second, "progress")];
+        let ask = crate::job::tests::ask(&manager, job, "continue").await;
+        let receipt = manager.pending_delivery(&owner).await;
+        let replay = manager.test_replay().pending_delivery(&owner).await;
+        for batch in [&receipt, &replay] {
+            assert_eq!(batch.messages(), expected);
+            assert_eq!(envelope_ids(batch), [job]);
+            assert_eq!(
+                batch.views().next().unwrap().state,
+                Some(JobState::WaitingInput)
+            );
+        }
+        // The waiting phase is journaled; the question belongs to the live ask.
+        let view = receipt.views().next().unwrap();
+        assert_eq!(
+            view.presentation.as_ref().unwrap().question,
+            Some(crate::job::tests::question("continue"))
+        );
+        ack(receipt).await;
+        assert!(!manager.has_pending(&owner));
+        manager.test_finish(ask, serde_json::json!("answer")).await;
+        let third = commit(&manager, &child, job, "undelivered").await;
+        let records = session.store.records();
+        let delivered = expected.map(|reply| {
+            let source = records
+                .iter()
+                .find(|r| r.sequence == reply.message.into())
+                .unwrap();
+            (source.timestamp_millis, reply)
+        });
+        assert_eq!(session.store.replies(job).await.unwrap(), delivered);
+        finish(&manager, job).await;
+        let receipt = manager.pending_delivery(&owner).await;
+        assert_eq!(receipt.messages(), [reply(third, "undelivered")]);
+        ack(receipt).await;
+        assert!(!manager.test_replay().has_pending(&owner));
     }
 
     #[tokio::test]
@@ -403,15 +425,14 @@ mod tests {
         let (_root, manager, owner, child, job) = child_job(true).await;
         let sequence = commit(&manager, &child, job, "reply").await;
         finish(&manager, job).await;
-        drop(manager.pending_delivery(&owner).await.unwrap());
-        let mut receipt = manager.pending_delivery(&owner).await.unwrap();
-        let message = notification(receipt.messages(), receipt.envelopes());
+        drop(manager.pending_delivery(&owner).await);
+        let mut receipt = manager.pending_delivery(&owner).await;
         receipt.owner = AgentId::root(skyhook_display::identity::SessionId::generate().unwrap());
-        assert!(receipt.commit(Vec::new(), message).await.is_err());
+        assert!(receipt.commit(&[]).await.is_err());
         for state in [manager.clone(), manager.test_replay()] {
-            let receipt = state.pending_delivery(&owner).await.unwrap();
+            let receipt = state.pending_delivery(&owner).await;
             assert_eq!(sequences(&receipt), [sequence]);
-            assert_eq!(receipt.envelopes()[0].id, job);
+            assert_eq!(receipt.views().next().unwrap().id, Some(job));
         }
     }
 
@@ -464,7 +485,7 @@ mod tests {
                 finish(&manager, *job).await;
             }
             for (index, (messages, envelopes)) in batches.iter().enumerate() {
-                let receipt = manager.pending_delivery(&owner).await.unwrap();
+                let receipt = manager.pending_delivery(&owner).await;
                 assert_eq!(
                     sequences(&receipt),
                     pending.drain(..*messages).collect::<Vec<_>>()
@@ -472,7 +493,7 @@ mod tests {
                 let expected: Vec<_> = envelopes.iter().map(|index| finished[*index]).collect();
                 assert_eq!(envelope_ids(&receipt), expected);
                 // Only a reply alone may exceed the budget.
-                let size = messages::batch_size(receipt.messages());
+                let size = batch_size(receipt.messages());
                 assert!(size <= MESSAGE_BATCH_BYTES || *messages == 1, "{size}");
                 ack(receipt).await;
                 assert_eq!(manager.has_pending(&owner), index + 1 < batches.len());
@@ -486,140 +507,94 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_batch_bounds_presented_bytes() {
         let (_session, manager, owner) = owner_session().await;
-        let mut jobs = Vec::new();
+        use skyhook_tools::diagnostic::{DiagnosticViewer, TargetView};
+        // A different viewer sees the workspace too, enough to make a single
+        // event oversized. Its own agent has room for multiple results.
+        let location = ExecutionLocation::root("x".repeat(LIFECYCLE_BATCH_BYTES).into());
         for _ in 0..5 {
-            let job = tool_job(&manager, &owner).await;
-            // Text fields up to the allowance keep their own limits, so the
-            // presentation stays large.
-            let result: serde_json::Map<_, _> = (0..8)
-                .map(|field| {
-                    (
-                        format!("f{field}"),
-                        "z".repeat(output::PAGE_BYTES / 4).into(),
-                    )
-                })
-                .collect();
-            let result = serde_json::Value::Object(result);
+            let spec = JobSpec {
+                background: true,
+                location: location.clone(),
+                ..crate::tests::job_spec("test")
+            };
+            let job = manager.test_running(&owner, spec).await.into_test_id();
+            let text = "z".repeat(output::PAGE_BYTES / 4);
+            let result = serde_json::json!({"a": text, "b": text, "c": text, "d": text});
             manager.test_finish(job, result).await;
-            jobs.push(job);
         }
-        let receipt = manager.pending_delivery(&owner).await.unwrap();
-        let admitted = envelope_ids(&receipt);
-        assert!(!admitted.is_empty());
-        assert!(admitted.len() < jobs.len(), "admitted {admitted:?}");
-        let capabilities = skyhook_display::tool::policy::CapabilitySet::default();
-        let mut presented = 0;
-        for job in &admitted {
-            let view = manager
-                .present_output_with(
-                    output::OutputArgs::new(*job),
-                    crate::job::CancellationToken::new(),
-                    &capabilities,
-                    output::OutputOptions::Host,
-                )
-                .await
-                .unwrap();
-            presented += serde_json::to_vec(&view.into_view()).unwrap().len();
-        }
-        // One first envelope may exceed the budget; the rest must fit within it.
-        assert!(
-            presented <= LIFECYCLE_BATCH_BYTES + 3 * output::PAGE_BYTES,
-            "presented {presented} bytes for {} envelopes",
-            admitted.len()
-        );
+        let host = manager.pending_delivery(&owner).await;
+        assert_eq!(host.views().len(), 1);
+        let viewer = DiagnosticViewer::new(TargetView::Hidden, &location);
+        let receipt = manager.notification(&owner, viewer).await;
+        let views: Vec<_> = receipt.views().collect();
+        assert!((2..5).contains(&views.len()));
+        assert!(serde_json::to_vec(&views).unwrap().len() <= LIFECYCLE_BATCH_BYTES);
     }
 
+    /// Neither releasing an answer repeatedly nor acknowledging an earlier one
+    /// changes the partition: delivered replies, pending replies and the result
+    /// together account for each text-only turn once, in order.
     #[tokio::test]
-    async fn question_travels_with_the_reply_of_its_own_job() {
-        let (session, manager, owner) = owner_session().await;
-        let (child, job) = agent_job(&session, 1, true).await;
-        let sequence = commit(&manager, &child, job, "progress note").await;
-        crate::job::tests::ask(&manager, job, "continue").await;
-        let receipt = manager.pending_delivery(&owner).await.unwrap();
-        assert_eq!(self::sequences(&receipt), [sequence]);
-        assert_eq!(envelope_ids(&receipt), [job]);
-        assert_eq!(receipt.envelopes()[0].state, JobState::WaitingInput);
+    async fn every_answer_reaches_the_owner_once_as_a_reply_or_result() {
+        let (session, manager, owner, child, job) = child_job(true).await;
+        // A shielded commit that lands after completion has no later turn to release it.
+        finish(&manager, job).await;
+        ack(manager.pending_delivery(&owner).await).await;
+        let late = answer(&manager, &child, job, "late").await;
+        let receipt = manager.pending_delivery(&owner).await;
+        assert_eq!(sequences(&receipt), [late]);
         ack(receipt).await;
-        assert!(!manager.has_pending(&owner));
-    }
 
-    /// A text-only reply is held: completing the job makes it the result, so the
-    /// completion is the only delivery, live and on replay. An invocation that goes
-    /// on, a later turn or any other end releases it as a reply.
-    #[tokio::test]
-    async fn held_answer_is_the_result_unless_its_invocation_goes_on() {
-        let (session, manager, owner) = owner_session().await;
-        let (child, job) = agent_job(&session, 1, true).await;
-        answer(&manager, &child, job, "saved result").await;
-        // Durable, but not pending until the invocation resolves.
-        assert!(!manager.has_pending(&owner));
-        finish(&manager, job).await;
-        for state in [manager.clone(), manager.test_replay()] {
-            let receipt = state.pending_delivery(&owner).await.unwrap();
-            assert!(receipt.messages().is_empty());
-            assert_eq!(envelope_ids(&receipt), [job]);
+        let cases = [true, false]
+            .into_iter()
+            .flat_map(|complete| [0, 1, 2].map(|releases| (complete, releases)));
+        for (index, (complete, releases)) in (2..).zip(cases) {
+            let (child, job) = agent_job(&session, index, true).await;
+            let release = async || {
+                for _ in 0..releases {
+                    manager.notify_owner(job).await.unwrap();
+                }
+            };
+            let first = answer(&manager, &child, job, "first").await;
+            assert!(!manager.has_pending(&owner));
+            release().await;
+            if releases == 1 {
+                let receipt = manager.pending_delivery(&owner).await;
+                assert_eq!(sequences(&receipt), [first]);
+                ack(receipt).await;
+                assert!(!manager.has_pending(&owner));
+            }
+            let last = answer(&manager, &child, job, "last").await;
+            release().await;
+            if complete {
+                manager.test_reply(job, "last").await;
+            } else {
+                let failure = crate::tool::ToolError::failed("stopped");
+                manager.finish(job, failure.into()).await.unwrap();
+            }
+            let delivered = session.store.replies(job).await.unwrap();
+            for state in [manager.clone(), manager.test_replay()] {
+                let receipt = state.pending_delivery(&owner).await;
+                assert_eq!(envelope_ids(&receipt), [job]);
+                let mut seen = Vec::from_iter(delivered.iter().map(|(_, reply)| reply.message));
+                seen.extend(sequences(&receipt));
+                if complete {
+                    let saved = state.test_snapshot(job).await.unwrap().output.unwrap();
+                    let saved = ChildResult::deserialize(saved).unwrap();
+                    assert!(saved.messages.is_empty());
+                    assert_eq!(saved.reply, "last");
+                    seen.push(last);
+                }
+                assert_eq!(
+                    seen,
+                    [first, last],
+                    "complete={complete}, releases={releases}"
+                );
+            }
+            ack(manager.pending_delivery(&owner).await).await;
+            assert!(!manager.has_pending(&owner));
         }
-        ack(manager.pending_delivery(&owner).await.unwrap()).await;
-        assert!(!manager.has_pending(&owner));
-
-        // An invocation that does not finish releases the reply explicitly instead.
-        let (child, job) = agent_job(&session, 2, true).await;
-        let sequence = answer(&manager, &child, job, "kept going").await;
-        assert!(!manager.has_pending(&owner));
-        manager.notify_owner(job).await.unwrap();
-        assert_eq!(
-            sequences(&manager.pending_delivery(&owner).await.unwrap()),
-            [sequence]
-        );
-        // Released once: a second notify queues nothing more.
-        manager.notify_owner(job).await.unwrap();
-        ack(manager.pending_delivery(&owner).await.unwrap()).await;
-        assert!(!manager.has_pending(&owner));
-        finish(&manager, job).await;
-        ack(manager.pending_delivery(&owner).await.unwrap()).await;
-        assert!(!manager.has_pending(&owner));
-
-        // A shielded commit that lands after the job finished is delivered on its
-        // own: nothing later would release a held reply.
-        let (child, job) = agent_job(&session, 3, true).await;
-        finish(&manager, job).await;
-        ack(manager.pending_delivery(&owner).await.unwrap()).await;
-        let sequence = answer(&manager, &child, job, "late answer").await;
-        assert_eq!(
-            sequences(&manager.pending_delivery(&owner).await.unwrap()),
-            [sequence]
-        );
-        ack(manager.pending_delivery(&owner).await.unwrap()).await;
-
-        // A later turn releases the reply held before it, and an end other than
-        // completion releases the last one.
-        let (child, job) = agent_job(&session, 4, true).await;
-        let first = answer(&manager, &child, job, "first answer").await;
-        manager.notify_owner(job).await.unwrap();
-        let second = answer(&manager, &child, job, "second answer").await;
-        let failure = crate::tool::ToolError::failed("stopped");
-        manager.finish(job, failure.into()).await.unwrap();
-        for state in [manager.clone(), manager.test_replay()] {
-            let receipt = state.pending_delivery(&owner).await.unwrap();
-            assert_eq!(sequences(&receipt), [first, second]);
-            assert_eq!(envelope_ids(&receipt), [job]);
-        }
-        ack(manager.pending_delivery(&owner).await.unwrap()).await;
-        assert!(!manager.has_pending(&owner));
         assert!(!manager.test_replay().has_pending(&owner));
-
-        // Completion withdraws an answer released but not yet delivered: the
-        // result is its only delivery, however many notifications released it.
-        let (child, job) = agent_job(&session, 5, true).await;
-        answer(&manager, &child, job, "released answer").await;
-        manager.notify_owner(job).await.unwrap();
-        manager.notify_owner(job).await.unwrap();
-        finish(&manager, job).await;
-        for state in [manager.clone(), manager.test_replay()] {
-            let receipt = state.pending_delivery(&owner).await.unwrap();
-            assert!(receipt.messages().is_empty());
-            assert_eq!(envelope_ids(&receipt), [job]);
-        }
     }
 
     #[tokio::test]
@@ -631,29 +606,15 @@ mod tests {
         let first = commit(&manager, &child, job, &bulky).await;
         let second = commit(&manager, &child, job, &bulky).await;
         let ask = crate::job::tests::ask(&manager, job, "continue").await;
-        let receipt = manager.pending_delivery(&owner).await.unwrap();
+        let receipt = manager.pending_delivery(&owner).await;
         assert_eq!(sequences(&receipt), [first]);
-        assert!(receipt.envelopes().is_empty());
-        let reply = job_events(vec![JobEvent::Message(AgentMessage {
-            id: job,
-            name: None,
-            message: first,
-            text: "before question".into(),
-        })]);
-        receipt.commit(Vec::new(), reply).await.unwrap();
+        assert_eq!(receipt.views().len(), 0);
+        ack(receipt).await;
         // Acknowledging replies never claims the question the same job is holding.
-        assert_eq!(
-            manager
-                .pending_delivery(&owner)
-                .await
-                .unwrap()
-                .envelopes()
-                .len(),
-            1
-        );
+        assert_eq!(manager.pending_delivery(&owner).await.views().len(), 1);
         manager.test_finish(ask, serde_json::json!("answer")).await;
-        let receipt = manager.pending_delivery(&owner).await.unwrap();
-        assert!(receipt.envelopes().is_empty());
+        let receipt = manager.pending_delivery(&owner).await;
+        assert_eq!(receipt.views().len(), 0);
         assert_eq!(receipt.messages()[0].message, second);
         drop(receipt);
         finish(&manager, job).await;
@@ -661,45 +622,6 @@ mod tests {
         manager.test_claim(job).await.unwrap();
         let restored = manager.test_replay();
         assert_eq!(first_pending(&restored, &owner).await.message, second);
-    }
-
-    /// Private reasoning plus a blank text separator is kept in history, but
-    /// publishes no reply and leaves nothing for replay to deliver.
-    #[tokio::test]
-    async fn whitespace_only_child_reply_commits_history_without_publishing_or_waking() {
-        for blank in ["", " \t\n"] {
-            let (_root, manager, owner, child, job) = child_job(true).await;
-            let before = manager.store().records().len();
-            let items = vec![
-                AssistantItem::reasoning("thought", 0, "private reasoning", None),
-                AssistantItem::text("blank", 1, blank),
-            ];
-            manager
-                .commit_child_message(&child, job, Message::Assistant(items), |_| Vec::new())
-                .await
-                .unwrap();
-            // Committed to history, but not as a reply.
-            assert_eq!(manager.store().records().len(), before + 1);
-            assert!(!manager.has_pending(&owner));
-            assert!(
-                manager
-                    .pending_delivery(&owner)
-                    .await
-                    .unwrap()
-                    .messages()
-                    .is_empty()
-            );
-            // Replay agrees. (It delivers the job as interrupted, so assert on replies.)
-            let replayed = manager.test_replay();
-            assert!(
-                replayed
-                    .pending_delivery(&owner)
-                    .await
-                    .unwrap()
-                    .messages()
-                    .is_empty()
-            );
-        }
     }
 
     #[tokio::test]

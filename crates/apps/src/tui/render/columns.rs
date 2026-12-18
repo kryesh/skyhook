@@ -123,6 +123,7 @@ pub(super) struct AgentColumns {
 
 impl AgentColumns {
     pub(super) fn new<'a>(
+        projection: &model::Projection,
         agents: impl IntoIterator<Item = &'a model::AgentInfo>,
         width: u16,
         stats: AgentStatsColumns,
@@ -130,8 +131,8 @@ impl AgentColumns {
     ) -> Self {
         // Identity space that keeps the deepest agent's name and target legible.
         let minimum = agents.into_iter().map(|agent| {
-            plane.indent(agent, width)
-                + 16.max(model::target_suffix(&agent.outline.target).width() as u16 + 8)
+            let target = projection.target_suffix(&agent.id);
+            plane.indent(agent, width) + 16.max(target.width() as u16 + 8)
         });
         let minimum = minimum.max().unwrap_or(16);
         match plane {
@@ -465,6 +466,7 @@ mod tests {
         attempt: 1,
         at: 1_200,
         usage: None,
+        reply: None,
     };
 
     fn request(phase: RequestPhase, output: u64) -> model::RequestRow {

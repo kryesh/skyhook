@@ -4,7 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use skyhook_base::decode::{Context, Decode, Node, Value};
+use skyhook_base::decode::{Context, Decode, Node, Reach, Shape, Value};
 
 use crate::op::Program;
 
@@ -134,5 +134,12 @@ impl Decode for CommandLine {
                 None
             }
         }
+    }
+
+    fn describe(reach: Reach) -> Shape {
+        Shape::Either(vec![
+            String::describe(reach),
+            Vec::<String>::describe(reach),
+        ])
     }
 }

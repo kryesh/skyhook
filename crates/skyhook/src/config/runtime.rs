@@ -8,13 +8,15 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use super::{Config, ConfigError};
+use super::{Config, ConfigError, Offered};
 use crate::config::mode::Instructions;
 use crate::{
     provider::{ModelEntry, dialect::AdmittedProvider},
     target::Routes,
 };
 use skyhook_base::decode::Expected;
+use skyhook_display::config::delegation::LeftOut;
+use skyhook_display::config::delegation::{Delegation, DelegationName, ModelChoice};
 use skyhook_display::config::mode::{Mode, ModeName};
 use skyhook_display::{
     identity::HostName,
@@ -33,9 +35,10 @@ pub struct RuntimeConfig(Arc<Admitted>);
 
 struct Admitted {
     config: Config,
-    providers: IndexMap<ProviderName, AdmittedProvider>,
-    /// Where the model a new session starts with sits in `providers`.
+    providers: IndexMap<ProviderName, Arc<AdmittedProvider>>,
+    /// Where the default model sits in `providers`.
     default: (usize, usize),
+    offered: Offered,
 }
 
 /// Why a model name selects no configured model.
@@ -45,6 +48,28 @@ pub enum SelectionError {
     UnknownProvider,
     #[error("model is not configured")]
     UnknownModel,
+}
+
+/// What a choice selects of one immutable configuration: the model a session on it runs
+/// on, which a delegation names.
+#[derive(Clone)]
+pub struct ConfiguredChoice {
+    choice: ModelChoice,
+    model: ConfiguredModel,
+}
+
+impl ConfiguredChoice {
+    pub fn choice(&self) -> &ModelChoice {
+        &self.choice
+    }
+
+    pub fn model(&self) -> &ConfiguredModel {
+        &self.model
+    }
+
+    pub fn config(&self) -> &RuntimeConfig {
+        self.model.config()
+    }
 }
 
 /// A model selected from, and retaining, exactly one immutable configuration.
@@ -64,17 +89,17 @@ impl Config {
     /// contexts, or workspace access.
     pub fn into_runtime(self) -> Result<RuntimeConfig, ConfigError> {
         let providers = self.admit()?;
-        let default = self.sealable(Routes::Sessions);
-        let default = default.map_err(ConfigError::Refused)?;
-        let first = providers
-            .values()
-            .position(|provider| !provider.models().is_empty())
-            .ok_or(ConfigError::NoModels)?;
-        let default = default.unwrap_or((first, 0));
+        self.sealable(Routes::Sessions)
+            .map_err(ConfigError::Refused)?;
+        let starting = self.starting_model().ok_or(ConfigError::NoModels)?;
+        let (default, _) =
+            (self.selected(&starting)).expect("sealing proved the default model configured");
+        let offered = self.offered_delegations();
         Ok(RuntimeConfig(Arc::new(Admitted {
             config: self,
             providers,
             default,
+            offered,
         })))
     }
 }
@@ -86,35 +111,58 @@ impl RuntimeConfig {
         &self.0.config
     }
 
-    /// The model catalog: every admitted model by `provider/model`, served by its
-    /// provider built for `host`. Environment keys are read now; command credentials
-    /// stay lazy until a request needs them.
-    pub(crate) fn catalog(
-        &self,
-        host: &HostName,
-    ) -> Result<IndexMap<ModelRef, ModelEntry>, ConfigError> {
-        let mut models = IndexMap::new();
-        for (name, settings) in &self.0.providers {
-            let built = settings
-                .build(name, host)
-                .map_err(|error| ConfigError::Provider {
-                    provider: name.clone(),
-                    error,
-                })?;
-            for model in built {
-                let entry = ModelEntry {
-                    profile: model.profile,
-                    provider: model.provider,
-                };
-                models.insert(ModelRef::new(name.clone(), model.name), entry);
-            }
-        }
-        Ok(models)
+    /// Each harness serves the whole catalog. A provider is built when its first
+    /// conversation opens, which on resume need not be on the starting model.
+    pub(crate) fn catalog(&self, host: &HostName) -> IndexMap<ModelRef, ModelEntry> {
+        self.0
+            .providers
+            .iter()
+            .flat_map(|(name, settings)| settings.serve(name, host))
+            .collect()
     }
 
-    /// Admit an external or persisted `provider/model` name against this
-    /// configuration generation.
-    pub fn select_model(&self, name: &ModelRef) -> Result<ConfiguredModel, ConfigError> {
+    /// Admit an external or persisted choice against this configuration generation: a
+    /// configured model, or a delegation it offers.
+    pub fn select(&self, choice: &ModelChoice) -> Result<ConfiguredChoice, ConfigError> {
+        let model = match choice {
+            ModelChoice::Model(model) => self.select_model(model)?,
+            ModelChoice::Delegation(name) => {
+                let offered = self.delegations();
+                let delegation = offered.get(name).ok_or_else(|| ConfigError::Delegation {
+                    name: name.clone(),
+                    offered: Expected(offered.keys().cloned().collect()),
+                })?;
+                self.select_model(&delegation.model)?
+            }
+        };
+        let choice = choice.clone();
+        Ok(ConfiguredChoice { choice, model })
+    }
+
+    /// What a new session starts on: the default delegation where it is offered, else
+    /// the default model.
+    pub fn default_choice(&self) -> ConfiguredChoice {
+        let offered = (self.config().default_delegation.as_ref())
+            .filter(|name| self.delegations().contains_key(*name));
+        let choice = match offered {
+            Some(name) => ModelChoice::Delegation(name.clone()),
+            None => ModelChoice::Model(self.default_model().name()),
+        };
+        self.select(&choice)
+            .expect("admission proved the default configured")
+    }
+
+    /// The delegations offered, in declaration order.
+    pub fn delegations(&self) -> &IndexMap<DelegationName, Delegation> {
+        &self.0.offered.delegations
+    }
+
+    /// What the configuration leaves out of the delegations it offers.
+    pub fn left_out(&self) -> &[LeftOut] {
+        &self.0.offered.left_out
+    }
+
+    fn select_model(&self, name: &ModelRef) -> Result<ConfiguredModel, ConfigError> {
         let selected = self.config().selected(name).map(|(index, _)| index);
         let (provider, model) = selected.map_err(|error| ConfigError::Model {
             name: name.clone(),
@@ -178,7 +226,7 @@ impl RuntimeConfig {
 
     /// The configured `default_model`, else the first model of the first provider
     /// in source/merge order.
-    pub fn default_model(&self) -> ConfiguredModel {
+    pub(crate) fn default_model(&self) -> ConfiguredModel {
         let (provider, model) = self.0.default;
         ConfiguredModel {
             config: self.clone(),
@@ -212,7 +260,7 @@ impl ConfiguredModel {
         &self.config
     }
 
-    fn provider(&self) -> (&ProviderName, &AdmittedProvider) {
+    fn provider(&self) -> (&ProviderName, &Arc<AdmittedProvider>) {
         self.config
             .0
             .providers
@@ -311,6 +359,19 @@ mod tests {
             runtime.default_model().name().to_string(),
             "vendor 任意/a second"
         );
+        assert_eq!(
+            runtime.default_choice().choice(),
+            &ModelChoice::Model(name("vendor 任意/a second"))
+        );
+        // An offered default delegation takes precedence, on the model it names.
+        let delegated = format!(
+            "default_delegation: deep\ndelegations:\n  deep:\n    model: {VENDOR}/z first 任意\n    \
+             children: {{}}\n{explicit}"
+        );
+        let delegated = Config::from_yaml(&delegated).unwrap().into_runtime();
+        let choice = delegated.unwrap().default_choice();
+        assert_eq!(choice.choice().to_string(), "deep");
+        assert_eq!(choice.model().name(), name("vendor 任意/z first 任意"));
         let missing = format!(
             "default_model: {VENDOR}/missing\n{}",
             text("http://127.0.0.1:1/v1", "", MODELS)
@@ -337,35 +398,127 @@ mod tests {
         );
     }
 
+    /// A delegation offers only configured models: a child that is not is left out of it,
+    /// a delegation whose own model is not is left out whole, and a default delegation
+    /// that names none offered leaves new sessions on the default model; each is said.
     #[test]
-    fn admission_checks_all_catalog_members_before_selection_or_credentials() {
+    fn a_delegation_naming_what_is_not_configured_is_left_out_and_said() {
+        let provider = |name: &str, models: &[&str]| {
+            let models = models.iter().map(|model| {
+                format!("      {model}: {{model: {model}, max_context: 8192, max_output: 512}}\n")
+            });
+            format!(
+                "  {name}:\n    dialect: compatible\n    codec: chat_completions\n    base_url: \
+                 http://127.0.0.1:1/v1\n    models:\n{}",
+                models.collect::<String>()
+            )
+        };
+        let text = |default: &str| {
+            format!(
+                "default_delegation: {default}\ndelegations:\n  mixed:\n    model: alpha/large\n    \
+                 children:\n      beta/coder: Edits\n      alpha/small: Cheap\n  gone:\n    \
+                 model: beta/mini\n    children:\n      alpha/large: Deep\nproviders:\n{}",
+                provider("alpha", &["large", "small"])
+            )
+        };
+        for default in ["gone", "undeclared"] {
+            let runtime = Config::from_yaml(&text(default)).unwrap().into_runtime();
+            let runtime = runtime.unwrap();
+            let offered = Vec::from_iter(runtime.delegations().keys().map(ToString::to_string));
+            assert_eq!(offered, ["mixed"]);
+            let children = runtime.delegations()["mixed"].children.iter();
+            let children = Vec::from_iter(children.map(|(model, _)| model.to_string()));
+            assert_eq!(children, ["alpha/small"]);
+            let said_out = Vec::from_iter(runtime.left_out().iter().map(ToString::to_string));
+            assert_eq!(
+                said_out[..2],
+                [
+                    "Delegation `mixed` offers no `beta/coder`: it is not configured.",
+                    "Delegation `gone` is not offered: its model `beta/mini` is not configured.",
+                ]
+            );
+            let said = format!(
+                "The default delegation `{default}` is not offered, so new sessions start on the \
+                 default model."
+            );
+            assert_eq!(said_out[2..], [said]);
+            let starts = runtime.default_choice();
+            assert_eq!(starts.choice(), &ModelChoice::Model(name("alpha/large")));
+            let left_out = ModelChoice::Delegation("gone".parse().unwrap());
+            let refused = runtime.select(&left_out).err().unwrap().to_string();
+            let unoffered = "invalid delegation `gone`: delegation is not offered, expected one \
+                             of `mixed`";
+            assert_eq!(refused, unoffered);
+        }
+        // Where every delegation is left out, none is offered.
+        let gone = "delegations:\n  gone:\n    model: beta/mini\n    children: {}\n";
+        let gone = format!("{gone}providers:\n{}", provider("alpha", &["large"]));
+        let runtime = Config::from_yaml(&gone).unwrap().into_runtime().unwrap();
+        let left_out = ModelChoice::Delegation("gone".parse().unwrap());
+        let refused = runtime.select(&left_out).err().unwrap().to_string();
+        assert_eq!(
+            refused,
+            "invalid delegation `gone`: no delegation is offered"
+        );
+    }
+
+    #[test]
+    fn only_conversations_on_the_provider_that_cannot_initialize_fail() {
+        use skyhook_display::provider::ProviderErrorKind::Authentication;
+
         let root = tempfile::tempdir().unwrap();
         let file_name = root.path().file_name().unwrap().to_string_lossy();
         let variable = format!("SKYHOOK_ABSENT_{file_name}");
         assert!(std::env::var_os(&variable).is_none());
         let keyed = format!("    api_key: {{env: {variable}}}\n");
-        let raw = Config::from_yaml(&text("http://127.0.0.1:1/v1", &keyed, MODELS)).unwrap();
-        let runtime = raw.into_runtime().unwrap();
-        assert!(matches!(
-            runtime.select_model(&name("vendor 任意/missing model")),
-            Err(ConfigError::Model { .. })
-        ));
-        let selected = runtime.default_model();
-        assert_eq!(selected.profile().model.as_str(), "external:model/version");
-        use crate::provider::dialect::{BuildError, ValueError, ValueField, ValueProblem};
-        use skyhook_worker::secret::ResolveError;
-        let host = "test".parse().unwrap();
+        let providers = text("http://127.0.0.1:1/v1", &keyed, MODELS);
+        let document = format!(
+            "{providers}  healthy:\n    dialect: openai\n    codec: responses\n    models:\n{MODELS}  unfiled:\n    dialect: codex\n    models:\n{MODELS}"
+        );
+        let runtime = Config::from_yaml(&document)
+            .unwrap()
+            .into_runtime()
+            .unwrap();
+        let selected = runtime.select(&name("healthy/a second").into()).unwrap();
         let workspace = crate::agent::Root::Local(root.path().into());
-        assert!(matches!(
-            crate::agent::HarnessConfig::configured(&selected, workspace, root.path(), host),
-            Err(ConfigError::Provider {
-                error: BuildError::Value(ValueError {
-                    field: ValueField::ApiKey,
-                    problem: ValueProblem::Unreadable(ResolveError::NotSet),
-                }),
-                ..
-            })
-        ));
+        let harness = crate::agent::HarnessConfig::configured(
+            &selected,
+            workspace,
+            root.path(),
+            "test".parse().unwrap(),
+        );
+        let open = |model: &ModelRef| {
+            harness.models[model]
+                .provider
+                .open_context("test".parse().unwrap())
+        };
+        open(&selected.model().name()).unwrap();
+
+        // The default still names a configured provider. Switching to it must
+        // report its own failure, without revealing the credential or its source.
+        let error = open(&runtime.default_model().name()).err().unwrap();
+        assert_eq!(error.kind(), Authentication);
+        assert_eq!(
+            error.message,
+            format!(
+                "provider `{VENDOR}` could not be initialized: its credential could not be read"
+            )
+        );
+        let error = open(&name("unfiled/a second")).err().unwrap();
+        assert_eq!(error.kind(), Authentication);
+        assert!(
+            error.message.contains("`unfiled`")
+                && error.message.contains("nowhere to keep a login"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn admission_checks_all_catalog_members_before_selection_or_credentials() {
+        let healthy = text("http://127.0.0.1:1/v1", "", MODELS);
+        let invalid =
+            format!("{healthy}  unused:\n    dialect: openai\n    api_key: {{env: ''}}\n");
+        assert_matches!(Config::from_yaml(&invalid), Err(ConfigError::Invalid(_)));
 
         // Targets precede catalog checks.
         let mut raw = Config::from_yaml(&text("http://127.0.0.1:1/v1", "", "")).unwrap();

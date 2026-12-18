@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use skyhook_base::{
+    failure::{Effects, Failure, Fault, Operation as Step, Subject},
+    path::TargetPath,
+    process::Pipe,
+};
 use skyhook_worker::{
-    diagnostic::{Effects, Failure, Fault, Operation as Step, Subject},
     local::{Local, forward},
-    op::{Events, Input, Operation, Pipe, Program, StreamOutput, TargetPath},
+    op::{Events, Input, Operation, Program, StreamOutput},
     process::{ProcessGroup, Shell},
 };
 

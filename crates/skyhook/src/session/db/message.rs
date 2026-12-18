@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 
 use super::{decode::*, encode::*, *};
+use skyhook_base::path::TargetPath;
 use skyhook_display::{
     job::{AgentMessage, AgentProgress},
     provider::protocol::{
-        AssistantItem, ItemId, ItemKind, Position, Provenance, Replay, TextBlock, ToolCall,
-        ToolResult,
+        AssistantItem, ItemKind, Position, Provenance, Replay, TextBlock, ToolCall, ToolResult,
     },
     session::{
         HostCursor, HostEvent, JobEvent, JobEventKind, Message, MessageRole, RuntimeState,
@@ -209,6 +209,19 @@ fn job_events(db: &Db, part: i64, events: &[JobEvent]) -> DbResult<()> {
                     ],
                 )?;
             }
+            JobEvent::Edited { paths } => {
+                db.execute(
+                    "INSERT INTO user_part_job_event (part, position, kind) VALUES (?1, ?2, ?3)",
+                    params![part, position, JobEventKind::Edited],
+                )?;
+                for (ordinal, path) in paths.iter().enumerate() {
+                    db.execute(
+                        "INSERT INTO user_part_job_event_path (part, position, ordinal, path) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![part, position, ordinal, path.as_str()],
+                    )?;
+                }
+            }
         }
     }
     Ok(())
@@ -316,7 +329,7 @@ pub(super) fn entry_todos(events: &Events) -> DbResult<HashMap<i64, Vec<TodoItem
         events.scoped(
             "SELECT entry, text, status FROM todo_item {scope} ORDER BY entry, position",
             "entry",
-        )?,
+        ),
         todo,
     )
 }
@@ -331,23 +344,8 @@ fn todo(row: &Row) -> DbResult<TodoItem> {
 /// A state job row before its children are attached: position, parent position, job.
 type StateJobRow = (u64, Option<u64>, StateJob);
 
-/// Every message's rows, reassembled on demand.
-pub(super) struct Messages {
-    roles: HashMap<i64, MessageRole>,
-    parts: HashMap<i64, Vec<UserPart>>,
-    /// Each state message with no jobs or todos yet.
-    states: HashMap<i64, RuntimeState>,
-    state_jobs: HashMap<i64, Vec<StateJobRow>>,
-    state_todos: HashMap<i64, Vec<TodoItem>>,
-    /// item, position, id, kind
-    items: HashMap<i64, Vec<(i64, Position, ItemId, ItemKind)>>,
-    replays: HashMap<i64, Replay>,
-    blocks: HashMap<i64, Vec<TextBlock>>,
-    calls: HashMap<i64, ToolCall>,
-    /// Each tool result with no images yet.
-    results: HashMap<i64, ToolResult>,
-    images: HashMap<i64, Vec<ImageRef>>,
-}
+#[derive(Default)]
+pub(super) struct Messages(HashMap<i64, Message>);
 
 fn blob(sha256: Vec<u8>, bytes: u64) -> DbResult<BlobRef> {
     Ok(BlobRef {
@@ -372,16 +370,15 @@ fn position(value: i64) -> DbResult<Position> {
 }
 
 /// The jobs under `parent` from pre-order `rows`, each followed by its descendants.
-fn state_tree<'a>(
-    rows: &mut std::iter::Peekable<impl Iterator<Item = &'a StateJobRow>>,
+fn state_tree(
+    rows: &mut std::iter::Peekable<impl Iterator<Item = StateJobRow>>,
     parent: Option<u64>,
 ) -> Vec<StateJob> {
     let mut jobs = Vec::new();
     while let Some((position, _, job)) = rows.next_if(|(_, above, _)| *above == parent) {
-        let children = state_tree(rows, Some(*position));
         jobs.push(StateJob {
-            children,
-            ..job.clone()
+            children: state_tree(rows, Some(position)),
+            ..job
         });
     }
     jobs
@@ -412,7 +409,9 @@ fn state_job(row: &Row) -> DbResult<StateJobRow> {
     ))
 }
 
-fn job_event(row: &Row) -> DbResult<JobEvent> {
+/// The event a row of `user_part_job_event` holds, an edited one with its paths, which
+/// it takes from `edited`, where they are held by part and position.
+fn job_event(row: &Row, edited: &mut HashMap<(i64, i64), Vec<TargetPath>>) -> DbResult<JobEvent> {
     Ok(match enum_column(row, 1)? {
         JobEventKind::Message => JobEvent::Message(AgentMessage {
             id: job(row.get(2)?)?,
@@ -436,12 +435,11 @@ fn job_event(row: &Row) -> DbResult<JobEvent> {
                     .ok_or_else(|| corrupt("host event has no view"))?,
             )?,
         }),
+        JobEventKind::Edited => JobEvent::Edited {
+            paths: (edited.remove(&(row.get(0)?, row.get(8)?)))
+                .ok_or_else(|| corrupt("an edited event names no file"))?,
+        },
     })
-}
-
-/// Whether every row of `rows` belongs to an owner `owners` holds as one of `kinds`.
-fn filed<T, K: PartialEq>(rows: &HashMap<i64, T>, owners: &HashMap<i64, K>, kinds: &[K]) -> bool {
-    (rows.keys()).all(|owner| owners.get(owner).is_some_and(|kind| kinds.contains(kind)))
 }
 
 /// The messages committed at `commits`, by commit.
@@ -449,55 +447,72 @@ pub(in crate::session) fn committed(
     db: &Db,
     commits: &[MessageSeq],
 ) -> DbResult<HashMap<MessageSeq, Message>> {
-    let commits: Vec<_> = commits.iter().map(|commit| commit.get()).collect();
     let rows = db.query(
         "SELECT entry, message FROM message_commit \
          WHERE entry IN (SELECT value FROM json_each(?1))",
         params![json(&commits)?],
         |row| Ok((sequence(row.get(0)?).message(), row.get::<i64>(1)?)),
     )?;
-    Ok(load_committed(db, rows)?.into_iter().collect())
-}
-
-/// The message of each `(commit, message row)` pair, in order.
-fn load_committed(db: &Db, rows: Vec<(MessageSeq, i64)>) -> DbResult<Vec<(MessageSeq, Message)>> {
     let ids: Vec<_> = rows.iter().map(|(_, id)| *id).collect();
-    let messages = Messages::load(db, Scope::Only(&ids))?;
-    (rows.into_iter())
-        .map(|(commit, id)| Ok((commit, messages.message(id)?)))
+    let mut messages = Messages::load(db, Scope::Only(&ids))?;
+    rows.into_iter()
+        .map(|(commit, id)| Ok((commit, messages.take(id)?)))
         .collect()
 }
 
 /// The rows a load reassembles: every one, or those of the listed keys.
-#[derive(Clone, Copy)]
-pub(in crate::session) enum Scope<'a, K = i64> {
+pub(in crate::session) enum Scope<T> {
     All,
-    Only(&'a [K]),
+    Only(T),
 }
 
-/// What ties a table's rows to their key: a key column, or the assistant item or user
-/// part the row belongs to.
+impl<K: serde::Serialize> Scope<&[K]> {
+    /// Encode once for all statements reading this batch.
+    pub(super) fn bind(self) -> DbResult<Scope<String>> {
+        Ok(match self {
+            Self::All => Scope::All,
+            Self::Only(ids) => Scope::Only(json(&ids)?),
+        })
+    }
+}
+
+/// What ties a table's rows to their keys, directly or through another table.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Owner {
-    Message(&'static str),
-    Item,
-    Part,
+    Column(&'static str),
+    Related(&'static str),
 }
 
-impl<K: serde::Serialize> Scope<'_, K> {
-    /// `sql` with `{scope}` replaced by a filter that keeps the rows `owner` ties
-    /// to a key in scope.
-    pub(super) fn query(self, sql: &'static str, owner: Owner) -> DbResult<Query> {
-        Ok(match self {
-            Self::All => Query {
-                sql: scoped(sql, None),
-                params: Vec::new(),
-            },
-            Self::Only(messages) => Query {
+impl Scope<String> {
+    /// Which sets of rows a nonempty scope needs decoded. Each column tests
+    /// membership by key, without reading the bodies of unrelated rows. An
+    /// archive decodes every table without probing it first.
+    pub(super) fn present<const N: usize>(
+        &self,
+        db: &Db,
+        sql: &'static str,
+    ) -> DbResult<[bool; N]> {
+        let Self::Only(ids) = self else {
+            return Ok([true; N]);
+        };
+        let mut present = [false; N];
+        db.query_row(sql, params![ids], |row| {
+            for (i, found) in present.iter_mut().enumerate() {
+                *found = row.get(i as i32)?;
+            }
+            Ok(())
+        })?;
+        Ok(present)
+    }
+
+    pub(super) fn query(&self, sql: &'static str, owner: Owner) -> Query {
+        match self {
+            Self::All => scoped(sql, None).into(),
+            Self::Only(ids) => Query {
                 sql: scoped(sql, Some(owner)),
-                params: params![json(&messages)?],
+                params: params![ids],
             },
-        })
+        }
     }
 }
 
@@ -514,280 +529,322 @@ fn scoped(sql: &'static str, owner: Option<Owner>) -> &'static str {
     built.entry((sql, owner)).or_insert_with(|| {
         let filter = match owner {
             None => String::new(),
-            Some(Owner::Message(column)) => format!("WHERE {column} {SCOPED}"),
-            Some(Owner::Item) => {
-                format!("WHERE item IN (SELECT id FROM assistant_item WHERE message {SCOPED})")
-            }
-            Some(Owner::Part) => {
-                format!("WHERE e.part IN (SELECT id FROM user_part WHERE message {SCOPED})")
-            }
+            Some(Owner::Column(column)) => format!("WHERE {column} {SCOPED}"),
+            Some(Owner::Related(filter)) => filter.replace("{keys}", SCOPED),
         };
         Box::leak(sql.replace("{scope}", &filter).into_boxed_str())
     })
 }
 
 impl Messages {
-    pub(super) fn load(db: &Db, scope: Scope) -> DbResult<Self> {
-        let mut job_events = grouped(
-            db,
-            scope.query(
-                "SELECT e.part, e.kind, e.job, e.name, e.source, e.text, e.view, e.cursor \
-                 FROM user_part_job_event e {scope} ORDER BY e.part, e.position",
-                Owner::Part,
-            )?,
-            job_event,
-        )?;
-        let messages = Self {
-            roles: keyed(
-                db,
-                scope.query("SELECT id, role FROM message {scope}", Owner::Message("id"))?,
-                |row| enum_column(row, 1),
-            )?,
-            parts: grouped(
-                db,
-                scope.query(
-                    "SELECT p.message, p.id, p.kind, p.text, p.blob, length(b.bytes), \
-                     p.image_format, p.file FROM user_part p LEFT JOIN blob b ON b.sha256 = p.blob \
-                     {scope} ORDER BY p.message, p.position",
-                    Owner::Message("p.message"),
-                )?,
-                |row| {
-                    let text = || {
-                        let text = row.get::<Option<String>>(3)?;
-                        text.ok_or_else(|| corrupt("text part has no text"))
-                    };
-                    Ok(match enum_column(row, 2)? {
-                        UserPartKind::Text => UserPart::Text { text: text()? },
-                        UserPartKind::ParentInput => UserPart::ParentInput { text: text()? },
-                        UserPartKind::Compaction => UserPart::Compaction { text: text()? },
-                        UserPartKind::JobEvents => UserPart::JobEvents {
-                            events: take(&mut job_events, row.get(1)?),
-                        },
-                        UserPartKind::Attachment => {
-                            let digest = (row.get::<Option<Vec<u8>>>(4)?)
-                                .ok_or_else(|| corrupt("attachment has no blob"))?;
-                            let (blob, file) = (blob(digest, row.get(5)?)?, row.get(7)?);
-                            let attachment = match optional_enum_column(row, 6)? {
-                                Some(format) => {
-                                    AttachmentRef::Image(ImageRef { file, format, blob })
-                                }
-                                None => AttachmentRef::Text(TextRef { file, blob }),
-                            };
-                            UserPart::Attachment { attachment }
-                        }
-                    })
-                },
-            )?,
-            states: keyed(
-                db,
-                scope.query(
-                    "SELECT s.message, s.time, t.name, s.location_workspace, s.host \
-                     FROM message_state s JOIN target t ON t.id = s.location_target {scope}",
-                    Owner::Message("s.message"),
-                )?,
-                |row| {
-                    Ok(RuntimeState {
-                        time: chrono::DateTime::from_timestamp_millis(row.get(1)?)
-                            .ok_or_else(|| corrupt("state time is out of range"))?,
-                        jobs: Vec::new(),
-                        todos: Vec::new(),
-                        location: location(row.get(2)?, row.get(3)?)?,
-                        host: parsed_at(row, 4)?,
-                    })
-                },
-            )?,
-            state_jobs: grouped(
-                db,
-                scope.query(
-                    "SELECT j.message, j.position, j.parent_position, j.job, j.tool, j.name, \
-                     j.state, t.name, j.workspace, j.age_seconds, j.turns, j.tool_calls \
-                     FROM message_state_job j LEFT JOIN target t ON t.id = j.target \
-                     {scope} ORDER BY j.message, j.position",
-                    Owner::Message("j.message"),
-                )?,
-                state_job,
-            )?,
-            state_todos: grouped(
-                db,
-                scope.query(
-                    "SELECT message, text, status FROM message_state_todo \
-                     {scope} ORDER BY message, position",
-                    Owner::Message("message"),
-                )?,
-                todo,
-            )?,
-            items: grouped(
-                db,
-                scope.query(
-                    "SELECT message, id, position, provider_id, kind FROM assistant_item \
-                     {scope} ORDER BY message, position",
-                    Owner::Message("message"),
-                )?,
-                |row| {
-                    let (item, kind) = (row.get(1)?, enum_column(row, 4)?);
-                    Ok((item, position(row.get(2)?)?, parsed(row.get(3)?)?, kind))
-                },
-            )?,
-            replays: keyed(
-                db,
-                scope.query(
-                    "SELECT item, format, model, scope, payload, binding FROM reasoning_replay \
-                     {scope}",
-                    Owner::Item,
-                )?,
-                |row| {
-                    Ok(Replay {
-                        provenance: Provenance {
-                            format: enum_column(row, 1)?,
-                            model: row.get(2)?,
-                            scope: parsed(row.get(3)?)?,
-                        },
-                        payload: parse_json(&row.get::<String>(4)?)?,
-                        binding: enum_column(row, 5)?,
-                    })
-                },
-            )?,
-            blocks: grouped(
-                db,
-                scope.query(
-                    "SELECT item, position, provider_id, text FROM assistant_block \
-                     {scope} ORDER BY item, position",
-                    Owner::Item,
-                )?,
-                |row| {
-                    Ok(TextBlock {
-                        id: parsed(row.get(2)?)?,
-                        position: position(row.get(1)?)?,
-                        text: row.get(3)?,
-                    })
-                },
-            )?,
-            calls: keyed(
-                db,
-                scope.query(
-                    "SELECT item, call_id, name, arguments FROM tool_call {scope}",
-                    Owner::Item,
-                )?,
-                |row| {
-                    let arguments = parse_json(&row.get::<String>(3)?)?;
-                    ToolCall::new(row.get::<String>(1)?, row.get::<String>(2)?, arguments)
-                        .map_err(|error| corrupt(error.to_string()))
-                },
-            )?,
-            results: keyed(
-                db,
-                scope.query(
-                    "SELECT r.message, c.call_id, c.name, r.result, r.is_error FROM tool_result r \
-                     JOIN tool_call c ON c.item = r.call {scope}",
-                    Owner::Message("r.message"),
-                )?,
-                |row| {
-                    Ok(ToolResult {
-                        call_id: row.get(1)?,
-                        name: row.get(2)?,
-                        result: parse_json(&row.get::<String>(3)?)?,
-                        images: Vec::new(),
-                        is_error: row.get(4)?,
-                    })
-                },
-            )?,
-            images: grouped(
-                db,
-                scope.query(
-                    "SELECT i.result, i.blob, length(b.bytes), i.format, i.file \
-                     FROM tool_result_image i JOIN blob b ON b.sha256 = i.blob \
-                     {scope} ORDER BY i.result, i.position",
-                    Owner::Message("i.result"),
-                )?,
-                |row| image(row, 1),
-            )?,
-        };
-        let items: HashMap<_, _> = (messages.items.values().flatten())
-            .map(|(item, _, _, kind)| (*item, *kind))
-            .collect();
-        let roles = &messages.roles;
-        if !(filed(&messages.parts, roles, &[MessageRole::User])
-            && filed(&messages.states, roles, &[MessageRole::State])
-            && filed(&messages.items, roles, &[MessageRole::Assistant])
-            && filed(&messages.results, roles, &[MessageRole::Tool])
-            && filed(
-                &messages.blocks,
-                &items,
-                &[ItemKind::Text, ItemKind::Reasoning],
-            )
-            && filed(&messages.replays, &items, &[ItemKind::Reasoning]))
-        {
-            return Err(corrupt("message rows belong to another role or item kind"));
+    pub(super) fn referenced(events: &Events) -> DbResult<Self> {
+        if matches!(events.scope, Scope::All) {
+            return Self::load(events.db, Scope::All);
         }
-        Ok(messages)
+        let query = events.scoped(
+            "SELECT message FROM message_commit {scope} \
+             UNION ALL SELECT message FROM compaction {scope} \
+             UNION ALL SELECT t.message FROM model_request_tail t \
+             WHERE t.request IN (SELECT entry FROM model_request {scope})",
+            "entry",
+        );
+        let ids = events
+            .db
+            .query(query.sql, query.params, |row| Ok(row.get(0)?))?;
+        Self::load(events.db, Scope::Only(&ids))
+    }
+
+    pub(super) fn load(db: &Db, scope: Scope<&[i64]>) -> DbResult<Self> {
+        if let Scope::Only([]) = scope {
+            return Ok(Self::default());
+        }
+        let scope = scope.bind()?;
+        let [users, states, assistants, results] = scope.present(
+            db,
+            "SELECT EXISTS(SELECT 1 FROM json_each(?1) WHERE value IN (SELECT message FROM user_part)), \
+                    EXISTS(SELECT 1 FROM json_each(?1) WHERE value IN (SELECT message FROM message_state)), \
+                    EXISTS(SELECT 1 FROM json_each(?1) WHERE value IN (SELECT message FROM assistant_item)), \
+                    EXISTS(SELECT 1 FROM json_each(?1) WHERE value IN (SELECT message FROM tool_result))",
+        )?;
+        fn read<T: Default>(present: bool, load: impl FnOnce() -> DbResult<T>) -> DbResult<T> {
+            if present { load() } else { Ok(T::default()) }
+        }
+        let mut users = read(users, || self::users(db, &scope))?;
+        let mut states = read(states, || self::states(db, &scope))?;
+        let mut assistants = read(assistants, || self::assistants(db, &scope))?;
+        let mut results = read(results, || self::results(db, &scope))?;
+        let roles = scope.query("SELECT id, role FROM message {scope}", Owner::Column("id"));
+        let messages = keyed(db, roles, |row| {
+            let id = row.get(0)?;
+            Ok(match enum_column(row, 1)? {
+                MessageRole::User => Message::User(take(&mut users, id)),
+                MessageRole::State => Message::State(
+                    states
+                        .remove(&id)
+                        .ok_or_else(|| corrupt("state message has no state"))?,
+                ),
+                MessageRole::Assistant => Message::Assistant(take(&mut assistants, id)),
+                MessageRole::Tool => Message::Tool(
+                    results
+                        .remove(&id)
+                        .ok_or_else(|| corrupt("tool message has no result"))?,
+                ),
+            })
+        })?;
+        if !users.is_empty() || !states.is_empty() || !assistants.is_empty() || !results.is_empty()
+        {
+            return Err(corrupt("message rows belong to another role"));
+        }
+        Ok(Self(messages))
     }
 
     pub(super) fn message(&self, id: i64) -> DbResult<Message> {
-        let role = self
-            .roles
+        self.0
             .get(&id)
-            .ok_or_else(|| corrupt("referenced message is missing"))?;
-        Ok(match role {
-            MessageRole::User => Message::User(self.parts.get(&id).cloned().unwrap_or_default()),
-            MessageRole::State => {
-                let state =
-                    (self.states.get(&id)).ok_or_else(|| corrupt("state message has no state"))?;
-                let mut rows = self.state_jobs.get(&id).into_iter().flatten().peekable();
-                let jobs = state_tree(&mut rows, None);
-                if rows.next().is_some() {
-                    return Err(corrupt("state jobs are not in pre-order"));
-                }
-                Message::State(RuntimeState {
-                    jobs,
-                    todos: self.state_todos.get(&id).cloned().unwrap_or_default(),
-                    ..state.clone()
-                })
-            }
-            MessageRole::Assistant => {
-                let mut items = Vec::new();
-                for (item, position, id, kind) in self.items.get(&id).into_iter().flatten() {
-                    let (id, position) = (id.clone(), *position);
-                    let blocks = || self.blocks.get(item).cloned().unwrap_or_default();
-                    items.push(match (kind, self.calls.get(item)) {
-                        (ItemKind::Text, None) => AssistantItem::Text {
-                            id,
-                            position,
-                            blocks: blocks(),
-                        },
-                        (ItemKind::Reasoning, None) => AssistantItem::Reasoning {
-                            id,
-                            position,
-                            blocks: blocks(),
-                            replay: self.replays.get(item).cloned(),
-                        },
-                        (ItemKind::ToolCall, Some(call)) => AssistantItem::ToolCall {
-                            id,
-                            position,
-                            call: call.clone(),
-                        },
-                        _ => return Err(corrupt("assistant item does not match its rows")),
-                    });
-                }
-                Message::Assistant(items)
-            }
-            MessageRole::Tool => {
-                let result =
-                    (self.results.get(&id)).ok_or_else(|| corrupt("tool message has no result"))?;
-                Message::Tool(ToolResult {
-                    images: self.images.get(&id).cloned().unwrap_or_default(),
-                    ..result.clone()
-                })
-            }
-        })
+            .cloned()
+            .ok_or_else(|| corrupt("referenced message is missing"))
     }
 
-    /// The commits in scope.
-    pub(super) fn events(&self, events: &mut Events) -> DbResult<()> {
+    // The journal commits each message at most once.
+    pub(super) fn take(&mut self, id: i64) -> DbResult<Message> {
+        self.0
+            .remove(&id)
+            .ok_or_else(|| corrupt("referenced message is missing"))
+    }
+
+    pub(super) fn commits(mut self, events: &mut Events) -> DbResult<()> {
         let sql = "SELECT entry, message FROM message_commit {scope}";
         events.load(sql, "entry", |row| {
             Ok(SessionEvent::MessageCommitted {
-                message: self.message(row.get(1)?)?,
+                message: self.take(row.get(1)?)?,
             })
         })
     }
+}
+
+fn users(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, Vec<UserPart>>> {
+    const PART: Owner =
+        Owner::Related("WHERE e.part IN (SELECT id FROM user_part WHERE message {keys})");
+    let mut edited: HashMap<(i64, i64), Vec<TargetPath>> = HashMap::new();
+    let Query { sql, params } = scope.query(
+        "SELECT e.part, e.position, e.path FROM user_part_job_event_path e {scope} \
+             ORDER BY e.part, e.position, e.ordinal",
+        PART,
+    );
+    let paths = db.query(sql, params, |row| {
+        Ok((
+            (row.get(0)?, row.get(1)?),
+            TargetPath::new(row.get::<String>(2)?),
+        ))
+    })?;
+    for (event, path) in paths {
+        edited.entry(event).or_default().push(path);
+    }
+    let mut job_events = grouped(
+        db,
+        scope.query(
+            "SELECT e.part, e.kind, e.job, e.name, e.source, e.text, e.view, e.cursor, \
+                 e.position FROM user_part_job_event e {scope} ORDER BY e.part, e.position",
+            PART,
+        ),
+        |row| job_event(row, &mut edited),
+    )?;
+    if !edited.is_empty() {
+        return Err(corrupt("a saved file belongs to another kind of job event"));
+    }
+    grouped(
+        db,
+        scope.query(
+            "SELECT p.message, p.id, p.kind, CAST(p.text AS BLOB), p.blob, length(b.bytes), \
+                     p.image_format, p.file FROM user_part p LEFT JOIN blob b ON b.sha256 = p.blob \
+                     {scope} ORDER BY p.message, p.position",
+            Owner::Column("p.message"),
+        ),
+        |row| {
+            let text = || {
+                let bytes = row
+                    .get::<Option<Vec<u8>>>(3)?
+                    .ok_or_else(|| corrupt("text part has no text"))?;
+                utf8(bytes, "a user message part")
+            };
+            Ok(match enum_column(row, 2)? {
+                UserPartKind::Text => UserPart::Text { text: text()? },
+                UserPartKind::ParentInput => UserPart::ParentInput { text: text()? },
+                UserPartKind::Compaction => UserPart::Compaction { text: text()? },
+                UserPartKind::JobEvents => UserPart::JobEvents {
+                    events: take(&mut job_events, row.get(1)?),
+                },
+                UserPartKind::Attachment => {
+                    let digest = (row.get::<Option<Vec<u8>>>(4)?)
+                        .ok_or_else(|| corrupt("attachment has no blob"))?;
+                    let (blob, file) = (blob(digest, row.get(5)?)?, row.get(7)?);
+                    let attachment = match optional_enum_column(row, 6)? {
+                        Some(format) => AttachmentRef::Image(ImageRef { file, format, blob }),
+                        None => AttachmentRef::Text(TextRef { file, blob }),
+                    };
+                    UserPart::Attachment { attachment }
+                }
+            })
+        },
+    )
+}
+
+fn states(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, RuntimeState>> {
+    let mut jobs = grouped(
+        db,
+        scope.query(
+            "SELECT j.message, j.position, j.parent_position, j.job, j.tool, j.name, \
+                     j.state, t.name, j.workspace, j.age_seconds, j.turns, j.tool_calls \
+                     FROM message_state_job j LEFT JOIN target t ON t.id = j.target \
+                     {scope} ORDER BY j.message, j.position",
+            Owner::Column("j.message"),
+        ),
+        state_job,
+    )?;
+    let mut todos = grouped(
+        db,
+        scope.query(
+            "SELECT message, text, status FROM message_state_todo \
+                     {scope} ORDER BY message, position",
+            Owner::Column("message"),
+        ),
+        todo,
+    )?;
+    keyed(
+        db,
+        scope.query(
+            "SELECT s.message, s.time, t.name, s.location_workspace, s.host \
+                     FROM message_state s JOIN target t ON t.id = s.location_target {scope}",
+            Owner::Column("s.message"),
+        ),
+        |row| {
+            let id = row.get(0)?;
+            let mut rows = take(&mut jobs, id).into_iter().peekable();
+            let children = state_tree(&mut rows, None);
+            if rows.next().is_some() {
+                return Err(corrupt("state jobs are not in pre-order"));
+            }
+            Ok(RuntimeState {
+                time: chrono::DateTime::from_timestamp_millis(row.get(1)?)
+                    .ok_or_else(|| corrupt("state time is out of range"))?,
+                jobs: children,
+                todos: take(&mut todos, id),
+                location: location(row.get(2)?, row.get(3)?)?,
+                host: parsed_at(row, 4)?,
+            })
+        },
+    )
+}
+
+fn assistants(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, Vec<AssistantItem>>> {
+    const ITEM: Owner =
+        Owner::Related("WHERE item IN (SELECT id FROM assistant_item WHERE message {keys})");
+    let mut replays = keyed(
+        db,
+        scope.query(
+            "SELECT item, format, model, scope, payload, binding FROM reasoning_replay \
+                     {scope}",
+            ITEM,
+        ),
+        |row| {
+            Ok(Replay {
+                provenance: Provenance {
+                    format: enum_column(row, 1)?,
+                    model: row.get(2)?,
+                    scope: parsed(row.get(3)?)?,
+                },
+                payload: parse_json(&row.get::<String>(4)?)?,
+                binding: enum_column(row, 5)?,
+            })
+        },
+    )?;
+    let mut blocks = grouped(
+        db,
+        scope.query(
+            "SELECT item, position, provider_id, text FROM assistant_block \
+                     {scope} ORDER BY item, position",
+            ITEM,
+        ),
+        |row| {
+            Ok(TextBlock {
+                id: parsed(row.get(2)?)?,
+                position: position(row.get(1)?)?,
+                text: row.get(3)?,
+            })
+        },
+    )?;
+    let mut calls = keyed(
+        db,
+        scope.query(
+            "SELECT item, call_id, name, arguments FROM tool_call {scope}",
+            ITEM,
+        ),
+        |row| {
+            let arguments = parse_json(&row.get::<String>(3)?)?;
+            ToolCall::new(row.get::<String>(1)?, row.get::<String>(2)?, arguments)
+                .map_err(|error| corrupt(error.to_string()))
+        },
+    )?;
+    let items = grouped(
+        db,
+        scope.query(
+            "SELECT message, id, position, provider_id, kind FROM assistant_item \
+                     {scope} ORDER BY message, position",
+            Owner::Column("message"),
+        ),
+        |row| {
+            let item = row.get(1)?;
+            let position = position(row.get(2)?)?;
+            let id = parsed(row.get(3)?)?;
+            Ok(match (enum_column(row, 4)?, calls.remove(&item)) {
+                (ItemKind::Text, None) => AssistantItem::Text {
+                    id,
+                    position,
+                    blocks: take(&mut blocks, item),
+                },
+                (ItemKind::Reasoning, None) => AssistantItem::Reasoning {
+                    id,
+                    position,
+                    blocks: take(&mut blocks, item),
+                    replay: replays.remove(&item),
+                },
+                (ItemKind::ToolCall, Some(call)) => AssistantItem::ToolCall { id, position, call },
+                _ => return Err(corrupt("assistant item does not match its rows")),
+            })
+        },
+    )?;
+    if !blocks.is_empty() || !replays.is_empty() || !calls.is_empty() {
+        return Err(corrupt("assistant rows belong to another item kind"));
+    }
+    Ok(items)
+}
+
+fn results(db: &Db, scope: &Scope<String>) -> DbResult<HashMap<i64, ToolResult>> {
+    let mut images = grouped(
+        db,
+        scope.query(
+            "SELECT i.result, i.blob, length(b.bytes), i.format, i.file \
+                     FROM tool_result_image i JOIN blob b ON b.sha256 = i.blob \
+                     {scope} ORDER BY i.result, i.position",
+            Owner::Column("i.result"),
+        ),
+        |row| image(row, 1),
+    )?;
+    keyed(
+        db,
+        scope.query(
+            "SELECT r.message, c.call_id, c.name, r.result, r.is_error FROM tool_result r \
+                     JOIN tool_call c ON c.item = r.call {scope}",
+            Owner::Column("r.message"),
+        ),
+        |row| {
+            Ok(ToolResult {
+                call_id: row.get(1)?,
+                name: row.get(2)?,
+                result: parse_json(&row.get::<String>(3)?)?,
+                images: take(&mut images, row.get(0)?),
+                is_error: row.get(4)?,
+            })
+        },
+    )
 }

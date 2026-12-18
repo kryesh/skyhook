@@ -1,0 +1,4 @@
+/* Icon: a drawing as wide as its size, its height by its own box's ratio. */
+.icon { flex: none; display: inline-flex; align-items: center; justify-content: center; line-height: 0; }
+.icon > svg { width: var(--icon-w); height: var(--icon-h); }
+.icon-dart { fill: var(--sk-accent); }

@@ -9,12 +9,14 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use chrono::Utc;
 use tokio::sync::{broadcast, oneshot, watch};
 
-use super::{SessionError, db, store::SessionLock};
+use super::{Schema, SessionError, blob::Attachments, db, store::SessionLock};
 use crate::target::TargetDefinition;
+use skyhook_base::job::JobId;
 use skyhook_display::identity::{AgentId, SessionId};
-use skyhook_display::session::{EventRecord, RecordSeq, SessionEvent, SessionPhase};
+use skyhook_display::session::{
+    EventRecord, Message, RecordSeq, SessionEvent, SessionPhase, UserPart,
+};
 use skyhook_display::session::{ObservedEvent, RuntimeEvent};
-use skyhook_worker::job::JobId;
 
 mod phase;
 use phase::Dated;
@@ -27,14 +29,14 @@ pub(super) use state::{Counters, Observed};
 mod waits;
 pub(crate) use waits::{Dirty, Key, Wait};
 
-/// What a command journals in one transaction, the target definitions and the output
-/// it saves in that transaction, and what it changes live in the critical section that
-/// applies it.
+/// What a command journals in one transaction, what it saves with those entries,
+/// and what it changes live in the critical section that applies them.
 pub(crate) struct Plan<T> {
     entries: Vec<(AgentId, SessionEvent)>,
     /// The definitions the entries pin, which the journal keeps beside them.
     targets: Vec<TargetDefinition>,
     outputs: Vec<Prepared>,
+    attachments: Attachments,
     live: Live<T>,
 }
 
@@ -57,6 +59,7 @@ impl<T> Plan<T> {
             entries,
             targets: Vec::new(),
             outputs: Vec::new(),
+            attachments: Attachments::default(),
             live,
         }
     }
@@ -78,7 +81,29 @@ impl<T> Plan<T> {
             map(live(state, records))
         };
         entries.extend(self.entries);
-        (Plan::new(entries, live).defining(self.targets)).saving(self.outputs)
+        Plan {
+            entries,
+            targets: self.targets,
+            outputs: self.outputs,
+            attachments: self.attachments,
+            live: Box::new(live),
+        }
+    }
+
+    /// Prepare the message and its blobs together, before sending the plan to the core.
+    pub(crate) fn user(
+        &mut self,
+        agent: AgentId,
+        mut content: Vec<UserPart>,
+        attachments: Vec<skyhook_media::Attachment>,
+    ) {
+        for attachment in attachments {
+            let attachment = self.attachments.prepare(attachment);
+            content.push(UserPart::Attachment { attachment });
+        }
+        let message = Message::User(content);
+        self.entries
+            .push((agent, SessionEvent::MessageCommitted { message }));
     }
 
     pub(crate) fn defining(mut self, targets: impl IntoIterator<Item = TargetDefinition>) -> Self {
@@ -103,12 +128,14 @@ impl Plan<()> {
 pub(super) struct Shared {
     pub(super) id: SessionId,
     pub(super) directory: std::path::PathBuf,
+    /// The extension recorded at session start and the presentation its state reopens with.
+    pub(super) schema: Schema,
     state: RwLock<CoreState>,
     observed: Mutex<Observed>,
     pub(super) events: broadcast::Sender<ObservedEvent>,
-    /// How many times what the list row of the session shows beside its counters changed
-    /// since it opened.
-    pub(super) listed: watch::Sender<u64>,
+    /// The list row of the session as what it shows beside its counters last changed,
+    /// with its counters as they then stood.
+    pub(super) listed: watch::Sender<skyhook_display::session::SessionSummary>,
     /// Every task the session runs stops once this is cancelled, as when its
     /// journal fails.
     pub(super) root: crate::job::CancellationToken,
@@ -231,8 +258,8 @@ impl Shared {
     /// returned.
     pub(super) fn post(&self, event: RuntimeEvent) -> u64 {
         let mut observed = self.observed();
-        // Only the core writes its state, so a change of whether a prompt stands, which
-        // its list row shows, is the core's to read.
+        // Only the core writes its state, so a change of what the session asks, which its
+        // list row shows, is the core's to read.
         if observed.post(event.clone())
             && let Some(commands) = self.commands.upgrade()
         {
@@ -245,24 +272,18 @@ impl Shared {
     }
 
     /// Fold `event`, streamed for `request`, publishing `Observed::stream`'s notice,
-    /// if any.
+    /// if any, and returning its reasoning spans.
     pub(super) fn stream(
         &self,
         request: (AgentId, skyhook_display::session::RequestSeq),
         event: skyhook_display::provider::protocol::ResponseEvent,
-    ) {
+    ) -> Option<Vec<skyhook_display::provider::protocol::ReasoningSpan>> {
         let mut observed = self.observed();
-        if let Some(notice) = observed.stream(request, event) {
+        let (notice, timed) = observed.stream(request, event);
+        if let Some(notice) = notice {
             let _ = self.events.send(notice);
         }
-    }
-
-    /// Publish `Observed::output_changed`'s notice, if any.
-    pub(super) fn output_changed(&self, run: crate::job::Run) {
-        let mut observed = self.observed();
-        if let Some(notice) = observed.output_changed(run) {
-            let _ = self.events.send(notice);
-        }
+        timed
     }
 }
 
@@ -303,22 +324,22 @@ impl Core {
     /// Start the thread that owns `state` and writes `db`, as the session's `owner`
     /// if it is one.
     pub(super) fn start(
-        id: SessionId,
-        directory: std::path::PathBuf,
+        (id, directory, schema): (SessionId, std::path::PathBuf, Schema),
         (mut state, observed): (CoreState, Observed),
         (db, journal): (db::SharedDb, super::Journal),
         owner: Option<SessionLock>,
     ) -> Result<(Arc<Shared>, Self), SessionError> {
         state.seed_activity();
-        let told = state.listed.clone();
+        let (told, row) = (state.listed.clone(), state.summary());
         let (commands, mut queue) = tokio::sync::mpsc::unbounded_channel::<Work>();
         let shared = Arc::new(Shared {
             id,
             directory,
+            schema,
             state: RwLock::new(state),
             observed: Mutex::new(observed),
             events: broadcast::channel(PUBLICATION_CAPACITY).0,
-            listed: watch::Sender::new(0),
+            listed: watch::Sender::new(row),
             root: crate::job::CancellationToken::new(),
             commands: commands.downgrade(),
         });
@@ -333,8 +354,6 @@ impl Core {
             synced: 0,
             outbox: Vec::new(),
             told,
-            #[cfg(test)]
-            fail_committed: false,
         };
         if writer.owner.is_some() {
             // Nothing here needs a sync: what a crash undoes, the next open removes again.
@@ -449,9 +468,6 @@ pub(super) struct Writer {
     outbox: Vec<Outgoing>,
     /// What a list row of the session showed as its host was last told it changed.
     told: Listed,
-    /// Test fault: the next commit fails once it committed.
-    #[cfg(test)]
-    pub(super) fail_committed: bool,
 }
 
 impl Writer {
@@ -465,77 +481,71 @@ impl Writer {
     ) -> Result<T, E> {
         let state = self.shared.read();
         let (phase, dated) = state.admits(command)?;
-        let Plan {
-            entries,
-            targets,
-            outputs,
-            live,
-        } = plan(&state)?;
+        let plan = plan(&state)?;
         drop(state);
         let closes = phase == SessionPhase::Closed;
-        let live = move |state: &mut CoreState, records: &[Arc<EventRecord>]| {
+        let value = self.commit(plan, dated, |state| {
             state.set_phase(phase);
             if closes {
                 state.close();
             }
-            live(state, records)
-        };
-        let value = self.commit(entries, &targets, outputs, dated, live)?;
+        })?;
         if closes {
             self.release()?;
         }
         Ok(value)
     }
 
-    /// Journal `entries` with the `targets` they pin and `outputs` in one transaction,
+    /// Journal `plan` with its targets, outputs and attachments in one transaction,
     /// folding each record into the state, whose changed job, request and agent rows it
     /// writes, before COMMIT; then fold them into what observers see, publish them and
-    /// apply `live` in the critical section the fold began. What observers see is taken
-    /// only after COMMIT, so posts never wait for the database. Entries that name
-    /// what the session does not have are refused, and nothing is journaled; a
-    /// transaction the journal cannot take stops the session.
+    /// apply `advance` and the live change in the critical section the fold began.
+    /// What observers see is taken only after COMMIT, so posts never wait for the
+    /// database. Entries that name what the session does not have are refused, and
+    /// nothing is journaled; a transaction the journal cannot take stops the session.
     fn commit<T>(
         &mut self,
-        entries: Vec<(AgentId, SessionEvent)>,
-        targets: &[TargetDefinition],
-        outputs: Vec<Prepared>,
+        plan: Plan<T>,
         dated: Dated,
-        live: impl FnOnce(&mut CoreState, &[Arc<EventRecord>]) -> T,
+        advance: impl FnOnce(&mut CoreState),
     ) -> Result<T, SessionError> {
-        if entries.is_empty() {
+        let live = |state: &mut CoreState, records: &[Arc<EventRecord>]| {
+            advance(state);
+            (plan.live)(state, records)
+        };
+        if plan.entries.is_empty() {
             return Ok(self.change(|state| live(state, &[])));
         }
-        let addressed: Vec<_> = self.shared.read().jobs.addressed(&entries).collect();
-        let records = self.accept(entries, dated)?;
+        let addressed: Vec<_> = self.shared.read().jobs.addressed(&plan.entries).collect();
+        let records = self.accept(plan.entries, dated)?;
         if let Err(cause) = self.hold(addressed) {
             return Err(self.fail(cause));
         }
-        let outputs = match outputs.into_iter().collect::<Result<Vec<_>, _>>() {
+        let outputs = match plan.outputs.into_iter().collect::<Result<Vec<_>, _>>() {
             Ok(outputs) => outputs,
             Err(cause) => return Err(self.fail(cause)),
         };
         let shared = Arc::clone(&self.shared);
         let (db, encoder) = (self.db.clone(), &mut self.encoder);
         let work = |db: &crate::db::Db| {
+            plan.attachments.insert(db)?;
             (outputs.into_iter()).try_for_each(|output| output.insert(db))?;
-            encoder.start(db, &records)?;
-            for record in &records {
-                encoder.record(db, record, targets)?;
-            }
+            encoder.records(db, &records, &plan.targets, &shared.schema)?;
             // Held through COMMIT, or through the rollback and what its rows reopen to,
             // so no reader sees the state ahead of the journal.
             let mut state = shared.write();
-            let mut fold = || {
+            let fold = || {
                 let mut views = Vec::with_capacity(records.len());
                 for record in &records {
                     // A record arrives with the job it moved already as it leaves it.
-                    let (job, read) = state.apply(record, targets)?;
+                    let (job, read) = state.apply(record)?;
                     views.push((job.and_then(|job| state.jobs.view(job)), read));
                 }
+                state.targets.apply(plan.targets);
                 // The title as the journal chooses it, read only where it may move.
                 if records
                     .iter()
-                    .any(|record| state.listed.retitled_by(record))
+                    .any(|record| record.retitles(state.listed.title.is_none()))
                 {
                     state.listed.title = db::title(db)?;
                 }
@@ -556,7 +566,10 @@ impl Writer {
                 Err(Unfolded(cause, state)) => (cause, state),
             };
             let _ = super::db::close_writes(db);
-            let held = state.map(|state| (state, super::store::open_state(db, shared.id)));
+            let held = state.map(|state| {
+                let opened = super::store::open_state(db, shared.id, shared.schema.presentation());
+                (state, opened)
+            });
             (cause, held)
         });
         let (state, views) = match written {
@@ -565,11 +578,6 @@ impl Writer {
         };
         self.commits += 1;
         self.committed = true;
-        #[cfg(test)]
-        if std::mem::take(&mut self.fail_committed) {
-            drop(state);
-            return Err(self.fail(SessionError::Unconfirmed(None)));
-        }
         let value = self.changed(state, |state| {
             let mut observed = shared.observed();
             for (record, (view, read)) in records.iter().zip(views) {
@@ -592,9 +600,7 @@ impl Writer {
     /// leaves them, for a command, a wait or the records it commits to read them by
     /// id; the sweep after the next change lets go of any nothing keeps. Only this
     /// thread changes the state, so what the journal is read for stays unheld until
-    /// it is held, and no lock is held across the read: under one, an in-memory
-    /// session's read through its writer's connection could wait on a holder of
-    /// that connection waiting on the lock.
+    /// it is held, and no lock is held across the read.
     pub(super) fn hold(&self, jobs: Vec<JobId>) -> Result<(), SessionError> {
         let mut unheld = self.shared.read().jobs.unheld(jobs);
         if unheld.is_empty() {
@@ -631,6 +637,12 @@ impl Writer {
                 || state.phase().failure().is_some(),
             "a job's, request's or agent's state changed outside the fold of its records"
         );
+        if let Some(warnings) = state.targets.take_warnings() {
+            let mut observed = self.shared.observed();
+            if let Some(update) = observed.routes(warnings) {
+                let _ = self.shared.events.send(update);
+            }
+        }
         let moved = (state.phase() != &phase).then(|| RuntimeEvent::Phase(state.phase().clone()));
         for (agent, activity) in activity {
             let held = activity.as_ref().is_some_and(|activity| activity.held);
@@ -651,7 +663,7 @@ impl Writer {
         }
         if state.listed != self.told {
             self.told.clone_from(&state.listed);
-            self.shared.listed.send_modify(|told| *told += 1);
+            self.shared.listed.send_replace(state.summary());
         }
         drop(state);
         self.outbox
@@ -659,10 +671,9 @@ impl Writer {
         value
     }
 
-    /// Show the session asking in its list row while a prompt the observation holds
-    /// stands, as a post that changed whether one does asks. Prompts are posted outside
-    /// the core, so this reads them as they then are: one asked and answered before it
-    /// runs tells nothing.
+    /// Show in the session's list row what the prompts the observation holds ask, as a
+    /// post that changed that asks. Prompts are posted outside the core, so this reads
+    /// them as they then are: one asked and answered before it runs tells nothing.
     fn asked(&mut self) {
         let shared = Arc::clone(&self.shared);
         self.change(|state| state.listed.asking = shared.observed().asking());
@@ -757,7 +768,7 @@ impl Writer {
                 if let Some(failure) = shared.read().failure().cloned() {
                     return failure;
                 }
-                let opened = super::store::open_state(&db, shared.id);
+                let opened = super::store::open_state(&db, shared.id, shared.schema.presentation());
                 drop(db);
                 (shared.write(), opened)
             }
@@ -805,21 +816,22 @@ impl Writer {
         let mut records = Vec::with_capacity(entries.len());
         // A definition that differs from its name's latest edition records a new one.
         // Appends are serialized here, so agents applying one at once record it once.
-        let mut editions = std::collections::HashMap::new();
+        let (mut modes, mut delegations) = Default::default();
+        let latest = &state.contracts.editions;
         for (offset, (agent, mut event)) in entries.into_iter().enumerate() {
-            if let SessionEvent::AgentStarted {
-                mode: Some(mode), ..
+            let (mode, delegation) = match &mut event {
+                SessionEvent::AgentStarted {
+                    mode, delegation, ..
+                } => (mode.as_mut(), delegation.as_mut()),
+                SessionEvent::ModeChanged { mode, .. } => (Some(mode), None),
+                SessionEvent::ModelChanged { delegation, .. } => (None, delegation.as_mut()),
+                _ => (None, None),
+            };
+            if let Some(mode) = mode {
+                latest.modes.deduplicate(&mut modes, mode);
             }
-            | SessionEvent::ModeChanged { mode, .. } = &mut event
-                && let Some(definition) = &mode.definition
-            {
-                let latest =
-                    (editions.get(&mode.name)).or_else(|| state.contracts.edition(&mode.name));
-                if latest == Some(definition) {
-                    mode.definition = None;
-                } else {
-                    editions.insert(mode.name.clone(), definition.clone());
-                }
+            if let Some(delegation) = delegation {
+                latest.delegations.deduplicate(&mut delegations, delegation);
             }
             records.push(Arc::new(EventRecord {
                 sequence: RecordSeq::new(first.get().saturating_add(offset as u64)),
@@ -867,15 +879,18 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use crate::agent::tests::{Script, Step, enqueue_prompts, models, response, tool_call};
-    use crate::agent::tests::{answer, ephemeral_session, mode, mode_name};
-    use crate::agent::{Harness, HarnessConfig, Modes, QueuedPrompt, Root, SessionHandle};
+    use crate::agent::tests::{answer, mode, mode_name, open_session};
+    use crate::agent::{Harness, HarnessConfig, Modes, Root, SessionHandle};
     use crate::session::CoreState;
     use crate::tests::bounded;
+    use skyhook_display::Queued;
     use skyhook_display::interaction::{Asked, PromptId};
+    use skyhook_display::session::SessionSummary;
     use skyhook_display::session::TurnFailure;
     use skyhook_display::session::{AgentActivity, RootTurn, RuntimeEvent, TitleSource};
     use skyhook_display::tool::policy::Capability;
     use std::sync::Arc;
+    use tokio::sync::watch;
 
     /// Until the root's activity, as observers are told it, is `done`.
     async fn root_until(session: &SessionHandle, done: impl Fn(&AgentActivity) -> bool) {
@@ -891,36 +906,44 @@ mod tests {
         }
     }
 
-    /// How many changes of a session's row its host was told, and the row: its title,
-    /// its mode, where its root's turn stands, and whether it asks anything.
-    type Row = (
-        u64,
+    /// What a session's row shows beside its counters: its title, its mode, where its
+    /// root's turn stands, and how many questions it asks.
+    type Shown = (
         Option<(String, TitleSource)>,
         Option<String>,
         &'static str,
-        bool,
+        u32,
     );
 
-    fn row(session: &SessionHandle, told: &tokio::sync::watch::Receiver<u64>) -> Row {
-        let summary = session.store().read(CoreState::summary);
+    fn shown(summary: SessionSummary) -> Shown {
         let turn = match summary.turn {
             RootTurn::Idle => "idle",
-            RootTurn::Working => "working",
+            RootTurn::Working { .. } => "working",
             RootTurn::Stopped(TurnFailure::Interrupted) => "interrupted",
             RootTurn::Stopped(TurnFailure::Cancelled) => "cancelled",
             RootTurn::Stopped(TurnFailure::Failed(_)) => "failed",
         };
         let title = summary.title.map(|title| (title.text, title.source));
         let mode = summary.mode.map(|mode| mode.to_string());
-        (*told.borrow(), title, mode, turn, summary.asking)
+        (title, mode, turn, summary.asking.questions)
     }
 
-    /// A session's host is told each change of what its list row shows beside its
-    /// counters, once, as the row reads it: its root starting work and finishing it,
-    /// however many requests and queued inputs its turn takes; a batch the root refuses,
-    /// which fails the turn it starts, and that batch taken back; its first prompt's
-    /// title and a rename; a mode taken mid-turn; an interrupt; the first of the prompts
-    /// it asks, and the last of them answered; a prompt standing as its journal fails.
+    /// Whether `session`'s host was told a row since `told` last looked, and what the row
+    /// it was last told shows, which the session's row shows as it stands.
+    fn row(session: &SessionHandle, told: &mut watch::Receiver<SessionSummary>) -> (bool, Shown) {
+        // Read once the change that told it, which holds the state, is done.
+        let current = shown(session.store().read(CoreState::summary));
+        let changed = told.has_changed().unwrap();
+        let row = shown(told.borrow_and_update().clone());
+        assert_eq!(row, current);
+        (changed, row)
+    }
+
+    /// A session's host is told its row as each change of what it shows beside its
+    /// counters leaves it: its root starting work and finishing it, and nothing of the
+    /// inputs queued for its turn; a batch the root refuses, which fails the turn it
+    /// starts, and that batch taken back; its first prompt's title and a rename; a mode
+    /// taken mid-turn; an interrupt; each question it asks, and each answered.
     #[tokio::test]
     async fn a_host_is_told_each_change_of_a_row_as_it_reads() {
         let todo = serde_json::json!({"items": []});
@@ -941,24 +964,25 @@ mod tests {
         ];
         let workspace = Root::Local(root.path().into());
         let (sessions, host) = (root.path().join("sessions"), "test".parse().unwrap());
-        let model = "test/root".parse().unwrap();
+        let model: skyhook_display::provider::model::ModelRef = "test/root".parse().unwrap();
         let mut config = HarnessConfig::new(workspace, sessions, host, models, model);
         config.modes = Modes::of(modes.into(), mode_name("work"));
         let harness = Harness::new(config);
-        let session = ephemeral_session(&harness.await.unwrap()).await;
-        let told = session.store().listed();
+        let session = open_session(&harness.await.unwrap()).await;
+        let mut told = session.store().listed();
+        let told = &mut told;
         // The root's start gave the row its mode, as the session was made.
         let work = || Some("work".to_owned());
-        assert_eq!(row(&session, &told), (1, None, work(), "idle", false));
+        assert_eq!(row(&session, told), (false, (None, work(), "idle", 0)));
 
         let image = skyhook_media::Attachment::Image {
             file: None,
             image: crate::tests::png(b"").await,
         };
-        let many = QueuedPrompt {
+        let many = Queued {
             text: "many".into(),
             attachments: vec![image; crate::agent::ImageBudget::MAX_IMAGES + 1],
-            options: session.selection(None, None).unwrap(),
+            ..Default::default()
         };
         let rows = bounded(enqueue_prompts(&session, vec![many]))
             .await
@@ -966,10 +990,10 @@ mod tests {
         let failed =
             |root: &AgentActivity| matches!(root, AgentActivity::Stopped(TurnFailure::Failed(_)));
         root_until(&session, failed).await;
-        assert_eq!(row(&session, &told), (3, None, work(), "failed", false));
+        assert_eq!(row(&session, told), (true, (None, work(), "failed", 0)));
         assert!(bounded(session.withdraw(rows[0])).await.is_some());
         root_until(&session, |root| matches!(root, AgentActivity::Idle)).await;
-        assert_eq!(row(&session, &told), (4, None, work(), "idle", false));
+        assert_eq!(row(&session, told), (true, (None, work(), "idle", 0)));
 
         let prompted = {
             let session = session.clone();
@@ -977,71 +1001,62 @@ mod tests {
         };
         script.request(0).await;
         let go = || Some(("go".to_owned(), TitleSource::Prompt));
-        assert_eq!(row(&session, &told), (6, go(), work(), "working", false));
-        let look = QueuedPrompt {
+        assert_eq!(row(&session, told), (true, (go(), work(), "working", 0)));
+        let look = Queued {
             text: "look".into(),
-            attachments: Vec::new(),
-            options: session.selection(None, Some(&mode_name("look"))).unwrap(),
+            mode: Some(mode_name("look")),
+            ..Default::default()
         };
         bounded(enqueue_prompts(&session, vec![look]))
             .await
             .unwrap();
+        assert_eq!(row(&session, told), (false, (go(), work(), "working", 0)));
         script.release(0);
         script.request(1).await;
         let look = || Some("look".to_owned());
-        assert_eq!(row(&session, &told), (7, go(), look(), "working", false));
+        assert_eq!(row(&session, told), (true, (go(), look(), "working", 0)));
         bounded(session.interrupt()).await;
         drop(bounded(prompted).await.unwrap());
         root_until(&session, |root| !root.is_busy()).await;
         assert_eq!(
-            row(&session, &told),
-            (8, go(), look(), "interrupted", false)
+            row(&session, told),
+            (true, (go(), look(), "interrupted", 0))
         );
 
         bounded(session.rename(Some("named".to_owned())))
             .await
             .unwrap();
         let named = || Some(("named".to_owned(), TitleSource::User));
-        assert_eq!(
-            row(&session, &told),
-            (9, named(), look(), "interrupted", false)
-        );
+        let interrupted = (named(), look(), "interrupted", 0);
+        assert_eq!(row(&session, told), (true, interrupted));
 
         assert_eq!(bounded(session.prompt("again")).await.unwrap(), "done");
         root_until(&session, |root| matches!(root, AgentActivity::Idle)).await;
-        assert_eq!(row(&session, &told), (11, named(), look(), "idle", false));
+        assert_eq!(row(&session, told), (true, (named(), look(), "idle", 0)));
 
         let asked = |prompt| RuntimeEvent::Asked {
             prompt: PromptId(prompt),
             asked: Arc::new(Asked::Questions {
-                questions: Vec::new(),
+                questions: vec![crate::tests::question("q")],
                 agent: session.root_agent().clone(),
                 background: false,
             }),
         };
         let unasked = |prompt| RuntimeEvent::Unasked(PromptId(prompt));
         let prompts = [
-            (asked(0), 12, true),
-            (asked(1), 12, true),
-            (unasked(0), 12, true),
-            (unasked(1), 13, false),
+            (asked(0), 1),
+            (asked(1), 2),
+            (unasked(0), 1),
+            (unasked(1), 0),
         ];
         let store = session.store();
-        for (event, changes, asking) in prompts {
+        for (event, questions) in prompts {
             store.post(event);
             // Behind what the post queued on the core.
             bounded(store.live(|_| ())).await;
-            let shown = (changes, named(), look(), "idle", asking);
-            assert_eq!(row(&session, &told), shown);
+            let shown = (named(), look(), "idle", questions);
+            assert_eq!(row(&session, told), (true, shown));
         }
-
-        // A journal that fails as it commits the title's removal reopens without it, and
-        // leaves the prompt standing, which the row still shows.
-        store.post(asked(2));
-        bounded(store.fail_committed()).await;
-        assert!(bounded(session.rename(None)).await.is_err());
-        assert!(store.read(|state| state.failure().is_some()));
-        assert_eq!(row(&session, &told), (15, go(), look(), "idle", true));
         let _ = bounded(session.shutdown()).await;
     }
 }

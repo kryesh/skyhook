@@ -1,9 +1,10 @@
 //! A viewer's stream of its session's updates, taken in this process.
 use super::Viewer;
+use crate::display::subscription;
 use crate::display::{Observation, Updates as Stream};
 use crate::session::{self, Responses};
 use skyhook_display::identity::AgentId;
-use skyhook_display::session::{ObservedEvent, RequestSeq, RuntimeEvent};
+use skyhook_display::session::{ObservedEvent, RequestSeq, RuntimeEvent, SessionPhase};
 use skyhook_display::{Closure, Missed, Refusal, Streamed, Update};
 use std::collections::{HashSet, VecDeque};
 use tokio::sync::{
@@ -95,21 +96,13 @@ impl Updates {
             let Published::Following(published) = &mut self.published else {
                 return Err(Missed::Lagged);
             };
-            let ending = async {
-                let ended = self.ending.wait_for(Option::is_some).await;
-                match ended.map(|closure| *closure) {
-                    Ok(closure) => closure,
-                    // The instance is gone, its journal closing with it.
-                    Err(_) => std::future::pending().await,
-                }
-            };
             let published = tokio::select! {
-                Some(closure) = ending => return Err(Missed::Closed(closure)),
+                missed = subscription::ending(&mut self.ending) => return Err(missed),
                 published = published.recv() => published,
             };
             match published {
                 Ok(event) => self.backlog.push(event),
-                Err(RecvError::Closed) => return Err(self.closed()),
+                Err(RecvError::Closed) => return Err(subscription::closed(&self.ending)),
                 Err(RecvError::Lagged(_)) => return Err(self.lose()),
             }
         }
@@ -126,6 +119,11 @@ impl Updates {
             let Some(event) = self.backlog.queue.pop_front() else {
                 return Ok(None);
             };
+            // A failure replaces the session's state with what reopening shows, which no
+            // update carries: what the viewer holds follows the session no more.
+            if let RuntimeEvent::Phase(SessionPhase::Failed(_)) = event.event {
+                return Err(self.lose());
+            }
             if let Some(update) = self.present(event) {
                 return Ok(Some(update));
             }
@@ -163,16 +161,10 @@ impl Updates {
                 Err(TryRecvError::Empty) => return Ok(()),
                 // What it published before closing is still yielded.
                 Err(TryRecvError::Closed) if !self.backlog.queue.is_empty() => return Ok(()),
-                Err(TryRecvError::Closed) => return Err(self.closed()),
+                Err(TryRecvError::Closed) => return Err(subscription::closed(&self.ending)),
                 Err(TryRecvError::Lagged(_)) => return Err(self.lose()),
             }
         }
-    }
-
-    /// The session publishes no more: its instance closed, for the reason it was told,
-    /// or as one nobody viewed.
-    fn closed(&self) -> Missed {
-        Missed::Closed(self.ending.borrow().unwrap_or(Closure::Stopped))
     }
 
     fn lose(&mut self) -> Missed {
@@ -439,9 +431,77 @@ mod tests {
             fold(&mut observed.snapshot, read);
             let fresh = fresh.get(&key).map(|response| response.blocks().to_vec());
             assert_eq!(blocks(&observed.snapshot.views), fresh, "failure {failure}");
-            taken(&mut observed);
-            assert_eq!(blocks(&observed.snapshot.views), fresh, "failure {failure}");
+            // What a failed session's viewer holds past its failure is
+            // `a_viewer_of_a_failed_session_holds_what_observing_it_afresh_does`'s.
+            if !failure {
+                taken(&mut observed);
+                assert_eq!(blocks(&observed.snapshot.views), fresh);
+            }
         }
+    }
+
+    /// A journal failure replaces the session's state with what reopening shows, which
+    /// no update carries, here a record its failing commit made durable and none of the
+    /// response the viewer read before it: a viewer that applies what its stream yields, observing
+    /// again where it is told it lagged, holds what observing the session afresh does.
+    #[tokio::test]
+    async fn a_viewer_of_a_failed_session_holds_what_observing_it_afresh_does() {
+        use crate::session::tests::{attempt, profile, requested};
+        use skyhook_display::session::{ModelPurpose, SessionEvent};
+        let root = tempfile::tempdir().unwrap();
+        let viewer = new(&sessions(root.path())).await;
+        let agent = viewer.facts().root.clone();
+        let (session, store) = (viewer.session(), viewer.session().store());
+        let journal = async |event| store.append(agent.clone(), event).await.unwrap();
+        let context = crate::tests::model_context(ModelPurpose::Agent, profile());
+        let context = journal(SessionEvent::ModelContext { context }).await;
+        let request = journal(requested(context.sequence))
+            .await
+            .sequence
+            .request();
+        journal(attempt(request, 1)).await;
+        let mut observed = viewer.observe().await.unwrap();
+        observed.updates.watch(Some(&agent));
+        stream_into(&viewer, request, "abc");
+        assert_eq!(held(&mut observed), [Some("abc".to_owned())]);
+        let refused = crate::session::tests::refuse(store, "BEFORE INSERT ON entry");
+        let noted = session.record_status(agent.clone(), "noted".into());
+        assert!(noted.await.is_err());
+        drop(refused);
+        loop {
+            match observed.updates.try_recv() {
+                Ok(Some(update)) => drop(fold(&mut observed.snapshot, update)),
+                Ok(None) => break,
+                Err(Missed::Lagged) => {
+                    observed = viewer.observe().await.unwrap();
+                    observed.updates.watch(Some(&agent));
+                }
+                Err(missed) => panic!("the stream ended: {missed:?}"),
+            }
+        }
+        let shown = |snapshot: &ObservationSnapshot| {
+            let ObservationSnapshot {
+                phase,
+                revision,
+                applied,
+                last_activity,
+                requests,
+                views,
+                ..
+            } = snapshot.clone();
+            (
+                phase,
+                revision,
+                applied,
+                last_activity,
+                requests,
+                views.entries,
+                views.responses,
+            )
+        };
+        let fresh = viewer.observe().await.unwrap().snapshot;
+        assert!(fresh.phase.failure().is_some());
+        assert_eq!(shown(&observed.snapshot), shown(&fresh));
     }
 
     /// What a long response costs a viewer that reads every delta of it grows with

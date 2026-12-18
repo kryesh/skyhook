@@ -1,0 +1,4 @@
+/* SettingsPane */
+.settings-pane { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.settings-pane > .notice { margin: 0 10px; width: auto; }
+.settings-pane-rows { min-width: 0; display: flex; flex-direction: column; padding: 0 10px 16px; }

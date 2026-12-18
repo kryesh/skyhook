@@ -73,13 +73,25 @@ pub fn detect(input: impl Read) -> io::Result<Detection> {
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn parse_text(text: &str) -> Option<Value> {
     match detect(text.as_bytes()).ok()? {
-        Detection::Object | Detection::Array => serde_json::from_str(text).ok(),
         Detection::Sequence => serde_json::Deserializer::from_str(text)
             .into_iter::<Value>()
             .collect::<Result<Vec<_>, _>>()
             .ok()
             .map(Value::Array),
-        Detection::NotJson | Detection::InexactNumber | Detection::DuplicateKey => None,
+        detection => contained(detection, text),
+    }
+}
+
+/// The one object or array `text` holds under the detection rules, as written: none when
+/// it stays text, or holds a sequence.
+pub fn container(text: &str) -> Option<Value> {
+    contained(detect(text.as_bytes()).ok()?, text)
+}
+
+fn contained(detection: Detection, text: &str) -> Option<Value> {
+    match detection {
+        Detection::Object | Detection::Array => serde_json::from_str(text).ok(),
+        _ => None,
     }
 }
 

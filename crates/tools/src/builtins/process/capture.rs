@@ -1,9 +1,10 @@
 use crate::{
     error::CallError,
-    output::{AsyncOutput, CaptureFile, FinishedOutput, PendingOutput, TextCaptureField},
+    output::{AsyncOutput, FinishedOutput, PendingOutput, TextCaptureField},
     spec::Call,
 };
-use skyhook_worker::diagnostic::{Failure, Operation, Subject};
+use skyhook_base::failure::Failure;
+use skyhook_base::failure::{Operation, Subject};
 use skyhook_worker::op::{self, StreamRest};
 
 /// One stream's text as its target sends it. The shared writer retains
@@ -66,10 +67,7 @@ impl Capture {
         let finished = self.writer.finish_nonempty().await.map_err(failed)?;
         Ok(match rest {
             StreamRest::None => (finished, None),
-            StreamRest::Spilled(stream) => {
-                let file = CaptureFile::Written(stream);
-                (finished.map(|capture| capture.in_file(file)), None)
-            }
+            StreamRest::Spilled(file) => (finished.map(|capture| capture.in_file(file)), None),
             StreamRest::Lost(fault) => {
                 let lost = Failure::at(Operation::WriteCapture, stream, fault);
                 (finished, Some(lost))

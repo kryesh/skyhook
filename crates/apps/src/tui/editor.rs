@@ -3,7 +3,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
 use unicode_segmentation::GraphemeCursor;
 
 use std::{collections::VecDeque, ops::Range};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 pub(super) const HISTORY_LIMIT: usize = 100;
 
@@ -195,10 +195,8 @@ pub trait TextField {
                 self.erase(cursor..end)
             }
             Edit::Insert(c) => {
-                let mut bytes = [0; 4];
-                let changed = self.insert(c.encode_utf8(&mut bytes)).text_changed();
-                bytes.zeroize();
-                changed
+                let mut bytes = Zeroizing::new([0; 4]);
+                self.insert(c.encode_utf8(&mut bytes[..])).text_changed()
             }
             Edit::Undo => self.step_history(false),
             Edit::Redo => self.step_history(true),
@@ -261,11 +259,11 @@ pub trait TextField {
 /// allocation. This covers its own buffers, not copies callers make from them
 /// (layout, expansion, sending), the allocator's, or the terminal's.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(super) struct SensitiveText(String);
+pub(super) struct SensitiveText(Zeroizing<String>);
 
 impl From<String> for SensitiveText {
     fn from(text: String) -> Self {
-        Self(text)
+        Self(text.into())
     }
 }
 
@@ -284,7 +282,7 @@ impl SensitiveText {
         let new_len = self.0.len() - range.len() + replacement.len();
         if new_len > self.0.capacity() {
             // Allocate before copying any secret bytes; the old owner wipes on replacement.
-            let mut next = Self(String::with_capacity(new_len));
+            let mut next = Self::from(String::with_capacity(new_len));
             next.0.push_str(&self.0[..range.start]);
             next.0.push_str(replacement);
             next.0.push_str(&self.0[range.end..]);
@@ -294,27 +292,6 @@ impl SensitiveText {
         }
         true
     }
-}
-
-impl Drop for SensitiveText {
-    fn drop(&mut self) {
-        // Fill spare capacity without growth, so the whole allocation is wiped
-        // (including bytes retired by an in-place deletion) and tests can inspect it.
-        while self.0.len() < self.0.capacity() {
-            self.0.push('\0');
-        }
-        self.0.as_mut_str().zeroize();
-        #[cfg(test)]
-        if !self.0.is_empty() {
-            assert!(self.0.bytes().all(|byte| byte == 0));
-            WIPES.with_borrow_mut(|wipes| wipes.push(self.0.len()));
-        }
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static WIPES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone, Default)]
@@ -424,22 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_text_wipes_every_retired_allocation() {
-        let take_wipes = || WIPES.with_borrow_mut(std::mem::take);
-        let mut editor = Editor::default();
-        editor.set("old".into());
-        take_wipes();
-        editor.set("secret that will be deleted".into());
-        assert_eq!(take_wipes(), [3], "replaced text is wiped");
-        let capacity = editor.text.0.capacity();
-        editor.insert(&"q".repeat(capacity + 1));
-        assert_eq!(take_wipes(), [capacity], "growth wipes the old allocation");
-        let grown = editor.text.0.capacity();
-        drop(editor);
-        assert!(take_wipes().contains(&grown), "drop wipes full capacity");
-    }
-
-    #[test]
     fn editor_effects_distinguish_changes_navigation_and_boundary_noops() {
         let mut editor = Editor::default();
         assert_eq!(
@@ -463,6 +424,14 @@ mod tests {
         press(&mut editor, KeyCode::Left, M::SHIFT);
         assert!(editor.insert("界").text_changed());
         assert_eq!(editor.text(), "a界");
+        // A longer replacement preserves both sides and can be undone.
+        editor.set("aé界".into());
+        press(&mut editor, KeyCode::Left, M::NONE);
+        press(&mut editor, KeyCode::Left, M::SHIFT);
+        editor.insert("👩‍💻");
+        assert_eq!(editor.text(), "a👩‍💻界");
+        undo(&mut editor);
+        assert_eq!(editor.text(), "aé界");
         // Deletion and undo keep whole graphemes.
         let mut e = Editor::default();
         e.insert("a👩‍💻é");

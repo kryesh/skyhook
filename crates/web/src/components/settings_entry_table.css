@@ -1,0 +1,11 @@
+/* SettingsEntryTable */
+.settings-entry-table {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 2px;
+  font-family: var(--sk-font-body); font-size: var(--sk-text-small); line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.settings-entry-table-plus { display: flex; }
+.settings-entry-table-rows { display: grid; }
+.settings-entry-table-none {
+  display: flex; align-items: center; min-height: var(--sk-h-table); padding: 0 10px; border-top: 1px solid var(--sk-hairline);
+  border-bottom: 1px solid var(--sk-hairline); color: var(--sk-ink-muted);
+}

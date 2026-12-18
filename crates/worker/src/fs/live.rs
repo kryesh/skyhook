@@ -65,6 +65,15 @@ fn own(path: &Path) -> io::Result<Option<(Identity, u64)>> {
     Ok((!metadata.is_symlink()).then_some((identity, metadata.nlink())))
 }
 
+/// The identity of the regular file `path` names itself, or none when it names anything
+/// else, a link included: one lookup, which opens nothing.
+#[cfg(unix)]
+pub(crate) fn regular(path: &Path) -> io::Result<Option<Identity>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok(metadata.is_file().then(|| (metadata.dev(), metadata.ino())))
+}
+
 /// The identity of the open `file`.
 #[cfg(unix)]
 pub(crate) fn identity(file: &File) -> io::Result<Identity> {
@@ -79,6 +88,15 @@ pub(crate) fn identity(file: &File) -> io::Result<Identity> {
 fn identify(path: &Path) -> io::Result<Identity> {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
     information(&without_access(path, FILE_FLAG_BACKUP_SEMANTICS)?).map(|found| key(&found))
+}
+
+/// As on Unix; its kind is judged before a handle opens, which a socket would refuse.
+#[cfg(windows)]
+pub(crate) fn regular(path: &Path) -> io::Result<Option<Identity>> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    Ok(own(path)?.map(|(identity, _)| identity))
 }
 
 #[cfg(windows)]
@@ -266,6 +284,16 @@ impl Registry {
         Hold(file)
     }
 
+    /// `file`, a descriptor of the file `probe` reaches, unless that is one of the open
+    /// databases' files: then it is parked, never closed, and none is returned.
+    pub(crate) fn admit(&mut self, probe: &Probe, file: std::fs::File) -> Option<std::fs::File> {
+        if !self.holds(probe) {
+            return Some(file);
+        }
+        self.park(probe, file);
+        None
+    }
+
     /// Keep `file`, a descriptor of the file `probe` reaches, open until the database
     /// whose file it is closes. With the file's identity known, only the database owning
     /// it qualifies, so one that took the probed name meanwhile never takes over another
@@ -308,8 +336,8 @@ impl Drop for Hold {
     }
 }
 
-/// A tree being removed; dropping it, outside the lock, ends the reservation.
-pub(crate) struct Reservation(PathBuf);
+/// A tree being removed or moved; dropping it, outside the lock, ends the reservation.
+pub struct Reservation(PathBuf);
 
 impl Drop for Reservation {
     fn drop(&mut self) {
@@ -390,6 +418,12 @@ impl Drop for Held {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(target_os = "linux")]
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
     use super::*;
 
     /// Whether a handle still holds `file` once its last one closed or `timeout` passed.
@@ -447,12 +481,37 @@ pub(crate) mod tests {
         assert!(!held(&link));
     }
 
+    /// A thread that swaps the names `a` and `b` until `stop`.
+    #[cfg(target_os = "linux")]
+    fn swapping(a: &Path, b: &Path, stop: &Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let text = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let (a, b, stop) = (text(a), text(b), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                // musl need not export renameat2. Pass integers at syscall word width.
+                let cwd = libc::c_long::from(libc::AT_FDCWD);
+                // SAFETY: both names are NUL-terminated and live across the call.
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        cwd,
+                        a.as_ptr(),
+                        cwd,
+                        b.as_ptr(),
+                        libc::c_ulong::from(libc::RENAME_EXCHANGE),
+                    )
+                };
+                assert_eq!(result, 0, "{}", io::Error::last_os_error());
+            }
+        })
+    }
+
     /// A name swapped back and forth between a plain file and a symbolic link to a live
     /// database is held whenever a probe of it reaches the database.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_name_renamed_onto_a_link_to_a_database_is_held_whenever_it_reaches_it() {
-        use std::os::unix::ffi::OsStrExt as _;
         let root = tempfile::tempdir().unwrap();
         let database = root.path().join("live.db");
         std::fs::write(&database, b"").unwrap();
@@ -460,35 +519,79 @@ pub(crate) mod tests {
         let (name, swap) = (root.path().join("name"), root.path().join("swap"));
         std::fs::write(&name, b"").unwrap();
         std::os::unix::fs::symlink(&database, &swap).unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let swapper = {
-            let text = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-            let (name, swap, stop) = (text(&name), text(&swap), stop.clone());
-            std::thread::spawn(move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    // SAFETY: both paths are NUL-terminated and live across the call.
-                    let swapped = unsafe {
-                        libc::renameat2(
-                            libc::AT_FDCWD,
-                            name.as_ptr(),
-                            libc::AT_FDCWD,
-                            swap.as_ptr(),
-                            libc::RENAME_EXCHANGE,
-                        )
-                    };
-                    assert_eq!(swapped, 0, "{}", io::Error::last_os_error());
-                }
-            })
-        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = swapping(&name, &swap, &stop);
         let live = identify(&database).unwrap();
         let unheld = (0..20_000)
             .map(|_| Probe::path(&name))
             .filter(|probe| matches!(&probe.file, Some(file) if file.identity == live))
             .filter(|probe| !lock().holds(probe))
             .count();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
         swapper.join().unwrap();
         assert_eq!(unheld, 0);
+    }
+
+    /// A write expecting a digest, its destination swapped with a hard link of a live
+    /// database and with a link to a file of that digest, never commits, and never closes
+    /// a descriptor on the database's file, which would release its connection's locks.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_digest_write_raced_by_renames_keeps_what_it_reaches_and_never_commits() {
+        use std::os::unix::io::AsRawFd as _;
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let (database, name, alias, link) = (at("live.db"), at("name"), at("alias"), at("link"));
+        std::fs::write(&database, b"").unwrap();
+        let connection = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&database);
+        let connection = connection.unwrap();
+        // SAFETY: the lock is plain data, valid when zeroed, and the descriptor is open.
+        let locked = unsafe {
+            let mut lock: libc::flock = std::mem::zeroed();
+            lock.l_type = libc::F_WRLCK as _;
+            libc::fcntl(connection.as_raw_fd(), libc::F_SETLK, &raw const lock)
+        };
+        assert_eq!(locked, 0, "{}", io::Error::last_os_error());
+        let _held = connect(&database);
+        std::fs::write(&name, b"other").unwrap();
+        std::fs::hard_link(&database, &alias).unwrap();
+        std::fs::write(at("expected"), b"expected").unwrap();
+        std::os::unix::fs::symlink(at("expected"), &link).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let swappers = [
+            swapping(&name, &alias, &stop),
+            swapping(&name, &link, &stop),
+        ];
+        let digest = skyhook_base::hex::Sha256::of(b"expected");
+        let expected = Some(skyhook_base::files::Expected::Digest(*digest.as_bytes()));
+        let committed = crate::tests::bounded(async {
+            for _ in 0..2_000 {
+                let contents = crate::fs::Contents::Bytes(b"new".to_vec());
+                let written = crate::fs::atomic_write(&name, contents, None, expected).await;
+                if written.is_ok() {
+                    return true;
+                }
+            }
+            false
+        });
+        let committed = committed.await;
+        stop.store(true, Ordering::Relaxed);
+        for swapper in swappers {
+            swapper.join().unwrap();
+        }
+        assert!(!committed);
+        // The kernel's own record of the locks this process holds through the connection's
+        // descriptor. The system-wide `/proc/locks` is no such record: it is read in pieces
+        // while other processes lock and unlock, and skips lines.
+        let locks = format!("/proc/self/fdinfo/{}", connection.as_raw_fd());
+        let locks = std::fs::read_to_string(locks).unwrap();
+        let kept = locks
+            .lines()
+            .any(|line| line.starts_with("lock:") && line.contains(" POSIX "));
+        assert!(kept, "the database's lock was released");
     }
 
     /// A database waits for every handle on its file, duplicates included, to close before

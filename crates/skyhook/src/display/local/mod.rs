@@ -1,33 +1,49 @@
 //! The interface performed in this process: the sessions a host launches, each in the
 //! place it was opened in, and the viewers of those open here.
+mod aside;
 mod host;
 mod open;
+mod output;
+mod subscription;
 mod updates;
 
-pub use host::{Host, HostFuture, Kept, Resumed};
+pub use super::ops::files::FilesSubscription;
+pub use super::ops::pages::PageSubscription;
+pub use aside::{Aside, reopening};
+pub use host::{
+    AccountsListing, ConfigurationListing, Host, HostFuture, HostsListing, HostsTold, Kept,
+    Listing, Presents, Resumed, RowChanges, RowStream,
+};
 pub use open::{Deleting, OpenSessions};
+pub use output::OutputSubscription;
+pub use subscription::{DraftSubscription, HostsSubscription, ListSubscription};
 pub use updates::Updates;
 
 use super::ops::pages::Pages;
 use super::ops::prompts::Broker;
 use crate::agent::SessionHandle;
 use crate::launch::startup::Startup;
-use crate::launch::{Hosting, Launch, OpenedSession};
+use crate::launch::{Hosting, Launch, OpenedSession, Start};
 use crate::product::{Hosted, SessionExtension};
+use crate::remote::{RemoteError, Sessionless};
 use crate::session::SessionStore;
 use host::Own;
 use indexmap::IndexMap;
 use open::{Claim, Entered};
 use skyhook_display::identity::{HostName, SessionId};
-use skyhook_display::wire::Versions;
+use skyhook_display::product::form::ScopeReply;
 use skyhook_display::{
-    Attendance, Closure, Entry, Held, Offered, Opening, Perform, PlaceKind, Refusal, SessionRow,
-    ViewerFacts,
+    Attendance, Closure, Entry, FirstMessage, Found, Held, Offered, Opening, Perform, Place,
+    PlaceKind, Refusal, ViewerFacts,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Notify, OnceCell, watch};
 use tokio_util::sync::CancellationToken;
+
+/// How long what a front end asks of a root on a [sessionless](Sessions::sessionless)
+/// connection may take before it is given up.
+pub(crate) const SESSIONLESS: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a front end opens a host's sessions from. Clones share the host and what it
 /// offers.
@@ -43,25 +59,47 @@ pub(super) struct Local {
     pub(super) open: OpenSessions,
 }
 
+/// A new session admitted for creation on its host.
+struct Creation {
+    launch: Launch,
+    hosting: Hosting,
+    product: HostName,
+    place: Place,
+    scope: Option<ScopeReply>,
+    message: Option<FirstMessage>,
+}
+
 pub(super) struct Open {
     host: Arc<dyn Host>,
     place: PlaceKind,
     pub(super) sessions: PathBuf,
     pub(super) session: SessionHandle,
+    /// The schema its journal is read back with once it closed.
+    schema: crate::session::Schema,
     pub(super) extension: Arc<dyn SessionExtension>,
     facts: ViewerFacts,
-    /// What opened it, which its product is told.
-    pub(super) opening: Opening,
-    /// Set once the extension's `opened` hook has run for a new session.
-    pub(super) begun: OnceCell<()>,
+    pub(super) setup: Setup,
     /// What the session asks its viewers: none where it asks nobody, or its host
     /// answers it elsewhere.
     pub(super) asked: Option<Broker>,
     pub(super) pages: Pages,
+    pub(super) followed: super::ops::files::Followed,
     /// Why it closed, once its owner committed it to closing: each viewer's stream of
     /// it ends, and each later call of a viewer is refused with this.
-    ending: watch::Receiver<Option<Closure>>,
+    pub(super) ending: watch::Receiver<Option<Closure>>,
     woken: Notify,
+}
+
+/// How an open session is set up before its first input, which its product is told.
+pub(super) enum Setup {
+    /// A new one's, with its scope form's answers where its opening sent them: once
+    /// however many begin it, which `begun` is set for.
+    New {
+        scope: Option<ScopeReply>,
+        begun: OnceCell<()>,
+    },
+    /// A reopened one's, which it is set up for as it next runs.
+    Reopened,
 }
 
 /// One viewer of one open session. Clones are the same viewer.
@@ -73,6 +111,8 @@ struct Seat {
     owner: OpenSessions,
     open: Arc<Open>,
     entry: Entry,
+    saves: super::ops::files::Saves,
+    editor: std::sync::OnceLock<crate::agent::QueueEditor>,
 }
 
 impl Sessions {
@@ -111,12 +151,6 @@ impl Sessions {
             place: *place,
         });
         offered.collect()
-    }
-
-    /// What a client reading `product`'s sessions must speak, if they are offered.
-    pub fn versions(&self, product: &HostName) -> Option<Versions> {
-        let (held, _) = self.0.products.get(product)?;
-        Some(held.schema().versions(product.clone()))
     }
 
     pub async fn call<O: Perform<Self>>(&self, op: O) -> Result<O::Reply, Refusal> {
@@ -159,115 +193,113 @@ impl Sessions {
     /// it, and opened afresh only as the host's answer to its resume says,
     /// as the opening that opens it says whether anyone attends it.
     pub async fn open(&self, opening: Opening) -> Result<Viewer, Refusal> {
-        match opening {
-            opening @ Opening::Resume { .. } => self.resume(opening).await,
-            opening @ Opening::New { .. } => self.create(opening).await,
-        }
-    }
-
-    async fn create(&self, opening: Opening) -> Result<Viewer, Refusal> {
-        let Opening::New {
-            product,
-            place,
-            model,
-            mode,
-            approvals,
-            mcp,
-            attendance,
-            blocked,
-            ..
-        } = &opening
-        else {
-            unreachable!("a creation is of a new session")
+        let creation = match opening {
+            Opening::Resume {
+                session,
+                attendance,
+            } => return self.resume(session, attendance).await,
+            Opening::New {
+                product,
+                place,
+                scope,
+                choice,
+                mode,
+                approvals,
+                mcp,
+                attendance,
+                blocked,
+                message,
+            } => {
+                self.offers(&product, place.kind())?;
+                let (startup, hosting) = self.0.host.launch(&product, &place, Aside(self)).await?;
+                let launch = startup.new_session(attendance, &blocked)?;
+                let launch = launch.selecting(&choice, mode.as_ref(), approvals, mcp)?;
+                Creation {
+                    launch,
+                    hosting,
+                    product,
+                    place,
+                    scope,
+                    message,
+                }
+            }
         };
-        self.offers(product, place.kind())?;
-        let (startup, hosting) = self.0.host.launch(product, place).await?;
-        let launch = startup.new_session(*attendance, blocked)?;
-        let launch = launch.selecting(model, mode.as_ref(), *approvals, mcp)?;
         // A creation is the owner's: whatever becomes of the caller, what it made is
         // kept and published, or removed. Until its session is made it is not yet one,
         // and waits on its root only while the caller does.
         let gone = CancellationToken::new();
         let _waiting = gone.clone().drop_guard();
-        let sessions = self.clone();
-        let creating = async move { sessions.created(&launch, &hosting, opening, &gone).await };
+        let creating = self.clone().create(creation, gone);
         let created = self.0.open.owned(creating).await?;
         Ok(created.expect("a creation publishes to the caller it serves"))
     }
 
-    /// Create a session on `launch` and `hosting` as `opening` asks, and publish it with
-    /// its caller as a viewer; none once `gone` says the caller is.
-    async fn created(
-        &self,
-        launch: &Launch,
-        hosting: &Hosting,
-        opening: Opening,
-        gone: &CancellationToken,
+    /// The first message, if any, commits with the session's first record. The
+    /// product then sets it up before the host keeps it. Only once kept may the
+    /// first turn begin, and what goes wrong then is that turn's to fail.
+    async fn create(
+        self,
+        new: Creation,
+        gone: CancellationToken,
     ) -> Result<Option<Viewer>, Refusal> {
-        let Opening::New {
-            product,
-            place,
-            mcp,
-            scope,
-            ..
-        } = &opening
-        else {
-            unreachable!("a creation is of a new session")
-        };
+        let kind = new.place.kind();
         // Claimed before anything of it exists: once it can be found kept, it is held.
         let mut claim = self.0.open.claim_new()?;
-        let opened = tokio::select! {
+        let start = Start::New {
+            id: claim.id(),
+            scope: new.scope.as_ref(),
+            message: new.message,
+        };
+        let mut opened = tokio::select! {
             biased;
             () = gone.cancelled() => return Ok(None),
-            opened = launch.create(hosting, claim.id(), scope.as_ref()) => opened?,
+            opened = new.launch.open(&new.hosting, start) => opened?,
         };
-        let session = &opened.session;
-        claim.hosted(&self.0.host, product, place.kind());
-        let kept = async {
-            if gone.is_cancelled() {
-                return Ok(None);
+        let first = opened.first.take();
+        let setup = Setup::New {
+            scope: new.scope,
+            begun: OnceCell::new(),
+        };
+        let open = self.instance(&claim, &new.launch, kind, opened, setup);
+        claim.hosted(&self.0.host, &new.product, kind);
+        if gone.is_cancelled() {
+            discard(open).await;
+            return Ok(None);
+        }
+        let prepare = async {
+            let rooted = host::rooted(&open.session, new.place).await?;
+            if first.is_some() {
+                open.begin().await?;
             }
-            let rooted = host::rooted(session, place.clone()).await?;
-            self.0
-                .host
-                .created(session.id(), product, &rooted, mcp)
-                .await?;
-            Ok(Some(rooted))
+            Ok::<_, Refusal>(rooted)
         };
-        let kept = tokio::select! {
-            biased;
-            closure = claim.ended() => Err(closure),
-            kept = kept => Ok(kept),
+        let keep = async {
+            let rooted = tokio::select! {
+                biased;
+                closure = claim.ended() => return Err(Refusal::Closed(closure)),
+                rooted = prepare => rooted?,
+            };
+            let host = self.host();
+            host.created(claim.id(), &new.product, &rooted).await
         };
-        let place = match kept {
-            Ok(Ok(Some(place))) => place,
-            // Ended as its host may have kept it: what ended it removes it with the host's
-            // record, or the host's next start removes what no record names.
-            Err(closure) => {
-                let _ = open::shut(session).await;
-                return Err(Refusal::Closed(closure));
-            }
-            Ok(kept) => {
-                discard(opened.session, &launch.product.sessions).await;
-                return kept.map(|_| None);
-            }
+        let Some(kept) = claim.keep(keep).await else {
+            let _ = open::shut(&open.session).await;
+            return Err(Refusal::Closed(Closure::Deleted));
         };
-        let (viewed, place) = (!gone.is_cancelled(), place.kind());
-        self.publish(&claim, launch, (place, opened), opening, viewed)
-            .await
+        if let Err(refused) = kept {
+            discard(open).await;
+            return Err(refused);
+        }
+        if let Some(first) = first {
+            first.begin().await;
+        }
+        claim.publish(open, !gone.is_cancelled()).await
     }
 
-    async fn resume(&self, opening: Opening) -> Result<Viewer, Refusal> {
-        let Opening::Resume {
-            session: id,
-            attendance,
-        } = opening
-        else {
-            unreachable!("a resume is of a kept session")
-        };
+    async fn resume(&self, id: SessionId, attendance: Attendance) -> Result<Viewer, Refusal> {
         let local = &*self.0;
         loop {
-            let resumed = local.host.resume(id).await?;
+            let resumed = local.host.resume(id, Aside(self)).await?;
             let mut claim = match local.open.enter(id)? {
                 Entered::Joined(viewer) => return Ok(viewer),
                 Entered::Busy(moving) => {
@@ -288,7 +320,7 @@ impl Sessions {
             let opened = async {
                 let (startup, hosting) = launch.await?;
                 let launch = startup.reopen(attendance, id).await?;
-                let opened = launch.create(&hosting, id, None).await?;
+                let opened = launch.open(&hosting, Start::Resume(id)).await?;
                 Ok::<_, Refusal>((launch, opened))
             };
             let (launch, opened) = tokio::select! {
@@ -296,78 +328,88 @@ impl Sessions {
                 closure = claim.ended() => return Err(Refusal::Closed(closure)),
                 opened = opened => opened?,
             };
-            let viewer = self.publish(&claim, &launch, (place, opened), opening, true);
-            let viewer = viewer.await?;
+            let open = self.instance(&claim, &launch, place, opened, Setup::Reopened);
+            let viewer = claim.publish(open, true).await?;
             return Ok(viewer.expect("a resume publishes to its opener"));
         }
     }
 
-    /// Publish what `claim` opened, with its opener as a viewer of it if `viewed` says
-    /// so. One the owner no longer lets be published is shut down and closed, and
-    /// refused with why.
-    async fn publish(
+    /// The instance of what `claim` opened, which nobody views until it is published.
+    fn instance(
         &self,
         claim: &Claim,
         launch: &Launch,
-        (place, opened): (PlaceKind, OpenedSession),
-        opening: Opening,
-        viewed: bool,
-    ) -> Result<Option<Viewer>, Refusal> {
+        place: PlaceKind,
+        opened: OpenedSession,
+        setup: Setup,
+    ) -> Arc<Open> {
         let OpenedSession {
             session,
             extension,
             approvals,
             asked,
+            first: _,
         } = opened;
         let titles = extension.views().iter();
         let facts = ViewerFacts {
             id: session.id(),
             root: session.root_agent().clone(),
-            catalog: Arc::new(super::catalog(launch, place, launch.root_modes())),
-            attendance: opening.attendance(),
+            read_only: session.read_only().map(ToString::to_string),
+            catalog: Arc::new(super::catalog(launch, place, session.modes())),
+            attendance: launch.attendance,
             blocked: launch.blocked.clone(),
             views: titles.map(|title| (*title).to_owned()).collect(),
         };
         let posts = session.store().posts();
         let asked = asked.map(|asked| Broker::attend(posts, asked, approvals));
-        let open = Arc::new(Open {
+        Arc::new(Open {
             host: self.0.host.clone(),
             place,
             sessions: launch.product.sessions.clone(),
             session,
+            schema: launch.product.schema,
             extension,
             facts,
-            opening,
-            begun: OnceCell::new(),
+            setup,
             asked,
             pages: Pages::default(),
+            followed: Default::default(),
             ending: claim.ending(),
             woken: Notify::new(),
-        });
-        match claim.publish(open.clone(), viewed) {
-            Ok(viewer) => Ok(viewer),
-            Err(closure) => {
-                let _ = open::shut(&open.session).await;
-                Err(Refusal::Closed(closure))
-            }
-        }
+        })
     }
 
     pub(super) fn host(&self) -> &dyn Host {
         &*self.0.host
     }
 
-    pub(super) async fn row(&self, kept: Kept) -> Option<SessionRow> {
+    /// A connection of its own to the root a new session of `product` in `place` would
+    /// have, for an operation the front end asks there without a session: refused as that
+    /// session's launch would be, and else connected, or why it was not. It reaches the
+    /// root as the session would, without waiting for it, and ends once dropped.
+    pub(super) async fn sessionless(
+        &self,
+        product: &HostName,
+        place: &Place,
+    ) -> Result<Result<Sessionless, RemoteError>, Refusal> {
+        self.offers(product, place.kind())?;
+        let root = self.0.host.workspace_root(place).await?;
+        Ok(Sessionless::open(&*root).await)
+    }
+
+    /// The row of `kept`, as its product presents it, with the opening of its first
+    /// prompt where `prompts` asks for it.
+    pub(super) async fn row(&self, kept: Kept, prompts: bool) -> Option<Found> {
         let Kept {
             session: id,
-            product,
+            ref product,
             schema,
-            site,
+            ..
         } = kept;
         let root = self.0.host.sessions();
         let live = self.0.open.live(id);
         let held = async {
-            if live.is_some() || self.0.open.holds(id) {
+            if self.0.open.holds(id) {
                 return Held::Here;
             }
             match SessionStore::is_open(root, id).await {
@@ -380,28 +422,30 @@ impl Sessions {
         // stops.
         let summary = async {
             match &live {
-                Some(session) => Ok(session.store().read(crate::session::CoreState::summary)),
-                None => SessionStore::summary(root, id, &product, schema).await,
+                Some(session) => Ok(session
+                    .store()
+                    .read(|state| (state.summary(), state.prompt().filter(|_| prompts)))),
+                None => SessionStore::discover(root, id, product, schema, prompts).await,
             }
         };
-        let (summary, held) = tokio::join!(summary, held);
-        let summary = summary.ok()?;
-        Some(SessionRow {
-            id,
-            product,
-            site,
-            summary,
-            held,
+        let (read, held) = tokio::join!(summary, held);
+        let (summary, prompt) = read.ok()?;
+        let presentation = schema.presentation();
+        let row = kept.row(summary, held);
+        Some(Found {
+            row,
+            presentation,
+            prompt,
         })
     }
 }
 
-/// Shut `session` down and remove it from `sessions`, its journal and files with it:
-/// nothing would ever reach it again.
-async fn discard(session: SessionHandle, sessions: &Path) {
-    let _ = open::shut(&session).await;
-    let directory = sessions.join(session.id().to_string());
-    drop(session);
+/// Shut `open`, which nothing else holds, down and remove it from its sessions, its
+/// journal and files with it: nothing would ever reach it again.
+async fn discard(open: Arc<Open>) {
+    let _ = open::shut(&open.session).await;
+    let directory = open.sessions.join(open.facts.id.to_string());
+    drop(open);
     let _ = tokio::fs::remove_dir_all(directory).await;
 }
 
@@ -425,8 +469,16 @@ impl Viewer {
         op.perform(self).await
     }
 
+    pub(super) fn editor(&self) -> crate::agent::QueueEditor {
+        self.0.editor.get_or_init(Default::default).clone()
+    }
+
     pub(super) fn session(&self) -> &SessionHandle {
         &self.open().session
+    }
+
+    pub(super) fn saves(&self) -> &super::ops::files::Saves {
+        &self.0.saves
     }
 
     pub(super) fn owner(&self) -> &OpenSessions {
@@ -453,16 +505,22 @@ pub(super) mod tests {
     use futures_util::FutureExt;
     use skyhook_display::Attendance::Attended;
     use skyhook_display::Place;
+    use skyhook_display::config::delegation::ModelChoice;
     use skyhook_display::config::mode::ModeName;
+    use skyhook_display::config::row::Named;
     use skyhook_display::interaction::{ApprovalMode, ApprovalReply};
+    use skyhook_display::product::Presentation;
     use skyhook_display::product::Required;
     use skyhook_display::product::page::Page;
-    use skyhook_display::provider::model::ModelRef;
-    use skyhook_display::session::{AgentActivity, ObservedActivity, RuntimeEvent, SessionPhase};
+    use skyhook_display::session::{RuntimeEvent, SessionPhase};
     use skyhook_display::tool::policy::{
         Capability, CapabilitySet, ModeCapabilities, Requires, UnknownCapability,
     };
-    use skyhook_display::{Draft, DraftCatalog, Inspect, List, Missed, Shutdown, Title};
+    use skyhook_display::{
+        Draft, DraftCatalog, DraftPlace, Inspect, List, ListPage, ListQuery, Missed, RowChange,
+        SessionRow, Shutdown, Title,
+    };
+    use std::path::Path;
     use tokio::sync::{Semaphore, mpsc};
 
     pub(in crate::display) fn sessions(root: &std::path::Path) -> Sessions {
@@ -476,11 +534,20 @@ pub(super) mod tests {
         let Offered { profile, place } = sessions.offered().remove(0);
         let draft = Draft {
             product: profile.host,
-            place,
+            place: DraftPlace::from(&self::place(place)),
             attendance: Attended,
             blocked: ModeCapabilities::empty(),
         };
         bounded(sessions.call(draft)).await.unwrap()
+    }
+
+    /// A place of the kind `kind`, which no fixture offers on a machine.
+    fn place(kind: PlaceKind) -> Place {
+        match kind {
+            PlaceKind::Own => Place::Own,
+            PlaceKind::Scratch => Place::Scratch,
+            PlaceKind::Machine => unreachable!("no fixture offers a machine"),
+        }
     }
 
     /// A new session in the place the first product of `sessions` is offered in, opened
@@ -488,26 +555,23 @@ pub(super) mod tests {
     pub(in crate::display) async fn opening(sessions: &Sessions) -> Opening {
         let drafted = catalog(sessions).await;
         let catalog = &drafted.catalog;
-        let place = match catalog.place {
-            PlaceKind::Own => Place::Own,
-            PlaceKind::Scratch => Place::Scratch,
-            PlaceKind::Machine => unreachable!("no fixture offers a machine"),
-        };
+        let place = self::place(catalog.place);
         Opening::New {
             product: catalog.profile.host.clone(),
             place,
             scope: None,
-            model: drafted.model.clone(),
+            choice: drafted.choice.clone(),
             mode: None,
             approvals: None,
             mcp: catalog.default_mcp(),
             attendance: Attended,
             blocked: ModeCapabilities::empty(),
+            message: None,
         }
     }
 
-    /// The model and mode `viewer`'s root runs in, as its outline says.
-    pub(in crate::display) async fn root_runs(viewer: &Viewer) -> (ModelRef, ModeName) {
+    /// What `viewer`'s root runs on and its mode, as its outline says.
+    pub(in crate::display) async fn root_runs(viewer: &Viewer) -> (ModelChoice, ModeName) {
         let outlined = bounded(viewer.call(skyhook_display::Outline))
             .await
             .unwrap();
@@ -515,7 +579,7 @@ pub(super) mod tests {
         let root = agents
             .find(|agent| agent.agent == viewer.facts().root)
             .unwrap();
-        (root.outline.model, root.outline.mode.unwrap())
+        (root.outline.choice(), root.outline.mode.unwrap())
     }
 
     pub(in crate::display) async fn new(sessions: &Sessions) -> Viewer {
@@ -550,20 +614,24 @@ pub(super) mod tests {
     }
 
     /// A host of one launch's sessions in `place`, which tells of each session it is
-    /// asked to keep and keeps it once `gate` lets it, and admits each call once its
-    /// `admission` does, if it has one. Each resume's launch tells `launching` and takes
-    /// one of `launches`; its first `listed` once `listing` is armed tells `listed` and
-    /// holds its thread until released.
+    /// asked to keep and keeps it once `gate` lets it, refusing it once `gate` is closed,
+    /// and admits each call once its
+    /// `admission` does, if it has one. It makes each row it is told from what it keeps,
+    /// and sends it to `listed`, and each first prompt it is told to `prompted`, but the
+    /// first row once
+    /// `listing` is armed tells `holding` and holds its thread until released before it
+    /// goes. It keeps its sessions at `site` from when that is set.
     struct Gated {
         admission: Option<Arc<Admission>>,
         own: Own,
         place: Place,
         told: mpsc::UnboundedSender<SessionId>,
         gate: Semaphore,
-        launching: Notify,
-        launches: Semaphore,
         listing: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-        listed: mpsc::UnboundedSender<()>,
+        holding: Notify,
+        listed: mpsc::UnboundedSender<SessionRow>,
+        prompted: mpsc::UnboundedSender<(SessionId, skyhook_display::session::FirstPrompt)>,
+        site: std::sync::Mutex<Option<skyhook_display::Site>>,
     }
 
     impl Host for Gated {
@@ -581,24 +649,26 @@ pub(super) mod tests {
             &'a self,
             _: &'a HostName,
             _: &'a Place,
+            _: Aside<'a>,
         ) -> HostFuture<'a, (Startup, Hosting)> {
             Box::pin(async { Ok(self.own.started()) })
         }
 
-        fn startup<'a>(&'a self, _: &'a HostName, _: PlaceKind) -> HostFuture<'a, Startup> {
+        fn startup<'a>(
+            &'a self,
+            _: &'a HostName,
+            _: &'a DraftPlace,
+            _: Aside<'a>,
+        ) -> HostFuture<'a, Startup> {
             Box::pin(async { Ok(self.own.startup.clone()) })
         }
 
-        fn resume(&self, _: SessionId) -> HostFuture<'_, Resumed<'_>> {
+        fn resume<'a>(&'a self, _: SessionId, _: Aside<'a>) -> HostFuture<'a, Resumed<'a>> {
             Box::pin(async move {
                 Ok(Resumed::Reopened {
                     product: self.own.startup.host.product.profile.host.clone(),
                     place: self.place.kind(),
-                    launch: Box::pin(async {
-                        self.launching.notify_one();
-                        self.launches.acquire().await.unwrap().forget();
-                        Ok(self.own.started())
-                    }),
+                    launch: Box::pin(async { Ok(self.own.started()) }),
                 })
             })
         }
@@ -608,13 +678,164 @@ pub(super) mod tests {
             session: SessionId,
             _: &'a HostName,
             _: &'a Place,
-            _: &'a std::collections::BTreeSet<String>,
         ) -> HostFuture<'a, ()> {
             Box::pin(async move {
                 let _ = self.told.send(session);
-                self.gate.acquire().await.unwrap().forget();
-                Ok(())
+                match self.gate.acquire().await {
+                    Ok(permit) => {
+                        permit.forget();
+                        Ok(())
+                    }
+                    Err(_) => Err(Refusal::Said("not kept".to_owned())),
+                }
             })
+        }
+
+        fn kept(&self, one: Option<SessionId>) -> HostFuture<'_, Vec<Kept>> {
+            Box::pin(async move {
+                let kept = self.own.kept(one).await?;
+                Ok(kept.into_iter().map(|kept| self.moved(kept)).collect())
+            })
+        }
+
+        fn sessions(&self) -> &Path {
+            self.own.sessions()
+        }
+
+        fn listed(
+            &self,
+            session: SessionId,
+            summary: skyhook_display::session::SessionSummary,
+            held: Held,
+        ) {
+            let row = self.moved(self.own.record(session)).row(summary, held);
+            let held = self.listing.lock().unwrap().take();
+            if let Some(held) = held {
+                self.holding.notify_one();
+                // Off the worker's core, so what this task spawned runs meanwhile.
+                let _ = tokio::task::block_in_place(|| held.recv());
+            }
+            let _ = self.listed.send(row);
+        }
+
+        fn prompted(&self, session: SessionId, prompt: skyhook_display::session::FirstPrompt) {
+            let _ = self.prompted.send((session, prompt));
+        }
+    }
+
+    impl Gated {
+        /// `kept` at the site it keeps its sessions at now.
+        fn moved(&self, mut kept: Kept) -> Kept {
+            if let Some(site) = self.site.lock().unwrap().clone() {
+                kept.site = site;
+            }
+            kept
+        }
+    }
+
+    /// A host of one launch's sessions in its own place whose rows are those the test
+    /// sets, each change of which it tells as a host that keeps an index does, keeping at
+    /// most `held` changes for a subscriber that takes none. It tells each change of what
+    /// new sessions launch from that `reconfigured` sends, and reads each draft once one of
+    /// `drafts` lets it, refused once `refusing` is set.
+    pub(in crate::display) struct Telling {
+        own: Own,
+        rows: std::sync::Mutex<Vec<Found>>,
+        told: tokio::sync::broadcast::Sender<RowChanges>,
+        pub(in crate::display) reconfigured: tokio::sync::broadcast::Sender<Named>,
+        pub(in crate::display) drafts: Semaphore,
+        pub(in crate::display) refusing: std::sync::atomic::AtomicBool,
+    }
+
+    impl Telling {
+        pub(in crate::display) fn new(root: &Path, rows: Vec<Found>, held: usize) -> Arc<Self> {
+            let startup = startup(root, &test_config().into_runtime().unwrap());
+            Arc::new(Self {
+                own: Own {
+                    startup,
+                    hosting: hosting(root),
+                },
+                rows: std::sync::Mutex::new(rows),
+                told: tokio::sync::broadcast::channel(held).0,
+                reconfigured: tokio::sync::broadcast::channel(held).0,
+                drafts: Semaphore::new(Semaphore::MAX_PERMITS),
+                refusing: Default::default(),
+            })
+        }
+
+        /// The sessions it hosts.
+        pub(in crate::display) fn sessions(self: &Arc<Self>) -> Sessions {
+            let offered = vec![(skyhook(), PlaceKind::Own)];
+            Sessions::hosted(self.clone(), offered, OpenSessions::default())
+        }
+
+        /// Session `id`'s row is `now`, or none: tell the change.
+        pub(in crate::display) fn change(&self, id: SessionId, now: Option<Found>) {
+            let mut rows = self.rows.lock().unwrap();
+            let at = rows.iter().position(|found| found.row.id == id);
+            let was = at.map(|at| rows.remove(at));
+            let told = |found: &Found| skyhook_display::Told {
+                row: found.row.clone(),
+                prompt: found.prompt.clone(),
+            };
+            let change = RowChange::between(was.as_ref().map(told), now.as_ref().map(told));
+            rows.extend(now);
+            let _ = self.told.send(change.into_iter().collect());
+        }
+
+        fn stream(&self) -> RowStream {
+            RowStream {
+                changes: self.told.subscribe(),
+                presents: Box::new(|_| Some(Presentation::Workbench)),
+            }
+        }
+
+        /// How many subscriptions it tells its changes.
+        pub(in crate::display) fn subscribers(&self) -> usize {
+            self.told.receiver_count()
+        }
+    }
+
+    impl Host for Telling {
+        fn launch<'a>(
+            &'a self,
+            product: &'a HostName,
+            place: &'a Place,
+            aside: Aside<'a>,
+        ) -> HostFuture<'a, (Startup, Hosting)> {
+            self.own.launch(product, place, aside)
+        }
+
+        fn startup<'a>(
+            &'a self,
+            product: &'a HostName,
+            place: &'a DraftPlace,
+            aside: Aside<'a>,
+        ) -> HostFuture<'a, Startup> {
+            Box::pin(async move {
+                self.drafts.acquire().await.unwrap().forget();
+                if self.refusing.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(Refusal::Said("reconfigured".to_owned()));
+                }
+                self.own.startup(product, place, aside).await
+            })
+        }
+
+        fn resume<'a>(
+            &'a self,
+            session: SessionId,
+            aside: Aside<'a>,
+        ) -> HostFuture<'a, Resumed<'a>> {
+            self.own.resume(session, aside)
+        }
+
+        fn created<'a>(
+            &'a self,
+            session: SessionId,
+            product: &'a HostName,
+            place: &'a Place,
+        ) -> HostFuture<'a, ()> {
+            self.own.created(session, product, place)
         }
 
         fn kept(&self, one: Option<SessionId>) -> HostFuture<'_, Vec<Kept>> {
@@ -625,13 +846,26 @@ pub(super) mod tests {
             self.own.sessions()
         }
 
-        fn listed(&self) {
-            let held = self.listing.lock().unwrap().take();
-            if let Some(held) = held {
-                let _ = self.listed.send(());
-                // Off the worker's core, so what this task spawned runs meanwhile.
-                let _ = tokio::task::block_in_place(|| held.recv());
-            }
+        fn page(&self, query: &ListQuery) -> Option<HostFuture<'_, ListPage>> {
+            let page = query.page(self.rows.lock().unwrap().clone());
+            Some(Box::pin(std::future::ready(Ok(page))))
+        }
+
+        fn subscribe_list(&self, query: &ListQuery) -> Option<HostFuture<'_, Listing>> {
+            let rows = self.rows.lock().unwrap();
+            let listing = Listing {
+                page: query.page(rows.clone()),
+                rows: self.stream(),
+            };
+            Some(Box::pin(std::future::ready(Ok(listing))))
+        }
+
+        fn subscribe_activity(&self) -> HostFuture<'_, RowStream> {
+            Box::pin(std::future::ready(Ok(self.stream())))
+        }
+
+        fn reconfigured(&self) -> Option<tokio::sync::broadcast::Receiver<Named>> {
+            Some(self.reconfigured.subscribe())
         }
     }
 
@@ -691,10 +925,11 @@ pub(super) mod tests {
             place: Place::Scratch,
             told,
             gate: Semaphore::new(1),
-            launching: Notify::new(),
-            launches: Semaphore::new(Semaphore::MAX_PERMITS),
             listing: std::sync::Mutex::new(None),
+            holding: Notify::new(),
             listed: mpsc::unbounded_channel().0,
+            prompted: mpsc::unbounded_channel().0,
+            site: std::sync::Mutex::new(None),
         }
     }
 
@@ -713,27 +948,23 @@ pub(super) mod tests {
         .await;
     }
 
-    /// A root whose connections wait, once `holding`, for a permit, telling of each.
+    /// A root whose connections pass `connections` as they are asked for.
     pub(in crate::display) struct HeldRoot {
-        serving: Arc<crate::remote::ServingConnector>,
-        pub(in crate::display) holding: std::sync::atomic::AtomicBool,
-        pub(in crate::display) entered: Notify,
-        pub(in crate::display) permits: Semaphore,
+        pub(in crate::display) serving: Arc<crate::remote::tests::ServingConnector>,
+        pub(in crate::display) connections: crate::remote::tests::Gate,
     }
 
     impl crate::remote::RootConnector for HeldRoot {
         fn connect(
             &self,
+            caller: crate::remote::Caller,
         ) -> futures_util::future::BoxFuture<
             '_,
             Result<crate::remote::Lent, crate::remote::ConnectorError>,
         > {
             Box::pin(async move {
-                if self.holding.load(std::sync::atomic::Ordering::SeqCst) {
-                    self.entered.notify_one();
-                    self.permits.acquire().await.unwrap().forget();
-                }
-                self.serving.connect().await
+                self.connections.pass().await;
+                self.serving.connect(caller).await
             })
         }
     }
@@ -745,11 +976,34 @@ pub(super) mod tests {
         root: &Path,
         yaml: &str,
     ) -> (Sessions, Arc<HeldRoot>, PathBuf) {
+        served(
+            root,
+            yaml,
+            crate::remote::tests::ServingConnector::serving(root),
+        )
+    }
+
+    /// [`remote`], its root keeping its spills in `spills`.
+    pub(in crate::display) fn spilling(
+        root: &Path,
+        spills: &Path,
+    ) -> (Sessions, Arc<HeldRoot>, PathBuf) {
+        served(
+            root,
+            "",
+            crate::remote::tests::ServingConnector::spilling(root, spills),
+        )
+    }
+
+    fn served(
+        root: &Path,
+        yaml: &str,
+        serving: Arc<crate::remote::tests::ServingConnector>,
+    ) -> (Sessions, Arc<HeldRoot>, PathBuf) {
+        let connections = Default::default();
         let connector = Arc::new(HeldRoot {
-            serving: crate::remote::ServingConnector::serving(root),
-            holding: Default::default(),
-            entered: Notify::new(),
-            permits: Semaphore::new(0),
+            serving,
+            connections,
         });
         let config = format!("{}{yaml}", crate::launch::tests::CONFIG);
         let config = crate::config::Config::from_yaml(&config).unwrap();
@@ -779,32 +1033,23 @@ pub(super) mod tests {
             (Some("other".parse().unwrap()), Place::Own),
         ];
         for (other, place) in unoffered {
-            let Opening::New {
+            let mut request = opening(&sessions).await;
+            if let Opening::New {
                 product,
-                scope,
-                model,
-                mode,
-                approvals,
-                mcp,
+                place: asked,
                 ..
-            } = opening(&sessions).await
-            else {
-                unreachable!("the fixture opens a new session")
-            };
-            let opening = Opening::New {
-                product: other.unwrap_or(product),
-                place: place.clone(),
-                scope,
-                model,
-                mode,
-                approvals,
-                mcp,
-                attendance: Attended,
-                blocked: ModeCapabilities::empty(),
-            };
-            let refused = bounded(sessions.open(opening)).await.err();
-            let refused = refused.unwrap_or_else(|| panic!("{place:?} opened"));
-            assert!(matches!(refused, Refusal::NotOffered { .. }), "{refused:?}");
+            } = &mut request
+            {
+                if let Some(other) = other {
+                    *product = other;
+                }
+                *asked = place;
+            }
+            let refused = bounded(sessions.open(request)).await.err();
+            assert!(
+                matches!(refused, Some(Refusal::NotOffered { .. })),
+                "{refused:?}"
+            );
         }
         let undeclared = CapabilitySet::from_iter(["foo.bar".parse().unwrap()]);
         let mut blocking = opening(&sessions).await;
@@ -815,7 +1060,7 @@ pub(super) mod tests {
         let declared = &sessions.offered()[0].profile.capabilities;
         let unknown = UnknownCapability::among(undeclared.iter(), declared).next();
         assert_eq!(refused, Some(Refusal::Said(unknown.unwrap().to_string())));
-        assert!(sessions.call(List).await.unwrap().is_empty());
+        assert!(sessions.call(List::newest()).await.unwrap().rows.is_empty());
 
         let opened = opening(&sessions).await;
         let kept = close(&new(&sessions).await).await;
@@ -836,7 +1081,7 @@ pub(super) mod tests {
             let sessions = Sessions::own(skyhook(), startup, hosting(root.path()));
             let draft = Draft {
                 product: skyhook().profile().host,
-                place: PlaceKind::Own,
+                place: DraftPlace::Own,
                 attendance: Attended,
                 blocked: blocks.clone(),
             };
@@ -876,24 +1121,6 @@ pub(super) mod tests {
         closed_for(viewer.call(Title).await, Closure::Stopped);
         let reopened = bounded(sessions.open(Opening::resume(session, Attended))).await;
         assert_eq!(reopened.unwrap().session().phase(), SessionPhase::Viewing);
-    }
-
-    /// A session deleted while it is being created is never published, and its deletion
-    /// waits on nothing its host does to keep it: its creator is told it was deleted, its
-    /// journal is closed for its files to be removed, and an open of it is refused.
-    #[tokio::test]
-    async fn a_session_deleted_as_it_is_created_is_never_published() {
-        let root = tempfile::tempdir().unwrap();
-        let mut hosted = gated(root.path(), 0);
-        let opening = opening(&hosted.sessions).await;
-        let sessions = hosted.sessions.clone();
-        let creating = tokio::spawn(async move { sessions.open(opening).await });
-        let session = bounded(hosted.told.recv()).await.unwrap();
-        let _deleting = bounded(hosted.open.delete(session)).await;
-        assert!(!locked(&hosted.kept, session).await);
-        closed_for(bounded(creating).await.unwrap(), Closure::Deleted);
-        let resumed = hosted.sessions.open(Opening::resume(session, Attended));
-        closed_for(bounded(resumed).await, Closure::Deleted);
     }
 
     /// Two reasons ending one instance come to the greater, whichever lands first: a
@@ -981,7 +1208,7 @@ pub(super) mod tests {
         for answering in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let (sessions, connector, kept) = remote(root.path(), "");
-            connector.holding.store(!answering, SeqCst);
+            connector.connections.holding.store(!answering, SeqCst);
             let opening = opening(&sessions).await;
             let mut creating = Box::pin(sessions.open(opening));
             if answering {
@@ -989,7 +1216,7 @@ pub(super) mod tests {
             } else {
                 tokio::select! {
                     _ = &mut creating => panic!("its root has not answered"),
-                    () = bounded(connector.entered.notified()) => {}
+                    () = bounded(connector.connections.entered.notified()) => {}
                 }
             }
             drop(creating);
@@ -1048,17 +1275,17 @@ pub(super) mod tests {
                 .filter(|activity| activity.held)
                 .map(|activity| activity.queued.len())
         };
-        let refused = crate::agent::QueuedPrompt {
+        let refused = skyhook_display::Queued {
             text: "oversized".into(),
             attachments: crate::tests::over_limit_images().await,
             ..Default::default()
         };
         let seen = viewer.session().store().revision();
-        bounded(
-            viewer
-                .session()
-                .enqueue_prompts(vec![refused], skyhook_display::agent::Seen::At(seen)),
-        )
+        bounded(crate::agent::tests::enqueue_at(
+            viewer.session(),
+            vec![refused],
+            skyhook_display::agent::Seen::At(seen),
+        ))
         .await
         .unwrap();
         bounded(async {
@@ -1070,50 +1297,26 @@ pub(super) mod tests {
         bounded(hosted.open.stop(Closure::Stopping)).await;
     }
 
-    /// A viewer that joins a session nobody views, as its work settles, keeps it open
-    /// whichever comes first: the session closes only once that viewer leaves too.
+    /// Joining a session with no viewers but a job still running keeps it open
+    /// after the job settles, until the joining viewer leaves too.
     #[tokio::test]
     async fn a_viewer_joining_as_an_idle_session_would_close_keeps_it_open() {
         let root = tempfile::tempdir().unwrap();
         let hosted = gated(root.path(), Semaphore::MAX_PERMITS);
         let first = new(&hosted.sessions).await;
         let session = first.facts().id;
-        let store = first.session().store().clone();
         let mut shown = first.observe().await.unwrap().updates;
-        // A command asking approval keeps a job open: the session is not settled.
         let ran = command(&first);
         let (prompt, _) = asked(&mut shown).await;
-        let snapshot = store.observe().snapshot;
-        let jobs: Vec<_> = snapshot.jobs.keys().copied().collect();
-        let busy = snapshot.activity.iter();
-        let busy = busy.filter(|(_, activity)| activity.state.is_busy());
-        let busy: Vec<_> = busy.map(|(agent, _)| agent.clone()).collect();
         drop((shown, first));
-        // The keeper follows the session's work with nobody viewing it.
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        let joined = hosted.sessions.open(Opening::resume(session, Attended));
-        let joined = joined.now_or_never().expect("joining waits for nothing");
-        let joined = joined.unwrap();
-        store.post(RuntimeEvent::JobsUnheld(jobs));
-        for agent in busy {
-            let activity = Some(ObservedActivity {
-                state: AgentActivity::Idle,
-                since: 0,
-                queued: Vec::new(),
-                held: false,
-            });
-            store.post(RuntimeEvent::Activity { agent, activity });
-        }
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        joined.call(Title).await.unwrap();
-        assert!(joined.session().phase().runs());
-        let denied = joined.call(approval(prompt, ApprovalReply::Deny));
+        assert!(locked(&hosted.kept, session).await);
+        let joining = hosted.sessions.open(Opening::resume(session, Attended));
+        let joined = bounded(joining).await.unwrap();
+        assert_eq!(joined.entry(), Entry::Joined);
+        let denied = joined.call(approval(prompt, ApprovalReply::Deny { reason: None }));
         bounded(denied).await.unwrap();
         assert!(refused(ran).await);
+        bounded(joined.call(Title)).await.unwrap();
         drop(joined);
         unlocked(&hosted.kept, session).await;
     }
@@ -1148,84 +1351,250 @@ pub(super) mod tests {
         }
     }
 
-    /// A session's approval mode lasts while it is loaded: once a session nobody views
-    /// has settled and closed, it opens again in its configured mode.
+    /// A session's mode and grants last while loaded. Reopening after unload
+    /// starts in the configured mode and asks again for the same operation.
     #[tokio::test]
     async fn the_approval_mode_is_forgotten_with_the_unload() {
         let root = tempfile::tempdir().unwrap();
         let hosted = gated(root.path(), Semaphore::MAX_PERMITS);
         let viewer = new(&hosted.sessions).await;
         let session = viewer.facts().id;
+        let outside = tempfile::tempdir().unwrap();
+        let args = serde_json::json!({"path":outside.path().join("file"), "content":""});
+        let write = format!("return await tool.write({args});");
+        let approve = async |viewer: &Viewer| {
+            let mut updates = viewer.observe().await.unwrap().updates;
+            let grant = async {
+                let (prompt, _) = asked(&mut updates).await;
+                viewer
+                    .call(approval(prompt, ApprovalReply::Grant))
+                    .await
+                    .unwrap();
+            };
+            let run = viewer.session().run_script(&write);
+            let (result, ()) = bounded(async { tokio::join!(run, grant) }).await;
+            result.unwrap();
+        };
+        approve(&viewer).await;
         let allow = skyhook_display::SetApprovals {
             mode: ApprovalMode::Allow,
         };
         bounded(viewer.call(allow)).await.unwrap();
         assert_eq!(approvals(&viewer).await, Some(ApprovalMode::Allow));
+        assert_eq!(
+            viewer.observe().await.unwrap().snapshot.views.grants.len(),
+            1
+        );
         drop(viewer);
         unlocked(&hosted.kept, session).await;
         let reopened = hosted.sessions.open(Opening::resume(session, Attended));
         let reopened = bounded(reopened).await.unwrap();
         assert_eq!(approvals(&reopened).await, Some(ApprovalMode::Ask));
+        approve(&reopened).await;
         reopened.session().shutdown().await.unwrap();
     }
 
-    /// A new session its host refuses to keep is refused, and its journal and files
-    /// are removed.
+    /// The opening of `sessions`' new session carrying `text`, with `attachments`, as its
+    /// first message.
+    async fn carrying(
+        sessions: &Sessions,
+        text: &str,
+        attachments: Vec<skyhook_media::Attachment>,
+    ) -> Opening {
+        let mut opening = opening(sessions).await;
+        if let Opening::New { message, .. } = &mut opening {
+            let text = text.to_owned();
+            *message = Some(skyhook_display::FirstMessage { text, attachments });
+        }
+        opening
+    }
+
+    /// Its product's extension, sending each session on `began` as it is begun.
+    struct Begins(mpsc::UnboundedSender<SessionHandle>);
+
+    impl crate::product::SessionExtension for Begins {
+        fn opened<'a>(
+            &'a self,
+            session: &'a SessionHandle,
+            _: crate::product::SessionContext<'a>,
+        ) -> crate::product::HookFuture<'a, ()> {
+            let _ = self.0.send(session.clone());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct Beginning(Arc<Begins>);
+
+    impl crate::product::SessionFactory for Beginning {
+        fn prepare<'a>(
+            &'a self,
+            config: &'a mut crate::agent::HarnessConfig,
+            _: crate::product::SessionContext<'a>,
+        ) -> crate::product::HookFuture<'a, ()> {
+            config.extension = self.0.clone();
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// What sessions under `root` open from, each sent on the receiver as it is begun.
+    fn beginning(root: &Path) -> (Startup, mpsc::UnboundedReceiver<SessionHandle>) {
+        let (began, begun) = mpsc::unbounded_channel();
+        let startup = startup(root, &test_config().into_runtime().unwrap());
+        let beginning = Arc::new(Beginning(Arc::new(Begins(began))));
+        (crate::launch::tests::producing(startup, beginning), begun)
+    }
+
+    /// An opening carrying its first message sets the session up, its product's setup run
+    /// once and not again by a viewer's `Begin`, opened holding the message as its first
+    /// prompt, and its root's first turn already running on it as its opener is answered.
     #[tokio::test]
-    async fn a_session_its_host_does_not_keep_is_removed() {
-        use skyhook_display::identity::HostName;
-        struct Unkept(Own);
-        impl Host for Unkept {
-            fn launch<'a>(
-                &'a self,
-                product: &'a HostName,
-                place: &'a Place,
-            ) -> HostFuture<'a, (Startup, Hosting)> {
-                self.0.launch(product, place)
-            }
-            fn startup<'a>(
-                &'a self,
-                product: &'a HostName,
-                place: PlaceKind,
-            ) -> HostFuture<'a, Startup> {
-                self.0.startup(product, place)
-            }
-            fn resume(&self, id: SessionId) -> HostFuture<'_, Resumed<'_>> {
-                self.0.resume(id)
-            }
-            fn created<'a>(
-                &'a self,
-                _: SessionId,
-                _: &'a HostName,
-                _: &'a Place,
-                _: &'a std::collections::BTreeSet<String>,
-            ) -> HostFuture<'a, ()> {
-                Box::pin(async { Err(Refusal::Said("not kept".to_owned())) })
-            }
-            fn kept(&self, one: Option<SessionId>) -> HostFuture<'_, Vec<Kept>> {
-                self.0.kept(one)
-            }
-            fn sessions(&self) -> &Path {
-                self.0.sessions()
+    async fn an_opening_carrying_its_first_message_begins_the_session_and_runs_it() {
+        use crate::session::CoreState;
+        let root = tempfile::tempdir().unwrap();
+        let (startup, mut begun) = beginning(root.path());
+        let sessions = Sessions::own(skyhook(), startup, hosting(root.path()));
+        let opening = carrying(&sessions, "find the walrus", Vec::new()).await;
+        let viewer = bounded(sessions.open(opening)).await.unwrap();
+        let root_agent = viewer.facts().root.clone();
+        let store = viewer.session().store();
+        assert!(
+            store.observe().snapshot.activity[&root_agent]
+                .state
+                .is_busy()
+        );
+        drop(begun.try_recv().unwrap());
+        let begin = viewer.call(skyhook_display::Begin { choice: None });
+        bounded(begin).await.unwrap();
+        assert!(begun.try_recv().is_err());
+        let prompt = store.read(CoreState::prompt).unwrap();
+        assert_eq!(prompt.as_str(), "find the walrus");
+        viewer.session().shutdown().await.unwrap();
+    }
+
+    /// Only deletion can abandon a pending keep or beat a successful one. An
+    /// ordinary close gives the opener the kept session's closed viewer instead.
+    #[tokio::test]
+    async fn a_creation_kept_as_it_ends_is_refused_only_for_deletion() {
+        use crate::session::CoreState;
+        use Finish::*;
+        enum Finish {
+            Refuse,
+            Close,
+            DeleteBlocked,
+            DeleteReady,
+        }
+        for message in [None, Some("find the walrus")] {
+            for finish in [Refuse, Close, DeleteBlocked, DeleteReady] {
+                let root = tempfile::tempdir().unwrap();
+                let (startup, mut begun) = beginning(root.path());
+                let (told, mut heard) = mpsc::unbounded_channel();
+                let host = Arc::new(Gated {
+                    own: Own {
+                        startup,
+                        hosting: hosting(root.path()),
+                    },
+                    told,
+                    gate: Semaphore::new(0),
+                    ..gating(root.path(), None)
+                });
+                let open = OpenSessions::default();
+                let offered = vec![(skyhook(), PlaceKind::Scratch)];
+                let sessions = Sessions::hosted(host.clone(), offered, open.clone());
+                let opening = match message {
+                    Some(text) => carrying(&sessions, text, Vec::new()).await,
+                    None => opening(&sessions).await,
+                };
+                let opener = sessions.clone();
+                let opened = tokio::spawn(async move { opener.open(opening).await });
+                let id = bounded(heard.recv()).await.unwrap();
+                // The message is committed and setup has run, but no turn has begun.
+                let updates = message.map(|text| {
+                    let session = begun.try_recv().unwrap();
+                    let prompt = session.store().read(CoreState::prompt).unwrap();
+                    assert_eq!(prompt.as_str(), text);
+                    let observed = session.store().observe();
+                    let agent = &observed.snapshot.activity[session.root_agent()];
+                    assert!(agent.queued.is_empty() && !agent.state.is_busy());
+                    observed.updates
+                });
+                assert!(begun.try_recv().is_err());
+                // Make both answers ready before the opener resumes on this runtime.
+                if matches!(finish, Close | DeleteReady) {
+                    host.gate.add_permits(1);
+                }
+                match finish {
+                    Close => {
+                        open.end(id, Closure::Left);
+                        let viewer = bounded(opened).await.unwrap().unwrap();
+                        assert_eq!(viewer.facts().id, id);
+                        closed_for(viewer.call(Title).await, Closure::Left);
+                        let found = SessionStore::found(
+                            host.sessions(),
+                            id,
+                            &viewer.facts().catalog.profile.host,
+                            viewer.open().schema,
+                        );
+                        let (_, prompt) = bounded(found).await.unwrap();
+                        assert_eq!(prompt.as_ref().map(|text| text.as_str()), message);
+                    }
+                    DeleteBlocked | DeleteReady => {
+                        let _deleting = bounded(open.delete(id)).await;
+                        assert!(!locked(host.sessions(), id).await);
+                        closed_for(bounded(opened).await.unwrap(), Closure::Deleted);
+                        let resumed = sessions.open(Opening::resume(id, Attended));
+                        closed_for(bounded(resumed).await, Closure::Deleted);
+                    }
+                    Refuse => {
+                        host.gate.close();
+                        let refused = bounded(opened).await.unwrap().err();
+                        assert_eq!(refused, Some(Refusal::Said("not kept".to_owned())));
+                        assert!(!host.sessions().join(id.to_string()).exists());
+                    }
+                }
+                if let Some(mut updates) = updates {
+                    let mut events = std::iter::from_fn(|| updates.try_recv().ok());
+                    let ran = events.any(|update| match update.event {
+                        RuntimeEvent::Activity {
+                            activity: Some(activity),
+                            ..
+                        } => activity.state.is_busy(),
+                        _ => false,
+                    });
+                    assert_eq!(ran, matches!(finish, Close));
+                }
             }
         }
+    }
+
+    /// An opening whose first message the root's model cannot take is refused for it, in
+    /// the words its turn would have failed with, and leaves nothing: no journal or files,
+    /// and no session its host was asked to keep. Opened again, without the image, it
+    /// opens the one session.
+    #[tokio::test]
+    async fn an_opening_whose_first_message_is_refused_leaves_no_session() {
         let root = tempfile::tempdir().unwrap();
-        let startup = startup(root.path(), &test_config().into_runtime().unwrap());
-        let hosting = hosting(root.path());
-        let host = Arc::new(Unkept(Own { startup, hosting }));
-        let (open, offered) = (OpenSessions::default(), vec![(skyhook(), PlaceKind::Own)]);
-        let sessions = Sessions::hosted(host, offered, open);
-        let refused = bounded(sessions.open(opening(&sessions).await))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(refused, Refusal::Said("not kept".to_owned()));
-        let kept = std::fs::read_dir(root.path().join("kept")).unwrap();
-        assert_eq!(kept.count(), 0);
+        let mut hosted = gated(root.path(), Semaphore::MAX_PERMITS);
+        let image = skyhook_media::Attachment::Image {
+            file: None,
+            image: crate::tests::png(b"").await,
+        };
+        let opening = carrying(&hosted.sessions, "look", vec![image]).await;
+        let refused = bounded(hosted.sessions.open(opening)).await;
+        let Some(Refusal::Said(said)) = refused.err() else {
+            panic!("the image is refused")
+        };
+        assert!(said.ends_with("does not support image inputs"), "{said}");
+        assert!(hosted.told.try_recv().is_err());
+        assert_eq!(std::fs::read_dir(&hosted.kept).unwrap().count(), 0);
+        let opening = carrying(&hosted.sessions, "look", Vec::new()).await;
+        let viewer = bounded(hosted.sessions.open(opening)).await.unwrap();
+        assert_eq!(hosted.told.try_recv(), Ok(viewer.facts().id));
+        assert_eq!(std::fs::read_dir(&hosted.kept).unwrap().count(), 1);
+        viewer.session().shutdown().await.unwrap();
     }
 
     /// A draft's catalog is what its opening would be offered: a mode lists none of what
-    /// it blocks, nobody attending is offered no approval mode, and a product or place
+    /// it blocks and shows its description, nobody attending is offered no approval mode, and a product or place
     /// not offered is refused as opening it is. The session it opens is told that catalog
     /// as its own, its modes those its root may run in, whether anyone attends it, and what
     /// it blocks, to each viewer that joins it; reopened, it is told what it blocks again.
@@ -1239,7 +1608,7 @@ pub(super) mod tests {
         let exec = ModeCapabilities::try_from(CapabilitySet::from_iter([Capability::Exec]));
         let draft = |attendance, blocked: &ModeCapabilities| Draft {
             product: skyhook().profile().host,
-            place: PlaceKind::Own,
+            place: DraftPlace::Own,
             attendance,
             blocked: blocked.clone(),
         };
@@ -1251,6 +1620,8 @@ pub(super) mod tests {
         let attended = bounded(sessions.call(draft(Attended, &ModeCapabilities::empty())));
         let attended = attended.await.unwrap();
         assert!(lists(&attended.catalog) && attended.catalog.approvals.is_some());
+        let shown = attended.catalog.modes[&other].description.as_ref();
+        assert_eq!(shown.map(|text| text.as_str()), Some("Another"));
         let batch = bounded(sessions.call(draft(Attendance::Batch, &blocked)));
         let batch = batch.await.unwrap();
         assert!(!lists(&batch.catalog) && batch.catalog.approvals.is_none());
@@ -1258,14 +1629,14 @@ pub(super) mod tests {
         // attends it.
         let asks = |catalog: &skyhook_display::Catalog| {
             let modes = catalog.modes.values();
-            Vec::from_iter(modes.map(|mode| mode.new_root.contains(&Capability::Interactive)))
+            Vec::from_iter(modes.map(|mode| mode.root_grants.contains(&Capability::Interactive)))
         };
         let (attending, batching) = (&attended.catalog, &batch.catalog);
         assert!(attending.modes.len() > 1 && !asks(attending).contains(&false));
         assert!(batching.modes.keys().eq(attending.modes.keys()));
         assert!(!asks(batching).contains(&true));
         let elsewhere = Draft {
-            place: PlaceKind::Scratch,
+            place: DraftPlace::Scratch,
             ..draft(Attended, &blocked)
         };
         let refused = bounded(sessions.call(elsewhere)).await.err();
@@ -1294,8 +1665,7 @@ pub(super) mod tests {
             assert_eq!(facts.attendance, Attendance::Batch);
             assert!(!lists(&facts.catalog) && facts.catalog.approvals.is_none());
             let offered = facts.catalog.modes.keys();
-            assert!(offered.clone().eq([&other]), "{:?}", facts.catalog.modes);
-            assert!(offered.eq(viewer.session().modes()));
+            assert!(offered.eq([&other]), "{:?}", facts.catalog.modes);
             assert_eq!(facts.blocked, blocked);
         }
         let reopened = sessions.open(Opening::resume(close(&opened).await, Attended));
@@ -1312,8 +1682,8 @@ pub(super) mod tests {
         let sessions = sessions(root.path());
         let gone: skyhook_display::provider::model::ModelRef = "test/gone".parse().unwrap();
         let mut stale = opening(&sessions).await;
-        if let Opening::New { model, .. } = &mut stale {
-            *model = gone.clone();
+        if let Opening::New { choice, .. } = &mut stale {
+            *choice = gone.clone().into();
         }
         let refused = bounded(sessions.open(stale)).await.err();
         assert_eq!(refused, Some(Refusal::UnknownModel(gone)));
@@ -1332,7 +1702,7 @@ pub(super) mod tests {
         fn named(ids: Vec<SessionId>) -> Page {
             let named = ids.into_iter().map(|id| Fact {
                 label: "session".to_owned(),
-                value: Cell::from(id.to_string()),
+                value: Cell::from(id.to_string()).into(),
             });
             Page {
                 blocks: vec![Block::Facts(named.collect())],
@@ -1375,7 +1745,7 @@ pub(super) mod tests {
         let product = skyhook().profile().host;
         let draft = Draft {
             product: product.clone(),
-            place: PlaceKind::Own,
+            place: DraftPlace::Own,
             attendance: Attended,
             blocked: ModeCapabilities::empty(),
         };
@@ -1429,7 +1799,7 @@ pub(super) mod tests {
                 .await
                 .is_err()
         );
-        let rows = bounded(sessions.call(List)).await.unwrap();
+        let rows = bounded(sessions.call(List::newest())).await.unwrap().rows;
         let row = |id| rows.iter().find(|row: &&SessionRow| row.id == id).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(row(free).held, Held::Free);
@@ -1460,11 +1830,11 @@ pub(super) mod tests {
         let answered = prompted(&viewer, "first");
         bounded(requests.recv()).await.unwrap();
         let turn = async || {
-            let rows = bounded(sessions.call(List)).await.unwrap();
+            let rows = bounded(sessions.call(List::newest())).await.unwrap().rows;
             let row = rows.into_iter().find(|row| row.id == id).unwrap();
             row.summary.turn
         };
-        assert_eq!(turn().await, RootTurn::Working);
+        assert!(matches!(turn().await, RootTurn::Working { .. }));
         bounded(viewer.call(skyhook_display::Interrupt))
             .await
             .unwrap();
@@ -1474,43 +1844,196 @@ pub(super) mod tests {
         viewer.session().shutdown().await.unwrap();
     }
 
-    /// A claim lets go only of its own opening: an opener still holding its claim as it
-    /// tells its host it published leaves alone the opening of another opener that
-    /// claimed the session once what it published closed, which then opens it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_old_claim_leaves_a_new_opening_alone() {
+    /// A session's host is told its row as it opens here, as what the row shows changes
+    /// while it is open, and last as it closes: as its journal then leaves it, at the site
+    /// its host keeps it at by then, which is what the list reads of it. A close whose
+    /// journal cannot be read tells the row as the session then stands, as a closed
+    /// session shows it, changes its host was not yet told included; and a close while
+    /// the opening row is being told tells after it.
+    /// A host is told the opening of a session's first prompt as the session is first sent
+    /// one, and not again as it is sent more or its row changes; and as the session opens
+    /// again with one.
+    #[tokio::test]
+    async fn a_host_is_told_a_sessions_prompt_as_it_first_has_one_and_as_it_opens() {
+        use crate::session::tests::committed;
+        use skyhook_display::session::{Message, UserPart};
         let root = tempfile::tempdir().unwrap();
-        let (listed, mut heard) = mpsc::unbounded_channel();
+        let (prompted, mut heard) = mpsc::unbounded_channel();
+        let (listed, mut rows) = mpsc::unbounded_channel();
         let host = Arc::new(Gated {
-            gate: Semaphore::new(Semaphore::MAX_PERMITS),
-            launches: Semaphore::new(1),
+            prompted,
             listed,
+            gate: Semaphore::new(Semaphore::MAX_PERMITS),
             ..gating(root.path(), None)
         });
+        let open = OpenSessions::default();
         let offered = vec![(skyhook(), PlaceKind::Scratch)];
-        let sessions = Sessions::hosted(host.clone(), offered, OpenSessions::default());
-        let id = close(&new(&sessions).await).await;
-        unlocked(host.sessions(), id).await;
+        let sessions = Sessions::hosted(host, offered, open.clone());
+        let viewer = new(&sessions).await;
+        let (id, agent) = (viewer.facts().id, viewer.facts().root.clone());
+        let sent = async |text: &str| {
+            let text = text.to_owned();
+            let message = committed(Message::User(vec![UserPart::Text { text }]));
+            let store = viewer.session().store();
+            bounded(store.append(agent.clone(), message)).await.unwrap();
+        };
+        sent("find the walrus").await;
+        let told = bounded(heard.recv()).await.unwrap();
+        assert_eq!((told.0, told.1.as_str()), (id, "find the walrus"));
+        sent("and then the seal").await;
+        let title = Some("named".to_owned());
+        bounded(viewer.call(skyhook_display::Rename { title }))
+            .await
+            .unwrap();
+        bounded(async {
+            loop {
+                let row = rows.recv().await.unwrap();
+                if row.summary.title.is_some_and(|title| title.text == "named") {
+                    return;
+                }
+            }
+        })
+        .await;
+        close(&viewer).await;
+        bounded(async {
+            while open.holds(id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(heard.try_recv().is_err());
+        let opening = Opening::resume(id, Attended);
+        let _reopened = bounded(sessions.open(opening)).await.unwrap();
+        let told = bounded(heard.recv()).await.unwrap();
+        assert_eq!((told.0, told.1.as_str()), (id, "find the walrus"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_host_is_told_each_row_of_a_session_open_here() {
+        let root = tempfile::tempdir().unwrap();
+        let (listed, mut heard) = mpsc::unbounded_channel();
+        let (told, mut created) = mpsc::unbounded_channel();
+        let host = Arc::new(Gated {
+            listed,
+            told,
+            gate: Semaphore::new(Semaphore::MAX_PERMITS),
+            ..gating(root.path(), None)
+        });
+        let open = OpenSessions::default();
+        let offered = vec![(skyhook(), PlaceKind::Scratch)];
+        let sessions = Sessions::hosted(host.clone(), offered, open.clone());
+        // What `heard` was told, all of `id`, from here until `id` was let go of.
+        async fn rest(
+            open: &OpenSessions,
+            heard: &mut mpsc::UnboundedReceiver<SessionRow>,
+            id: SessionId,
+        ) -> Vec<SessionRow> {
+            bounded(async {
+                while open.holds(id) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            let mut rows = Vec::new();
+            while let Ok(row) = heard.try_recv() {
+                assert_eq!(row.id, id);
+                rows.push(row);
+            }
+            rows
+        }
+
+        let viewer = new(&sessions).await;
+        let id = bounded(created.recv()).await.unwrap();
+        let row = bounded(heard.recv()).await.unwrap();
+        assert_eq!(
+            (row.id, row.held, row.summary.title),
+            (id, Held::Here, None)
+        );
+        let title = Some("named".to_owned());
+        let rename = skyhook_display::Rename {
+            title: title.clone(),
+        };
+        bounded(viewer.call(rename)).await.unwrap();
+        // Told while it is open: a close at once may be all that tells it.
+        let renamed = bounded(async {
+            loop {
+                let row = heard.recv().await.unwrap();
+                if row.summary.title.is_some() {
+                    return row;
+                }
+            }
+        });
+        let renamed = renamed.await;
+        let renamed = (renamed.held, renamed.summary.title.map(|title| title.text));
+        assert_eq!(renamed, (Held::Here, title.clone()));
+        let moved = skyhook_display::Site::Deleted(skyhook_display::Uprooted::Machine);
+        *host.site.lock().unwrap() = Some(moved);
+        close(&viewer).await;
+        let row = rest(&open, &mut heard, id).await.pop().unwrap();
+        let rows = bounded(sessions.call(List::newest())).await.unwrap().rows;
+        let listed = rows.into_iter().find(|row| row.id == id).unwrap();
+        let shown = (row.held, &row.site, &row.summary);
+        assert_eq!(shown, (Held::Free, &listed.site, &listed.summary));
+        assert_eq!(listed.summary.title.map(|title| title.text), title);
+        *host.site.lock().unwrap() = None;
+
+        let viewer = new(&sessions).await;
+        let id = bounded(created.recv()).await.unwrap();
+        bounded(heard.recv()).await.unwrap();
+        let (release, held) = std::sync::mpsc::channel();
+        *host.listing.lock().unwrap() = Some(held);
+        let asked = RuntimeEvent::Asked {
+            prompt: skyhook_display::interaction::PromptId(0),
+            asked: Arc::new(skyhook_display::interaction::Asked::Questions {
+                questions: vec![crate::tests::question("q")],
+                agent: viewer.facts().root.clone(),
+                background: false,
+            }),
+        };
+        viewer.session().store().post(asked);
+        // Its host is held telling a row while it is renamed, its journal goes, and it
+        // ends.
+        bounded(host.holding.notified()).await;
+        let rename = skyhook_display::Rename {
+            title: title.clone(),
+        };
+        bounded(viewer.call(rename)).await.unwrap();
+        let journal = host.sessions().join(id.to_string()).join("session.db");
+        std::fs::rename(&journal, journal.with_extension("moved")).unwrap();
+        open.end(id, Closure::Stopped);
+        release.send(()).unwrap();
+        let row = rest(&open, &mut heard, id).await.pop().unwrap();
+        let closed = (row.held, row.summary.title.map(|title| title.text));
+        assert_eq!(closed, (Held::Free, title));
+        assert_eq!(row.summary.asking, Default::default());
+
         let (release, held) = std::sync::mpsc::channel();
         *host.listing.lock().unwrap() = Some(held);
         let opener = sessions.clone();
-        let old = tokio::spawn(async move { opener.open(Opening::resume(id, Attended)).await });
-        bounded(heard.recv()).await.unwrap();
-        bounded(host.launching.notified()).await;
-        let joined = bounded(sessions.open(Opening::resume(id, Attended))).await;
-        let joined = joined.unwrap();
-        assert_eq!(joined.entry(), Entry::Joined);
-        bounded(joined.call(Shutdown)).await.unwrap();
-        drop(joined);
-        let opener = sessions.clone();
-        let new = tokio::spawn(async move { opener.open(Opening::resume(id, Attended)).await });
-        bounded(host.launching.notified()).await;
+        let mut opening = tokio::spawn(async move { new(&opener).await });
+        bounded(host.holding.notified()).await;
+        let id = bounded(created.recv()).await.unwrap();
+        open.end(id, Closure::Stopped);
+        // Until the opening returns, or a row overtakes the one being told.
+        let overtaking = bounded(async {
+            tokio::select! {
+                opened = &mut opening => drop(opened.unwrap()),
+                row = heard.recv() => return row,
+            }
+            None
+        });
+        let overtaking = overtaking.await;
         release.send(()).unwrap();
-        bounded(old).await.unwrap().unwrap();
-        host.launches.add_permits(1);
-        let viewer = bounded(new).await.unwrap().unwrap();
-        assert_eq!(viewer.entry(), Entry::Launched);
-        viewer.session().shutdown().await.unwrap();
+        if overtaking.is_some() {
+            drop(bounded(opening).await.unwrap());
+        }
+        let rows = overtaking
+            .into_iter()
+            .chain(rest(&open, &mut heard, id).await);
+        let held: Vec<_> = rows.map(|row| row.held).collect();
+        let (last, before) = held.split_last().unwrap();
+        assert_eq!(last, &Held::Free, "{held:?}");
+        assert!(before.iter().all(|held| *held == Held::Here), "{held:?}");
     }
 
     /// Viewers of a session reopened on a root its host connects are told what its MCP
@@ -1534,10 +2057,9 @@ pub(super) mod tests {
         let viewer = viewer.unwrap();
         let mut observed = bounded(viewer.observe()).await.unwrap();
         assert!(matches!(observed.snapshot.mcp["missing"], Unstarted));
-        let title = skyhook_display::SetTitle {
-            title: "run it".into(),
-        };
-        bounded(viewer.call(title)).await.unwrap();
+        bounded(viewer.session().run_script("return 1;"))
+            .await
+            .unwrap();
         let (mcp, warnings) = bounded(async {
             loop {
                 if let Ok(skyhook_display::Update::Event(update)) = observed.updates.recv().await
@@ -1555,5 +2077,71 @@ pub(super) mod tests {
         assert!(matches!(joined.mcp["missing"], Failed(_)));
         assert_eq!(joined.warnings, warnings);
         viewer.session().shutdown().await.unwrap();
+    }
+
+    /// A host of one launch's sessions on a machine, each served in this process by
+    /// `connector` in its directory.
+    struct Machined(Own, Arc<crate::remote::tests::ServingConnector>);
+
+    impl Host for Machined {
+        fn launch<'a>(
+            &'a self,
+            product: &'a HostName,
+            place: &'a Place,
+            aside: Aside<'a>,
+        ) -> HostFuture<'a, (Startup, Hosting)> {
+            self.0.launch(product, place, aside)
+        }
+        fn startup<'a>(
+            &'a self,
+            product: &'a HostName,
+            place: &'a DraftPlace,
+            aside: Aside<'a>,
+        ) -> HostFuture<'a, Startup> {
+            self.0.startup(product, place, aside)
+        }
+        fn resume<'a>(&'a self, id: SessionId, aside: Aside<'a>) -> HostFuture<'a, Resumed<'a>> {
+            self.0.resume(id, aside)
+        }
+        fn created<'a>(
+            &'a self,
+            session: SessionId,
+            product: &'a HostName,
+            place: &'a Place,
+        ) -> HostFuture<'a, ()> {
+            self.0.created(session, product, place)
+        }
+        fn kept(&self, one: Option<SessionId>) -> HostFuture<'_, Vec<Kept>> {
+            self.0.kept(one)
+        }
+        fn sessions(&self) -> &Path {
+            self.0.sessions()
+        }
+        fn workspace_root<'a>(
+            &'a self,
+            _: &'a Place,
+        ) -> HostFuture<'a, Arc<dyn crate::remote::RootConnector>> {
+            let root: Arc<dyn crate::remote::RootConnector> = self.1.clone();
+            Box::pin(async move { Ok(root) })
+        }
+    }
+
+    /// The sessions of a host whose machine serves `root`, which counts its connections;
+    /// and the place of a new session there.
+    pub(in crate::display) fn machined(
+        root: &Path,
+    ) -> (Sessions, Arc<crate::remote::tests::ServingConnector>, Place) {
+        let startup = startup(root, &test_config().into_runtime().unwrap());
+        let connector = crate::remote::tests::ServingConnector::serving(root);
+        let own = Own {
+            startup,
+            hosting: hosting(root),
+        };
+        let host = Arc::new(Machined(own, connector.clone()));
+        let offered = vec![(skyhook(), PlaceKind::Machine)];
+        let sessions = Sessions::hosted(host, offered, OpenSessions::default());
+        let workspace = skyhook_base::path::TargetPath::new(".");
+        let machine = skyhook_display::MachineId(1);
+        (sessions, connector, Place::Machine { machine, workspace })
     }
 }

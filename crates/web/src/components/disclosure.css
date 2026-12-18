@@ -1,0 +1,15 @@
+/* Disclosure: on a narrow screen the meta keeps its width and the summary gives way. */
+.disclosure {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; align-items: center; gap: 7px; padding: 0 8px;
+  background: transparent; border: 0; text-align: left; font-family: var(--sk-font-body); font-size: var(--sk-text-small);
+  line-height: var(--sk-leading-body); color: var(--sk-ink); cursor: pointer; --spans-mono: inherit;
+}
+.disclosure-row { min-height: var(--sk-h-row); }
+.disclosure-toolbar { min-height: var(--sk-h-toolbar); }
+.disclosure-form { min-height: var(--sk-h-form); }
+.disclosure-touch { min-height: var(--sk-h-touch); }
+.disclosure-panel { background: var(--sk-panel); }
+.disclosure-mono { font-family: var(--sk-font-mono); font-size: var(--sk-text-code); }
+.disclosure > .state-glyph { flex: none; }
+.disclosure-summary { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.disclosure-meta { flex: 0 var(--sk-meta-shrink) auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

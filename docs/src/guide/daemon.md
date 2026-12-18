@@ -7,22 +7,26 @@ that connection ([what crosses the link](server.md#what-crosses-the-link)).
 
 The server opens a stream to the daemon for each [session on the
 machine](server.md#sessions-on-machines), serving the workspace directory the session was
-opened in, and the daemon serves each stream with a process of its own. That process runs the
-session's tools there (commands, file reads and writes, searches, fetches, MCP servers, and
-connections to further [targets](execution-targets.md)) as the user the daemon runs as, with
+opened in, and the daemon serves every stream itself: `ps` shows one `skyhook-daemon` however
+many sessions it serves, beside the commands they run. It runs each session's tools there
+(commands, file reads and writes, searches, fetches, MCP servers but the
+[central](server.md#central-mcp-servers) ones the server calls, and connections to further
+[targets](execution-targets.md)) as the user the daemon runs as, with
 that user's access. The server also opens a stream for a session that uses the
 machine as a [target](server.md#machines-as-targets), serving the target's workspace, the user's
-home directory unless the machine sets another. When a session's stream ends, its process ends and the commands it started
-are stopped; other sessions on the machine are not affected. The server ends a session's stream
+home directory unless the machine sets another. On a stream with no session, the daemon also
+sends the names of the directories that [complete a
+workspace](server.md#sessions-on-machines) being typed for the machine. When a session's
+stream ends, the commands it started are stopped; other sessions on the machine are not
+affected. The server ends a session's stream
 when the session closes, and when the session's account may no longer use the machine: its
 grant withdrawn, the machine revoked, or the account deleted. Nothing more starts on the
 stream from that change on, the commands running there are stopped as an interrupt stops them,
-and the stream ends once they have. On Linux each session's
-process runs the program the daemon itself is running, so an upgraded `skyhook-daemon` file is
-used once the daemon restarts, never by a running daemon's sessions. On Windows a session's
-process is started from the file the daemon was started from. Windows refuses to replace or
-delete that file while the daemon runs, but it can be renamed, and the sessions opened after
-that run whatever file is then at its path.
+and the stream ends once they have. An upgraded `skyhook-daemon` file is used once the daemon
+restarts. Whatever ends the daemon ends every session's stream on the machine at once, the
+kernel's out-of-memory killer among them. On Linux the daemon raises its soft limit of open
+files to its hard limit as it starts, since every session shares it, and the commands sessions
+run start with that limit too.
 
 A session's stream stands apart from the daemon's control connection, on which the server asks
 for it. While the control connection is lost the machine is offline: a session whose stream is
@@ -49,21 +53,25 @@ environment configures it:
 
 | Variable | Meaning |
 | --- | --- |
-| `SKYHOOK_SERVER` | Required. The server's URL, `http://` or `https://`, as the server knows itself: its [`SKYHOOK_PUBLIC_URL`](server.md#running-it). The daemon proves who it is for this URL, so a server reached under another name refuses it. |
+| `SKYHOOK_SERVER` | Required. An `http://` or `https://` URL that reaches the server. If the server sets a [public URL](server.md#running-it), use that URL exactly. |
+| `SKYHOOK_AUTO_UPDATE` | Linux only. `true` (default) [updates the executable](#automatic-updates) from `SKYHOOK_SERVER`; `false` disables checks and installation. The daemon image sets `false`. |
 | `SKYHOOK_ENROLMENT_TOKEN` | An enrolment token: the server's system token, or your account's. Needed only until the server has enrolled this machine; see [enrolment](#enrolment). |
 | `SKYHOOK_NAME` | The name the machine asks to be listed by: 1 to 128 ASCII letters, digits, `_`, `.` and `-`, never `root`; the daemon refuses to start with another. Default: the machine's host name, cut to the characters a name may hold. If another enrolled machine of its owner has that name, the server [refuses](server.md#machine-names) to enrol it. |
 | `SKYHOOK_STATE_DIR` | The directory the daemon keeps its key in. Default: `$XDG_STATE_HOME/skyhook`, which is `~/.local/state/skyhook` unless `XDG_STATE_HOME` is set; on Windows, `%LOCALAPPDATA%\skyhook`. |
+| `SKYHOOK_CONFIG` | The configuration file whose `targets` sessions on the machine are given, read in place of the daemon user's `config.yaml`. Default: that file. |
 
 A variable set to nothing counts as not set.
 
-A session rooted on the machine also gets the `targets` of the daemon user's `config.yaml`, in
-the same configuration directory the `skyhook` command reads: `$XDG_CONFIG_HOME/skyhook`, else
+A session rooted on the machine also gets the `targets` of a configuration file:
+`SKYHOOK_CONFIG` where it is set, otherwise the daemon user's `config.yaml`, in the same
+configuration directory the `skyhook` command reads: `$XDG_CONFIG_HOME/skyhook`, else
 `~/.config/skyhook`, the first that has the file. The daemon reads the file once, as it starts,
 before it connects to the server, and decodes its `targets` alone; the file's other settings
-are neither applied nor checked. A missing file gives no targets. A file that cannot be read,
-is not a mapping of settings, or defines targets that do not hold by themselves or [on their
-routes between them](execution-targets.md#targets-of-the-machine-a-session-is-rooted-on)
-stops the daemon with each refusal, the file, line and column first:
+are neither applied nor checked. A file named by `SKYHOOK_CONFIG` must exist. A missing
+optional file, an empty document or a null root supplies no targets. An unreadable file,
+invalid YAML, a non-null value other than a mapping, an invalid target or a broken
+[route within the file](execution-targets.md#targets-of-the-machine-a-session-is-rooted-on)
+stops the daemon with diagnostics:
 
 ```text
 skyhook-daemon: the configuration file its sessions would be given is refused:
@@ -72,14 +80,20 @@ skyhook-daemon: the configuration file its sessions would be given is refused:
 
 Every session is handed the targets as the daemon decoded them then: an edit to the file takes
 effect once the daemon is restarted. A target may route through targets only the server
-defines; whether such a route holds is judged per session. See [targets of the machine a
-session is rooted on](execution-targets.md#targets-of-the-machine-a-session-is-rooted-on).
+defines; whether such a route holds is judged per session. A session rooted on the machine also
+gets the targets, MCP servers and modes of its workspace's `.skyhook/config.yaml`. See
+[targets of the machine a session is rooted
+on](execution-targets.md#targets-of-the-machine-a-session-is-rooted-on) and [a workspace file on
+a server](../configuration/overview.md#a-workspace-file-on-a-server).
 
-The daemon reaches the server through an HTTP proxy when its environment names one for the
-server's URL: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` are read as curl reads
-them. The proxy must be an HTTP proxy (`http://`, with `user:password@` if it asks for them);
-the daemon asks it for a tunnel to the server. An `https` server's certificate is checked
-against the Mozilla root list and the machine's own certificate store.
+### HTTP proxy
+
+The daemon and tethered command line read `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and
+`NO_PROXY` as curl does for the server's URL. Only an HTTP proxy (`http://`, optionally with
+`user:password@`) is supported, even for an HTTPS server. The proxy must accept `CONNECT` with a
+2xx response. Its status line and headers, through the terminating empty line, must fit in
+8 KiB. An HTTPS server's certificate is checked against the Mozilla root list and the
+machine's own certificate store.
 
 ## The machine's key
 
@@ -100,15 +114,25 @@ user's alone; a state directory elsewhere must be as private.
 
 Sessions on the machine run as the daemon's user too, so they can read the key: anyone whose
 sessions the machine runs can keep a copy, connect as the machine with it, and be sent the
-sessions other accounts open there, until the machine is revoked. Grant a machine only to
+sessions other accounts open there, until the machine is revoked. A copy of an account's own
+machine's key also [attaches](#attaching-a-command-line) a command line to that account's
+sessions on the machine, whether or not the daemon is connected: it views, prompts and answers
+them, and opens new ones there. Grant a machine only to
 accounts you would give a shell as the daemon's user. Withdrawing a grant does not
-take the copy away. After withdrawing a grant from someone you no longer trust, re-key the
-machine: revoke it on the server, stop the daemon, remove `daemon.key`, start the daemon again
-with a current enrolment token so it enrols as a new machine, and give the new machine the old
-one's name if it did not take it, so the targets that name it follow it, and grant it to the
-accounts that are to use it. The server's guide
-[lists the steps](server.md#machines), and the
-[trust model](../development/trust-model.md#known-limits) what else a machine's sessions share.
+take the copy away.
+
+After withdrawing a grant from someone you no longer trust, revoke the machine on the server
+and stop the daemon. If the daemon's user could write to the executable or its directory,
+**reinstall the daemon from a trusted source before starting it again**. A session could have
+replaced it even with automatic updates disabled.
+[Changing the key alone is not enough](../development/trust-model.md#the-daemon-installation).
+
+Remove `daemon.key` and start the daemon with a current enrolment token to enrol it under a
+fresh key. Give the new machine the old one's name so targets that name it follow it, grant
+it to the accounts that are to use it and configure its
+[per-machine MCP servers](server.md#mcp-servers-per-machine) and defaults anew.
+The [server guide](server.md#machines) lists the steps. See the
+[trust model](../development/trust-model.md#known-limits) for what else sessions share.
 
 ## Enrolment
 
@@ -116,18 +140,17 @@ A server admits a machine whose key it knows, and enrols one it does not know wh
 presents an enrolment token. The token decides whose the machine is:
 
 - The server's **system token** enrols a system machine, which an admin grants to the accounts
-  that are to use it. An admin asks for it with `POST /api/v1/machines/enrolment-token`.
+  that are to use it. An admin reads it with `GET /api/v1/machines/enrolment-token`.
 - Your **account's token**, the one that also registers your command lines, enrols a machine
-  of your own, which you alone use and nobody is granted. Ask for it with
-  `POST /api/v1/account/enrolment-token`.
+  of your own, which you alone use and nobody is granted. Read it with
+  `GET /api/v1/account/enrolment-token`.
 
 To add a machine to a [server](server.md#machines):
 
-1. Ask the server for the token, as an admin for the system's or as yourself for your
-   account's. It is shown once.
+1. Read the token from the server, as an admin the system's or as yourself your account's.
 
    ```sh
-   curl -X POST https://skyhook.example/api/v1/account/enrolment-token \
+   curl https://skyhook.example/api/v1/account/enrolment-token \
      -H "Authorization: Bearer $TOKEN"
    ```
 
@@ -159,9 +182,35 @@ To add a machine to a [server](server.md#machines):
 
 From then on the key alone admits the machine, so remove the token from the daemon's
 environment. Asking the server for a new token leaves enrolled machines as they are, and the
-token before it enrols nothing more; a change of an account's password ends that account's
-token too. The daemon presents the token only until the server first admits it, and does not
+token before it enrols nothing more ([what replaces a token](server.md#enrolment-tokens)). The
+daemon presents the token only until the server first admits it, and does not
 pass it on to the commands sessions run.
+
+## Automatic updates
+
+On Linux the daemon checks the configured server at startup and whenever it dials its
+control connection again. It never polls or checks for a session's stream. It uses the
+[stable download API and authentication](server.md#downloading-the-daemon), independently
+of the link handshake: an enrolment token while enrolling, otherwise a signed request with
+the machine's key. If the server rejects a leftover token, the daemon retries with its key.
+
+The daemon trusts `SKYHOOK_SERVER` to supply **code to run as its user**. Use HTTPS. With
+plain HTTP, anyone able to change the traffic can supply both the executable and its digest.
+A match means identical bytes, not the same version number. Rolling the server back can roll
+the daemon back too, and the server's build replaces even a custom build of the same version.
+
+The daemon verifies the download against the server's SHA-256 digest before replacing its
+executable atomically, without keeping a backup. **A compatible daemon keeps running** and
+uses the new build on its next normal start. A failed check does not prevent it from serving.
+If the server refuses its version or the daemon cannot decode the initial link messages, and
+a different build is installed, it exits with **status 2**. Restart it to run that build.
+The daemon never restarts itself. A version refusal without a replacement is still status 1.
+
+For an externally managed installation set `SKYHOOK_AUTO_UPDATE=false`. The daemon also
+leaves the installation to you if it cannot write to its installation directory. On Windows
+updates are always manual. Stop the daemon, replace its executable with the [server's
+build](server.md#downloading-the-daemon), then start it again with the same state directory to
+keep its enrolment. To keep a local build, leave updates off.
 
 ## What the daemon reports
 
@@ -178,14 +227,15 @@ While it is not connected it keeps trying, waiting up to 30 seconds between atte
 each reason once, not once for each attempt. Sessions it is already serving go on meanwhile.
 
 It stops with exit status 1 when it cannot go on until someone acts: its environment or its key
-file cannot be used, or the server refuses it. Its last line says which:
+file cannot be used, or the server refuses it without an [automatic update](#automatic-updates)
+that calls for a restart. Its last line says which:
 
 - **Not enrolled.** The server does not know the machine's key, and the daemon presented no
   enrolment token or one the server does not accept. Set `SKYHOOK_ENROLMENT_TOKEN` to a
   current token, the system's or your account's, and start the daemon again.
-- **Name taken.** Another enrolled machine of the same owner on the server has the name the
-  daemon asked for, so it was not enrolled. Set `SKYHOOK_NAME` to a name none of them has, or
-  have that machine revoked or renamed, and start the daemon again.
+- **Name taken.** Another enrolled machine of the same owner has that name, or the account
+  has settings for a granted machine under that name. Choose a different
+  [machine name](server.md#machine-names) with `SKYHOOK_NAME` and start the daemon again.
 - **Revoked.** The machine was revoked on the server, by an admin or, for a machine of an
   account's own, by that account, which told the daemon so, dropped its connection and refuses
   its key from then on. No token enrols a revoked key again until the revoked machine is deleted. To
@@ -196,29 +246,69 @@ file cannot be used, or the server refuses it. Its last line says which:
   has stopped answering, as one on a machine whose network is gone, is taken for lost instead,
   and the new one comes in. A daemon that is stopping still answers until it has exited, so
   start the daemon that replaces it only once it has.
-- **Out of date.** The daemon and the server are of different versions, and the line names
-  both, as the server's list of machines does. A server refuses a daemon of another version
-  than its own, so nothing runs on the machine, and it is no target of a session, until the
-  `skyhook-daemon` of the server's version is installed, which the server hands out. The
-  machine keeps its key and its enrolment.
-- **Signature not verified.** `SKYHOOK_SERVER` is not the URL the server knows itself by.
+- **Out of date.** The daemon and server must agree on the link and root protocol versions,
+  not the release number. The line and the server's machine listing show both sides' protocol
+  versions. If [automatic updates](#automatic-updates) installed a replacement, the daemon
+  exits with status 2 instead: restart it. Otherwise install a
+  [compatible daemon](server.md#downloading-the-daemon) and start it with the same state
+  directory to keep the machine's key and enrolment.
+- **Signature not verified.** `SKYHOOK_SERVER` must match the server's [public URL](server.md#running-it) if it sets one.
 
 On SIGTERM or SIGINT, or Ctrl-C on Windows, the daemon tells the server it is
 stopping; a second one ends it at once, as killing it would. The
 server starts nothing more on the machine, stops the sessions rooted there as their quit would,
 their viewers told "This session stopped: its machine's daemon stopped; continue it once the
 machine is back", and stops what other sessions run there through their targets; each session's
-stream ends once what ran on it has, and the server then closes the daemon's connection. The
-daemon exits with status 0 once that is done and every session's process is gone. Asked to
-stop while it is not connected, it connects again at once to tell the server, as long as a
-session's stream is still served, and exits as soon as none is. The sessions it stopped wait, interrupted, until someone
-continues them once the daemon is back. A session's process does not depend on that: if the
-daemon is killed instead, each process stops the commands it started and exits.
+stream ends once what ran on it has, and the server then acknowledges the stop. The daemon
+exits with status 0 once that is done, even if work on a stream the server lost is still
+cleaning up. On a stream still connected, a read stuck in the machine's kernel, as on a hung
+network file system, keeps the session's stream from ending. The daemon stays stopping until
+the read returns, a second stop request comes, or a service manager's stop timeout ends it.
+If the daemon is disconnected before the server acknowledges the stop, it reconnects to tell
+the server as long as a session's stream is still served, and exits as soon as none is.
+The sessions it stopped wait, interrupted, until someone
+continues them once the daemon is back. If the daemon is killed instead, or ends on a second
+stop request, the commands and SSH agents its sessions started go on running on Linux and macOS
+until something ends them, as the [systemd unit](#running-it-under-systemd) and the
+[container](#running-it-in-a-container) below do.
+
+## Attaching a command line
+
+While it runs, a daemon whose user has a runtime directory (`$XDG_RUNTIME_DIR`, where it is
+an absolute path of a directory the user owns, as a logged-in or lingering user has on Linux)
+says so in it, in a file
+`skyhook/daemons/<its key>` that names the server it serves and where its key is kept, never
+the key itself. A `skyhook` command line of the same user on the same computer finds it there,
+and any command line may be named it with `--attach`; it then
+[attaches](tethering.md#attached-to-a-daemons-server) to that server with the daemon's key,
+as [how the command line runs](../configuration/overview.md#how-the-command-line-runs) says:
+it opens and resumes sessions on this machine, in its own directory, without being
+registered. Only a machine of an account's own is attached to; a system machine's key is not
+admitted for it.
+
+The daemon writes the file once it holds its key, before it connects, and removes it as it
+exits; a daemon that crashes leaves it, and a command line passes over a file no running
+daemon holds. A second daemon of the same key writes none. A daemon with no runtime directory,
+such as the systemd unit below, or one on Windows, writes no file. One whose file cannot be
+written goes on, and says so:
+
+```text
+skyhook-daemon: no command line can attach through this daemon: its file in /run/user/1000 could not be written: Permission denied (os error 13)
+```
 
 ## Running it under systemd
 
-Sessions' tools run as the unit's `User`. Exit status 1 means the daemon needs someone to act,
-so the unit does not restart it then.
+Sessions' tools run as the unit's `User`. For [automatic updates](#automatic-updates),
+install into a dedicated directory writable by that user. For example, as root:
+
+```sh
+install -d -o skyhook -m 700 /opt/skyhook-daemon
+install -o skyhook -m 700 skyhook-daemon /opt/skyhook-daemon/skyhook-daemon
+```
+
+The unit restarts the daemon on status 2, but not on an orderly stop (0) or a failure that
+needs someone to act (1). For a package or other externally managed install, use its path in
+`ExecStart` instead and add `Environment=SKYHOOK_AUTO_UPDATE=false` under `[Service]`.
 
 ```ini
 [Unit]
@@ -234,7 +324,7 @@ Environment=SKYHOOK_STATE_DIR=/var/lib/skyhook
 EnvironmentFile=-/etc/skyhook/daemon.env
 StateDirectory=skyhook
 StateDirectoryMode=0700
-ExecStart=/usr/local/bin/skyhook-daemon
+ExecStart=/opt/skyhook-daemon/skyhook-daemon
 KillMode=mixed
 Restart=on-failure
 RestartPreventExitStatus=1
@@ -244,7 +334,8 @@ WantedBy=multi-user.target
 ```
 
 `KillMode=mixed` sends the stop signal to the daemon alone, which then ends its sessions in
-order. A service manager or container runtime kills a daemon still stopping when its stop
+order, and kills whatever the daemon's sessions left running once the daemon has ended, however
+it ended. A service manager or container runtime kills a daemon still stopping when its stop
 timeout ends, here the unit's `TimeoutStopSec`, which it inherits from the manager unless it
 sets one. That ends the daemon, its sessions and their commands at once, and the server finds
 the machine offline rather than stopped in order. The timeout is the deployment's to raise
@@ -253,10 +344,11 @@ where sessions take longer to stop.
 ## Running it in a container
 
 `just image` builds the daemon as a container image, `skyhook-daemon`, tagged with its version,
-such as `skyhook-daemon:0.8.0`, and `latest`; see
+such as `skyhook-daemon:0.8.2`, and `latest`; see
 [release builds](../development/setup.md#release-builds). The image is built for `linux/amd64`
 or `linux/arm64`. It holds `/bin/skyhook-daemon`, statically linked, and an empty `/state` that
-its user alone can use, and nothing else, and sets `SKYHOOK_STATE_DIR` to `/state`.
+its user alone can use, and nothing else. It sets `SKYHOOK_STATE_DIR` to `/state` and
+`SKYHOOK_AUTO_UPDATE=false`: update by replacing the container with one from the new image.
 
 Sessions' tools run inside the daemon's container: they work on its files and run its programs.
 The image has no program but the daemon, so a session on a container of it works on the
@@ -271,6 +363,7 @@ RUN apt-get update \
 COPY --from=skyhook-daemon /bin/skyhook-daemon /usr/local/bin/skyhook-daemon
 RUN install -d -m 700 /state
 ENV SKYHOOK_STATE_DIR=/state
+ENV SKYHOOK_AUTO_UPDATE=false
 ENTRYPOINT ["/usr/local/bin/skyhook-daemon"]
 ```
 
@@ -324,5 +417,5 @@ $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero)
 Register-ScheduledTask -TaskName "Skyhook daemon" -Action $action -Trigger $trigger -Settings $settings
 ```
 
-However the daemon ends on Windows, Ctrl-C or the task being ended, every session's process and
-the commands it started end with it.
+However the daemon ends on Windows, Ctrl-C or the task being ended, the commands its sessions
+started end with it.

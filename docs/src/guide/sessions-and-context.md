@@ -3,15 +3,30 @@
 ## Session lifecycle
 
 Startup and `/new` open an empty draft without creating a session or its files. The session is
-created when you send the first message or explicitly run a script. Resuming an existing
+created when you send the first message or explicitly run a script. A first message opens the
+session with it, on the model, mode and approval mode chosen when you sent it, and its turn starts
+as the session opens; one the session would refuse, such as an image the model cannot take,
+creates no session, and the message waits in the queue, with the reason shown, for `/retry`.
+Interrupting while the session is created stops that first turn once the session exists, where
+`/retry` continues it, unless the turn has already answered by then, when it stops nothing; an
+approval mode chosen meanwhile applies from then on. Resuming an existing
 session still opens it immediately.
 
-Use `--resume SESSION_ID` to reopen a session. The CLI stores session logs and looks for
-saved sessions only in `<workspace>/.skyhook/sessions`, where `--workspace` selects the workspace
-(default: the current directory). It does not search parent or sibling workspaces. Sessions
-written by an incompatible earlier session format cannot be reopened and are left out of
-`/sessions`, as are a product's own sessions whose product data, such as Skyhook Security's
-research, an incompatible earlier version wrote.
+Use `--resume SESSION_ID` to reopen a session. Untethered, the CLI stores session logs and looks
+for saved sessions only in `<workspace>/.skyhook/sessions`, where `--workspace` selects the
+workspace (default: the current directory). It does not search parent or sibling workspaces. A
+[tethered or attached](tethering.md) command line's sessions are kept by its server.
+
+Each product lists and opens only its own sessions. `/sessions` can find a session in a
+supported older format without changing it. Reopening upgrades the session in place, even if a
+later check stops it from starting. To keep a copy for the older build, back up the session
+before reopening it. [Statistics](../reference/cli.md#stats) and other inspections never
+upgrade a session.
+
+An unsupported session, including one from before the
+[first supported format](../development/architecture.md#database-formats-and-upgrades),
+cannot be resumed. Use the build that wrote it. The local list omits it; a
+[server](server.md#where-sessions-are-kept) can still list it from its own records.
 
 Skyhook's file tools never open a database this process holds open: searches skip an open
 session's `session.db` and its `-wal`, `-shm` and `-journal` files, and reading, replacing or
@@ -25,9 +40,10 @@ activated sessions, those still working first, then every other session by most 
 An open session is activated once it has run here: a new session from its first message, a reopened
 one from the first action that changes it. Activated sessions are shown in bold. Opening a session
 and closing it again with nothing running does not count as activity. The current session is marked `>`. Open sessions show their live status,
-and saved ones how they would resume: idle, interrupted, or failed. Opening a saved session changes
-nothing in it until you act on it, by sending a message, continuing it, or anything else that is
-saved with it; notices about it meanwhile are shown, not saved. A session closed idle with results
+and saved ones how they would resume: idle, interrupted, or failed. A local session awaiting
+upgrade shows as idle until reopened. Opening adds nothing to the history until you act on the
+session, by sending a message, continuing it, or anything else saved with it; notices about it
+meanwhile are shown, not saved. A session closed idle with results
 still waiting for its main agent is listed and opens as idle, as described below. A lock marks a session
 that was held open when the list was shown, by another Skyhook instance or because it was still
 closing here. Choosing one that was closing here opens it once it has closed; one another instance
@@ -41,11 +57,8 @@ or permission request or has failed. A session you switch away from with nothing
 waiting on you, and nothing typed or queued is closed, so other Skyhook instances can open it; it
 stays in the list as a saved session. `/close` shuts down the current session only; quitting shuts
 down all of them, but for one a [tethered](tethering.md) terminal joined, which runs on where
-it is rooted.
-
-Each Skyhook product lists and opens only the sessions it created, as this build of it records
-them: a session of another product, or one a build with a different session format left, is not in
-the list and cannot be resumed. Use the creating product, at a matching build, to open it.
+it is rooted, and every session of a terminal
+[attached to a daemon's server](tethering.md#attached-to-a-daemons-server), which runs on.
 
 A session is named after the first message you send it. Rename it with `/rename` (`Ctrl+X L`) or
 by clicking its title in the sidebar. A title you set stays until you change it, whatever the
@@ -58,30 +71,43 @@ Interrupting a session stops active model requests and cancels foreground tools,
 questions. Nothing asks a model again until you continue with `/retry` or send new input: results
 that arrive meanwhile wait, and reach their agent with its next request. A response already
 recorded when the interrupt lands stands. Delegated child agents, including ones that had yet to
-start, retain their conversations and continue with `/retry`; parents waiting on their work keep
-those waits. Sending new input breaks those waits at every depth: the session proceeds, and each
-retained child remains interrupted in the background, where `/retry` can still continue it.
-Cancelling a job an interrupted agent is waiting on lets that agent go on with the result.
-Background jobs otherwise keep running, except those owned by a cancelled script. Explicit job
-cancellation stops work for good. Closing a session interrupts it the same way and cancels its
-other running jobs: child agents that were running, or already interrupted, can still be continued
-after it reopens, as can a delegation it stopped before the child started, which asks for
-approval again. Closing a session does not change its last activity time: as after a crash, work
-that closing cuts short ends when the session last did something. A session whose journal Skyhook
-cannot write stops the same way, as if its process had crashed, and reopens as one would.
+start, retain their conversations and continue with `/retry`, but for a foreground child of a
+script that has ended, which continues when it is sent input
+([jobs and agents](../scripting/jobs-and-agents.md#delegation-and-child-input)); parents waiting
+on their work keep those waits. If a child has answered but still has work open, `/retry`
+lets it receive the results and finish, even when no child needs restarting.
 
-Child agents must finish or cancel their owned work before completing. The root agent may leave
-background services running while the session remains open, but they do not survive shutdown
-or a process restart. On resume, unfinished jobs are marked interrupted and job IDs are not
-reused. Requests, jobs, and tool calls the previous process left running are recorded as ending
-when it last did something, so their durations stop there and reopening a session does not change
-its last activity time. Retained child agents can be resumed; ordinary process and tool jobs
-cannot. Pending child replies and job notifications remain available after resume and reach their
-agent with its next request: reopening a session does not start one. A session reopened with any
-waiting for its main agent resumes interrupted once it runs, so `/retry` delivers them as a new
-message would. See
-[jobs and agents](../scripting/jobs-and-agents.md) for delegation, notifications, and cancellation
-from scripts.
+A new prompt follows the root's held messages in one request. The session breaks interrupted
+waits at every depth only after accepting that batch. If it can't, edit or remove a blocking
+message in `/queue`. After a redirect, retained children stay interrupted in the background
+until you continue them with `/retry`.
+
+Cancelling a job ends the wait for that job, not the waiting agent's interruption. The agent
+can use the result when you continue or redirect it. A child receives queued instructions
+after its original task when it resumes. Closing the session discards any instructions not
+yet committed to the conversation.
+
+Background jobs survive interruption unless owned by a cancelled script. Explicit job
+cancellation is final. Children must finish or cancel their own work before completing;
+the root can leave background jobs running while the session stays open.
+
+Closing the session interrupts agents and cancels other jobs. After shutdown, a crash or a
+journal failure, unfinished requests and jobs count as interrupted at the session's last
+activity. Reopening doesn't extend their durations or reuse job IDs. You can resume retained
+children, but not ordinary processes or tool jobs. A delegation interrupted before the child
+started goes through approval again.
+
+If a tool call still needs an answer and its job's outcome was saved, Skyhook uses it once,
+without rerunning the tool or sending a separate notification. Even a job without a saved
+outcome may already have made changes. Pending child replies and job notifications reach
+their agent with its next request. Reopening alone sends no request. Use `/retry` to deliver
+pending results to the root without sending a new message. See
+[jobs and agents](../scripting/jobs-and-agents.md) for cancellation and delivery in scripts.
+
+After reopening, the next request uses the current workspace instructions and tool definitions,
+including the [MCP tools](../configuration/mcp.md#servers-a-session-gets) available under the
+agent's permissions. Previous requests retain the exact prompts and tools they were sent with.
+Switching back to a session that is still open does not reload the workspace.
 
 ## Conversation compaction
 
@@ -100,15 +126,20 @@ U >= 0.9 × (max_context - max_output)
 
 This is the completed response's reported usage, not cumulative session usage. Skyhook does not
 estimate token counts, so without reported usage there is no automatic trigger.
-Compaction runs before executing tool calls from that response. The summarizer sees the entire
-latest response and its pending calls, explicitly marked as not yet executed. It reconciles the
-current todo list with the conversation and any pending todo changes; its reconciled list takes
-priority over direct pending `todo` replacements. Those direct replacements fail as superseded,
-so they cannot overwrite that list. Todo reads and replacements invoked through scripts run
-normally; a scripted replacement can update the reconciled list. The original calls and their
-results are included in the first normal post-compaction request; the summary does not consume
-those future results. If compaction fails, the turn ends and those calls are recorded as not
-executed.
+
+Compaction normally runs before the response's tool calls. The summarizer sees the latest
+response with those calls marked as pending. If compaction fails, the turn ends and those calls
+are recorded as not executed.
+
+If the response includes a `todo` edit or a `script` call, the whole batch runs first because
+scripts can also edit todos. Compaction waits for the next request, so an interrupted agent
+stays stopped until you continue or redirect it. The summarizer sees the results, the updated
+list and any messages taken for that request. The summary's reconciled list becomes current
+when compaction succeeds. If compaction fails, the edits and other results stand. Background
+jobs need not finish first; a change to the list during summarization requires a fresh summary.
+In either order the first normal post-compaction request includes the original calls and their
+results.
+
 A text-only response returns at once; the compaction it triggers runs before the agent's next
 model request, also after the session is closed and reopened. A compaction that is interrupted,
 or whose summaries could not be used, stays due and runs again before the agent's next request,
@@ -120,7 +151,10 @@ The provider still decides whether a request fits. A recognized context-overflow
 trigger compaction and retry, including for an oversized initial request or new tool output.
 Normal requests keep the configured `max_output`. Compaction requests can use a smaller output
 limit when less context space remains, and a summary the provider rejects as too large is retried
-with half the output reserve, then with about the older half of the summarized history left out.
+with half the output reserve, then with a shorter history. After the opening exchange, roughly
+the older half is reduced to the conversation: user and parent input and the assistant's visible
+replies, in order. The summarizer is told about the gap. Tool calls and results, reasoning,
+attachments, job notifications and state snapshots from that section stay in the journal.
 After an overflow, compaction keeps only the latest exchange beside the summary. The context meter
 in the terminal shows the last reported occupancy. Configure
 [model limits](../configuration/providers-and-models.md) to match the endpoint you use.
@@ -136,7 +170,7 @@ active. Every valid, successfully persisted summary installs a checkpoint and it
 todos, even if the replacement context is not smaller. The terminal reports compaction start,
 the reported occupancy that triggered it, and failures without printing the summary. Eligible
 compaction failures, such as a truncated or invalid summary, have a bounded retry policy,
-separate from transient model failures, which retry until success or cancellation. A refused
+separate from transient model failures, which retry until success, replacement or cancellation. A refused
 summary is not retried. See
 [model failure recovery](../configuration/providers-and-models.md#model-failure-recovery).
 

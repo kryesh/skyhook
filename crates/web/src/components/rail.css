@@ -1,0 +1,25 @@
+/* Rail */
+.rail {
+  box-sizing: border-box; width: 100%; min-width: 0; min-height: 100%; display: flex; flex-direction: column; gap: 13px;
+  padding: 12px 8px 9px; font-family: var(--sk-font-body); font-size: var(--sk-text-small); line-height: 1.4;
+  color: var(--sk-ink); background: var(--sk-panel);
+}
+.rail-wordmark { display: flex; align-items: center; padding: 0 5px; height: var(--sk-h-form); }
+.rail-nav { display: flex; flex-direction: column; gap: 2px; }
+.rail-place { display: flex; align-items: center; gap: inherit; }
+.rail-place > .button { flex-basis: calc(var(--sk-h-toolbar) + 6px); border: 0; }
+.rail-foot {
+  margin-top: auto; display: flex; flex-direction: column; gap: 7px; padding: 8px 5px 0;
+  border-top: 1px solid var(--sk-hairline);
+}
+.rail-account { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
+.rail-account-who { display: flex; flex-direction: column; min-width: 0; }
+.rail-account-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.rail-account-role { font-size: var(--sk-text-caption); color: var(--sk-ink-muted); }
+.rail-list { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+/* A phone's bar of tabs: the places it holds, a share of the bar each. */
+@container sk-screen (max-width: 600px) {
+  .rail { min-height: 0; padding: 2px 4px 14px; background: var(--sk-base); }
+  .rail-nav { flex-direction: row; gap: 0; }
+  .rail-place { flex: 1; min-width: 0; }
+}

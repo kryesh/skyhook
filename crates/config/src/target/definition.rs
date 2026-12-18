@@ -8,17 +8,18 @@ mod winrm;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use skyhook_base::{
-    decode::{Context, Decode, Layer, Node},
+    decode::{Choice, Context, Decode, Layer, Names, Node, Reach, Shape},
     enums::{Kinds, NamedEnum},
+    host::Os,
+    path::TargetPath,
 };
 use skyhook_worker::{
-    op::TargetPath,
     origin::ssh::{HostKeyChecking, HostKeyUpdates},
     secret::Credential,
-    target::Os,
 };
 
-use super::{MachineId, TargetName, TargetNameError, TargetRef};
+use super::{TargetName, TargetNameError, TargetRef};
+use skyhook_base::machine::MachineId;
 
 pub use error::{InvalidTarget, TargetEdge};
 pub use file::{FileTargets, at};
@@ -30,19 +31,37 @@ pub use winrm::WinrmOptions;
 #[serde_with::skip_serializing_none]
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Decode)]
 #[serde(deny_unknown_fields)]
+#[decode(describe = "Self::described")]
 pub struct TargetConfig {
     /// Hostname or IP address
+    #[decode(label = "Host")]
     pub host: String,
     /// The destination's operating system; defaults to linux for ssh and windows for winrm
+    #[decode(label = "Operating system")]
     pub os: Option<Os>,
+    #[decode(label = "Connects with")]
     pub transport: Connection,
     /// Default directory on the destination; defaults to its login directory
     #[serde(default = "default_workspace")]
+    #[decode(label = "Starts in")]
     pub workspace: TargetPath,
     /// Jump through this target (ProxyJump) within the SSH connection origin starts; the jump must share that origin
+    #[decode(label = "Jumps through")]
     pub via: Option<String>,
     /// Target whose Skyhook shim starts the SSH or WinRM connection, using its key paths and agents; defaults to root
+    #[decode(label = "Connects from")]
     pub origin: Option<String>,
+}
+
+impl TargetConfig {
+    /// A target in a table of them reads as where it is and how it is reached. Its jump
+    /// names a target it may jump through, and its origin any other target, though each is
+    /// read as text, as `root` spells the default origin.
+    fn described(record: &mut skyhook_base::decode::Record) {
+        record.columns = vec!["host".into(), "transport".into()];
+        record.field_mut("via").shape = Shape::Names(Names::Jump);
+        record.field_mut("origin").shape = Shape::Names(Names::Target);
+    }
 }
 
 /// Where a target's definition comes from, most trusted first: a layer of its host's
@@ -162,6 +181,14 @@ impl TargetDefinition {
         }
     }
 
+    /// The machine its host links that the target is, where it is one.
+    pub fn machine(&self) -> Option<MachineId> {
+        match self.endpoint {
+            Endpoint::Daemon(machine) => Some(machine),
+            Endpoint::Remote(_) => None,
+        }
+    }
+
     pub fn via(&self) -> Option<&TargetName> {
         self.remote()?.via.as_ref()
     }
@@ -171,9 +198,22 @@ impl TargetDefinition {
         self.remote()?.origin.target()
     }
 
+    /// The machine a named origin is bound to, including the session's own.
+    pub fn origin_machine(&self) -> Option<MachineId> {
+        self.remote()?.origin.machine()
+    }
+
     /// The targets its route names next: its origin, then its jump.
-    pub fn next(&self) -> impl Iterator<Item = &TargetName> {
-        self.origin().into_iter().chain(self.via())
+    pub fn links(&self) -> impl Iterator<Item = (TargetEdge, &TargetName)> {
+        let origin = self.origin().map(|name| (TargetEdge::Origin, name));
+        let via = self.via().map(|name| (TargetEdge::Via, name));
+        origin.into_iter().chain(via)
+    }
+
+    /// How another target's connection jumps through it, where one can: an SSH target's.
+    pub fn jump(&self) -> Option<(&Remote, &SshOptions)> {
+        let remote = self.remote()?;
+        Some((remote, remote.connection.ssh()?))
     }
 }
 
@@ -303,6 +343,16 @@ impl Decode for Connection {
             }
         })
     }
+
+    fn describe(reach: Reach) -> Shape {
+        let transport = |kind: ConnectionKind| match kind {
+            ConnectionKind::Ssh => Choice::new(kind.as_str(), "SSH", SshOptions::describe(reach)),
+            ConnectionKind::Winrm => {
+                Choice::new(kind.as_str(), "WinRM", WinrmOptions::describe(reach))
+            }
+        };
+        Shape::OneOf(ConnectionKind::ALL.map(transport).into())
+    }
 }
 
 impl ConnectionKind {
@@ -343,6 +393,28 @@ impl Connection {
             Self::Winrm(winrm) => Some(winrm.auth.password()),
         }
     }
+
+    /// Move the credential to the session's configured passwords, leaving only
+    /// a reference in the definition the journal keeps.
+    pub fn take_password(&mut self) -> Option<Credential> {
+        use skyhook_worker::origin::winrm::Auth;
+        let password = match self {
+            Self::Ssh(ssh) => match &mut ssh.auth {
+                SshAuth::Agent => return None,
+                SshAuth::Key { password, .. } => password.as_mut()?,
+                SshAuth::Password { password } => password,
+            },
+            Self::Winrm(winrm) => match &mut winrm.auth {
+                Auth::Negotiate { password, .. }
+                | Auth::Basic { password, .. }
+                | Auth::Kerberos { password, .. } => password,
+            },
+        };
+        match std::mem::replace(password, Password::Configured) {
+            Password::Given(credential) => Some(credential),
+            Password::Configured => None,
+        }
+    }
 }
 
 /// A target's password: the credential its definition gives or, for a target the
@@ -361,6 +433,10 @@ pub enum Password {
 impl Decode for Password {
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         Credential::decode(node, cx).map(Self::Given)
+    }
+
+    fn describe(reach: Reach) -> Shape {
+        Credential::describe(reach)
     }
 }
 
@@ -388,6 +464,38 @@ fn default_workspace() -> TargetPath {
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    /// A target's transport is described as each one it connects with, by its name, and
+    /// each decodes.
+    #[test]
+    fn a_transport_is_described_as_each_it_connects_with() {
+        let Shape::OneOf(transports) = Connection::describe(Reach::Process) else {
+            panic!("a transport is one of several");
+        };
+        let named = transports
+            .iter()
+            .map(|choice| (&*choice.name, &*choice.label));
+        assert_eq!(Vec::from_iter(named), [("ssh", "SSH"), ("winrm", "WinRM")]);
+        for written in ["{ssh: {}}", "{winrm: {user: u, password: p}}"] {
+            crate::yaml::parse::<Connection>(written).unwrap();
+        }
+    }
+
+    /// A target's jump is described as naming a target it may jump through and its origin
+    /// as naming another target, each read as the text written, as `root` spells the
+    /// default origin.
+    #[test]
+    fn a_targets_jump_and_origin_name_another_target() {
+        let Shape::Record(record) = TargetConfig::describe(Reach::Process) else {
+            panic!("a target is a record");
+        };
+        for (key, names) in [("via", Names::Jump), ("origin", Names::Target)] {
+            let shape = record.field(key).map(|field| &field.shape);
+            assert_eq!(shape, Some(&Shape::Names(names)), "{key}");
+        }
+        crate::yaml::parse::<TargetConfig>("{host: h, transport: {ssh: {}}, origin: root}")
+            .unwrap();
+    }
 
     #[test]
     fn ssh_options_leave_routing_and_managed_settings_to_their_fields() {

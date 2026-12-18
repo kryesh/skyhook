@@ -73,6 +73,10 @@ non-string keys, custom tags, non-finite numbers, and YAML `<<` merge keys are r
 and aliases are supported with bounded expansion. A `description` must be a string; a skill with
 any other non-null description is skipped with a warning.
 
+Skill lists use the description or, if it is missing or blank, the first line of prose in
+`SKILL.md`. Summaries longer than 512 characters show the first 511 followed by `…`. Loading a
+skill by name returns the full instructions.
+
 ## Loading and copying assets
 
 The examples below assume the `release` skill layout shown above.
@@ -137,7 +141,3 @@ await tool.write({
 ```
 
 An agent on the root can omit `target`.
-
-A [mixed-file test workspace](https://github.com/kryesh/skyhook/tree/main/crates/skyhook/src/tool/builtins/testdata/skill-workspace) includes its hidden
-`.agents/skills/mixed-assets/` directory. Its tests exercise native calls, explicit nulls,
-asset discovery, UTF-8 and binary files, image attachments, and path containment.

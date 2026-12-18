@@ -1,31 +1,35 @@
 //! Registration options: how a tool is exposed, bound, authorized and described.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
 use serde_json::Value;
 
+use skyhook_display::config::delegation::Delegates;
 use skyhook_display::job::JobRole;
 
-use super::{ScriptBinding, ToolExecution, ToolPlacement, surface::OutputSchema};
+use super::{ScriptBinding, ToolPlacement};
 use skyhook_display::tool::policy::{Capability, CapabilitySet, ResourceId};
 use skyhook_tools::schema::result_schema;
 
-/// (object pointer, property name, the property's schema under an agent's capabilities)
+/// (object pointer, property name, the property's schema for an agent)
 pub(super) type ConditionalProperty = (String, String, ComputedSchema);
-/// A schema, or `None` when the agent's capabilities leave nothing to offer.
-pub(super) type ComputedSchema = Arc<dyn Fn(&CapabilitySet) -> Option<Value> + Send + Sync>;
+/// A schema, or `None` when what the agent holds and is offered for its children leaves
+/// nothing to offer.
+type ComputedSchema =
+    Box<dyn Fn(&CapabilitySet, Option<&Delegates>) -> Option<Value> + Send + Sync>;
 
 fn gated(capability: Capability, schema: Value) -> ComputedSchema {
-    Arc::new(move |capabilities: &CapabilitySet| {
-        capabilities.contains(&capability).then(|| schema.clone())
-    })
+    Box::new(move |capabilities, _| capabilities.contains(&capability).then(|| schema.clone()))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+type Restriction = fn(&mut Value, &mut String);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SchemaOrigin {
     /// Generated for a Skyhook handler: a documented default permits omission,
     /// and the dialect is the provider's.
+    #[default]
     Native,
     /// Supplied by an external tool, whose required fields stay required even
     /// with defaults (defaults are annotations, not values Skyhook supplies) and
@@ -33,37 +37,45 @@ pub(super) enum SchemaOrigin {
     External,
 }
 
+#[derive(Default)]
 pub struct ToolOptions {
-    pub(super) execution: ToolExecution,
+    pub(super) job_role: JobRole,
+    pub(super) capabilities: Vec<Capability>,
+    pub(super) accepts_input: bool,
+    pub(super) supports_name: bool,
+    pub(super) placement: ToolPlacement,
+    pub(super) permission_resource: Option<ResourceId>,
+    pub(super) managed_agent: bool,
     pub(super) supports_background: bool,
     pub(super) schema_origin: SchemaOrigin,
     pub(super) script_binding: ScriptBinding,
     pub(super) required: BTreeSet<Capability>,
     pub(super) root_required: BTreeSet<Capability>,
     pub(super) conditional_inputs: Vec<ConditionalProperty>,
+    pub(super) restriction: Option<(Capability, Restriction)>,
     /// Like `conditional_inputs`, for properties of the result schema.
     pub(super) conditional_outputs: Vec<ConditionalProperty>,
     /// The result schema tool descriptions document.
-    pub(super) output_schema: Option<OutputSchema>,
+    pub(super) output_schema: Option<Value>,
 }
 
 impl ToolOptions {
     #[must_use]
     pub const fn job_role(mut self, role: JobRole) -> Self {
-        self.execution.job_role = role;
+        self.job_role = role;
         self
     }
 
     #[must_use]
     pub const fn placement(mut self, placement: ToolPlacement) -> Self {
-        self.execution.placement = placement;
+        self.placement = placement;
         self
     }
 
     /// Expose an optional kebab-case job label, handled by the executor.
     #[must_use]
     pub const fn named(mut self) -> Self {
-        self.execution.supports_name = true;
+        self.supports_name = true;
         self
     }
 
@@ -71,27 +83,20 @@ impl ToolOptions {
     /// with the `Targets` capability.
     #[must_use]
     pub const fn managed_agent(mut self) -> Self {
-        self.execution.managed_agent = true;
+        self.managed_agent = true;
         self
     }
 
     #[must_use]
     pub fn new(capabilities: Vec<Capability>) -> Self {
-        let required = capabilities.iter().cloned().collect();
         Self {
-            supports_background: false,
-            schema_origin: SchemaOrigin::Native,
-            execution: ToolExecution {
-                capabilities,
-                ..ToolExecution::default()
-            },
-            script_binding: ScriptBinding::TopLevel,
-            required,
-            root_required: BTreeSet::new(),
-            conditional_inputs: Vec::new(),
-            conditional_outputs: Vec::new(),
-            output_schema: None,
+            capabilities,
+            ..Self::default()
         }
+    }
+
+    pub(super) fn requirements(&self) -> impl Iterator<Item = &Capability> {
+        self.capabilities.iter().chain(&self.required)
     }
 
     /// Require a capability only for root agents. Child-to-parent communication
@@ -118,13 +123,20 @@ impl ToolOptions {
 
     #[must_use]
     pub const fn input(mut self) -> Self {
-        self.execution.accepts_input = true;
+        self.accepts_input = true;
         self
     }
 
     #[must_use]
     pub fn requires(mut self, capability: Capability) -> Self {
         self.required.insert(capability);
+        self
+    }
+
+    /// Narrow the input and its description together when a capability is missing.
+    #[must_use]
+    pub(crate) fn without(mut self, capability: Capability, restrict: Restriction) -> Self {
+        self.restriction = Some((capability, restrict));
         self
     }
 
@@ -168,15 +180,16 @@ impl ToolOptions {
         self
     }
 
-    /// An input whose schema, or absence, follows the agent's capabilities.
+    /// An input whose schema, or absence, follows the agent's capabilities and what it is
+    /// offered for its children.
     #[must_use]
     pub fn computed_input(
         mut self,
         name: impl Into<String>,
-        schema: impl Fn(&CapabilitySet) -> Option<Value> + Send + Sync + 'static,
+        schema: impl Fn(&CapabilitySet, Option<&Delegates>) -> Option<Value> + Send + Sync + 'static,
     ) -> Self {
         self.conditional_inputs
-            .push((String::new(), name.into(), Arc::new(schema)));
+            .push((String::new(), name.into(), Box::new(schema)));
         self
     }
 
@@ -188,7 +201,7 @@ impl ToolOptions {
 
     #[must_use]
     pub fn output_schema(mut self, schema: Value) -> Self {
-        self.output_schema = Some(OutputSchema::Static(schema));
+        self.output_schema = Some(schema);
         self
     }
 
@@ -201,13 +214,7 @@ impl ToolOptions {
 
     #[must_use]
     pub fn permission_resource(mut self, resource: ResourceId) -> Self {
-        self.execution.permission_resource = Some(resource);
+        self.permission_resource = Some(resource);
         self
-    }
-}
-
-impl Default for ToolOptions {
-    fn default() -> Self {
-        Self::new(Vec::new())
     }
 }

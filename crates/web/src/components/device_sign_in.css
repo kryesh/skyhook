@@ -1,0 +1,14 @@
+/* DeviceSignIn: the sign-in under way, between rules, its code large enough to read out. */
+.device-sign-in {
+  box-sizing: border-box; width: 100%; display: flex; flex-direction: column; gap: 6px; padding: 8px 0;
+  border-top: 1px solid var(--sk-hairline); border-bottom: 1px solid var(--sk-hairline); font-family: var(--sk-font-body);
+  font-size: var(--sk-text-small); line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.device-sign-in-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; }
+.device-sign-in-title { margin: 0; flex: 1 1 160px; font-size: var(--sk-text-body); font-weight: 600; color: var(--sk-warn); }
+.device-sign-in-code { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 13px; }
+.device-sign-in-url { font-family: var(--sk-font-mono); font-size: var(--sk-text-small); color: var(--sk-link); text-decoration: underline; }
+.device-sign-in-value {
+  font-family: var(--sk-font-mono); font-size: var(--sk-text-title); font-weight: 500; letter-spacing: var(--sk-tracking-label);
+  line-height: var(--sk-leading-title);
+}

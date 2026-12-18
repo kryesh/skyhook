@@ -35,7 +35,6 @@ each file meets the rules above.
 ```yaml
 providers:
   anthropic:
-    codec: "messages"
     dialect: "anthropic"
     base_url: "https://api.anthropic.com/v1"
     api_key:
@@ -66,9 +65,11 @@ Do not put literal secrets in command strings or commit them to configuration fi
 credential resources, even when their codecs or request settings differ. A LiteLLM virtual key is
 sent as a bearer token for every codec, including `messages`.
 
-Environment-variable values the provider sends are resolved when it is built and must be present
-and nonblank. They are used as they are, not trimmed: a value with a trailing newline fails,
-naming the provider and field. A command runs, and a file is read, only on the first model request
+Skyhook checks the configuration of every provider, even unused ones. It reads a provider's
+environment variables when it first opens a conversation on that provider. A missing or blank
+value fails that provider alone. Values are not trimmed: a trailing newline fails too.
+
+A command runs, and a file is read, only on the first model request
 that sends its value, not when configuration is loaded or a conversation is opened. The value is
 trimmed of leading and trailing whitespace and newlines, then kept in memory for the provider's
 models to share; a failure is not kept, so the next request tries again.

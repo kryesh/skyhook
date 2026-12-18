@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use crate::target::{Route, TargetDefinition};
 use futures_util::future::BoxFuture;
-use skyhook_config::target::{Endpoint, MachineId, TargetName};
-use skyhook_worker::op::TargetPath;
+use skyhook_base::machine::MachineId;
+use skyhook_base::path::TargetPath;
+use skyhook_config::target::{Endpoint, TargetName};
 
 use super::{
     artifact::EmbeddedShimCatalog,
@@ -145,12 +146,24 @@ impl From<Transport> for Lent {
     }
 }
 
+/// How long a connection attempt can wait for a root. A pooled connection starts
+/// without waiting so either kind of caller can join it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// Wait for an offline root, however long, for the session's own calls.
+    Session,
+    /// Fail at once while offline, as a viewer or a front end reading a workspace
+    /// without a session requires.
+    Viewer,
+}
+
 /// How a host reaches a session's root that is not in this process.
 pub trait RootConnector: Send + Sync + 'static {
     /// One byte stream to a worker serving the session's root, from the worker's
-    /// opening. Dropping the future, or the transport's `owner`, releases everything
-    /// the stream holds.
-    fn connect(&self) -> BoxFuture<'_, Result<Lent, ConnectorError>>;
+    /// opening. Wait for the root while it is offline or fail at once, as `caller`
+    /// says. Dropping the future, or the transport's `owner`, releases
+    /// everything the stream holds.
+    fn connect(&self, caller: Caller) -> BoxFuture<'_, Result<Lent, ConnectorError>>;
 
     /// A connection's worker serves the session's root in `root`, the directory it
     /// resolved: the session runs there from its first connection on, so a host whose
@@ -162,7 +175,7 @@ pub trait RootConnector: Send + Sync + 'static {
 pub(crate) struct Gone(pub(crate) ConnectorError);
 
 impl RootConnector for Gone {
-    fn connect(&self) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
+    fn connect(&self, _: Caller) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
         Box::pin(async { Err(self.0.clone()) })
     }
 }
@@ -182,12 +195,11 @@ pub trait MachineHost: Send + Sync + 'static {
 
 #[derive(Clone, Debug, Default)]
 pub struct Machines {
-    /// Each as a target, of an [`Endpoint::Daemon`], at its first revision.
+    /// The machines by name, each an [`Endpoint::Daemon`] at its first revision.
+    /// Includes the root when its name denotes it, for resolving named origins.
     pub targets: Vec<TargetDefinition>,
-    /// The machine the session is rooted on, where it is rooted on one and the name is
-    /// its: judged among the others as what it is, then no target of the session's, and a
-    /// target's origin of its name is the session's root.
-    pub root: Option<TargetDefinition>,
+    /// The machine the session is rooted on, even when another has its name.
+    pub root: Option<MachineId>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -300,7 +312,7 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
-    use crate::remote::Said;
+    use crate::remote::tests::Said;
 
     /// A stream taken back so as to end what runs on it stays so when it is then barred,
     /// its holder told nothing new, while a barred one is taken back after all, and a

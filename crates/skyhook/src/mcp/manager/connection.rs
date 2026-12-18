@@ -3,9 +3,12 @@ use super::super::{
     config::McpServerConfig,
     transport::{self, Client, OwnedProcess},
 };
-use super::{McpError, StartupError, catalog::discover};
+use super::{
+    McpError, StartupError,
+    catalog::{Discovery, discover},
+};
 use crate::target::RootMachine;
-use rmcp::{Peer, RoleClient, model::Tool};
+use rmcp::{Peer, RoleClient};
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -66,11 +69,11 @@ impl Server {
 
 /// Start one server on `root`, failing with a timeout once `deadline` completes.
 pub(super) async fn connect_one(
-    config: McpServerConfig,
+    config: &McpServerConfig,
     root: &RootMachine,
     cancel: CancellationToken,
     deadline: impl Future<Output = ()>,
-) -> Option<Result<(Vec<Tool>, Server), StartupError>> {
+) -> Option<Result<(Discovery, Server), StartupError>> {
     if cancel.is_cancelled() {
         return None;
     }
@@ -79,7 +82,7 @@ pub(super) async fn connect_one(
         client: None,
     };
     let startup = async {
-        let client = transport::connect(&config, root, &mut resources.process).await?;
+        let client = transport::connect(config, root, &mut resources.process).await?;
         let client = resources.client.insert(client);
         Ok::<_, StartupError>((client.peer().clone(), discover(client).await?))
     };
@@ -90,8 +93,8 @@ pub(super) async fn connect_one(
         () = deadline => Err(McpError::Timeout.into()),
     };
     Some(match result {
-        Ok((peer, tools)) => Ok((
-            tools,
+        Ok((peer, discovery)) => Ok((
+            discovery,
             Server {
                 peer,
                 timeout: config.call_timeout(),
@@ -233,8 +236,12 @@ server.serve_forever()
         // The deadline expires once the child it must reap is running.
         let pid = fixture.directory.path().join("pid");
         let root = root(&std::env::temp_dir());
-        let connect =
-            super::connect_one(config, &root, CancellationToken::new(), wait_for_file(&pid));
+        let connect = super::connect_one(
+            &config,
+            &root,
+            CancellationToken::new(),
+            wait_for_file(&pid),
+        );
         let result = bounded(connect).await;
         assert!(matches!(
             result,
@@ -447,7 +454,7 @@ server.serve_forever()
         let (stdio, http, outside) = (Fixture::new(), Fixture::new(), Fixture::new());
         let (mut outside, external) = external_http(&outside).await;
         let served = tempfile::tempdir().unwrap();
-        let connector = crate::remote::ServingConnector::serving(served.path());
+        let connector = crate::remote::tests::ServingConnector::serving(served.path());
         let (catalog, passwords, session) = Default::default();
         let runtime = crate::tests::TestRuntime::new().await;
         let (remote, root) = crate::remote::RemoteManager::connected(
@@ -468,7 +475,13 @@ server.serve_forever()
         ]
         .map(|(name, config)| (name.to_owned(), server(config)));
         let (configs, capabilities) = (BTreeMap::from(configs), Default::default());
-        let started = McpManager::connect(&configs, &capabilities, &root, Default::default());
+        let started = McpManager::connect(
+            &configs,
+            Default::default(),
+            &capabilities,
+            &root,
+            Default::default(),
+        );
         let manager = bounded(started).await.unwrap();
         assert!(manager.warnings().is_empty(), "{:?}", manager.warnings());
         let call = |server| manager.call(server, "echo", Default::default(), Default::default());
@@ -501,5 +514,48 @@ server.serve_forever()
         shutdown(&manager).await;
         remote.shutdown().await;
         outside.kill().await.unwrap();
+    }
+
+    /// A central server is called from this process, never through the session's root:
+    /// it starts and answers on a root that cannot be reached, which is never asked for
+    /// a connection.
+    #[tokio::test]
+    async fn a_central_server_is_called_from_this_process_never_through_the_root() {
+        let fixture = Fixture::new();
+        let (mut child, external) = external_http(&fixture).await;
+        let served = tempfile::tempdir().unwrap();
+        let connector = crate::remote::tests::ServingConnector::serving(served.path());
+        connector.fail(true);
+        let (catalog, passwords, session) = Default::default();
+        let runtime = crate::tests::TestRuntime::new().await;
+        let (remote, root) = crate::remote::RemoteManager::connected(
+            catalog,
+            passwords,
+            session,
+            connector.clone(),
+            None,
+            runtime.jobs.clone(),
+        );
+        let root = crate::target::RootMachine::Connected(root);
+        let central = server(external)
+            .central()
+            .expect("an HTTP server is central");
+        let configs = BTreeMap::from([("central".to_owned(), central)]);
+        let capabilities = Default::default();
+        let started = McpManager::connect(
+            &configs,
+            Default::default(),
+            &capabilities,
+            &root,
+            Default::default(),
+        );
+        let manager = bounded(started).await.unwrap();
+        assert!(manager.warnings().is_empty(), "{:?}", manager.warnings());
+        let call = manager.call("central", "echo", Default::default(), Default::default());
+        bounded(call).await.unwrap();
+        assert_eq!(connector.connects(), 0);
+        shutdown(&manager).await;
+        remote.shutdown().await;
+        child.kill().await.unwrap();
     }
 }

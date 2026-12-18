@@ -15,7 +15,7 @@ use skyhook_base::{
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::{
     config::mode::Mode,
-    product::{Profile, RootMode, Rooting},
+    product::{Badge, BadgeTone, Presentation, Profile, RootMode, Rooting},
     tool::policy::{Capability, CapabilitySet, Requires},
 };
 
@@ -33,6 +33,12 @@ impl Product for Chat {
             rooting: Rooting::Scratch,
             capabilities: Vec::new(),
             required: Requires::none(),
+            badge: Some(Badge {
+                label: "CHAT".into(),
+                tone: BadgeTone::Neutral,
+            }),
+            presentation: Presentation::Chat,
+            delegation: None,
         }
     }
 
@@ -75,10 +81,13 @@ impl From<ChatCapability> for Capability {
 #[derive(Debug, Decode)]
 #[serde(default)]
 pub struct ChatSettings {
+    #[decode(label = "Capabilities")]
     capabilities: BTreeSet<ChatCapability>,
     /// Added to the system prompt of an agent in the chat mode.
+    #[decode(label = "Instructions", writing = Document)]
     instructions: Option<Prose>,
     /// How deep a session's agents may delegate, in place of the configuration's own.
+    #[decode(label = "Agents may delegate")]
     max_child_depth: usize,
 }
 
@@ -107,6 +116,7 @@ impl ChatSettings {
                 .expect("the chat mode lists no interaction"),
             instructions: self.instructions.map(Instructions::Text),
             hint: None,
+            description: None,
         };
         config.modes = [(name.clone(), mode)].into();
         config.default_mode = name;

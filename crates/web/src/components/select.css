@@ -1,0 +1,5 @@
+/* Select */
+.select { padding: 0 7px; }
+.select-mono { font-family: var(--sk-font-mono); }
+.select-left { color: var(--sk-ink-muted); }
+.select:disabled { opacity: 0.5; }

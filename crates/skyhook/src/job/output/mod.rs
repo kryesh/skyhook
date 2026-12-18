@@ -15,19 +15,18 @@ mod shape;
 mod stream;
 pub(crate) use args::{DEFAULT_LIMIT, MAX_CONTEXT, Selectors, count};
 pub use args::{OutputArgs, PageLimit};
-#[cfg(test)]
-pub(crate) use captures::StoredCapture;
 pub(crate) use captures::{CompletedCapture, HostOutput};
-pub(crate) use files::{HeldFile, Reach, TargetFiles};
+use files::Reaching;
+pub(crate) use files::{HeldFile, Reach, TargetFiles, ViewerReach};
 pub(crate) use finalization::prepare_completed;
-pub(crate) use preview::Preview;
 pub use products::{OutputSelection, PresentedOutput};
-pub(crate) use projection::{fill_absent, presented_fields};
+pub(crate) use projection::{annotate, fill_absent};
 use reader::Source;
-use saved::{Held, Stored, hydrate, prepare_document};
-pub(crate) use saved::{Output, Saved, presented};
+pub(super) use saved::serialized_bytes;
+use saved::{Held, Stored, prepare_document};
+pub(crate) use saved::{Output, Saved};
 
-use super::{JobError, JobManager};
+use super::{JobEnvelope, JobError, JobManager, JobState, JobView, QuestionOutput};
 use skyhook_display::job::ViewKind;
 
 use crate::{
@@ -36,6 +35,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use skyhook_base::job::JobId;
 use skyhook_display::job::output::{
     CaptureDescriptor, FieldFile, FilePlace, LinePage, NumberedLine, OutputPreview, PageLines,
     PageUnit,
@@ -45,7 +45,6 @@ use skyhook_tools::{
     diagnostic::DiagnosticViewer,
     output::{CaptureKind, FieldPointer, Presented},
 };
-use skyhook_worker::job::JobId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Read, Write},
@@ -95,19 +94,17 @@ impl Spill {
 /// always shows details.
 #[derive(Clone, Copy)]
 pub(crate) enum OutputOptions<'a> {
-    Host,
+    /// What the job's target holds of its output is read there through `reach`, by a
+    /// viewer that has one.
+    Host(Option<&'a dyn Reach>),
     /// Job `reader`, when a job reads it, holds what it presents from the read on.
     /// What the job's target holds of its output is read there through `reach`, by
     /// a call that has one.
     Model {
-        kind: ViewKind,
         reader: Option<super::JobId>,
         fit: Fit,
         reach: Option<&'a dyn Reach>,
     },
-    /// Host inspection of a delivered job, presenting the projection its notification
-    /// was sized with when one was made.
-    Delivered(&'a Option<Option<Preview>>),
 }
 
 /// How much of a finished result a whole read presents.
@@ -136,11 +133,12 @@ impl JobManager {
     /// Host inspection never acknowledges an agent's pending notification.
     /// Stored captures are listed as `captures: [{field, complete}]`; an
     /// incomplete capture is exposed only as raw pages, never as a result.
-    pub async fn inspect_output_with_captures(
+    pub(crate) async fn inspect_output_with_captures(
         &self,
         args: OutputArgs,
         cancellation: crate::job::CancellationToken,
         capabilities: &CapabilitySet,
+        reach: Option<&dyn Reach>,
     ) -> Result<PresentedOutput, ToolError> {
         use futures_util::{StreamExt, stream};
 
@@ -149,7 +147,7 @@ impl JobManager {
                 args.clone(),
                 cancellation.clone(),
                 capabilities,
-                OutputOptions::Host,
+                OutputOptions::Host(reach),
             )
             .await?;
         let live = !output.state.is_terminal();
@@ -177,7 +175,7 @@ impl JobManager {
                             query,
                             cancellation,
                             capabilities,
-                            OutputOptions::Host,
+                            OutputOptions::Host(reach),
                         )
                         .await
                     };
@@ -201,93 +199,181 @@ impl JobManager {
         options: OutputOptions<'_>,
     ) -> Result<PresentedOutput, ToolError> {
         let viewer = viewer.into();
-        let (model, kind, reader, fit, reach) = match options {
-            OutputOptions::Host | OutputOptions::Delivered(_) => {
-                (false, ViewKind::Inspection, None, Fit::Preview, None)
-            }
-            OutputOptions::Model {
-                kind,
-                reader,
-                fit,
-                reach,
-            } => (true, kind, reader, fit, reach),
+        let (model, reader, fit, reach) = match options {
+            OutputOptions::Host(reach) => (false, None, Fit::Preview, reach),
+            OutputOptions::Model { reader, fit, reach } => (true, reader, fit, reach),
         };
-        let projected = match options {
-            OutputOptions::Delivered(projected) => projected.clone(),
-            _ => None,
-        };
+        let selection = args.selection();
         let query = args.admit()?;
-        let output_selection = args.selection();
-        let explicit = output_selection == OutputSelection::Explicit;
+        let explicit = selection == OutputSelection::Explicit;
         let job = args.job;
-        let envelope = self.presenting(job, reader, move |entry| {
-            (
-                entry.envelope(job),
-                match entry.finished() {
-                    Some(finished) if output_selection == OutputSelection::WholeWithImages => {
-                        finished.images.clone()
-                    }
-                    _ => Vec::new(),
-                },
-                entry.asking().map(super::Asking::output),
-            )
-        });
-        let ((envelope, images, asked), delivery) = envelope.await?;
+        let ((envelope, asked), delivery) = self
+            .presenting(job, reader, move |entry| entry.for_output(job))
+            .await?;
         let terminal = envelope.state.is_terminal();
-        let question = asked.is_some();
-        let kind = if explicit { ViewKind::Inspection } else { kind };
-        let mut result = None;
-        let mut annotations = skyhook_display::job::Presentation::default();
-        // The run the envelope shows: a later run's output never presents it.
-        let output = self.run_output(args.job, envelope.invocation);
-        let wanted = Wanted {
-            query: query.clone(),
-            explicit,
-            terminal,
-            question,
-            fit,
-            reaches: reach.is_some(),
-            projected,
-        };
-        // What the job's target holds of the output is read there with the session's
-        // readers let go: a page of one field as it is asked for, and fields a read
-        // needs whole before it reads on with them held.
-        let (ran, mut texts) = (&envelope.spec.location, Vec::new());
-        let (saved, shown) = loop {
-            let (rows, wanted, cancelled) = (output.clone(), wanted.clone(), cancellation.clone());
-            let show = move || {
-                let saved = Saved::load(&rows)?.holding(texts);
-                match wanted.show(&saved, &cancelled) {
-                    Ok(shown) => Ok((saved, shown)),
-                    Err(error) => Err(saved.failed(error)),
-                }
-            };
-            match output.reads.hold(show).await? {
-                (_, Shown::Held(held, limit)) => {
-                    texts = files::texts(reach, ran, held, limit, &cancellation).await?;
-                }
-                (saved, Shown::File(file)) => {
-                    let page =
-                        files::page(reach, ran, file, query.clone(), terminal, &cancellation);
-                    break (saved, Shown::Page(OutputPreview::Lines(page.await?)));
-                }
-                shown => break shown,
+        let ran = &envelope.spec.location;
+        let wanted = if explicit {
+            let reaching = reach.map_or(Reaching::Nothing, |reach| reach.reaching(ran));
+            Wanted::Page {
+                query: query.clone(),
+                terminal,
+                reaching,
             }
+        } else {
+            Wanted::Automatic(envelope.id, envelope.state, fit)
         };
-        // A whole result holds raw data, to show as its saved fields are shown;
-        // anything else was fitted already.
-        let presented = match &shown {
-            Shown::Whole(_) => saved.presented.clone(),
-            _ => Presented::presentation(FieldPointer::root()),
+        let (saved, shown) = wanted.read(self, &envelope, reach, &cancellation).await?;
+        let (mut unheld, mut next_byte) = (None, None);
+        let mut shown = match shown {
+            Shown::File(file) => {
+                let (page, byte) =
+                    files::page(reach, ran, file, query.clone(), terminal, &cancellation).await?;
+                next_byte = byte;
+                Shown::Page(OutputPreview::Lines(page))
+            }
+            Shown::Part(page, byte) => {
+                next_byte = byte;
+                Shown::Page(OutputPreview::Lines(page))
+            }
+            Shown::Unheld { field, bytes } => {
+                unheld = Some(skyhook_display::job::output::Unheld {
+                    field,
+                    target: ran.target.clone(),
+                    bytes,
+                });
+                Shown::Projected(None)
+            }
+            shown => shown,
         };
-        let mut captures = captures::available_captures(&saved, terminal);
-        let incomplete_capture = terminal
-            && captures.iter().any(|capture| {
-                !capture.complete
-                    && (!explicit
-                        || capture.field == query.field
-                        || query.field.contains(&capture.field))
-            });
+        if model
+            && let Shown::Page(page) = &mut shown
+            && args.field.as_ref() == page.field()
+        {
+            page.clear_field();
+        }
+        let whole = matches!(shown, Shown::Whole(_));
+        let acknowledges =
+            delivery.filter(|_| model && (terminal || matches!(shown, Shown::Question)));
+        let field = explicit.then_some(&query.field);
+        let (result, annotations) = saved.presentation(shown, asked, envelope.state, field);
+        let attach = selection == OutputSelection::WholeWithImages;
+        let capture_targets = annotations
+            .captures
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, capture)| attach && !model && !shows(result.as_ref(), &capture.field))
+            .map(|(index, capture)| products::HydrationTarget {
+                index,
+                field: capture.field.clone(),
+                capture: saved.captures[&capture.field].id,
+            })
+            .collect();
+        Ok(PresentedOutput {
+            files: if model {
+                Vec::new()
+            } else {
+                captures::field_files(&saved, ran)
+            },
+            unheld,
+            next_byte,
+            state: envelope.state,
+            view: envelope.view(viewer, ViewKind::Inspection, result, annotations),
+            images: if attach { envelope.images } else { Vec::new() },
+            // A whole result holds raw data; anything else was fitted already.
+            presented: if whole {
+                saved.presented
+            } else {
+                Presented::presentation(FieldPointer::root())
+            },
+            capture_targets,
+            acknowledges,
+        })
+    }
+
+    /// The model's view of this invocation, live or on recovery. An inspection
+    /// saved the target's fitted view; neither fit it again nor reread the target.
+    pub(crate) async fn response(
+        &self,
+        envelope: &JobEnvelope,
+        viewer: DiagnosticViewer<'_>,
+    ) -> Result<Value, ToolError> {
+        let (saved, shown) = Wanted::Response
+            .read(self, envelope, None, &Default::default())
+            .await?;
+        if let Shown::Whole(view) = shown {
+            return view
+                .ok_or_else(|| ToolError::failed("job-output query completed without a response"));
+        }
+        let (result, annotations) = saved.presentation(shown, None, envelope.state, None);
+        Ok(envelope
+            .view(viewer, ViewKind::Response, result, annotations)
+            .into_value())
+    }
+
+    /// The result `envelope`'s run saved, with its fields' presentations.
+    pub(crate) async fn saved_result(
+        &self,
+        envelope: &JobEnvelope,
+        reach: Option<&dyn Reach>,
+    ) -> Result<Option<crate::tool::ToolOutput>, JobError> {
+        if !envelope.state.is_terminal() {
+            return Ok(None);
+        }
+        let (saved, shown) = Wanted::Result
+            .read(self, envelope, reach, &Default::default())
+            .await
+            .map_err(|error| JobError::Output(Box::new(error)))?;
+        Ok(match shown {
+            Shown::Whole(Some(value)) => {
+                Some(crate::tool::ToolOutput::new(value).with_presented(saved.presented))
+            }
+            _ => None,
+        })
+    }
+}
+
+impl super::JobFacts {
+    /// The question and envelope must describe the very same delivery.
+    pub(super) fn for_output(&self, job: JobId) -> (JobEnvelope, Option<QuestionOutput>) {
+        let asked = self
+            .waiting()
+            .then(|| self.asking().map(super::Asking::output).unwrap_or_default());
+        (self.envelope(job), asked)
+    }
+}
+
+impl Output {
+    /// Present a pending delivery off the core, without rereading the job or reaching
+    /// its target. Even a failure to read is a view of this run for this viewer.
+    pub(super) fn notification(
+        &self,
+        envelope: JobEnvelope,
+        asked: Option<QuestionOutput>,
+        viewer: DiagnosticViewer<'_>,
+    ) -> JobView {
+        let wanted = Wanted::Automatic(envelope.id, envelope.state, Fit::Preview);
+        let show = |saved| wanted.show(saved, &Default::default());
+        match Saved::load(self).and_then(show) {
+            Ok((saved, shown)) => {
+                let (result, annotations) = saved.presentation(shown, asked, envelope.state, None);
+                envelope.view(viewer, ViewKind::Inspection, result, annotations)
+            }
+            Err(error) => super::unpresentable_view(&envelope, viewer, &error),
+        }
+    }
+}
+
+impl Saved {
+    fn presentation(
+        &self,
+        shown: Shown,
+        asked: Option<QuestionOutput>,
+        state: JobState,
+        field: Option<&FieldPointer>,
+    ) -> (Option<Value>, skyhook_display::job::Presentation) {
+        let mut annotations = skyhook_display::job::Presentation::default();
+        let mut result = None;
         match shown {
             Shown::Whole(whole) => result = whole,
             Shown::Projected(None) => {}
@@ -298,152 +384,122 @@ impl JobManager {
                     (!preview.truncated.is_empty()).then_some(preview.truncated);
             }
             Shown::Question => annotations.question = asked,
-            Shown::File(_) | Shown::Held(..) => unreachable!("read on the job's target above"),
-            Shown::Page(mut page) => {
-                if matches!(options, OutputOptions::Model { .. })
-                    && args.field.as_ref() == page.field()
-                {
-                    page.clear_field();
-                }
-                annotations.preview = Some(page);
+            Shown::Page(page) => annotations.preview = Some(page),
+            Shown::File(_) | Shown::Held(..) | Shown::Part(..) | Shown::Unheld { .. } => {
+                unreachable!("resolved on the job's target or presented as a page")
             }
         }
-        // However it is shown, a job says so of a capture that was cut, and of a
-        // result it completed with while its output was: a failure's error already does.
-        let cut = (saved.product.as_ref()).is_some_and(|product| !product.captures_complete);
-        if incomplete_capture || cut && envelope.state == skyhook_display::job::JobState::Completed
-        {
+        // A complete capture is simply a field of the result, read by pointer.
+        let mut captures = captures::available_captures(self, state.is_terminal());
+        captures.retain(|capture| !capture.complete);
+        let incomplete = state.is_terminal()
+            && captures.iter().any(|capture| {
+                field.is_none_or(|field| *field == capture.field || field.contains(&capture.field))
+            });
+        let cut = self
+            .product
+            .as_ref()
+            .is_some_and(|product| !product.captures_complete);
+        if incomplete || cut && state == JobState::Completed {
             annotations.notice = Some(skyhook_display::job::Notice::OutputIncomplete);
         }
-        let acknowledges =
-            delivery.filter(|_| model && (terminal || annotations.question.is_some()));
-        // A complete capture is simply a field of the result, read by pointer.
-        captures.retain(|capture| !capture.complete);
-        let capture_targets = captures
-            .iter()
-            .enumerate()
-            .filter(|(_, capture)| {
-                output_selection == OutputSelection::WholeWithImages
-                    && !capture.complete
-                    && !shows(result.as_ref(), &capture.field)
-            })
-            .filter_map(|(index, capture)| {
-                Some(products::HydrationTarget {
-                    index,
-                    field: capture.field.clone(),
-                    capture: saved.captures.get(&capture.field)?.id,
-                })
-            })
-            .collect();
         annotations.captures = (!captures.is_empty()).then_some(captures);
-        // Where a field's bytes are kept is the session's user's to see.
-        let files = match options {
-            OutputOptions::Host | OutputOptions::Delivered(_) => {
-                captures::field_files(&saved, &envelope.spec.location)
-            }
-            OutputOptions::Model { .. } => Vec::new(),
-        };
-        Ok(PresentedOutput {
-            files,
-            state: envelope.state,
-            view: envelope.view(viewer, kind, result, annotations),
-            images,
-            presented,
-            capture_targets,
-            acknowledges,
-        })
-    }
-
-    /// The result `envelope`'s run saved, once it finished, with the
-    /// presentations of its fields saved with it. The fields its target holds in
-    /// files are read whole through `reach`, with the session's readers let go.
-    pub(crate) async fn saved_result(
-        &self,
-        envelope: &skyhook_display::job::JobEnvelope,
-        reach: Option<&dyn Reach>,
-    ) -> Result<Option<crate::tool::ToolOutput>, JobError> {
-        if !envelope.state.is_terminal() {
-            return Ok(None);
-        }
-        let output = self.run_output(envelope.id, envelope.invocation);
-        let (root, cancellation) = (FieldPointer::root(), super::CancellationToken::new());
-        let read = async {
-            let mut texts = Vec::new();
-            loop {
-                let (rows, root) = (output.clone(), root.clone());
-                let saved = move || {
-                    let saved = Saved::load(&rows)?.holding(texts);
-                    let held = saved.on_target(&root);
-                    let result = held.is_empty().then(|| saved.result()).transpose();
-                    let result = result.map_err(|error| saved.failed(error))?;
-                    Ok::<_, ToolError>((result, held, saved.presented))
-                };
-                let (result, held, presented) = output.reads.hold(saved).await?;
-                let Some(result) = result else {
-                    let ran = &envelope.spec.location;
-                    texts = files::texts(reach, ran, held, None, &cancellation).await?;
-                    continue;
-                };
-                let output = |value| crate::tool::ToolOutput::new(value).with_presented(presented);
-                return Ok(result.map(output));
-            }
-        };
-        read.await
-            .map_err(|error: ToolError| JobError::Output(Box::new(error)))
+        (result, annotations)
     }
 }
 
 /// What a read wants shown of a run's saved output.
-#[derive(Clone)]
-struct Wanted {
-    query: args::Query,
-    /// Whether the read selects what it shows itself.
-    explicit: bool,
-    /// Whether the job has finished.
-    terminal: bool,
-    /// Whether the job is asking a question.
-    question: bool,
-    fit: Fit,
-    /// Whether the reader reaches what the job's target holds.
-    reaches: bool,
-    /// The finished result's projection, made already. A delivery presents the one it
-    /// was sized with: should its job have run again since, the delivery is stale and
-    /// is not committed.
-    projected: Option<Option<Preview>>,
+enum Wanted {
+    Response,
+    Result,
+    Automatic(JobId, JobState, Fit),
+    Page {
+        query: args::Query,
+        terminal: bool,
+        reaching: Reaching,
+    },
 }
 
 impl Wanted {
-    /// What to show of `saved`, or what the reader reads on the job's target first.
+    /// Hold a session reader only while reading the session's own output. If the
+    /// target holds fields we need whole, resume with the very same snapshot.
+    async fn read(
+        self,
+        jobs: &JobManager,
+        envelope: &JobEnvelope,
+        reach: Option<&dyn Reach>,
+        cancellation: &super::CancellationToken,
+    ) -> Result<(Saved, Shown), ToolError> {
+        let output = jobs.run_output(envelope.id, envelope.invocation);
+        let reads = output.reads.clone();
+        let token = cancellation.clone();
+        let read = move || {
+            let shown = self.show(Saved::load(&output)?, &token)?;
+            Ok::<_, ToolError>((self, shown))
+        };
+        let (wanted, shown) = reads.hold(read).await?;
+        let (saved, Shown::Held(held, limit)) = shown else {
+            return Ok(shown);
+        };
+        let ran = &envelope.spec.location;
+        let texts = files::texts(reach, ran, held, limit, cancellation).await?;
+        let token = cancellation.clone();
+        reads
+            .hold(move || wanted.show(saved.holding(texts), &token))
+            .await
+    }
+
     fn show(
-        mut self,
-        saved: &Saved,
+        &self,
+        mut saved: Saved,
+        cancellation: &super::CancellationToken,
+    ) -> Result<(Saved, Shown), ToolError> {
+        let shown = self
+            .select(&mut saved, cancellation)
+            .map_err(|error| saved.failed(error))?;
+        Ok((saved, shown))
+    }
+
+    fn select(
+        &self,
+        saved: &mut Saved,
         cancellation: &super::CancellationToken,
     ) -> Result<Shown, ToolError> {
-        let (explicit, terminal, question) = (self.explicit, self.terminal, self.question);
-        if !explicit && terminal && saved.product.is_some() {
-            let held = match self.fit {
-                Fit::Whole => saved.on_target(&FieldPointer::root()),
-                Fit::Preview => {
-                    let projected = match self.projected.take() {
-                        Some(projected) => projected,
-                        None => projection::project(saved, cancellation)?,
-                    };
-                    return Ok(Shown::Projected(projected));
+        let mut default;
+        let (query, terminal, reaching) = match self {
+            Self::Automatic(_, JobState::WaitingInput, _) => return Ok(Shown::Question),
+            Self::Automatic(job, state, _) if !state.is_terminal() || saved.product.is_none() => {
+                default = OutputArgs::new(*job).admit()?;
+                if saved.product.is_some() {
+                    default.field = FieldPointer::root();
                 }
-            };
-            return Ok(match held.is_empty() {
-                true => Shown::Whole(saved.result()?),
-                false => Shown::Held(held, None),
-            });
-        }
-        if question && !explicit {
-            return Ok(Shown::Question);
-        }
-        let query = &mut self.query;
-        if !explicit && !question && saved.product.is_some() {
-            query.field = FieldPointer::root();
-        }
-        // A whole-result query always resolves to "/result" or "" here.
+                (&default, state.is_terminal(), Reaching::Nothing)
+            }
+            Self::Response
+                if saved
+                    .product
+                    .as_ref()
+                    .is_some_and(|product| product.inspection) =>
+            {
+                return Ok(Shown::Whole(saved.result()?));
+            }
+            Self::Response | Self::Automatic(_, _, Fit::Preview) => {
+                return projection::project(saved, cancellation).map(Shown::Projected);
+            }
+            Self::Result | Self::Automatic(_, _, Fit::Whole) => {
+                let held = saved.on_target(&FieldPointer::root());
+                return Ok(if held.is_empty() {
+                    Shown::Whole(saved.result()?)
+                } else {
+                    Shown::Held(held, None)
+                });
+            }
+            Self::Page {
+                query,
+                terminal,
+                reaching,
+            } => (query, *terminal, *reaching),
+        };
         if !terminal && (query.field == FieldPointer::result() || query.field.is_root()) {
             if matches!(query.position, args::Position::Query { .. }) {
                 return Err(ToolError::invalid_arguments(
@@ -453,7 +509,7 @@ impl Wanted {
             let empty = reader::empty(query, None, false);
             return Ok(Shown::Page(OutputPreview::Lines(empty)));
         }
-        page(saved, query, (terminal, self.reaches), cancellation)
+        page(saved, query, (terminal, reaching), cancellation)
     }
 }
 
@@ -465,6 +521,15 @@ enum Shown {
     Page(OutputPreview),
     /// A page of the file that holds the selected field on the job's target.
     File(crate::session::TargetFile),
+    /// A page of what the session holds of a field its target keeps whole, with where in
+    /// the field's bytes its next page starts.
+    Part(LinePage, Option<u64>),
+    /// The selected page starts past what the session holds of a field its target
+    /// keeps whole, in this many bytes, which the reader does not reach there.
+    Unheld {
+        field: FieldPointer,
+        bytes: u64,
+    },
     /// What the read shows once it holds these fields whole, which the job's target
     /// holds: each within this many bytes, when the read is bounded.
     Held(Held, Option<usize>),
@@ -480,13 +545,13 @@ fn check_cancelled(cancellation: &super::CancellationToken) -> Result<(), ToolEr
 
 /// One page of the selected field, in its own unit: lines of text, or the
 /// elements or members of JSON, which a pattern filters like lines. What the job's
-/// target keeps in files is left to its reader to read there: the text the page
-/// selects, for a reader that `reaches` it, and the fields a filter reads whole.
-/// A reader that does not reach the target pages what the session holds of the text.
+/// target keeps in files is left to its reader to read there, as `reaching` reaches
+/// it: the text a page selects, or a page of it past what the session holds, and the
+/// fields a filter reads whole.
 fn page(
     saved: &Saved,
     query: &args::Query,
-    (terminal, reaches): (bool, bool),
+    (terminal, reaching): (bool, Reaching),
     cancellation: &super::CancellationToken,
 ) -> Result<Shown, ToolError> {
     use args::{Page, Position};
@@ -506,12 +571,41 @@ fn page(
         Position::Page(_) => query.starts_in(PageUnit::Lines),
     };
     let selected = saved.captures.get(&query.field);
-    if let Some(crate::session::CaptureBytes::Target(file)) = selected.map(|capture| &capture.bytes)
-        && reaches
+    if let Some(capture) = selected
+        && let crate::session::CaptureBytes::Target(file) = &capture.bytes
     {
-        return lines().map(|()| Shown::File(file.clone()));
+        if reaching == Reaching::Everything {
+            return lines().map(|()| Shown::File(file.clone()));
+        }
+        // What the session holds of a field its target keeps whole is a part of it: its
+        // pages go on past it, there for a reader that reaches it, and none starts there
+        // for one that does not. A search reads it whole there, as does a page the page
+        // before said begins past it.
+        let whole = file.file.extent;
+        let source = saved.bytes(capture)?;
+        let held = match &source {
+            reader::Source::Capture(reader) => reader.index()?.bytes,
+            reader::Source::Memory(_) => whole.bytes,
+        };
+        let reaches = reaching != Reaching::Nothing;
+        if held < whole.bytes && (terminal || reaches) {
+            let past = query.byte.is_some_and(|byte| byte >= held);
+            if !(reaches && (past || matches!(reading, stream::Reading::Whole))) {
+                lines()?;
+                let (mut page, byte) = reader::part(source, query, cancellation)?;
+                if !page.lines().is_empty() {
+                    page.total_lines = Some(whole.lines());
+                    return Ok(Shown::Part(page, byte));
+                }
+                if !reaches {
+                    let (field, bytes) = (query.field.clone(), whole.bytes);
+                    return Ok(Shown::Unheld { field, bytes });
+                }
+            }
+            return lines().map(|()| Shown::File(file.clone()));
+        }
     }
-    if matches!(reading, stream::Reading::Whole) {
+    if matches!(reading, stream::Reading::Whole) && reaching != Reaching::Nothing {
         let held = saved.on_target(&query.field);
         if !held.is_empty() {
             let limit = skyhook_base::limits::WHOLE_VALUE_BYTES;
@@ -557,22 +651,19 @@ fn page(
 
 /// Whether a presented `result` holds a value, `null` included, at `field`.
 fn shows(result: Option<&Value>, field: &FieldPointer) -> bool {
-    let root = FieldPointer::result();
-    match result {
-        Some(_) if *field == root => true,
-        Some(result) if root.contains(field) => result
-            .pointer(&field.as_str()[root.as_str().len()..])
-            .is_some(),
-        _ => false,
-    }
+    let Some(at) = saved::within_result(field) else {
+        return false;
+    };
+    result.is_some_and(|value| value.pointer(at).is_some())
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::job) mod tests {
     use super::*;
     use crate::job::{AgentId, CancellationToken, JobOutcome, tests::runtime};
-    use skyhook_display::job::JobState;
     use std::assert_matches;
+
+    pub(crate) use super::captures::tests::StoredCapture;
 
     impl JobManager {
         pub(crate) async fn present_output(
@@ -585,7 +676,6 @@ mod tests {
                 crate::job::CancellationToken::new(),
                 capabilities,
                 OutputOptions::Model {
-                    kind: ViewKind::Inspection,
                     reader: None,
                     fit: Fit::Preview,
                     reach: None,
@@ -593,7 +683,7 @@ mod tests {
             );
             let presented = presented.await?;
             self.acknowledge(presented.acknowledges).await?;
-            Ok(presented.into_view())
+            Ok(presented.into_job_view().into_value())
         }
 
         pub(crate) async fn inspect_output(
@@ -602,9 +692,9 @@ mod tests {
             cancellation: crate::job::CancellationToken,
             capabilities: &CapabilitySet,
         ) -> Result<Value, ToolError> {
-            self.present_output_with(args, cancellation, capabilities, OutputOptions::Host)
+            self.present_output_with(args, cancellation, capabilities, OutputOptions::Host(None))
                 .await
-                .map(PresentedOutput::into_view)
+                .map(|presented| presented.into_job_view().into_value())
         }
     }
 
@@ -645,6 +735,9 @@ mod tests {
         manager.send(id, json!("again")).await.unwrap();
         let second = crate::tests::bounded(manager.wait(id, true)).await;
         assert_eq!(second.unwrap().output, Some(json!("second")));
+        let viewer = DiagnosticViewer::Host(skyhook_tools::diagnostic::TargetView::Named);
+        let reply = manager.response(&first, viewer).await.unwrap();
+        assert_eq!(reply["result"], "first");
         let shown = manager.saved_result(&first, None).await.unwrap();
         assert_eq!(shown.map(|output| output.value), Some(json!("first")));
     }
@@ -691,7 +784,7 @@ mod tests {
         let output = ToolOutput::new(json!({"text": "first\nsecond"})).with_images(images.clone());
         manager.test_complete(id, output).await;
         manager
-            .output(id)
+            .test_output(id)
             .await
             .test_capture("/result/raw", CaptureKind::Text, b"line");
         let whole = manager
@@ -699,7 +792,7 @@ mod tests {
                 OutputArgs::new(id),
                 Default::default(),
                 &Default::default(),
-                OutputOptions::Host,
+                OutputOptions::Host(None),
             )
             .await
             .unwrap();
@@ -725,7 +818,12 @@ mod tests {
             }
             let selection = args.selection();
             let (_, view, attached) = manager
-                .inspect_output_with_captures(args, CancellationToken::new(), &Default::default())
+                .inspect_output_with_captures(
+                    args,
+                    CancellationToken::new(),
+                    &Default::default(),
+                    None,
+                )
                 .await
                 .unwrap()
                 .into_parts();
@@ -772,7 +870,7 @@ mod tests {
             }
             assert!(host(&manager, OutputArgs::new(id)).await["meta"].is_object());
             assert_eq!(
-                manager.output(id).await.test_document().unwrap()["result"],
+                manager.test_output(id).await.test_document().unwrap()["result"],
                 raw
             );
         }
@@ -813,7 +911,7 @@ mod tests {
                 "/result/events~1custom/nested~0key"
             };
             let bytes = "{\"partial\":"; // Deliberately unfinished JSON.
-            let output = manager.output(id).await;
+            let output = manager.test_output(id).await;
             output.test_capture(field, CaptureKind::Json, bytes.as_bytes());
             for terminal in [false, true] {
                 if terminal {
@@ -913,7 +1011,7 @@ mod tests {
         let (_root, manager, id) = fixture(Some(json!({"items": items, "log": "a\nb"}))).await;
         // The whole result is one stored JSON container.
         assert_eq!(
-            manager.output(id).await.test_fields(),
+            manager.test_output(id).await.test_fields(),
             [FieldPointer::result()]
         );
         let page = |field: &str, view: Value| {
@@ -992,7 +1090,7 @@ mod tests {
         }});
         let id = fixture_with(&manager, &agent, Some(schema), None).await;
         let stdout: FieldPointer = "/result/stdout".parse().unwrap();
-        let output = manager.output(id).await;
+        let output = manager.test_output(id).await;
         let mut capture = StoredCapture::reserve(&output, &stdout, CaptureKind::Text).unwrap();
         capture.append(b"[\n").unwrap();
         let view = host(&manager, field_args(id, "/result/stdout")).await;
@@ -1094,13 +1192,16 @@ mod tests {
         kind: CaptureKind,
         bytes: &[u8],
     ) {
-        manager.output(id).await.test_capture(field, kind, bytes);
+        manager
+            .test_output(id)
+            .await
+            .test_capture(field, kind, bytes);
     }
 
     async fn hydrated(manager: &JobManager, job: JobId) -> (JobState, Value) {
         let args = OutputArgs::new(job);
         let (state, view, _) = manager
-            .inspect_output_with_captures(args, CancellationToken::new(), &Default::default())
+            .inspect_output_with_captures(args, CancellationToken::new(), &Default::default(), None)
             .await
             .unwrap()
             .into_parts();
@@ -1246,7 +1347,12 @@ mod tests {
         let mut invalid = OutputArgs::new(job);
         invalid.start = Some(0);
         let result = manager
-            .inspect_output_with_captures(invalid, CancellationToken::new(), &Default::default())
+            .inspect_output_with_captures(
+                invalid,
+                CancellationToken::new(),
+                &Default::default(),
+                None,
+            )
             .await;
         assert_matches!(
             result,
@@ -1257,7 +1363,8 @@ mod tests {
                 .inspect_output_with_captures(
                     unknown,
                     CancellationToken::new(),
-                    &Default::default()
+                    &Default::default(),
+                    None,
                 )
                 .await
                 .is_err()

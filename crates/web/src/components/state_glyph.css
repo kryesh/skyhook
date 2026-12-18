@@ -1,0 +1,10 @@
+/* StateGlyph: a host's state keeps its own caption and gap. */
+.state-glyph { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.state-glyph-host {
+  gap: 4px; font-family: var(--sk-font-body); font-size: var(--sk-text-caption); line-height: var(--sk-leading-body); white-space: nowrap;
+}
+.state-glyph-mark { flex: none; display: inline-flex; justify-content: center; }
+.state-glyph-working svg { animation: state-glyph-turn 1s linear infinite; }
+@keyframes state-glyph-turn { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .state-glyph-working svg { animation: none; } }
+.state-glyph-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

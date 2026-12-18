@@ -218,29 +218,25 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
-
-    use tokio_util::sync::CancellationToken;
+    use std::time::Duration;
 
     use crate::local::Local;
-    use crate::op::{Exec, ExecEnd, ExecEvent, Program, TargetPath};
+    use crate::op::{Exec, ExecEnd, ExecEvent, Program};
     use crate::target::Target as _;
     use crate::tests::bounded;
+    use skyhook_base::path::TargetPath;
 
-    /// `program` run in a fresh directory whose deadline elapses once `deadline` is
-    /// cancelled, and the directory.
-    fn exec(program: Program, deadline: &CancellationToken) -> (Local, Exec, tempfile::TempDir) {
+    const TIMEOUT: Duration = Duration::from_secs(3600);
+
+    fn exec(program: Program) -> (Local, Exec, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
-        let elapses = deadline.clone();
-        let sleep: crate::local::Sleep =
-            Arc::new(move |_| Box::pin(elapses.clone().cancelled_owned()));
-        let local = Local::with_clock(root.path().to_owned(), sleep);
+        let local = Local::new(root.path().to_owned());
         let exec = Exec {
             program,
             cwd: TargetPath::new(root.path().to_str().unwrap()),
             env: Default::default(),
-            timeout: Some(Duration::from_secs(3600)),
-            spill: crate::op::StreamSpill::never(),
+            timeout: Some(TIMEOUT),
+            spill: crate::op::tests::never_spilled(),
         };
         (local, exec, root)
     }
@@ -249,12 +245,12 @@ mod tests {
     /// shell left behind.
     #[tokio::test]
     async fn cancellation_and_timeout_kill_descendants_even_after_the_shell_exits() {
-        // The descendant holds `held`, a FIFO, open for writing. Its reader sees EOF
-        // once every holder has died, whether or not anything reaps them.
-        let command = "exec 3>held; sleep 3600 & printf started; exit 0";
+        // The shell alone holds the writer of `leader`. Its EOF lets the descendant
+        // announce itself; EOF on `held` then proves even that descendant died.
+        let command = "(read line || printf +; exec sleep 3600) <leader 3>held & exec 3>leader";
         for timeout in [false, true] {
-            let deadline = CancellationToken::new();
-            let (local, exec, root) = exec(Program::Shell(command.into()), &deadline);
+            let (local, exec, root) = exec(Program::Shell(command.into()));
+            crate::tests::fifo(&root.path().join("leader"));
             let held = root.path().join("held");
             crate::tests::fifo(&held);
             let mut held = tokio::net::unix::pipe::OpenOptions::new()
@@ -263,23 +259,21 @@ mod tests {
             let Ok(mut running) = local.run(exec).await;
             loop {
                 match bounded(running.event()).await {
-                    Some(ExecEvent::Output { .. }) => break,
+                    Some(ExecEvent::Output { text, .. }) if text == "+" => break,
                     Some(_) => {}
-                    None => panic!("the shell ended before its output"),
+                    None => panic!("the descendant did not start"),
                 }
             }
             if timeout {
-                deadline.cancel();
-                let ended = bounded(running.end()).await;
-                assert!(
-                    matches!(
-                        ended,
-                        Ok(Ok(ExecEnd {
-                            status: crate::op::ExecStatus::TimedOut { .. },
-                            ..
-                        }))
-                    ),
-                    "{ended:?}"
+                tokio::time::pause();
+                tokio::time::advance(TIMEOUT).await;
+                tokio::time::resume();
+                std::assert_matches!(
+                    bounded(running.end()).await,
+                    Ok(Ok(ExecEnd {
+                        status: crate::op::ExecStatus::TimedOut { after: TIMEOUT, .. },
+                        ..
+                    }))
                 );
             } else {
                 drop(running);
@@ -300,7 +294,7 @@ mod tests {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), stat.into()],
         };
-        let (local, exec, _root) = exec(program, &CancellationToken::new());
+        let (local, exec, _root) = exec(program);
         let Ok(mut running) = local.run(exec).await;
         let mut stdout = String::new();
         while let Some(event) = bounded(running.event()).await {

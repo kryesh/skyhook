@@ -1,7 +1,8 @@
-//! Reads that never wait on the writer: each runs in one snapshot on a read-only
-//! connection, which a write-ahead log lets proceed beside the writer's
-//! transactions, fsync included. The database's owner supplies how a reader
-//! connection opens.
+//! Reads beside the writer: each runs in one snapshot on a read-only connection,
+//! which a write-ahead log lets proceed beside the writer's transactions, fsync
+//! included. The database's owner supplies how a reader connection opens, and bounds
+//! any work it holds a reader for that waits on its writer, since every read queued
+//! behind that work waits on the writer too.
 
 use std::{
     cell::RefCell,
@@ -48,7 +49,7 @@ impl Turn {
 pub(crate) struct Own {
     path: PathBuf,
     opener: Opener,
-    db: Mutex<Option<Db>>,
+    db: Mutex<RefCell<Option<Db>>>,
     turn: Turn,
 }
 
@@ -67,8 +68,8 @@ impl Own {
         &self,
         read: impl FnOnce(&Db) -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-        snapshot(&mut db, &self.path, &self.opener, read)
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        snapshot(&db, &self.path, &self.opener, read)
     }
 
     /// Run `work`, which reads through this connection, once it is its turn.
@@ -113,7 +114,7 @@ type Job = Box<dyn FnOnce() + Send>;
 struct Held {
     pool: *const Shared,
     /// Opened at the first read.
-    db: Option<Db>,
+    db: RefCell<Option<Db>>,
 }
 
 thread_local! {
@@ -143,18 +144,17 @@ impl ReadPool {
     }
 
     /// Read in one snapshot on the connection of the reader this runs on: only work
-    /// a hold runs reads the pool.
+    /// a hold runs reads the pool. Reads inside a read share its snapshot.
     pub fn read<T, E: From<DbError>>(
         &self,
         read: impl FnOnce(&Db) -> Result<T, E>,
     ) -> Result<T, E> {
         let shared = &self.shared;
         let pool = Arc::as_ptr(shared);
-        // A read never reads again, so the connection stays borrowed for the whole read.
-        HELD.with_borrow_mut(|held| {
-            let held = held.as_mut().filter(|held| held.pool == pool);
+        HELD.with_borrow(|held| {
+            let held = held.as_ref().filter(|held| held.pool == pool);
             let held = held.expect("a read pool reads only inside a hold");
-            snapshot(&mut held.db, &shared.path, &shared.opener, read)
+            snapshot(&held.db, &shared.path, &shared.opener, read)
         })
     }
 
@@ -209,7 +209,7 @@ impl Shared {
     fn serve(&self, index: usize) {
         HELD.set(Some(Held {
             pool: self,
-            db: None,
+            db: RefCell::default(),
         }));
         let mut queue = self.queue();
         loop {
@@ -259,24 +259,27 @@ impl Drop for ReadPool {
 /// none. A read that fails or panics inside its snapshot closes the connection, so
 /// none is handed on inside an abandoned transaction.
 fn snapshot<T, E: From<DbError>>(
-    slot: &mut Option<Db>,
+    slot: &RefCell<Option<Db>>,
     path: &Path,
     opener: &Opener,
     read: impl FnOnce(&Db) -> Result<T, E>,
 ) -> Result<T, E> {
-    struct Unfinished<'a>(&'a mut Option<Db>);
+    struct Unfinished<'a>(&'a RefCell<Option<Db>>);
     impl Drop for Unfinished<'_> {
         fn drop(&mut self) {
-            if self.0.as_ref().is_some_and(|db| !db.is_autocommit()) {
-                *self.0 = None;
-            }
+            self.0.borrow_mut().take_if(|db| !db.is_autocommit());
         }
     }
-    if slot.is_none() {
-        *slot = Some(opener(path)?);
+    if let Some(db) = slot.borrow().as_ref() {
+        if !db.is_autocommit() {
+            return read(db);
+        }
+    } else {
+        slot.replace(Some(opener(path)?));
     }
-    let unfinished = Unfinished(slot);
-    let db = unfinished.0.as_ref().expect("opened above");
+    let _unfinished = Unfinished(slot);
+    let opened = slot.borrow();
+    let db = opened.as_ref().expect("opened above");
     db.execute("BEGIN", Vec::new())?;
     let value = read(db);
     db.commit()?;
@@ -332,6 +335,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nested_reads_see_one_snapshot_while_the_writer_commits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("session.db");
+        let writer = Db::connect(&path, OpenMode::Create).unwrap();
+        writer.wal().unwrap();
+        writer.batch("CREATE TABLE t (x)").unwrap();
+        let pool = Arc::new(ReadPool::new(path, read_only()));
+        let held = pool.clone();
+        let read = move || -> DbResult<()> {
+            let count = |db: &Db| {
+                db.query_row("SELECT count(*) FROM t", Vec::new(), |row| {
+                    Ok(row.get::<i64>(0)?)
+                })
+            };
+            held.read(|db| -> DbResult<()> {
+                assert_eq!(count(db)?, Some(0));
+                writer.batch("INSERT INTO t VALUES (1)")?;
+                assert_eq!(held.read(count)?, Some(0));
+                Ok(())
+            })?;
+            assert_eq!(held.read(count)?, Some(1));
+            Ok(())
+        };
+        pool.hold(read).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_read_that_fails_inside_its_snapshot_frees_its_connection() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("session.db");
@@ -343,7 +373,9 @@ mod tests {
         for _ in 0..=CONNECTIONS {
             let held = pool.clone();
             let read = move || {
-                let read = || held.read(|_| -> DbResult<()> { panic!("a read that fails") });
+                let read = || {
+                    held.read(|_| held.read(|_| -> DbResult<()> { panic!("a read that fails") }))
+                };
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).is_err()
             };
             assert!(pool.hold(read).await);

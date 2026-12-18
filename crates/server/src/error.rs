@@ -5,25 +5,19 @@ use std::{io, path::PathBuf};
 
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use skyhook::{
-    db::DbError,
-    product::Unhosted,
-    provider::dialect::LoginError,
-    tool::builtins::{InvalidSkillInstructions, SkillName},
+    db::DbError, product::Unhosted, provider::dialect::LoginError,
+    tool::builtins::InvalidSkillInstructions,
 };
-use skyhook_base::limits::MAX_TEXT_BYTES;
+use skyhook_base::{failure::OsError, host::Platform, limits::MAX_TEXT_BYTES};
 use skyhook_display::{
     identity::SessionId,
     provider::{ProviderError, model::ProviderName},
 };
-use skyhook_worker::{
-    diagnostic::Failure,
-    op::{FsError, OsError},
-    target::Platform,
-};
+use skyhook_worker::op::FsError;
 
 use crate::{
     account::{AccountName, Denied, HashError},
-    config::{Diagnostic, Misplaced},
+    config::Diagnostic,
     http::OwnOrigin,
     link::{MachineName, PeerId, Role},
     oidc::{Fault, Mismatch, Unverified},
@@ -69,15 +63,20 @@ pub(crate) enum Error {
     NoSignIn,
     #[error("{0} is an OIDC account: it is signed in to through OIDC and has no password")]
     OidcAccount(AccountName),
+    #[error("this server signs in through OIDC alone: no password signs in or is set")]
+    NoPasswords,
+    #[error(
+        "this server signs in through OIDC alone: an account is made by its holder's first \
+         sign-in"
+    )]
+    NoLocalAccounts,
 
     #[error("there is no {0} {1}")]
     NoPeer(Role, PeerId),
-    #[error("another of the machine's owner's machines is named {0}")]
+    #[error("the machine name {0} is already in use")]
     MachineTaken(MachineName),
     #[error("the {0} {1} is enrolled: revoke it first")]
     Enrolled(Role, PeerId),
-    #[error("this server carries no daemon binaries")]
-    NoDaemons,
     #[error("this server carries no daemon for {0}")]
     NoDaemon(Platform),
 
@@ -94,15 +93,25 @@ pub(crate) enum Error {
 
     #[error(transparent)]
     Unhosted(#[from] Unhosted),
-    #[error(transparent)]
-    Misplaced(#[from] Misplaced),
+    #[error("{}", .0.message)]
+    Misplaced(Box<Diagnostic>),
     #[error("the layer has no such entry")]
     NoEntry,
+    #[error("{}", .0.message)]
+    Absent(Box<Diagnostic>),
     #[error("the configuration this change makes is refused")]
     Refused(Vec<Diagnostic>),
 
     #[error("the layer has no skill named {0}")]
-    NoSkill(SkillName),
+    NoSkill(String),
+    #[error("{0} is no skill's name: ASCII letters, digits, `-`, `_` and `.`")]
+    SkillName(String),
+    #[error("{0} changed since it was read")]
+    Stale(String),
+    #[error("{0} is there already")]
+    Taken(String),
+    #[error("{0} is inside what would move there")]
+    Within(String),
     #[error("the skill has no file {0}")]
     NoFile(String),
     #[error("{0} is not a path inside its skill")]
@@ -138,7 +147,7 @@ pub(crate) enum Error {
     Failed(String),
     #[error("another sign-in of the provider began, or its entry changed, and ended this one")]
     Replaced,
-    #[error("no browser sign-in of `{0}` that you began waits for a browser's return")]
+    #[error("no browser sign-in of `{0}` waits for a browser's return")]
     Unawaited(ProviderName),
 
     /// No session of the caller's has the id, whether another account's has it or none.
@@ -155,10 +164,6 @@ pub(crate) enum Error {
     Io(#[from] io::Error),
     #[error("{}: {source}", path.display())]
     Unmade { path: PathBuf, source: io::Error },
-    #[error("the skill's files could not be listed: {0:?}")]
-    Unlisted(Failure),
-    #[error("the daemon for {0} could not be read: {1}")]
-    Daemon(Platform, #[source] io::Error),
 }
 
 /// Why a request's body was not taken, with the decoder's own reason where it has one.

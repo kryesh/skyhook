@@ -14,10 +14,29 @@ use std::{
 pub use atomic::AtomicWriteStage;
 pub use atomic::StagedWriter;
 pub use atomic::{AtomicWriteError, CommitMode, PermissionPolicy, StagedFile, sync_directory};
-pub(crate) use atomic::{Contents, atomic_write};
-pub use guarded::{AsyncFile, OpenFile, open_regular_blocking, read_regular};
+pub(crate) use atomic::{Contents, WriteError, atomic_write};
+pub use guarded::{
+    AsyncFile, OpenFile, open_regular_blocking, read_regular, read_regular_blocking,
+};
 pub use guarded::{admit_regular, open_regular, read_to_limit};
-pub use guarded::{remove_file_unless_live, remove_tree_unless_live};
+pub use guarded::{open_as_looked, unlinked_directory};
+pub use guarded::{remove_file_unless_live, remove_tree_unless_live, reserve_tree};
+
+/// The SHA-256 of `file` read to its end, failing as a broken pipe once `stopped`, as a
+/// read nobody waits for does.
+pub fn sha256(mut file: impl io::Read, stopped: impl Fn() -> bool) -> io::Result<[u8; 32]> {
+    use sha2::Digest as _;
+    let (mut hasher, mut chunk) = (sha2::Sha256::new(), vec![0; crate::op::CHUNK_BYTES]);
+    loop {
+        if stopped() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        match file.read(&mut chunk)? {
+            0 => return Ok(hasher.finalize().into()),
+            read => hasher.update(&chunk[..read]),
+        }
+    }
+}
 
 /// This machine's Skyhook cache directory, when its user has a cache directory:
 /// `$XDG_CACHE_HOME/skyhook`, else `~/.cache/skyhook`; on Windows `%LOCALAPPDATA%\skyhook`,
@@ -32,6 +51,19 @@ pub fn cache() -> Option<PathBuf> {
         },
     };
     Some(cache.join("skyhook"))
+}
+
+/// `path` with a leading `~` read as the home directory, by this machine's rules; none
+/// when there is no home directory.
+pub(crate) fn expand_home(path: &skyhook_base::path::TargetPath) -> Option<PathBuf> {
+    match path.home_relative(skyhook_base::host::Platform::current().os) {
+        Some(rest) => {
+            let mut expanded = std::env::home_dir()?.into_os_string();
+            expanded.push(rest);
+            Some(expanded.into())
+        }
+        None => Some(path.native().to_owned()),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -52,7 +84,7 @@ impl From<Unprivate> for io::Error {
     }
 }
 
-impl From<Unprivate> for crate::diagnostic::Fault {
+impl From<Unprivate> for skyhook_base::failure::Fault {
     fn from(unprivate: Unprivate) -> Self {
         match unprivate {
             Unprivate::Shared => Self::NotPrivate,
@@ -72,14 +104,19 @@ pub fn private_directory(directory: &Path) -> Result<(), Unprivate> {
     std::os::unix::fs::DirBuilderExt::mode(&mut create, 0o700);
     create.create(directory).map_err(Unprivate::At)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let found = fs::symlink_metadata(directory).map_err(Unprivate::At)?;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let own = found.uid() == unsafe { libc::geteuid() };
-        if !(found.is_dir() && own && found.mode() & 0o077 == 0) {
-            return Err(Unprivate::Shared);
-        }
+    check_private_directory(directory)?;
+    Ok(())
+}
+
+/// Check an existing directory as [`private_directory`] does, without creating it.
+#[cfg(unix)]
+pub fn check_private_directory(directory: &Path) -> Result<(), Unprivate> {
+    use std::os::unix::fs::MetadataExt as _;
+    let found = fs::symlink_metadata(directory).map_err(Unprivate::At)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let own = found.uid() == unsafe { libc::geteuid() };
+    if !(found.is_dir() && own && found.mode() & 0o077 == 0) {
+        return Err(Unprivate::Shared);
     }
     Ok(())
 }

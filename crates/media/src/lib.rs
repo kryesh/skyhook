@@ -21,7 +21,9 @@ pub use images::{
     DecodeError, FitError, Image, ImageBytes, ImageEdge, ImageFormat, ImageLimits, Prepared,
 };
 
-pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+/// The largest single attachment a provider request can load, text or image.
+pub const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: u64 = MAX_BLOB_BYTES;
 
 /// A blob's identity. Canonical lowercase matches the stored blob filenames.
 #[derive(
@@ -183,6 +185,45 @@ impl Attachment {
             Self::Text { file, .. } | Self::Image { file, .. } => file.as_deref(),
         }
     }
+
+    /// The bytes of `file` as an attachment: an image when they are a supported image,
+    /// otherwise UTF-8 text within [`skyhook_base::limits::MAX_TEXT_BYTES`].
+    pub async fn of(file: PathBuf, bytes: Vec<u8>) -> Result<Self, Unattachable> {
+        use skyhook_base::limits::MAX_TEXT_BYTES;
+        match classify(bytes).await {
+            Ok(Finished::Image(image)) => Ok(Self::Image {
+                file: Some(file),
+                image,
+            }),
+            Ok(Finished::Text(content)) if content.len() as u64 > MAX_TEXT_BYTES => {
+                Err(Unattachable::TextTooLarge)
+            }
+            Ok(Finished::Text(content)) => Ok(Self::Text {
+                file: Some(file),
+                content,
+            }),
+            Ok(Finished::Binary) => Err(Unattachable::Unsupported(file)),
+            Err(error) => Err(Refused {
+                file: Some(file),
+                error,
+            }
+            .into()),
+        }
+    }
+}
+
+/// Why a file's bytes could not be attached to a prompt.
+#[derive(Debug, thiserror::Error)]
+pub enum Unattachable {
+    #[error(
+        "File is larger than {} MiB; ask the agent to read it instead",
+        skyhook_base::limits::MAX_TEXT_BYTES >> 20
+    )]
+    TextTooLarge,
+    #[error("{} is neither a supported image nor UTF-8 text", .0.display())]
+    Unsupported(PathBuf),
+    #[error(transparent)]
+    Image(#[from] Refused),
 }
 
 /// A content-addressed blob in the session store.
@@ -377,6 +418,41 @@ mod tests {
             assert!(invalid.parse::<BlobDigest>().is_err(), "{invalid}");
             assert!(serde_json::from_value::<BlobDigest>(serde_json::json!(invalid)).is_err());
         }
+    }
+
+    /// A file's bytes attach as the image or the text they are, text within its limit to
+    /// the byte; bytes neither an image nor UTF-8 text, text past the limit and an image
+    /// that does not decode are refused with the words a person reads.
+    #[tokio::test]
+    async fn a_files_bytes_attach_as_what_they_are_or_are_refused() {
+        use skyhook_base::limits::MAX_TEXT_BYTES;
+        let of = |name: &str, bytes: Vec<u8>| Attachment::of(name.into(), bytes);
+        let limit = MAX_TEXT_BYTES as usize;
+        assert_matches!(
+            of("pic.png", png_bytes(b"")).await,
+            Ok(Attachment::Image { .. })
+        );
+        let text = of("full.txt", vec![b'a'; limit]).await;
+        assert_matches!(text, Ok(Attachment::Text { content, .. }) if content.len() == limit);
+        let refused = [
+            of("blob.bin", b"a\0b".to_vec()).await,
+            of("over.txt", vec![b'a'; limit + 1]).await,
+            of("cut.png", png_bytes(b"")[..20].to_vec()).await,
+        ]
+        .map(|refused| refused.unwrap_err().to_string());
+        assert_eq!(
+            refused[0],
+            "blob.bin is neither a supported image nor UTF-8 text"
+        );
+        assert_eq!(
+            refused[1],
+            "File is larger than 1 MiB; ask the agent to read it instead"
+        );
+        assert!(
+            refused[2].starts_with("cut.png: image data is invalid"),
+            "{}",
+            refused[2]
+        );
     }
 
     #[test]

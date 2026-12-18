@@ -1,43 +1,69 @@
 //! Serving the display interface over one connection.
 use super::{Observation, local};
 use bytes::Bytes;
+use futures_util::stream::BoxStream;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use serde::{Serialize, de::DeserializeOwned};
 use skyhook_base::limits::Unfinished;
+use skyhook_display::accounts::AccountsPush;
 use skyhook_display::codec;
+use skyhook_display::config::effective::ConfigurationPush;
 use skyhook_display::identity::AgentId;
 use skyhook_display::wire::{
-    Assembler, CallId, Changed, ClientMessage, Greeting, Message, Outbox, Oversized, Posted,
-    ServerMessage, SessionsRequest, StreamId, Versions, ViewerId, ViewerRequest, Violation,
-    decoded, write,
+    Assembler, BrowserHello, CallId, ClientMessage, Greeting, Message, Outbox, Oversized,
+    ServedPage, ServerMessage, SessionsRequest, StreamId, Subscription, TerminalHello,
+    TerminalTold, ViewerId, ViewerRequest, ViewerSubscription, Violation, decoded, write,
 };
-use skyhook_display::{Missed, Refusal, Update};
+use skyhook_display::{Missed, PageRows, Refusal, Update};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::{Semaphore, broadcast, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-/// How many updates of one stream wait to be sent at most. A stream whose connection is
-/// slower than its session stops taking its session's updates meanwhile, and lags once
-/// it misses more than the session keeps for it, as a viewer in-process that stops
-/// reading does; its client then observes the session again.
+/// How many updates or pushes of one stream wait to be sent at most. A stream whose
+/// connection is slower than what it follows stops taking what changes meanwhile, and
+/// lags once it misses more than is kept for it, as one in-process that stops reading
+/// does: an observation's client then observes the session again, and a subscription
+/// is pushed what it holds afresh.
 const QUEUED_UPDATES: usize = 8;
 
-/// Why a connection ended other than by its client leaving.
+/// What a client's first message says it speaks. The server serves it only where what
+/// it speaks itself, which it answers with otherwise, is the same.
+pub trait Hello: Serialize + DeserializeOwned + fmt::Display + fmt::Debug + Send + 'static {
+    /// What the host serving the connection tells a client of this kind it welcomes
+    /// beside its sessions, which the library cannot know.
+    type Told: Serialize + Send + 'static;
+
+    /// The server's reply if the client speaks another display version.
+    fn mismatch(&self) -> Option<Self>;
+}
+
+impl Hello for TerminalHello {
+    type Told = TerminalTold;
+
+    fn mismatch(&self) -> Option<Self> {
+        (self.display != skyhook_display::wire::VERSION).then(|| Self::new(self.product.clone()))
+    }
+}
+
+impl Hello for BrowserHello {
+    type Told = ServedPage;
+
+    fn mismatch(&self) -> Option<Self> {
+        (*self != Self::SPOKEN).then_some(Self::SPOKEN)
+    }
+}
+
+/// Why a connection to a client that said it speaks a `Hello` ended other than by its
+/// client leaving.
 #[derive(Debug, thiserror::Error)]
-pub enum ServeError {
-    #[error(
-        "a client speaking display version {} for {} sessions {} was refused: this server \
-         speaks display version {} for {} sessions {}",
-        client.display,
-        client.product,
-        client.sessions,
-        server.display,
-        server.product,
-        server.sessions
-    )]
-    Mismatch { client: Versions, server: Versions },
+pub enum ServeError<Hello> {
+    #[error("a client speaking {client} was refused: this server speaks {server}")]
+    Mismatch { client: Hello, server: Hello },
     #[error(transparent)]
     Violation(#[from] Violation),
     #[error("the welcome is too large to send: {0}")]
@@ -45,10 +71,13 @@ pub enum ServeError {
 }
 
 /// Serve `sessions` to the client at the other end of a connection, which delivers its
-/// frames on `incoming` and takes this end's on `outgoing`, until the client leaves or
+/// frames on `incoming` and takes this end's on `outgoing`, once its first message, an
+/// `H`, says it speaks what this end does for it, telling it `told` as it welcomes it;
+/// until the client leaves or
 /// `departure` says why the server ends the connection, which the client is told last.
-/// What `changes` says changed of what the client's account holds is told it as it is
-/// said: everything, where the connection fell behind it.
+/// Once `hushed` is cancelled, no
+/// subscription pushes anything more, though the connection goes on until `departure`
+/// says why it ends: what a host tells a subscription after cancelling it is never sent.
 /// Calls are performed as they arrive, side by side, each once the sessions' host
 /// admits it; each update stream is sent as the connection takes it, and one the
 /// connection is too slow for lags alone. Everything the client opened is let go of as
@@ -57,31 +86,60 @@ pub enum ServeError {
 /// streams ended with is sent before `outgoing` is closed, as far as it takes it.
 ///
 /// The future is boxed, so whoever spawns it holds a type that is plainly `Send`.
-pub fn serve<I, O>(
+pub fn serve<H, I, O>(
     sessions: local::Sessions,
+    told: H::Told,
     incoming: I,
     outgoing: O,
-    departure: impl Future<Output = Refusal> + Send + 'static,
-    changes: broadcast::Receiver<Changed>,
-) -> Pin<Box<dyn Future<Output = Result<(), ServeError>> + Send>>
+    (departure, hushed): (
+        impl Future<Output = Refusal> + Send + 'static,
+        CancellationToken,
+    ),
+) -> Pin<Box<dyn Future<Output = Result<(), ServeError<H>>> + Send>>
 where
+    H: Hello,
     I: Stream<Item = Bytes> + Unpin + Send + 'static,
     O: Sink<Bytes> + Unpin + Send + 'static,
 {
     let ceiling = Unfinished::CONNECTION;
-    let serving = serving(sessions, incoming, outgoing, (departure, changes), ceiling);
+    let ends = (departure, hushed);
+    let serving = serving((sessions, told), incoming, outgoing, ends, ceiling);
     Box::pin(serving)
 }
 
+/// Answer the client at the other end of a connection, which delivers its frames on
+/// `incoming` and takes this end's on `outgoing`, once its first message, an `H`, has
+/// arrived, that it is served nothing, for `refusal`; then end the connection.
+pub async fn refuse<H, I, O>(mut incoming: I, mut outgoing: O, refusal: Refusal)
+where
+    H: Hello,
+    I: Stream<Item = Bytes> + Unpin,
+    O: Sink<Bytes> + Unpin,
+{
+    let mut assembler = Assembler::within(Unfinished::CONNECTION);
+    while let Some(frame) = incoming.next().await {
+        match assembler.take(frame) {
+            Ok(None) => continue,
+            Ok(Some(_)) => break,
+            Err(_) => return,
+        }
+    }
+    if let Ok(refused) = Message::of(&Greeting::<H, H::Told>::Refused(refusal)) {
+        let _ = outgoing.send(refused.whole()).await;
+    }
+    let _ = outgoing.close().await;
+}
+
 /// [`serve`], each end holding at most `ceiling` of the messages the other has begun.
-async fn serving<I, O>(
-    sessions: local::Sessions,
+async fn serving<H, I, O>(
+    (sessions, told): (local::Sessions, H::Told),
     mut incoming: I,
     mut outgoing: O,
-    (departure, mut changes): (impl Future<Output = Refusal>, broadcast::Receiver<Changed>),
+    (departure, hushed): (impl Future<Output = Refusal>, CancellationToken),
     ceiling: Unfinished,
-) -> Result<(), ServeError>
+) -> Result<(), ServeError<H>>
 where
+    H: Hello,
     I: Stream<Item = Bytes> + Unpin,
     O: Sink<Bytes> + Unpin,
 {
@@ -99,15 +157,9 @@ where
             break hello;
         }
     };
-    let client: Versions = codec::decode(&hello).map_err(Violation::from)?;
-    // A product not offered here is compared by the display version alone: the client is
-    // then offered none of its sessions.
-    let server = (sessions.versions(&client.product)).unwrap_or_else(|| Versions {
-        display: skyhook_display::wire::VERSION,
-        ..client.clone()
-    });
-    if client != server {
-        let mismatch = Message::of(&Greeting::Mismatch(server.clone()));
+    let client: H = codec::decode(&hello).map_err(Violation::from)?;
+    if let Some(server) = client.mismatch() {
+        let mismatch = Message::of(&Greeting::<_, H::Told>::Mismatch(&server));
         let _ = outgoing
             .send(mismatch.map_err(Violation::from)?.whole())
             .await;
@@ -115,12 +167,11 @@ where
     }
     let outbox = Outbox::within(ceiling);
     let offered = sessions.offered();
-    let welcome = Message::of(&Greeting::Welcome { offered });
+    let welcome = Message::of(&Greeting::<H, _>::Welcome { offered, told });
     outbox.post(welcome.map_err(Violation::from)?, None, None)?;
-    let mut served = Served::new(sessions, outbox.clone());
+    let mut served = Served::new(sessions, outbox.clone(), &hushed);
     let writing = write(&outbox, &mut outgoing);
     tokio::pin!(writing);
-    let mut told = true;
     // A departure asked is told, whatever else is ready with it: the reads ending as the
     // server cuts the connection among them.
     let departed = loop {
@@ -128,11 +179,6 @@ where
             biased;
             refusal = &mut departure => break Some(refusal),
             () = &mut writing => return Ok(()),
-            changed = changes.recv(), if told => match changed {
-                Ok(changed) => served.changed(&[changed]),
-                Err(broadcast::error::RecvError::Lagged(_)) => served.changed(&Changed::EVERY),
-                Err(broadcast::error::RecvError::Closed) => told = false,
-            },
             frame = incoming.next() => {
                 let Some(frame) = frame else {
                     break None;
@@ -160,14 +206,22 @@ struct Served {
     running: HashMap<CallId, AbortHandle>,
     /// Cancelled once the connection ends, which ends every stream at once.
     leaving: CancellationToken,
-    /// The notice of each kind of change last posted, in the order of `Changed::EVERY`:
-    /// the client is told each kind at most once until it reads it.
-    told: [Option<Posted>; Changed::EVERY.len()],
+    /// Cancelled once the connection ends or is hushed, which ends every subscription.
+    pushing: CancellationToken,
 }
 
+/// One stream the connection sends, and what its client asks of it while it does.
 struct Forwarding {
-    watch: mpsc::UnboundedSender<Option<AgentId>>,
+    asks: mpsc::UnboundedSender<Asked>,
     sending: AbortOnDropHandle<()>,
+}
+
+/// What a client asks of a stream it follows: an observation to present an agent's
+/// responses, a subscription to hold more rows. Each stream takes only what it is asked
+/// of its kind.
+enum Asked {
+    Watch(Option<AgentId>),
+    Extend(PageRows),
 }
 
 enum Done {
@@ -176,7 +230,7 @@ enum Done {
 }
 
 impl Served {
-    fn new(sessions: local::Sessions, outbox: Outbox) -> Self {
+    fn new(sessions: local::Sessions, outbox: Outbox, hushed: &CancellationToken) -> Self {
         Self {
             sessions,
             outbox,
@@ -185,23 +239,7 @@ impl Served {
             calls: JoinSet::new(),
             running: HashMap::new(),
             leaving: CancellationToken::new(),
-            told: Default::default(),
-        }
-    }
-
-    /// Tell the client each of `changed` changed: in place of a notice of its kind it has
-    /// not been sent yet.
-    fn changed(&mut self, changed: &[Changed]) {
-        for changed in changed {
-            let at = Changed::EVERY.iter().position(|kind| kind == changed);
-            let told = &mut self.told[at.expect("every kind is listed")];
-            if let Some(pending) = told.take() {
-                self.outbox.withdraw(pending);
-            }
-            let message = Message::of(&ServerMessage::Changed(*changed));
-            let message = message.expect("a change notice encodes");
-            let posted = self.outbox.post(message, None, None);
-            *told = Some(posted.expect("a change notice fits a connection"));
+            pushing: hushed.child_token(),
         }
     }
 
@@ -215,6 +253,7 @@ impl Served {
         }
         self.viewers.clear();
         self.leaving.cancel();
+        self.pushing.cancel();
         for (_, forwarding) in self.streams.drain() {
             let _ = forwarding.sending.await;
         }
@@ -268,29 +307,36 @@ impl Served {
                 call,
                 viewer,
                 stream,
-            } => {
-                let viewer = match self.viewer(viewer) {
-                    Ok(viewer) => viewer,
-                    Err(refusal) => {
-                        self.reply(call, Err(refusal));
-                        return Ok(());
-                    }
-                };
-                let (watch, watched) = mpsc::unbounded_channel();
-                let observed = (self.sessions.clone(), viewer);
-                let (outbox, leaving) = (self.outbox.clone(), self.leaving.clone());
-                let sending = forward(observed, call, stream, outbox, watched, leaving);
-                let sending = AbortOnDropHandle::new(tokio::spawn(sending));
-                let forwarding = Forwarding { watch, sending };
-                if self.streams.insert(stream, forwarding).is_some() {
-                    return Err(Violation("a stream observed twice".to_owned()));
-                }
-            }
-            ClientMessage::Watch { stream, agent } => {
-                if let Some(forwarding) = self.streams.get(&stream) {
-                    let _ = forwarding.watch.send(agent);
-                }
-            }
+            } => self.stream(call, stream, |served, asked| {
+                let observed = (served.sessions.clone(), served.viewer(viewer)?);
+                let sending = served.sending(stream, &served.leaving);
+                Ok(forward(observed, call, sending, asked))
+            })?,
+            ClientMessage::Subscribe {
+                call,
+                stream,
+                subscription,
+            } => self.stream(call, stream, |served, asked| {
+                let subscription = message.slice_ref(subscription);
+                let subscribed = Pushing::subscribe(served.sessions.clone(), subscription);
+                let sending = served.sending(stream, &served.pushing);
+                Ok(push(subscribed, call, sending, asked))
+            })?,
+            ClientMessage::ViewerSubscribe {
+                call,
+                viewer,
+                stream,
+                subscription,
+            } => self.stream(call, stream, |served, asked| {
+                let viewer = served.viewer(viewer)?;
+                let subscription = message.slice_ref(subscription);
+                let subscribed =
+                    Pushing::subscribe_viewer(served.sessions.clone(), viewer, subscription);
+                let sending = served.sending(stream, &served.pushing);
+                Ok(push(subscribed, call, sending, asked))
+            })?,
+            ClientMessage::Watch { stream, agent } => self.ask(stream, Asked::Watch(agent)),
+            ClientMessage::Extend { stream, rows } => self.ask(stream, Asked::Extend(rows)),
             ClientMessage::Unobserve { stream } => drop(self.streams.remove(&stream)),
             ClientMessage::Leave { viewer } => drop(self.viewers.remove(&viewer)),
             ClientMessage::Cancel { call } => {
@@ -304,6 +350,49 @@ impl Served {
 
     fn viewer(&self, viewer: ViewerId) -> Result<local::Viewer, Refusal> {
         self.viewers.get(&viewer).cloned().ok_or(Refusal::NoViewer)
+    }
+
+    /// How `stream` sends through the connection, until `leaving` is cancelled.
+    fn sending(&self, stream: StreamId, leaving: &CancellationToken) -> Sending {
+        Sending {
+            stream,
+            outbox: self.outbox.clone(),
+            queued: Arc::new(Semaphore::new(QUEUED_UPDATES)),
+            leaving: leaving.clone(),
+        }
+    }
+
+    /// Start a stream with its own requests, or refuse the call without registering
+    /// a stream if its viewer is gone. A stream named twice breaks the protocol.
+    fn stream<F>(
+        &mut self,
+        call: CallId,
+        stream: StreamId,
+        start: impl FnOnce(&Self, mpsc::UnboundedReceiver<Asked>) -> Result<F, Refusal>,
+    ) -> Result<(), Violation>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (asks, asked) = mpsc::unbounded_channel();
+        let sending = match start(self, asked) {
+            Ok(sending) => sending,
+            Err(refusal) => {
+                self.reply(call, Err(refusal));
+                return Ok(());
+            }
+        };
+        let sending = AbortOnDropHandle::new(tokio::spawn(sending));
+        let forwarding = Forwarding { asks, sending };
+        match self.streams.insert(stream, forwarding) {
+            Some(_) => Err(Violation("a stream opened twice".to_owned())),
+            None => Ok(()),
+        }
+    }
+
+    fn ask(&self, stream: StreamId, asked: Asked) {
+        if let Some(forwarding) = self.streams.get(&stream) {
+            let _ = forwarding.asks.send(asked);
+        }
     }
 
     fn call(
@@ -361,19 +450,59 @@ fn replied(outbox: &Outbox, call: CallId, reply: Result<Vec<u8>, Refusal>) {
     }
 }
 
+/// What one stream sends through its connection: at most [`QUEUED_UPDATES`] of its
+/// messages wait to be sent, and nothing once the connection ends.
+struct Sending {
+    stream: StreamId,
+    outbox: Outbox,
+    queued: Arc<Semaphore>,
+    /// Cancelled once the connection ends, or, for a subscription, once it is hushed.
+    leaving: CancellationToken,
+}
+
+impl Sending {
+    /// A place for the stream's next message, taken before it is read: a stream whose
+    /// client is behind reads nothing meanwhile, and its next read has all that changed
+    /// since. None once the connection ends, as nothing waits on the client then.
+    async fn place(&self) -> Option<OwnedSemaphorePermit> {
+        tokio::select! {
+            held = self.queued.clone().acquire_owned() => Some(held.expect("never closed")),
+            () = self.leaving.cancelled() => None,
+        }
+    }
+
+    /// Send `message` in the place `held`; none where it cannot cross, or once the stream
+    /// is to end: what was read after that may be of a change made after it.
+    fn send(&self, message: &ServerMessage<'_>, held: OwnedSemaphorePermit) -> Option<()> {
+        if self.leaving.is_cancelled() {
+            return None;
+        }
+        let message = Message::of(message).ok()?;
+        let posted = self.outbox.post(message, Some(self.stream.0), Some(held));
+        posted.ok().map(drop)
+    }
+
+    /// End the stream, telling its client `missed`.
+    fn end(&self, missed: Missed) {
+        let stream = self.stream;
+        let ended = Message::of(&ServerMessage::Ended { stream, missed });
+        let posted = self
+            .outbox
+            .post(ended.expect("an end encodes"), Some(stream.0), None);
+        posted.expect("an end fits a connection");
+    }
+}
+
 /// Observe `viewer`'s session for `call`, once `sessions` admit it, and send what
-/// follows its snapshot on `stream`, presenting the agent `watched` names, until the
-/// stream ends, or at once once `leaving` is cancelled: an observation not yet
-/// established then is not answered, and only an established stream posts its ending.
-/// The stream holds nothing of the viewer, which its client may leave while it keeps
-/// the stream.
+/// follows its snapshot by `sending`, presenting the agent `asked` names, until the
+/// stream ends, or at once once the connection ends: an observation not yet established
+/// then is not answered, and only an established stream posts its ending. The stream
+/// holds nothing of the viewer, which its client may leave while it keeps the stream.
 async fn forward(
     (sessions, viewer): (local::Sessions, local::Viewer),
     call: CallId,
-    stream: StreamId,
-    outbox: Outbox,
-    mut watched: mpsc::UnboundedReceiver<Option<AgentId>>,
-    leaving: CancellationToken,
+    sending: Sending,
+    mut asked: mpsc::UnboundedReceiver<Asked>,
 ) {
     let observed = async {
         sessions.admit().await?;
@@ -381,7 +510,7 @@ async fn forward(
     };
     let observed = tokio::select! {
         biased;
-        () = leaving.cancelled() => return,
+        () = sending.leaving.cancelled() => return,
         observed = observed => observed,
     };
     drop(viewer);
@@ -390,48 +519,37 @@ async fn forward(
         mut updates,
     } = match observed {
         Ok(observation) => observation,
-        Err(refusal) => return replied(&outbox, call, Err(refusal)),
+        Err(refusal) => return replied(&sending.outbox, call, Err(refusal)),
     };
     replied(
-        &outbox,
+        &sending.outbox,
         call,
         codec::encode(&snapshot).map_err(Refusal::from),
     );
     drop(snapshot);
-    let queued = Arc::new(Semaphore::new(QUEUED_UPDATES));
-    // A place for the next update, taken before it is read: a stream whose client is
-    // behind reads nothing meanwhile, and its next read has all that streamed since.
-    // None once the connection ends, as nothing waits on the client then.
-    let place = async || {
-        tokio::select! {
-            held = queued.clone().acquire_owned() => Some(held.expect("never closed")),
-            () = leaving.cancelled() => None,
-        }
-    };
-    let send = |update: Update, held| {
-        let message = Message::of(&ServerMessage::Update { stream, update });
-        let posted = outbox.post(message.ok()?, Some(stream.0), Some(held));
-        posted.ok().map(drop)
-    };
+    let stream = sending.stream;
+    let send = |update, held| sending.send(&ServerMessage::Update { stream, update }, held);
     let left = |updates: &mut super::Updates| match updates.try_recv() {
         Err(Missed::Closed(closure)) => Missed::Closed(closure),
         _ => Missed::Disconnected,
     };
     let missed = loop {
-        let Some(held) = place().await else {
+        let Some(held) = sending.place().await else {
             break left(&mut updates);
         };
         let sent = tokio::select! {
             biased;
-            () = leaving.cancelled() => break left(&mut updates),
-            agent = watched.recv() => {
-                let Some(agent) = agent else {
-                    return;
+            () = sending.leaving.cancelled() => break left(&mut updates),
+            asked = asked.recv() => {
+                let agent = match asked {
+                    Some(Asked::Watch(agent)) => agent,
+                    Some(Asked::Extend(_)) => continue,
+                    None => return,
                 };
                 drop(held);
                 let mut sent = Some(());
                 for streamed in updates.watch(agent.as_ref()) {
-                    let Some(held) = place().await else {
+                    let Some(held) = sending.place().await else {
                         break;
                     };
                     sent = send(Update::Response(streamed), held);
@@ -451,9 +569,166 @@ async fn forward(
             break Missed::Disconnected;
         }
     };
-    let ended = Message::of(&ServerMessage::Ended { stream, missed });
-    let posted = outbox.post(ended.expect("an end encodes"), Some(stream.0), None);
-    posted.expect("an end fits a connection");
+    sending.end(missed);
+}
+
+/// Subscribe as `subscribed` does for `call`, and push what changes after what it holds
+/// first by `sending`, as `asked` says, until the stream ends, or at once once the
+/// connection ends: a subscription not yet established then is not answered, and only an
+/// established stream posts its ending.
+async fn push(
+    subscribed: impl Future<Output = Result<(Vec<u8>, Pushing), Refusal>>,
+    call: CallId,
+    sending: Sending,
+    mut asked: mpsc::UnboundedReceiver<Asked>,
+) {
+    let subscribed = tokio::select! {
+        biased;
+        () = sending.leaving.cancelled() => return,
+        subscribed = subscribed => subscribed,
+    };
+    let (first, mut pushing) = match subscribed {
+        Ok(subscribed) => subscribed,
+        Err(refusal) => return replied(&sending.outbox, call, Err(refusal)),
+    };
+    replied(&sending.outbox, call, Ok(first));
+    let stream = sending.stream;
+    let missed = loop {
+        let Some(held) = sending.place().await else {
+            break Missed::Disconnected;
+        };
+        let pushed = tokio::select! {
+            biased;
+            () = sending.leaving.cancelled() => break Missed::Disconnected,
+            asked = asked.recv() => {
+                match asked {
+                    Some(asked) => pushing.ask(asked),
+                    None => return,
+                }
+                continue;
+            }
+            pushed = pushing.recv() => pushed,
+        };
+        let push = match pushed {
+            Ok(push) => push,
+            Err(missed) => break missed,
+        };
+        let pushed = sending.send(
+            &ServerMessage::Pushed {
+                stream,
+                push: &push,
+            },
+            held,
+        );
+        // What cannot cross ends the stream: subscribed again, it would only end again.
+        if pushed.is_none() {
+            break Missed::Disconnected;
+        }
+    };
+    sending.end(missed);
+}
+
+/// What a subscription's pushes come from: its subject's own kind of subscription.
+enum Pushing {
+    Sessions(Box<local::ListSubscription>),
+    Activity(local::RowStream),
+    Accounts(BoxStream<'static, Result<AccountsPush, Missed>>),
+    Page(Box<local::PageSubscription>),
+    Hosts(local::HostsSubscription),
+    Files(Box<local::FilesSubscription>),
+    Output(Box<local::OutputSubscription>),
+    Configuration(BoxStream<'static, Result<ConfigurationPush, Missed>>),
+    Draft(Box<local::DraftSubscription>),
+}
+
+impl Pushing {
+    fn opened<S>(
+        (first, stream): (impl Serialize, impl Into<S>),
+        keep: fn(S) -> Self,
+    ) -> Result<(Vec<u8>, Self), Refusal> {
+        Ok((codec::encode(&first)?, keep(stream.into())))
+    }
+
+    /// What the subscription holds first, and what pushes each change of it.
+    async fn subscribe(
+        sessions: local::Sessions,
+        subscription: Bytes,
+    ) -> Result<(Vec<u8>, Self), Refusal> {
+        match decoded(subscription).await? {
+            Subscription::Sessions(query) => {
+                Self::opened(sessions.subscribe_list(query).await?, Self::Sessions)
+            }
+            Subscription::Activity => {
+                sessions.admit().await?;
+                Self::opened(
+                    ((), sessions.host().subscribe_activity().await?),
+                    Self::Activity,
+                )
+            }
+            Subscription::Accounts => {
+                let listing = sessions.subscribe_accounts().await?;
+                Self::opened((listing.accounts, listing.pushes), Self::Accounts)
+            }
+            Subscription::Hosts => Self::opened(sessions.subscribe_hosts().await?, Self::Hosts),
+            Subscription::Configuration(document, theirs) => {
+                let listing = sessions.subscribe_configuration(document, theirs).await?;
+                Self::opened((listing.configuration, listing.pushes), Self::Configuration)
+            }
+            Subscription::Draft(draft) => {
+                sessions.admit().await?;
+                Self::opened(sessions.subscribe_draft(draft).await?, Self::Draft)
+            }
+        }
+    }
+
+    /// Once subscribed the stream holds nothing of the viewer, which its client may
+    /// leave while it keeps the stream.
+    async fn subscribe_viewer(
+        sessions: local::Sessions,
+        viewer: local::Viewer,
+        subscription: Bytes,
+    ) -> Result<(Vec<u8>, Self), Refusal> {
+        sessions.admit().await?;
+        match decoded(subscription).await? {
+            ViewerSubscription::Page { view, open } => {
+                Self::opened(viewer.subscribe_page(view, open).await?, Self::Page)
+            }
+            ViewerSubscription::Files(diff) => {
+                Self::opened(viewer.subscribe_files(diff).await?, Self::Files)
+            }
+            ViewerSubscription::Output(output) => {
+                Self::opened(viewer.follow_output(output).await?, Self::Output)
+            }
+        }
+    }
+
+    /// Take what its client asks of it: a list holds more rows; nothing else takes
+    /// anything.
+    fn ask(&mut self, asked: Asked) {
+        if let (Self::Sessions(list), Asked::Extend(rows)) = (self, asked) {
+            list.extend(rows);
+        }
+    }
+
+    /// The encoding of what is pushed next, once something changed: what does not encode
+    /// cannot cross. Cancelling it loses nothing.
+    async fn recv(&mut self) -> Result<Cow<'_, [u8]>, Missed> {
+        async fn next<T>(pushes: &mut BoxStream<'_, Result<T, Missed>>) -> Result<T, Missed> {
+            pushes.next().await.unwrap_or(Err(Missed::Disconnected))
+        }
+        let encoded = match self {
+            Self::Sessions(list) => codec::encode(&list.recv().await?),
+            Self::Activity(rows) => codec::encode(&rows.activity().await?),
+            Self::Accounts(pushes) => codec::encode(&next(pushes).await?),
+            Self::Configuration(pushes) => codec::encode(&next(pushes).await?),
+            Self::Draft(draft) => return Ok(Cow::Borrowed(draft.changed().await?.1)),
+            Self::Page(page) => codec::encode(&page.recv().await?),
+            Self::Hosts(hosts) => codec::encode(&hosts.recv().await?),
+            Self::Files(files) => codec::encode(&files.recv().await?),
+            Self::Output(output) => codec::encode(&output.recv().await?),
+        };
+        encoded.map(Cow::Owned).map_err(|_| Missed::Disconnected)
+    }
 }
 
 #[cfg(test)]
@@ -467,12 +742,16 @@ pub(in crate::display) mod tests {
     use skyhook_base::limits::MESSAGE_BYTES;
     use skyhook_display::Attendance::Attended;
     use skyhook_display::session::{RuntimeEvent, SessionEvent};
-    use skyhook_display::{Closure, Note, Noted, Opening, SetTitle, StartScript, Title, remote};
+    use skyhook_display::{Closure, Note, Noted, Opening, Rename, StartScript, Title, remote};
     use tokio::task::JoinHandle;
 
-    /// Notices of changes none of which is ever told.
-    pub(in crate::display) fn unchanged() -> broadcast::Receiver<Changed> {
-        broadcast::channel(1).1
+    /// What a server of sessions in a terminal's own place tells it.
+    pub(in crate::display) const OWN: TerminalTold = TerminalTold {
+        roots: skyhook_display::wire::Roots::Own,
+    };
+
+    fn terminal(sessions: &local::Sessions) -> TerminalHello {
+        TerminalHello::new(sessions.offered().remove(0).profile.host)
     }
 
     /// One direction of a connection in memory, its frames passing one at a time as
@@ -536,10 +815,10 @@ pub(in crate::display) mod tests {
         pub(in crate::display) client: Sessions,
         pub(in crate::display) to_server: Gate,
         pub(in crate::display) to_client: Gate,
-        pub(in crate::display) serving: JoinHandle<Result<(), ServeError>>,
+        pub(in crate::display) serving: JoinHandle<Result<(), ServeError<TerminalHello>>>,
         pub(in crate::display) work: JoinHandle<Option<Refusal>>,
-        /// What the server tells the client changed.
-        pub(in crate::display) changes: broadcast::Sender<Changed>,
+        /// Hushes the connection, as cutting it does.
+        pub(in crate::display) hushed: CancellationToken,
     }
 
     /// A client of `sessions` through a connection.
@@ -554,19 +833,19 @@ pub(in crate::display) mod tests {
     ) -> Wired {
         let (to_server, client_out, server_in) = Gate::new();
         let (to_client, server_out, client_in) = Gate::new();
-        let (changes, told) = broadcast::channel(1024);
-        let serving = serving(
-            sessions.clone(),
+        let hushed = CancellationToken::new();
+        let serving = serving::<TerminalHello, _, _>(
+            (sessions.clone(), OWN),
             server_in,
             server_out,
-            (std::future::pending(), told),
+            (std::future::pending(), hushed.clone()),
             ceiling,
         );
         let serving = tokio::spawn(serving);
-        let host = &sessions.offered()[0].profile.host;
-        let versions = sessions.versions(host).unwrap();
-        let client = remote::Sessions::within(client_in, client_out, ceiling, versions);
-        let (client, work) = bounded(client).await.unwrap();
+        let client = remote::Sessions::within(client_in, client_out, ceiling, terminal(sessions));
+        let (client, OWN, work) = bounded(client).await.unwrap() else {
+            panic!("a terminal is told its sessions are its own");
+        };
         let work = tokio::spawn(work);
         let client = Sessions::Remote(client);
         Wired {
@@ -575,51 +854,156 @@ pub(in crate::display) mod tests {
             to_client,
             serving,
             work,
-            changes,
+            hushed,
         }
     }
 
-    /// What a connection reading nothing is told changed is held as one notice of each
-    /// kind: once it reads again it is told each kind once, and then what changes after.
-    #[tokio::test]
-    async fn a_connection_reading_nothing_holds_one_notice_of_each_kind() {
-        let root = tempfile::tempdir().unwrap();
-        let mut wired = wired(&sessions(root.path())).await;
-        let Sessions::Remote(client) = &wired.client else {
-            unreachable!("a wired client is remote");
-        };
-        let mut told = client.changes();
-        wired.to_client.hold();
-        let flood = [Changed::Configuration, Changed::Machines, Changed::Sessions];
-        for _ in 0..100 {
-            for changed in flood {
-                wired.changes.send(changed).unwrap();
-            }
+    fn listed(id: skyhook_display::identity::SessionId, last: i64) -> skyhook_display::Found {
+        use skyhook_display::product::Presentation;
+        use skyhook_display::session::{RootTurn, SessionSummary};
+        use skyhook_display::{Found, Held, SessionRow, Site};
+        Found {
+            row: SessionRow {
+                id,
+                product: "skyhook".parse().unwrap(),
+                site: Site::Own,
+                summary: SessionSummary {
+                    title: None,
+                    last_millis: last,
+                    entries: 0,
+                    mode: None,
+                    turn: RootTurn::Idle,
+                    asking: Default::default(),
+                    reply: None,
+                },
+                held: Held::Free,
+            },
+            presentation: Presentation::Workbench,
+            prompt: None,
         }
-        // Every notice is taken by the connection, which sends none of them yet.
+    }
+
+    #[tokio::test]
+    async fn activity_reaches_the_twenty_first_session_and_starts_fresh_on_reconnect() {
+        use crate::display::local::tests::Telling;
+        use skyhook_display::identity::SessionId;
+        use skyhook_display::session::{RootTurn, TurnKind};
+        use skyhook_display::{Held, ListQuery, Order, PageRows};
+        let root = tempfile::tempdir().unwrap();
+        let rows: Vec<_> = (1..=21)
+            .map(|at| {
+                let mut found = listed(SessionId::from_bytes([at; 16]), i64::from(at));
+                found.row.held = Held::Here;
+                found.row.summary.turn = RootTurn::Working { since: 1 };
+                found
+            })
+            .collect();
+        let mut oldest = rows[0].clone();
+        let id = oldest.row.id;
+        let host = Telling::new(root.path(), rows, 4);
+        let sessions = host.sessions();
+        let connect = async || {
+            let Sessions::Remote(client) = wired(&sessions).await.client else {
+                unreachable!()
+            };
+            client
+        };
+        let client = connect().await;
+        let query = ListQuery::first(Order::NEWEST, PageRows::try_from(20).unwrap());
+        let (page, _recent) = bounded(client.subscribe_list(query)).await.unwrap();
+        assert_eq!(page.rows.len(), 20);
+        assert!(page.rows.iter().all(|row| row.id != id));
+        let ((), mut activity) = bounded(client.subscribe_activity()).await.unwrap();
+        oldest.row.summary.asking.questions = 1;
+        host.change(id, Some(oldest.clone()));
+        let push = bounded(activity.recv()).await.unwrap();
+        let [asked] = push.as_slice() else {
+            panic!("{push:?}")
+        };
+        assert_eq!(asked.row, oldest.row);
+        assert_eq!(asked.previous_asking.questions, 0);
+        drop(activity);
+
+        oldest.row.summary.asking.questions = 2;
+        host.change(id, Some(oldest.clone()));
+        let ((), mut again) = bounded(connect().await.subscribe_activity()).await.unwrap();
+        oldest.row.summary.turn = RootTurn::Idle;
+        host.change(id, Some(oldest.clone()));
+        let push = bounded(again.recv()).await.unwrap();
+        let [ended] = push.as_slice() else {
+            panic!("{push:?}")
+        };
+        assert_eq!(ended.row, oldest.row);
+        assert_eq!(ended.previous_asking.questions, 2);
+        assert_eq!(ended.previous_turn, TurnKind::Working);
+    }
+
+    /// A subscriber through a connection is pushed each change of the rows it holds as
+    /// its host tells it: a row that comes before its last, changes or leaves; it holds
+    /// more as it asks; once its connection fell behind what its host keeps for it, it is
+    /// pushed what it holds afresh, told it lagged, and goes on from there; and once it
+    /// lets go, its host tells it nothing more.
+    #[tokio::test]
+    async fn a_subscriber_is_pushed_each_change_and_afresh_once_it_lags() {
+        use crate::display::local::tests::Telling;
+        use skyhook_display::{ListPush, ListQuery, Order, PageRows, SessionList};
+        let root = tempfile::tempdir().unwrap();
+        let id = |id: u8| skyhook_display::identity::SessionId::from_bytes([id; 16]);
+        let row = |at, last| Some(listed(id(at), last));
+        let rows = [(1, 10), (2, 20), (3, 30)].map(|(at, last)| listed(id(at), last));
+        let host = Telling::new(root.path(), rows.into(), 4);
+        let mut wired = wired(&host.sessions()).await;
+        let two = PageRows::try_from(2).unwrap();
+        let query = ListQuery::first(Order::NEWEST, two);
+        let subscribed = bounded(wired.client.subscribe_list(query.clone())).await;
+        let (page, mut subscription) = subscribed.unwrap();
+        let mut list = SessionList::of(&query, page);
+        let ids = |list: &SessionList| {
+            let rows = list.rows().iter();
+            Vec::from_iter(rows.map(|row| row.id.to_bytes()[0]))
+        };
+        // The next push, and the rows the list holds once it takes it.
+        let next = async |list: &mut SessionList,
+                          subscribed: &mut crate::display::ListSubscription| {
+            let push = bounded(subscribed.recv()).await.unwrap();
+            list.apply(push.clone());
+            (push, ids(list))
+        };
+        assert_eq!(ids(&list), [3, 2]);
+        host.change(id(4), row(4, 40));
+        assert_eq!(next(&mut list, &mut subscription).await.1, [4, 3, 2]);
+        subscription.extend(two);
+        let (extended, held) = next(&mut list, &mut subscription).await;
+        assert!(matches!(extended, ListPush::Extended(_)), "{extended:?}");
+        assert_eq!((held, list.more()), (vec![4, 3, 2, 1], false));
+        host.change(id(1), None);
+        assert_eq!(next(&mut list, &mut subscription).await.1, [4, 3, 2]);
+        // More than the host keeps for a subscriber that takes none.
+        wired.to_client.hold();
+        for last in 100..120 {
+            host.change(id(2), row(2, last));
+        }
+        host.change(id(6), row(6, 6));
+        host.change(id(7), row(7, 5));
+        wired.to_client.release(Semaphore::MAX_PERMITS / 2);
+        let lagged = loop {
+            if let (ListPush::Lagged(_), held) = next(&mut list, &mut subscription).await {
+                break held;
+            }
+        };
+        // Read afresh as many rows as it asked for, its extension's among them, and held
+        // up to where they end: a row past them changes nothing it holds.
+        assert_eq!((lagged, list.more()), (vec![2, 4, 3, 6], true));
+        host.change(id(7), row(7, 4));
+        host.change(id(5), row(5, 200));
+        assert_eq!(next(&mut list, &mut subscription).await.1, [5, 2, 4, 3, 6]);
+        drop(subscription);
         bounded(async {
-            while !wired.changes.is_empty() {
+            while host.subscribers() > 0 {
                 tokio::task::yield_now().await;
             }
         })
         .await;
-        wired.to_client.release(1 << 20);
-        // A reply posted after them comes after them.
-        bounded(wired.client.call(skyhook_display::List))
-            .await
-            .unwrap();
-        let mut kinds = Vec::new();
-        while let Ok(changed) = told.try_recv() {
-            kinds.push(changed);
-        }
-        // Those already on their way, written past the server's outbox before the gate
-        // shut (one waiting at the gate, one in its channel, one with the writer), and one
-        // of each kind.
-        assert!(kinds.len() <= 3 + Changed::EVERY.len(), "{kinds:?}");
-        assert!(
-            Changed::EVERY.iter().all(|kind| kinds.contains(kind)),
-            "{kinds:?}"
-        );
     }
 
     /// Another viewer of `viewer`'s session, through `sessions`.
@@ -757,8 +1141,8 @@ pub(in crate::display) mod tests {
         };
         let wired = wired_within(&sessions, ceiling).await;
         let viewer = joined(&wired.client, &local).await;
-        let title = "x".repeat(ceiling.bytes);
-        bounded(local.call(SetTitle { title })).await.unwrap();
+        let title = Some("x".repeat(ceiling.bytes));
+        bounded(local.call(Rename { title })).await.unwrap();
         let refused = bounded(viewer.call(Title)).await.unwrap_err();
         assert!(matches!(refused, Refusal::Unreplied(_)), "{refused}");
         let note = Note {
@@ -769,64 +1153,63 @@ pub(in crate::display) mod tests {
         local.session().shutdown().await.unwrap();
     }
 
-    /// Ends whose sessions differ do not talk: a server answers a client reading another
-    /// number of a product it serves with its own and ends the connection, and a client
-    /// a server answers so stops; each says the product and both ends' numbers.
+    /// Both ends name the product and both versions even when the newer terminal
+    /// sends a field the server does not know.
     #[tokio::test]
-    async fn ends_of_different_sessions_stop_naming_both() {
-        use crate::display::{ServeError, local::tests::sessions, serve::tests::Gate};
-        use futures_util::{SinkExt, StreamExt};
-        use skyhook_display::remote;
+    async fn a_terminal_and_server_of_different_display_versions_stop_naming_both() {
+        #[derive(Debug, Serialize, serde::Deserialize)]
+        struct FutureHello {
+            #[serde(flatten)]
+            hello: TerminalHello,
+            future: Option<bool>,
+        }
+
+        impl fmt::Display for FutureHello {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.hello.fmt(f)
+            }
+        }
+
         let root = tempfile::tempdir().unwrap();
         let served = sessions(root.path());
-        let ours = served.versions(&served.offered()[0].profile.host).unwrap();
-        let other = Versions {
-            sessions: ours.sessions + 1,
+        let ours = terminal(&served);
+        let other = TerminalHello {
+            display: ours.display + 1,
             ..ours.clone()
         };
-        let named = |said: String| {
-            let product = ours.product.as_str();
-            let both = [ours.sessions, other.sessions].map(|n| format!("{product} sessions {n}"));
-            assert!(both.iter().all(|number| said.contains(number)), "{said}");
-        };
-        let (_, mut client_out, server_in) = Gate::new();
-        let (_, server_out, mut client_in) = Gate::new();
-        let serving = tokio::spawn(serve(
+        let (_, client_out, server_in) = Gate::new();
+        let (_, server_out, client_in) = Gate::new();
+        let serving = serve::<TerminalHello, _, _>(
             served,
+            OWN,
             server_in,
             server_out,
-            std::future::pending(),
-            unchanged(),
-        ));
-        let hello = Message::of(&other).unwrap().whole();
-        assert!(client_out.send(hello).await.is_ok());
-        let answer = bounded(client_in.next()).await.unwrap();
-        let Greeting::Mismatch(server) = codec::decode(&answer[1..]).unwrap() else {
-            panic!("a server reading other sessions answers with its own");
-        };
-        assert_eq!(server, ours);
-        let refused = bounded(serving).await.unwrap().unwrap_err();
-        assert!(matches!(&refused, ServeError::Mismatch { client, .. } if *client == other));
-        named(refused.to_string());
-
-        let (_, client_out, mut server_in) = Gate::new();
-        let (_, mut server_out, client_in) = Gate::new();
-        let connecting = tokio::spawn(remote::Sessions::connect(
+            (std::future::pending(), CancellationToken::new()),
+        );
+        let connecting = remote::Sessions::connect::<_, TerminalTold, _, _>(
             client_in,
             client_out,
-            ours.clone(),
-        ));
-        bounded(server_in.next()).await.unwrap();
-        let mismatch = Message::of(&Greeting::Mismatch(other.clone())).unwrap();
-        assert!(server_out.send(mismatch.whole()).await.is_ok());
-        named(
-            bounded(connecting)
-                .await
-                .unwrap()
-                .err()
-                .unwrap()
-                .to_string(),
+            FutureHello {
+                hello: other.clone(),
+                future: Some(true),
+            },
         );
+        let (served, connected) = bounded(async { tokio::join!(serving, connecting) }).await;
+        let refused = served.unwrap_err();
+        let stopped = connected.err().unwrap();
+        std::assert_matches!(&refused, ServeError::Mismatch { client, server }
+            if *client == other && *server == ours);
+        std::assert_matches!(&stopped, remote::ConnectError::Mismatch { client, server }
+            if client.hello == other && server.hello == ours);
+        for said in [refused.to_string(), stopped.to_string()] {
+            assert!(said.contains(ours.product.as_str()), "{said}");
+            for version in [ours.display, other.display] {
+                assert!(
+                    said.contains(&format!("display version {version}")),
+                    "{said}"
+                );
+            }
+        }
     }
 
     /// A reply the server posted before it departs answers its call, though the
@@ -842,23 +1225,23 @@ pub(in crate::display) mod tests {
         let (depart, departure) = tokio::sync::oneshot::channel::<Refusal>();
         let departure = async move { departure.await.unwrap() };
         let ceiling = Unfinished::CONNECTION;
-        let served = serving(
-            sessions.clone(),
+        let served = serving::<TerminalHello, _, _>(
+            (sessions.clone(), OWN),
             server_in,
             server_out,
-            (departure, unchanged()),
+            (departure, CancellationToken::new()),
             ceiling,
         );
         let serving = tokio::spawn(served);
-        let host = &sessions.offered()[0].profile.host;
-        let versions = sessions.versions(host).unwrap();
-        let client = remote::Sessions::within(client_in, client_out, ceiling, versions);
-        let (client, work) = bounded(client).await.unwrap();
+        let client = remote::Sessions::within(client_in, client_out, ceiling, terminal(&sessions));
+        let (client, OWN, work) = bounded(client).await.unwrap() else {
+            panic!("a terminal is told its sessions are its own");
+        };
         let work = tokio::spawn(work);
         let client = Sessions::Remote(client);
         let viewer = joined(&client, &local).await;
-        let title = "x".repeat(16 * MESSAGE_BYTES);
-        bounded(local.call(SetTitle { title })).await.unwrap();
+        let title = Some("x".repeat(16 * MESSAGE_BYTES));
+        bounded(local.call(Rename { title })).await.unwrap();
         to_client.hold();
         let asked = tokio::spawn({
             let viewer = viewer.clone();
@@ -898,18 +1281,18 @@ pub(in crate::display) mod tests {
             Refusal::SignedOut
         };
         let ceiling = Unfinished::CONNECTION;
-        let served = serving(
-            sessions.clone(),
+        let served = serving::<TerminalHello, _, _>(
+            (sessions.clone(), OWN),
             server_in,
             server_out,
-            (departure, unchanged()),
+            (departure, CancellationToken::new()),
             ceiling,
         );
         let serving = tokio::spawn(served);
-        let host = &sessions.offered()[0].profile.host;
-        let versions = sessions.versions(host).unwrap();
-        let client = remote::Sessions::within(client_in, client_out, ceiling, versions);
-        let (client, work) = bounded(client).await.unwrap();
+        let client = remote::Sessions::within(client_in, client_out, ceiling, terminal(&sessions));
+        let (client, OWN, work) = bounded(client).await.unwrap() else {
+            panic!("a terminal is told its sessions are its own");
+        };
         let work = tokio::spawn(work);
         let viewer = joined(&Sessions::Remote(client), &local).await;
         // The join took the one permit; the observation waits for another.
@@ -929,7 +1312,34 @@ pub(in crate::display) mod tests {
     /// What a connection to the sessions under `root` serves, and the outbox it posts to.
     fn served(root: &std::path::Path) -> (Served, Outbox) {
         let outbox = Outbox::within(Unfinished::CONNECTION);
-        (Served::new(sessions(root), outbox.clone()), outbox)
+        let hushed = CancellationToken::new();
+        (Served::new(sessions(root), outbox.clone(), &hushed), outbox)
+    }
+
+    /// A stream posts nothing once it is to end, though it read what it would post
+    /// before: what a subscription reads after its connection is hushed may be of a change
+    /// made after. Its end is posted still.
+    #[tokio::test]
+    async fn a_stream_posts_nothing_once_it_is_to_end() {
+        let (outbox, leaving) = (
+            Outbox::within(Unfinished::CONNECTION),
+            CancellationToken::new(),
+        );
+        let stream = StreamId(1);
+        let sending = Sending {
+            stream,
+            outbox: outbox.clone(),
+            queued: Arc::new(Semaphore::new(1)),
+            leaving: leaving.clone(),
+        };
+        let held = sending.place().await.unwrap();
+        leaving.cancel();
+        let push = ServerMessage::Pushed { stream, push: &[] };
+        assert!(sending.send(&push, held).is_none());
+        sending.end(Missed::Lagged);
+        let written = first_written(&outbox).await;
+        let ended = codec::decode::<ServerMessage<'_>>(&written).unwrap();
+        assert!(matches!(ended, ServerMessage::Ended { .. }));
     }
 
     /// The first message `outbox` writes once it ends.
@@ -1015,16 +1425,15 @@ pub(in crate::display) mod tests {
         }));
         let (depart, departure) = tokio::sync::oneshot::channel::<Refusal>();
         let departure = async move { departure.await.unwrap() };
-        let served = serving(
-            sessions.clone(),
+        let served = serving::<TerminalHello, _, _>(
+            (sessions.clone(), OWN),
             incoming,
             outgoing,
-            (departure, unchanged()),
+            (departure, CancellationToken::new()),
             ceiling,
         );
         let serving = tokio::spawn(served);
-        let host = &sessions.offered()[0].profile.host;
-        let hello = Message::of(&sessions.versions(host).unwrap()).unwrap();
+        let hello = Message::of(&terminal(&sessions)).unwrap();
         to_server.send(hello.whole()).unwrap();
         // The welcome is written from inside the serving loop.
         bounded(written.recv()).await.unwrap();

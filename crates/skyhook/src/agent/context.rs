@@ -9,18 +9,33 @@ use skyhook_display::identity::AgentId;
 use skyhook_display::{
     provider::{
         model::{ModelProfile, StateMode},
-        protocol::{ModelRequest, Usage},
+        protocol::{ModelRequest, SystemSegment, Usage},
     },
     session::{
-        CompactionTrigger, EventRecord, Message, ModelContext, RecordSeq, SessionEvent, UserPart,
+        CompactionTrigger, EventRecord, Message, ModelContext, ModelPurpose, ProfileSnapshot,
+        RecordSeq, SessionEvent,
     },
 };
 use std::sync::{Arc, mpsc::Receiver};
 
+/// The part of the context a selection replaces. The history and its feed
+/// follow the agent, not the provider.
+pub(super) struct Conversation {
+    pub(super) profile: ProfileSnapshot,
+    pub(super) provider: Option<Box<dyn ProviderContext>>,
+}
+
+/// Rendered for this opening, never taken from a past request.
+pub(super) struct Surface {
+    pub(super) system: Vec<SystemSegment>,
+    pub(super) tools: Vec<Arc<skyhook_display::tool::ToolDefinition>>,
+}
+
 pub(super) struct AgentContext {
-    /// What its requests are sent under: the profile it was opened for, which a
-    /// different selection reopens it for, and the prompt and tools it offers.
-    pub model: ModelContext,
+    pub profile: ProfileSnapshot,
+    /// A reopened root can activate for writes without reaching its workspace.
+    /// Its first selection prepares the surface before any request or compaction.
+    pub(super) surface: Option<Surface>,
     pub projected: Projection,
     /// What serves its requests: none while the configuration no longer has its
     /// model, as only a reopened root's can be, until a selection replaces it.
@@ -42,25 +57,33 @@ pub(super) struct AgentContext {
 impl AgentContext {
     pub async fn open(
         agent: &AgentId,
-        model: ModelContext,
-        provider: Option<Box<dyn ProviderContext>>,
+        conversation: Conversation,
+        surface: Option<Surface>,
         store: &SessionStore,
-    ) -> Result<Self, SessionError> {
+    ) -> Result<(Self, bool), SessionError> {
         let OpenedHistory {
             projection,
+            images,
             through,
             feed,
         } = store.open_history(agent).await?;
-        Ok(Self {
-            model,
+        let context = Self {
+            profile: conversation.profile,
+            surface,
             projected: projection,
-            provider,
+            provider: conversation.provider,
             blobs: Default::default(),
-            reported: store.reported(agent),
+            reported: None,
             requested: None,
             through,
             feed,
-        })
+        };
+        Ok((context, images))
+    }
+
+    pub(super) fn install(&mut self, conversation: Conversation) {
+        self.profile = conversation.profile;
+        self.provider = conversation.provider;
     }
 
     /// The provider context serving the agent's model, unless the configuration
@@ -68,7 +91,7 @@ impl AgentContext {
     pub fn provider(&mut self) -> Result<&mut dyn ProviderContext, HarnessError> {
         match &mut self.provider {
             Some(provider) => Ok(provider.as_mut()),
-            None => Err(HarnessError::UnknownModel(self.model.profile.name.clone())),
+            None => Err(HarnessError::UnknownModel(self.profile.name.clone())),
         }
     }
 
@@ -78,12 +101,12 @@ impl AgentContext {
     }
 
     /// Fold what the journal committed for the agent since the last refresh, from any
-    /// producer. A compaction among it replaces the history, which is read again.
+    /// producer. A compaction replaces the history. Returns whether it needs images.
     pub async fn refresh(
         &mut self,
         store: &SessionStore,
         agent: &AgentId,
-    ) -> Result<(), SessionError> {
+    ) -> Result<bool, SessionError> {
         // Read first: the feed then holds every record it takes through `applied`, and
         // the agent's other records change nothing the context folds.
         let applied = store.applied();
@@ -96,46 +119,57 @@ impl AgentContext {
             }
         }
         self.through = self.through.max(applied);
-        self.reported = store.reported(agent);
         if compacted {
-            self.projected = store.history(agent, self.through).await?;
+            (self.projected, _) = store.history(agent, self.through).await?;
         }
-        Ok(())
+        Ok(store.read(|state| {
+            self.reported = state
+                .agent_states
+                .get(agent)
+                .and_then(|row| row.reported)
+                .map(|(_, usage)| usage);
+            state
+                .agents
+                .get(agent)
+                .is_some_and(|facts| facts.last_image.is_some())
+        }))
     }
 
     /// Whether the profile sends the runtime state. A persisting profile commits it to
     /// history instead, before the request.
     pub fn sends_state(&self) -> bool {
-        !matches!(self.model.profile.profile.state_mode, StateMode::None)
+        !matches!(self.profile.profile.state_mode, StateMode::None)
     }
 
-    /// The next request as the provider receives it: the projected history, then the
-    /// tail as this request's own state.
-    pub fn request(&self, tail: Option<&Message>) -> ModelRequest {
-        ModelRequest {
+    pub(super) fn surface(&self) -> &Surface {
+        self.surface
+            .as_ref()
+            .expect("a selection precedes a request")
+    }
+
+    /// The next request as the provider receives it, with the context to journal.
+    pub fn request(&self, tail: Option<&Message>) -> (ModelContext, ModelRequest) {
+        let surface = self.surface();
+        let model = ModelContext {
+            purpose: ModelPurpose::Agent,
+            profile: self.profile.clone(),
+            system: surface.system.clone(),
+            tools: surface.tools.clone(),
+            response_schema: None,
+        };
+        let request = ModelRequest {
             context: self.projected.context(tail),
-            ..self.model.template()
-        }
+            ..model.template()
+        };
+        (model, request)
     }
 
     /// The reported occupancy the next request compacts for first, if over the threshold:
     /// the completed response's, including cached input and generated output.
     pub fn compaction_due(&self) -> Option<CompactionTrigger> {
         let tokens = self.reported?.occupancy()?;
-        needs_compaction(&self.model.profile.profile, tokens)
+        needs_compaction(&self.profile.profile, tokens)
             .then_some(CompactionTrigger::Occupancy(tokens))
-    }
-
-    /// Whether its history holds an image, in a message or a tool result.
-    pub(super) fn holds_images(&self) -> bool {
-        self.projected
-            .messages
-            .iter()
-            .any(|projected| match &projected.message {
-                Message::User(content) => content.iter().any(UserPart::is_image),
-                Message::Tool(result) => !result.images.is_empty(),
-                Message::Assistant(_) | Message::State(_) => false,
-            })
     }
 }
 
@@ -152,21 +186,17 @@ fn needs_compaction(profile: &ModelProfile, tokens: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use crate::agent::tests::{
-        Requests, Script, Step, answer, child_launch, ephemeral_session, send, test_harness,
-    };
+    use crate::agent::tests::*;
+    use crate::agent::tests::{Requests, Script, Step, answer, open_session, send, test_harness};
     use skyhook_display::provider::{ProviderErrorKind, protocol::ContextId};
 
     #[test]
     fn completed_usage_compacts_at_ninety_percent_after_reserving_configured_output() {
-        let limits = [
-            (128_000, 16_384, 100_455),
-            (128_001, 1, 115_200),
-            (128_002, 1, 115_201),
-            (128_000, 127_999, 1),
-            (u64::MAX, 1, 16_602_069_666_338_596_453),
-        ];
-        for (capacity, max_output, threshold) in limits {
+        // Leave at most a tenth of the budget unused, rounding the spare tokens down.
+        for budget in (1..=100).chain([111_616, 128_000, 128_001, u64::MAX - 1]) {
+            let threshold = budget - budget / 10;
+            let max_output = (u64::MAX - budget).min(16_384);
+            let capacity = budget + max_output;
             let profile = ModelProfile {
                 max_context: crate::tests::limit(capacity),
                 max_output: crate::tests::limit(max_output),
@@ -185,13 +215,10 @@ mod tests {
                     "{capacity} {max_output:?} {tokens}"
                 );
             }
-            // Each partial sum overflows a u64; a wrapped total would be tiny.
-            for overflow in [tests::usage(u64::MAX, 1, 0), tests::usage(u64::MAX, 0, 1)] {
-                assert!(super::needs_compaction(
-                    &profile,
-                    overflow.occupancy().unwrap()
-                ));
-            }
+        }
+        // Each partial sum overflows a u64; a wrapped total would be tiny.
+        for overflow in [tests::usage(u64::MAX, 1, 0), tests::usage(u64::MAX, 0, 1)] {
+            assert_eq!(overflow.occupancy(), Some(u64::MAX));
         }
     }
 
@@ -207,7 +234,7 @@ mod tests {
         let script = Script::new(steps, &Requests::default());
         let sessions = root.path().join("sessions");
         let harness = test_harness(root.path(), &sessions, script.clone()).await;
-        let session = ephemeral_session(&harness).await;
+        let session = open_session(&harness).await;
         let root_context = ContextId::from(&session.root);
         let jobs = &session.runtime.jobs;
         for (index, fail) in [(1, false), (2, true)] {
@@ -221,11 +248,7 @@ mod tests {
                 .await
                 .unwrap()
                 .into_test_id();
-            let launch = child_launch(&session, None);
-            let spawned = session
-                .runtime
-                .spawn_agent(child.clone(), Some(owner_job), launch);
-            spawned.await.unwrap();
+            crate::agent::tests::spawn_child(&session, &child, owner_job).await;
             let (done, received) = oneshot::channel();
             let input = crate::agent::tests::input("work", Default::default(), Some(done));
             send(&session, &child, input).await;

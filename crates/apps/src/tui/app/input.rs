@@ -1,19 +1,17 @@
 use super::extensions::Shown;
 use super::line::Ask;
-use super::queue::Paused;
+use super::queue::Edit;
 use super::{App, HistoryBrowse, Pane};
 use crate::tui::commands::{self, Command, Context};
 use crate::tui::editor::TextField;
 use crate::tui::model;
 use crate::tui::model::Tab;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
-#[cfg(test)]
-use ratatui::layout::Rect;
 use skyhook::config::{ConfigError, SelectionError};
 use skyhook_base::decode::Expected;
 use skyhook_display::Catalog;
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
-use skyhook_display::provider::model::ModelRef;
 
 /// What takes the keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,32 +21,41 @@ pub enum InputTarget {
     Pane(Pane),
 }
 
-/// The model and the mode the command line names, each one its catalog offers.
+/// What the command line names to run on and the mode it names, each one its catalog
+/// offers.
 pub struct StartOn {
-    model: Option<ModelRef>,
+    choice: Option<ModelChoice>,
     mode: Option<ModeName>,
 }
 
 impl StartOn {
-    /// The `model` and the `mode` the command line names: either one `catalog` does not
+    /// The `choice` and the `mode` the command line names: either one `catalog` does not
     /// offer stops start-up, as an unconfigured one does where the configuration is read,
     /// before any session is opened or any input runs.
     pub fn offered(
         catalog: &Catalog,
-        model: Option<ModelRef>,
+        choice: Option<ModelChoice>,
         mode: Option<&ModeName>,
     ) -> Result<Self, ConfigError> {
-        if let Some(name) = &model
-            && !catalog.models.contains_key(name)
-        {
-            return Err(ConfigError::Model {
-                name: name.clone(),
-                error: SelectionError::UnknownModel,
-                configured: Expected(catalog.models.keys().cloned().collect()),
-            });
+        match &choice {
+            Some(choice) if catalog.offers(choice) => {}
+            Some(ModelChoice::Model(name)) => {
+                return Err(ConfigError::Model {
+                    name: name.clone(),
+                    error: SelectionError::UnknownModel,
+                    configured: Expected(catalog.offered_models().cloned().collect()),
+                });
+            }
+            Some(ModelChoice::Delegation(name)) => {
+                return Err(ConfigError::Delegation {
+                    name: name.clone(),
+                    offered: Expected(catalog.offered_delegations().cloned().collect()),
+                });
+            }
+            None => {}
         }
         if let Some(name) = mode
-            && !catalog.modes.contains_key(name)
+            && catalog.held_mode(name).is_none()
         {
             return Err(ConfigError::Mode {
                 name: name.clone(),
@@ -56,7 +63,7 @@ impl StartOn {
             });
         }
         let mode = mode.cloned();
-        Ok(Self { model, mode })
+        Ok(Self { choice, mode })
     }
 }
 
@@ -99,20 +106,42 @@ impl App {
 
     /// Send in `mode` from the next message, if the modes on offer have it.
     pub fn select_mode(&mut self, mode: &ModeName) -> bool {
-        let offered = self.catalog().modes.contains_key(mode);
+        let offered = self.catalog().held_mode(mode).is_some();
         if offered {
             self.mode.clone_from(mode);
+            if let Edit::Open(edit) = &mut self.edit {
+                edit.explicit_mode = true;
+            } else {
+                self.mode_picked = true;
+            }
         }
         offered
     }
 
-    /// Start on the model and in the mode the command line names.
-    pub fn start_on(&mut self, StartOn { model, mode }: StartOn) {
-        if let Some(model) = model {
-            self.model = model;
+    /// A terminal message names its mode even when the person hasn't touched the
+    /// picker. Do not treat the old name as consent to a wider edition.
+    pub(super) fn needs_mode(&mut self) -> bool {
+        if !self.mode_picked
+            && self
+                .projection
+                .outline(self.root_agent())
+                .is_some_and(|root| !root.keeps_mode(&self.catalog()))
+        {
+            self.toast("Select a mode with /mode before running this session");
+            return true;
+        }
+        false
+    }
+
+    /// Start on what the command line names and in the mode it names.
+    pub fn start_on(&mut self, StartOn { choice, mode }: StartOn) {
+        if let Some(choice) = choice {
+            self.choice = choice;
+            self.choice_picked = true;
         }
         if let Some(mode) = mode {
             self.mode = mode;
+            self.mode_picked = true;
         }
     }
 }
@@ -284,19 +313,19 @@ impl App {
                         Err(_) if command.is_empty() => {}
                         Err(_) => self.toast(format!("Unknown command: /{command}. Use /help.")),
                     }
+                } else if self.reads.pending != 0 {
+                    self.toast("Still reading attachments. Press Enter when ready.");
                 } else if self.scope_ready() {
                     // An invalid scope value leaves the draft untouched in the
                     // composer while it is corrected.
                     let submission = self.editor.take();
                     // Enter resumes the queue; with an edit open it ends the edit,
                     // an empty draft discarding it.
-                    match self.paused {
-                        Some(Paused::Editing { .. }) if submission.is_empty() => {
-                            self.discard_edit();
-                            self.deliver_queue();
-                        }
-                        Some(Paused::Editing { .. }) => {}
-                        _ => self.paused = None,
+                    if !self.editing() {
+                        self.queue_stopped = false;
+                    } else if submission.is_empty() {
+                        self.discard_edit();
+                        return self.deliver_queue();
                     }
                     self.submit(submission);
                 }
@@ -423,7 +452,7 @@ impl App {
         let unit = if chars == 1 { "char" } else { "chars" };
         self.toast(format!(
             "Copied {} {unit} to clipboard",
-            crate::text::grouped(chars as u64)
+            skyhook_display::words::grouped(chars as u64)
         ));
         self.clipboard = Some(text);
     }
@@ -467,7 +496,6 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::super::played::*;
     use super::super::tests::*;
     use super::*;
     use crate::tests::CONFIG;
@@ -477,6 +505,7 @@ mod tests {
     use crate::tui::app::lifecycle::{Creation, PendingStart};
     use crossterm::event::Event;
     use crossterm::event::MouseEventKind;
+    use ratatui::layout::Rect;
 
     /// Each tab keeps its own reading state: a job opened in one tab stays closed
     /// in the other, and closing it there leaves the first open; the row stays
@@ -529,28 +558,36 @@ mod tests {
 
     /// A model or mode named at start-up that the catalog does not offer stops it with
     /// what an unconfigured one is refused with, whatever the other names; offered ones
-    /// are taken.
+    /// are taken as given, those a picker would not list among them.
     #[tokio::test]
     async fn an_unoffered_start_up_choice_stops_start_up() {
         use super::StartOn;
         let (_root, mut app) = draft_fixture().await;
-        let (model, mode) = (app.model.clone(), app.mode.clone());
+        let (model, mode) = (app.choice.clone(), app.mode.clone());
         let typo: ModeName = "read-onyl".parse().unwrap();
         let refused = StartOn::offered(&app.catalog(), Some(model.clone()), Some(&typo));
         assert_eq!(
             refused.err().unwrap().to_string(),
             "invalid mode `read-onyl`: mode is not configured, expected one of `general`"
         );
-        let gone: ModelRef = "test/gone".parse().unwrap();
+        let gone: ModelChoice = "test/gone"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
         let refused = StartOn::offered(&app.catalog(), Some(gone), Some(&mode));
         let refused = refused.err().unwrap().to_string();
         assert!(
             refused.starts_with("invalid model `test/gone`"),
             "{refused}"
         );
-        let offered = StartOn::offered(&app.catalog(), Some(model.clone()), Some(&mode));
+        let ModelChoice::Model(name) = &model else {
+            unreachable!("the fixture runs on a model");
+        };
+        let unlisted = (*app.catalog()).clone();
+        let unlisted = unlisted.signing_out([name.provider.clone()].into());
+        let offered = StartOn::offered(&unlisted, Some(model.clone()), Some(&mode));
         app.start_on(offered.unwrap());
-        assert_eq!((&app.model, &app.mode), (&model, &mode));
+        assert_eq!((&app.choice, &app.mode), (&model, &mode));
     }
 
     /// A draft taller than its box scrolls under the wheel without moving its cursor,
@@ -616,10 +653,15 @@ mod tests {
     async fn composer_pastes_submit_in_place() {
         let (_root, mut app) = draft_fixture().await;
         // Keep the submitted message queued without starting a provider/session.
-        let (path, model, mode) = ("pending.js".into(), app.model.clone(), app.mode.clone());
+        let (path, model, mode) = ("pending.js".into(), app.choice.clone(), app.mode.clone());
         app.phase = Phase::Draft {
             root: app.selected.clone(),
-            creation: Creation::For(PendingStart::Script { path, model, mode }),
+            approvals: None,
+            creation: Creation::For(PendingStart::Script {
+                path,
+                choice: model,
+                mode,
+            }),
         };
         let (first, second) = ("first\n".repeat(13), "second\n".repeat(14));
         app.editor.insert("before after");
@@ -702,6 +744,39 @@ mod tests {
         key(&mut app, KeyCode::Up, M::NONE);
         assert_eq!(app.editor.expanded_text(), "newer\nprompt!");
         assert_eq!(app.editor.cursor(), "newer".len());
+    }
+
+    #[tokio::test]
+    async fn a_terminal_reopens_with_the_recorded_mode_even_if_missing_or_wider() {
+        let (_root, mut app) = draft_fixture().await;
+        let with = |caps: &str| format!("{CONFIG}modes:\n  look:\n    capabilities: [{caps}]\n");
+        app.reconfigure(&format!("{}max_child_depth: 0\n", with("read, agents")))
+            .await;
+        let look = "look".parse().unwrap();
+        assert!(app.select_mode(&look));
+        let viewer = app.create().await;
+        let id = viewer.facts().id;
+        shutdown(&viewer).await;
+        drop(viewer);
+        // A raised depth limit cannot restore delegation beyond this root's journaled depth.
+        let raised = format!("{}max_child_depth: 1\n", with("read, agents"));
+        for config in [CONFIG.to_owned(), with("read, write"), raised.clone()] {
+            app.reconfigure(&config).await;
+            app.mode = "general".parse().unwrap();
+            let viewer = app.resume(id).await;
+            attach(&mut app, viewer).await;
+            assert_eq!(app.mode, look);
+            if config == raised {
+                assert!(!app.needs_mode());
+            } else {
+                app.submit("still typing".into());
+                assert_eq!(app.editor.expanded_text(), "still typing");
+                let next = if config == CONFIG { "general" } else { "look" };
+                assert!(app.select_mode(&next.parse().unwrap()));
+                assert!(!app.needs_mode());
+            }
+            shut_down(&app).await;
+        }
     }
 
     #[tokio::test]

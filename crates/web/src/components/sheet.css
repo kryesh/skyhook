@@ -1,0 +1,26 @@
+/* Sheet: laid over the screen, whose container holds what is fixed. */
+.sheet-scrim { position: fixed; inset: 0; z-index: 30; background: color-mix(in srgb, var(--sk-base) 65%, transparent); }
+.sheet {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 31; box-sizing: border-box; max-height: 82%; display: flex;
+  flex-direction: column; border-top: 1px solid var(--sk-edge); border-radius: var(--sk-radius-frame) var(--sk-radius-frame) 0 0;
+  background: var(--sk-panel); font-family: var(--sk-font-body); font-size: var(--sk-text-lead); line-height: var(--sk-leading-body);
+  color: var(--sk-ink);
+}
+.sheet-grip { flex: none; display: flex; justify-content: center; padding: 6px 0 2px; }
+.sheet-grip > span { width: 36px; height: 4px; border-radius: var(--sk-radius-pill); background: var(--sk-edge); }
+.sheet-body { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; }
+.sheet-body-ended { padding-bottom: 14px; }
+.sheet-next {
+  flex: none; box-sizing: border-box; display: flex; align-items: center; gap: 8px; min-height: calc(var(--sk-h-touch) + 12px);
+  padding: 0 12px 12px; border-top: 1px solid var(--sk-hairline); font-size: var(--sk-text-body); color: var(--sk-ink);
+  text-decoration: none;
+}
+.sheet-next:hover { color: var(--sk-ink); }
+.sheet-next-then { flex: none; color: var(--sk-ink-muted); }
+.sheet-next-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.sheet-next-words { flex: none; font-size: var(--sk-text-small); }
+/* A sheet's list: its heading and Done, then each section's label over its choices. */
+.sheet-list-head { display: flex; align-items: center; gap: 8px; min-height: var(--sk-h-touch); padding: 0 4px 0 12px; }
+.sheet-list-title { flex: 1; min-width: 0; margin: 0; font-size: var(--sk-text-lead); font-weight: 600; color: var(--sk-ink-strong); }
+.sheet-list-section { display: flex; flex-direction: column; padding: 8px 0 0; }
+.sheet-list-label { padding: 0 12px 4px; }

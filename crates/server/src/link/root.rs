@@ -10,19 +10,19 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use skyhook::{
-    agent::Root,
     db::{Db, DbError},
-    remote::{ConnectorError, Lent, Reason, RootConnector},
+    remote::{Caller, ConnectorError, Lent, Reason, RootConnector},
 };
+use skyhook_base::path::TargetPath;
 use skyhook_config::target::TargetName;
 use skyhook_display::Closure;
 use skyhook_link::{Control, Terminal};
-use skyhook_worker::{op::TargetPath, origin::transport::Transport};
+use skyhook_worker::origin::transport::Transport;
 
 use super::{
     Links,
     online::{Carries, Gone, Online},
-    peer::{self, Among, Machine, MachineName, OutOfDate, PeerId, Role, Status, Visibility},
+    peer::{self, Among, Machine, MachineName, PeerId, PeerStatus, Role, Visibility},
 };
 use crate::account::AccountId;
 
@@ -72,10 +72,10 @@ impl Sought {
         }
     }
 
-    /// The peer sought, for a session of `account`, as the store and the peers online,
-    /// `online`, say: a machine must be one `account` may use and not revoked, and a root's
-    /// not out of date; a terminal's client must be enrolled. This alone says why a stream
-    /// to it is refused.
+    /// The peer sought, for a session of `account` or a listing of its without one, as the
+    /// store and the peers online, `online`, say: a machine must be one `account` may use
+    /// and not revoked, and a root's not out of date; a terminal's client must be enrolled.
+    /// This alone says why a stream to it is refused.
     fn admits(&self, db: &Db, account: AccountId, online: &Online) -> Result<PeerId, Unreachable> {
         let usable = |among| peer::listed(db, among, |peer| online.present(peer));
         let (Machine { peer, .. }, which) = match self {
@@ -84,8 +84,8 @@ impl Sought {
                     return Err(Unreachable::Gone(*gone));
                 }
                 return match peer::status(db, *client)? {
-                    Some(Status::Enrolled) => Ok(*client),
-                    Some(Status::Revoked) => Err(Unreachable::Unenrolled),
+                    Some(PeerStatus::Enrolled) => Ok(*client),
+                    Some(PeerStatus::Revoked) => Err(Unreachable::Unenrolled),
                     None => Err(Unreachable::Deleted(Role::Client)),
                 };
             }
@@ -111,7 +111,7 @@ impl Sought {
                 (found, Which::Target(target.clone()))
             }
         };
-        if peer.status == Status::Revoked {
+        if peer.status == PeerStatus::Revoked {
             return Err(Unreachable::Revoked(which));
         }
         // A target's machine whose daemon is out of date is not connected, as an offline
@@ -122,8 +122,9 @@ impl Sought {
         Ok(peer.id)
     }
 
-    /// The peer sought, for a session of `account`, as [`admits`](Self::admits) says,
-    /// with its control connection if it has one now that no close takes away.
+    /// The peer sought, for a session of `account` or a listing of its without one, as
+    /// [`admits`](Self::admits) says, with its control connection if it has one now that no
+    /// close takes away.
     pub(crate) fn settle(
         &self,
         db: &Db,
@@ -152,17 +153,6 @@ impl Sought {
             (Ok(_), Self::Root { machine, .. }) => Unreachable::Unusable(*machine),
             (Ok(_), Self::Terminal { .. }) => Unreachable::Unenrolled,
         }
-    }
-}
-
-/// How a turn that changes what admits streams refuses a call on one it closes: as
-/// [`Sought::refused`] says in that turn.
-pub(crate) fn refusing<'a>(
-    db: &'a Db,
-    online: &'a Online,
-) -> impl Fn(&Sought, AccountId) -> skyhook::remote::Closing + 'a {
-    move |sought, account| {
-        skyhook::remote::Closing::Refused(sought.refused(db, account, online).into())
     }
 }
 
@@ -195,6 +185,10 @@ pub(crate) enum Unreachable {
     Unavailable(TargetName),
     #[error("the machine `{0}` is offline")]
     Offline(TargetName),
+    /// The peer the session is rooted on is not connected, for a call that does not wait
+    /// for it.
+    #[error("the {} this session is rooted on is offline", rooted_on(*.0))]
+    Away(Role),
     #[error("the machine `{0}` is not available as a target")]
     Hidden(TargetName),
     #[error("{0} was revoked")]
@@ -207,10 +201,15 @@ pub(crate) enum Unreachable {
     )]
     OutOfDate {
         which: Which,
-        out_of_date: OutOfDate,
+        out_of_date: skyhook_display::OutOfDate,
     },
     #[error("the command line this session is rooted on was revoked")]
     Unenrolled,
+    #[error(
+        "no terminal is serving this session; close all views and resume it from the same \
+         command line and directory to run it"
+    )]
+    NeedsTerminal,
     #[error(
         "the {} this session is rooted on was deleted; the session can be read but not run \
          again",
@@ -239,12 +238,15 @@ impl Reason for Unreachable {
             Self::Unusable(_) | Self::OutOfDate { .. } => {
                 "the machine this session is rooted on is no longer available to it".to_owned()
             }
-            Self::Unavailable(_) | Self::Offline(_) | Self::Hidden(_) => self.to_string(),
+            Self::Unavailable(_) | Self::Offline(_) | Self::Away(_) | Self::Hidden(_) => {
+                self.to_string()
+            }
             Self::Revoked(Which::Root(_)) => {
                 "the machine this session is rooted on was revoked".to_owned()
             }
             Self::Revoked(Which::Target(name)) => Self::Unavailable(name.clone()).to_string(),
             Self::Unenrolled => self.to_string(),
+            Self::NeedsTerminal => "this session has no terminal serving its root".to_owned(),
             Self::Deleted(kind) => {
                 format!(
                     "the {} this session is rooted on was deleted",
@@ -267,17 +269,20 @@ impl Reason for Unreachable {
 }
 
 impl Links {
-    /// A stream to the peer `sought` names, for a session of `account`. It fails at
-    /// once if `account` may use no such machine, or the machine is revoked, or a root's
-    /// daemon is out of date, or the terminal's client is no longer enrolled, and so once
-    /// that comes to be while the peer is yet to dial the stream. A target's fails at once
-    /// while its machine is offline; a root's waits for its peer, settling again each time
-    /// it looks. The stream ends once `account` may no longer use the machine, or the
-    /// client's enrolment ends.
+    /// A stream to the peer `sought` names, for a session of `account` or a listing of its
+    /// without one, carrying `caller`'s calls. It fails at once if
+    /// `account` may use no such machine, or the machine is revoked, or a root's daemon is
+    /// out of date, or the terminal's client is no longer enrolled, and so once that comes
+    /// to be while the peer is yet to dial the stream. A target's fails at once while its machine is offline,
+    /// since no call waits for a machine as a target; a root's fails so too for a viewer,
+    /// and for the session waits for its peer, settling again each time it looks. The
+    /// stream ends once `account` may no longer use the machine, or the client's enrolment
+    /// ends.
     pub(crate) async fn reach(
         &self,
         account: AccountId,
         sought: &Sought,
+        caller: Caller,
     ) -> Result<Lent, Unreachable> {
         loop {
             // Watched before the store is read, so nothing that changes after it is
@@ -293,13 +298,15 @@ impl Links {
             let reach = move |db: &Db| -> Result<_, Unreachable> {
                 let settled = asked.settle(db, account, &online)?;
                 Ok(settled.and_then(|(peer, control)| {
-                    let carried = online.stream(account, Carries::Session(asked));
+                    let carried = online.stream(account, Carries::Stream(asked));
                     Some((peer, control, carried?))
                 }))
             };
-            let offline = || match sought {
-                Sought::Target { target, .. } => Err(Unreachable::Offline(target.clone())),
-                Sought::Root { .. } | Sought::Terminal { .. } => Ok(()),
+            let offline = || match (sought, caller) {
+                (Sought::Target { target, .. }, _) => Err(Unreachable::Offline(target.clone())),
+                (Sought::Root { .. }, Caller::Viewer) => Err(Unreachable::Away(Role::Machine)),
+                (Sought::Terminal { .. }, Caller::Viewer) => Err(Unreachable::Away(Role::Client)),
+                (Sought::Root { .. } | Sought::Terminal { .. }, Caller::Session) => Ok(()),
             };
             let Some((peer, control, carried)) = self.db.write(reach).await? else {
                 offline()?;
@@ -336,20 +343,18 @@ impl Links {
     /// The root of a session of `account` on the peer `sought` names, reached afresh at
     /// every connection, in the directory the first resolved, which waits for the peer
     /// while it is offline.
-    pub(crate) fn root(self: &Arc<Self>, account: AccountId, sought: Sought) -> Root {
-        Root::Remote(Arc::new(Reached {
+    pub(crate) fn root(
+        self: &Arc<Self>,
+        account: AccountId,
+        sought: Sought,
+    ) -> Arc<dyn RootConnector> {
+        Arc::new(Reached {
             links: self.clone(),
             account,
             sought,
             resolved: OnceLock::new(),
-        }))
+        })
     }
-}
-
-/// The root of a session whose root, a peer of `kind`, was deleted: every connection is
-/// refused with why, so the session is read and never runs again.
-pub(crate) fn deleted(kind: Role) -> Root {
-    Root::Gone(Unreachable::Deleted(kind).into())
 }
 
 struct Reached {
@@ -363,9 +368,9 @@ struct Reached {
 }
 
 impl RootConnector for Reached {
-    fn connect(&self) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
+    fn connect(&self, caller: Caller) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
         let sought = self.resolved.get().unwrap_or(&self.sought);
-        Box::pin(async move { Ok(self.links.reach(self.account, sought).await?) })
+        Box::pin(async move { Ok(self.links.reach(self.account, sought, caller).await?) })
     }
 
     fn resolved(&self, root: &TargetPath) {

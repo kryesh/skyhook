@@ -1,10 +1,10 @@
-//! Where a user's Skyhook configuration is kept, which every program that reads it shares.
-use std::{
-    ffi::OsString,
-    path::{Path, PathBuf},
-};
+//! Where a user's Skyhook configuration is kept, and a workspace's, which every program
+//! that reads it shares.
+use std::{ffi::OsString, path::PathBuf};
 
 pub const CONFIG_FILE: &str = "config.yaml";
+/// Skyhook's directory within a workspace, which keeps the workspace's own [`CONFIG_FILE`].
+pub const WORKSPACE_DIRECTORY: &str = ".skyhook";
 
 /// Skyhook's user configuration directories, most preferred first:
 /// `$XDG_CONFIG_HOME/skyhook`, then `.config/skyhook` in the user's home directory.
@@ -15,19 +15,11 @@ pub fn user_config_directories() -> Vec<PathBuf> {
     )
 }
 
-/// The user's [`CONFIG_FILE`]: the one in the most preferred configuration directory
-/// that has one, else where the most preferred directory would keep it. None where
-/// there is no configuration directory.
-pub fn user_config_file() -> Option<PathBuf> {
-    config_file(user_config_directories(), Path::exists)
-}
-
-fn config_file(directories: Vec<PathBuf>, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let candidates: Vec<_> = (directories.into_iter())
-        .map(|directory| directory.join(CONFIG_FILE))
-        .collect();
-    let existing = candidates.iter().find(|candidate| exists(candidate));
-    existing.or(candidates.first()).cloned()
+/// The user files considered when no explicit path is supplied.
+pub fn user_files(name: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    user_config_directories()
+        .into_iter()
+        .map(move |directory| directory.join(name))
 }
 
 fn config_directories(xdg: Option<OsString>, home: Option<OsString>) -> Vec<PathBuf> {
@@ -67,17 +59,5 @@ mod tests {
                 PathBuf::from("/home/me/.config/skyhook")
             ]
         );
-    }
-
-    /// The file is the first directory's that exists, else the first directory's.
-    #[test]
-    fn the_config_file_is_the_first_that_exists() {
-        let directories = || vec![PathBuf::from("/xdg"), PathBuf::from("/home")];
-        let file = |exists: &'static str| {
-            config_file(directories(), move |path| path == Path::new(exists))
-        };
-        assert_eq!(file("/home/config.yaml"), Some("/home/config.yaml".into()));
-        assert_eq!(file("/none"), Some("/xdg/config.yaml".into()));
-        assert_eq!(config_file(Vec::new(), |_| true), None);
     }
 }

@@ -1,16 +1,15 @@
 //! What a viewer reads of its session beside observing it.
 use crate::agent::{HarnessError, SessionHandle};
 use crate::display::local::Viewer;
-use crate::job::{JobScope, PresentedOutput};
+use crate::job::PresentedOutput;
+use skyhook_base::job::JobId;
 use skyhook_display::job::{Ended, JobEnvelope, JobRole};
 use skyhook_display::session::Page;
-use skyhook_display::tool::policy::CapabilitySet;
 use skyhook_display::{
-    AgentGrants, ChildPage, Grants, Load, Loaded, Outcome, Outline, Outlined, Output, Read, Title,
-    Want, shown,
+    AgentGrants, Blob, ChildPage, Grants, Inspected, Load, Loaded, Outcome, Outline, Outlined,
+    Output, Read, Title, Want, shown,
 };
 use skyhook_display::{Perform, Refusal};
-use skyhook_worker::job::JobId;
 use std::collections::VecDeque;
 
 /// Children a parent's page holds.
@@ -33,6 +32,40 @@ impl Perform<Viewer> for Outline {
     }
 }
 
+impl Perform<Viewer> for skyhook_display::JobViews {
+    async fn perform(self, on: &Viewer) -> Result<Self::Reply, Refusal> {
+        Ok(on
+            .session()
+            .jobs()
+            .views(self.0)
+            .await
+            .map_err(HarnessError::from)?)
+    }
+}
+
+impl Perform<Viewer> for skyhook_display::JobRows {
+    async fn perform(self, on: &Viewer) -> Result<Self::Reply, Refusal> {
+        let rows = on
+            .session()
+            .jobs()
+            .roots(self.agent, self.sorted, self.count);
+        Ok(rows.await.map_err(HarnessError::from)?)
+    }
+}
+
+impl Perform<Viewer> for skyhook_display::Replies {
+    async fn perform(self, on: &Viewer) -> Result<Self::Reply, Refusal> {
+        Ok(on.session().store().replies(self.0).await?)
+    }
+}
+
+impl Perform<Viewer> for Blob {
+    async fn perform(self, on: &Viewer) -> Result<serde_bytes::ByteBuf, Refusal> {
+        let bytes = on.session().store().blob(self.blob).await?;
+        Ok(serde_bytes::ByteBuf::from(bytes))
+    }
+}
+
 impl Perform<Viewer> for Load {
     async fn perform(self, on: &Viewer) -> Result<Loaded, Refusal> {
         Ok(load(on.session(), self).await?)
@@ -49,18 +82,21 @@ async fn load(session: &SessionHandle, load: Load) -> Result<Loaded, HarnessErro
     let (read, jobs, parents) = match want {
         Want::Transcript(page) => {
             let read = session.store().transcript(&agent, page, size).await?;
-            let named = read.records.iter().flat_map(|record| shown(record));
-            let jobs = session.jobs().views(named.collect()).await?;
-            (Read::Transcript(page, Box::new(read)), jobs, Vec::new())
+            transcribed(session, page, read).await?
         }
-        Want::Requests(page) => {
-            let requests = session.store().requests(&agent, page, list).await?;
-            (Read::Requests(page, requests), Vec::new(), Vec::new())
+        Want::TranscriptAt(record) => {
+            let (page, read) = session.store().transcript_at(&agent, record, size).await?;
+            transcribed(session, page, read).await?
         }
-        Want::Roots(page) => {
-            let scope = JobScope::Roots(agent);
-            let jobs = session.jobs().page(scope, page, list).await?;
-            (Read::Roots(page), jobs, Vec::new())
+        Want::Requests(sorted) => {
+            let page = sorted.keys(|at| at.request);
+            let (requests, next) = session.store().requests(&agent, sorted, list).await?;
+            (Read::Requests(page, requests, next), Vec::new(), Vec::new())
+        }
+        Want::Roots(sorted) => {
+            let page = sorted.keys(|at| at.job);
+            let (jobs, next) = session.jobs().roots(agent, sorted, list).await?;
+            (Read::Roots(page, next), jobs, Vec::new())
         }
         Want::Children(parents) => (Read::Children, Vec::new(), parents),
     };
@@ -70,6 +106,17 @@ async fn load(session: &SessionHandle, load: Load) -> Result<Loaded, HarnessErro
         jobs,
         children,
     })
+}
+
+/// A load of transcript `page`, `read`, with the jobs its records show.
+async fn transcribed(
+    session: &SessionHandle,
+    page: Page<u64>,
+    read: skyhook_display::session::TranscriptPage,
+) -> Result<(Read, Vec<JobEnvelope>, Vec<(JobId, Option<JobId>)>), HarnessError> {
+    let named = read.records.iter().flat_map(|record| shown(record));
+    let jobs = session.jobs().views(named.collect()).await?;
+    Ok((Read::Transcript(page, Box::new(read)), jobs, Vec::new()))
 }
 
 /// The children of each parent in `parents` after its key, and of each script among
@@ -89,9 +136,7 @@ async fn families(
         && let Some((parent, after)) = parents.pop_front()
     {
         let page = after.map_or(Page::First, Page::After);
-        let read = (session.jobs())
-            .page(JobScope::Children(parent), page, CHILD_PAGE)
-            .await?;
+        let read = (session.jobs()).children(parent, page, CHILD_PAGE).await?;
         let more = read.len() == CHILD_PAGE;
         parents.extend(scripts(&read));
         pages.push(ChildPage {
@@ -108,11 +153,13 @@ impl Perform<Viewer> for Grants {
     async fn perform(self, on: &Viewer) -> Result<AgentGrants, Refusal> {
         let session = on.session();
         let root = self.agent == *session.root_agent();
-        let changing = (session.modes()).filter(|mode| root && session.changes_mode(mode));
-        let sent = changing.map(|mode| {
-            let granted = session.root_grants(mode);
-            (mode.clone(), granted.unwrap_or(CapabilitySet::empty()))
-        });
+        let sent = on
+            .facts()
+            .catalog
+            .modes
+            .iter()
+            .filter(|(name, _)| root && session.changes_mode(name))
+            .map(|(name, mode)| (name.clone(), mode.root_grants.clone()));
         Ok(AgentGrants {
             running: session.agent_capabilities(&self.agent),
             sent: sent.collect(),
@@ -135,10 +182,25 @@ impl Perform<Viewer> for Outcome {
 
 impl Perform<Viewer> for Output {
     async fn perform(self, on: &Viewer) -> Result<Self::Reply, Refusal> {
-        let output = on.session().inspect_output_with_captures(self.job).await;
-        let output = output.map_err(|error| Refusal::Said(error.to_string()))?;
-        Ok(PresentedOutput::into_inspection(output))
+        inspected(on.session(), self).await
     }
+}
+
+/// What `output` reads of `session`'s job output, as a viewer reads it: what the root
+/// holds of it read there, and a read the root left unanswered answered why.
+pub(in crate::display) async fn inspected(
+    session: &SessionHandle,
+    output: Output,
+) -> Result<Inspected, Refusal> {
+    let reach = session.viewer_reach();
+    let read = session
+        .inspect_output_with_captures(output.into(), &reach)
+        .await;
+    let read = read.map_err(|error| match reach.unanswered() {
+        Some(unreached) => unreached.into(),
+        None => Refusal::Said(error.to_string()),
+    });
+    PresentedOutput::into_inspection(read?)
 }
 
 #[cfg(test)]

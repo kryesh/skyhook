@@ -1,0 +1,7 @@
+/* HostTable */
+.host-table {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column;
+  border-bottom: 1px solid var(--sk-hairline); font-family: var(--sk-font-body); font-size: var(--sk-text-small);
+  line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.host-table > .data-table { margin-top: -1px; }

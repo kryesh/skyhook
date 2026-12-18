@@ -1,0 +1,3 @@
+/* FieldNote */
+.field-note { font-family: var(--sk-font-body); font-size: var(--sk-text-caption); line-height: var(--sk-leading-body); color: var(--sk-ink-muted); }
+.field-note-error { display: flex; align-items: center; gap: 4px; color: var(--sk-bad); }

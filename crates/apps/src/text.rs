@@ -1,7 +1,7 @@
 //! Text for a terminal: previews, numbers, spans, tables and pages.
 use skyhook::product::text::Table;
-use skyhook_display::product::page::{Align, Block, Page, StageState};
-use skyhook_tools::diagnostic::escape_controls;
+use skyhook_base::label::escape_controls;
+use skyhook_display::product::page::{Align, Block, FactValue, Page, StageState};
 use std::fmt::Write as _;
 use unicode_width::UnicodeWidthStr;
 
@@ -38,37 +38,6 @@ pub fn brief(value: &str, limit: usize) -> String {
     text
 }
 
-/// `n` in full, its thousands separated by commas.
-pub fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
-
-/// A span for people: milliseconds under a second, tenths of a second under a minute,
-/// whole seconds above. A negative span, from clocks disagreeing, reads as zero.
-pub fn duration(span: chrono::TimeDelta) -> String {
-    let millis = span.num_milliseconds().max(0);
-    let tenths = millis / 100;
-    let seconds = tenths / 10;
-    let (hours, minutes, seconds) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
-    if millis < 1000 {
-        format!("{millis}ms")
-    } else if hours > 0 {
-        format!("{hours}h {minutes:02}m {seconds:02}s")
-    } else if minutes > 0 {
-        format!("{minutes}m {seconds:02}s")
-    } else {
-        format!("{seconds}.{}s", tenths % 10)
-    }
-}
-
 /// `table` as aligned plain text with a rule under the header, for a terminal: control
 /// characters in cells are escaped.
 pub fn table(table: &Table, output: &mut String) {
@@ -88,7 +57,7 @@ fn grid(
     let rows: Vec<Vec<String>> = (rows.iter())
         .map(|row| {
             row.iter()
-                .map(skyhook_tools::diagnostic::escape_controls)
+                .map(skyhook_base::label::escape_controls)
                 .collect()
         })
         .collect();
@@ -129,9 +98,9 @@ pub(crate) fn widen<'a>(widths: &mut Vec<usize>, row: impl IntoIterator<Item = &
 }
 
 /// `page` as plain text for a terminal: facts and stages on a line each, every panel a
-/// [`table`] headed by its title and every section one under its title, each set apart
-/// from what precedes it by a blank line. A section lists the records it supplies, without
-/// their detail.
+/// [`table`] headed by its title and total, its rows' labels indented by their depth, and
+/// every section one under its title, each set apart from what precedes it by a blank line.
+/// A section lists the records it supplies, without their detail.
 pub fn page(page: &Page, output: &mut String) {
     let line = |output: &mut String, line: String| {
         let _ = writeln!(output, "{}", escape_controls(line));
@@ -144,8 +113,14 @@ pub fn page(page: &Page, output: &mut String) {
     for block in &page.blocks {
         match block {
             Block::Facts(facts) => {
+                let value = |value: &FactValue| match value {
+                    FactValue::Cell(cell) => cell.text.clone(),
+                    FactValue::Since(at) => {
+                        at.told(chrono::Utc::now().timestamp_millis(), &chrono::Local)
+                    }
+                };
                 let facts: Vec<_> = (facts.iter())
-                    .map(|fact| format!("{} {}", fact.label, fact.value.text))
+                    .map(|fact| format!("{} {}", fact.label, value(&fact.value)))
                     .collect();
                 line(output, facts.join(" · "));
             }
@@ -157,6 +132,7 @@ pub fn page(page: &Page, output: &mut String) {
                             StageState::Active => "active",
                             StageState::Waiting => "waiting",
                             StageState::Pending => "pending",
+                            StageState::Incomplete => "incomplete",
                         };
                         format!("{} {} ({state})", stage.label, stage.value)
                     })
@@ -166,13 +142,19 @@ pub fn page(page: &Page, output: &mut String) {
             Block::Panels(panels) => {
                 for panel in panels {
                     separate(output);
-                    let header: Vec<_> = (std::iter::once(panel.title.as_str()))
+                    let title = match panel.total {
+                        Some(total) => format!("{} {total}", panel.title),
+                        None => panel.title.clone(),
+                    };
+                    let header: Vec<_> = (std::iter::once(title.as_str()))
                         .chain(panel.columns.iter().map(String::as_str))
                         .collect();
                     let rows = (panel.rows.iter())
                         .map(|row| {
+                            let indent = "  ".repeat(usize::from(row.depth));
+                            let label = format!("{indent}{}", row.label);
                             let values = row.values.iter().map(|value| value.text.clone());
-                            std::iter::once(row.label.clone()).chain(values).collect()
+                            std::iter::once(label).chain(values).collect()
                         })
                         .collect();
                     let grid = Table {
@@ -185,7 +167,7 @@ pub fn page(page: &Page, output: &mut String) {
             }
             Block::Section(section) => {
                 let summary = (section.summary.as_ref())
-                    .map_or_else(String::new, |summary| format!(" · {summary}"));
+                    .map_or_else(String::new, |summary| format!(" · {}", summary.text));
                 separate(output);
                 line(
                     output,
@@ -213,29 +195,6 @@ pub fn page(page: &Page, output: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
-
-    #[test]
-    fn numbers_group_their_thousands() {
-        assert_eq!(grouped(0), "0");
-        assert_eq!(grouped(999), "999");
-        assert_eq!(grouped(1000), "1,000");
-        assert_eq!(grouped(10_816_684), "10,816,684");
-    }
-
-    #[test]
-    fn durations_format_for_people() {
-        for (millis, expected) in [
-            (-5, "0ms"),
-            (999, "999ms"),
-            (1_000, "1.0s"),
-            (5_260, "5.2s"),
-            (65_900, "1m 05s"),
-            (3_725_000, "1h 02m 05s"),
-        ] {
-            assert_eq!(duration(TimeDelta::milliseconds(millis)), expected);
-        }
-    }
 
     /// A section's columns keep to the side each names: a right-aligned one pads before
     /// its cells, under a header padded the same way.
@@ -246,6 +205,7 @@ mod tests {
             title: title.to_owned(),
             priority: 0,
             align,
+            sort: None,
         };
         let record = |name: &str, count: &str| Record {
             key: RecordKey(name.to_owned()),

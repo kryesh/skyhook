@@ -1,0 +1,4 @@
+/* Check */
+.check { flex: none; margin: 0; accent-color: var(--sk-accent); }
+.check-labelled { display: inline-flex; align-items: center; gap: 5px; }
+.check:disabled, .check-labelled:has(> :disabled) > span { opacity: 0.5; }

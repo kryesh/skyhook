@@ -66,7 +66,7 @@ pub(super) fn draw_tree(
         .collect();
     let stats = AgentStatsColumns::new(&agent_stats);
     let row_width = width.saturating_sub(4);
-    let columns = AgentColumns::new(agents, row_width, stats, plane);
+    let columns = AgentColumns::new(&app.projection, agents, row_width, stats, plane);
     let track = r(area.x + width - 1, tree_y + 1, 1, tree_rows);
     let shown = tree_top as f64..(tree_top + tree_rows as usize) as f64;
     scroll_thumb(
@@ -91,6 +91,7 @@ pub(super) fn draw_tree(
         };
         let row = AgentRow {
             agent,
+            target: app.projection.target_suffix(&agent.id),
             state: app.agent_status(agent),
             timing: app.projection.timing(agent, &app.snapshot),
             stats: &agent_stats[index],
@@ -122,7 +123,7 @@ fn tree_header(
     let mut modes: Vec<(&skyhook_display::config::mode::ModeName, usize)> = Vec::new();
     for mode in (agents.iter())
         .filter(|agent| !agent.terminal())
-        .filter_map(|agent| agent.outline.mode.as_ref())
+        .filter_map(|agent| app.projection.outline(&agent.id)?.mode.as_ref())
     {
         match modes.iter_mut().find(|(seen, _)| *seen == mode) {
             Some((_, count)) => *count += 1,
@@ -184,6 +185,8 @@ pub(super) fn agent_stats(app: &App, agent: &model::AgentInfo) -> [String; 4] {
 /// One agent in a tree or agents menu row.
 pub(super) struct AgentRow<'a> {
     pub(super) agent: &'a model::AgentInfo,
+    /// The target it runs on, as its name is followed by it.
+    pub(super) target: String,
     pub(super) state: model::AgentDisplayState,
     /// How long the agent has been at it, counting while live.
     pub(super) timing: format::Timing,
@@ -209,6 +212,7 @@ pub(super) fn draw_agent_row(
 ) -> u16 {
     let AgentRow {
         agent,
+        target,
         state,
         stats,
         marker,
@@ -220,7 +224,7 @@ pub(super) fn draw_agent_row(
     let indent = columns.plane.indent(agent, rect.width);
     let name_width = columns.identity_width.saturating_sub(indent);
     let available = name_width.saturating_sub((marker.width() + symbol.width() + 1) as u16);
-    let target = format::clean(&model::target_suffix(&agent.outline.target));
+    let target = format::clean(&target);
     let target_width = (target.width() as u16).min(available / 2);
     // Selection only changes the neutral surface, not the independent
     // identity, target, and state roles.

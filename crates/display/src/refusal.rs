@@ -37,6 +37,9 @@ pub enum Refusal {
     Undecodable(String),
     #[error("The connection has no such viewer")]
     NoViewer,
+    /// A read of a job's output starts past what the session holds of a field.
+    #[error(transparent)]
+    Unheld(crate::job::output::Unheld),
     #[error("the host answered another chore than the one asked")]
     Unasked,
     #[error("No {product} session in the {place} place is offered here")]
@@ -66,6 +69,8 @@ pub enum Refusal {
     UnknownModel(ModelRef),
     #[error("unknown mode `{0}`")]
     UnknownMode(ModeName),
+    #[error("unknown delegation `{0}`")]
+    UnknownDelegation(crate::config::delegation::DelegationName),
     /// A launch whose root would lack what its product cannot run without.
     #[error(transparent)]
     Required(Required),
@@ -81,6 +86,16 @@ pub enum Refusal {
     Unswitched,
     #[error("View refresh timed out")]
     RefreshTimedOut,
+    /// A [`SavePiece`](crate::SavePiece) naming none of its viewer's saves in progress: its
+    /// pieces stopped, or it ended.
+    #[error("The save is no longer in progress: save the file again")]
+    NoSave,
+    #[error("This message has already been taken or removed from the queue")]
+    RowTaken,
+    #[error("This message is already being edited")]
+    RowEditing,
+    #[error("This viewer no longer holds the edit")]
+    NoEdit,
     /// Whether another account has the session or nobody does is not told.
     #[error("You have no session {0}")]
     NotYours(SessionId),
@@ -105,7 +120,7 @@ pub enum Refusal {
     Offline(MachineName),
     #[error("Your sign-in has ended: sign in again")]
     SignedOut,
-    #[error("This command line's key was revoked: register it again")]
+    #[error("The key this command line connects with was revoked")]
     KeyRevoked,
     #[error(
         "Sign `{0}` in here with a device code: a browser sign-in can only be started from a \
@@ -166,6 +181,11 @@ mod tests {
             Refusal::Unsent(16 << 20),
             Refusal::Unreplied(16 << 20),
             Refusal::NoViewer,
+            Refusal::Unheld(crate::job::output::Unheld {
+                field: "/result/stdout".parse().unwrap(),
+                target: "build".parse().unwrap(),
+                bytes: 6_000_000,
+            }),
             Refusal::Unasked,
             Refusal::NotOffered {
                 product: product.clone(),
@@ -191,6 +211,7 @@ mod tests {
             Refusal::Misfit,
             Refusal::Unswitched,
             Refusal::RefreshTimedOut,
+            Refusal::NoSave,
             Refusal::NotYours(session),
             Refusal::NoTerminal,
             Refusal::RootedElsewhere {
@@ -225,6 +246,7 @@ The connection to the session's server ended
 The message is larger than the 16 MiB a connection carries: send fewer or smaller attachments
 The reply is larger than the 16 MiB a connection carries: ask for less of it at once
 The connection has no such viewer
+The rest of /result/stdout (6000000 bytes in all) is kept on `build`, which a viewer does not reach
 the host answered another chore than the one asked
 No skyhook session in the scratch place is offered here
 No skyhook sessions are offered here
@@ -240,6 +262,7 @@ The prompt was already answered or withdrawn
 The prompt asks for another kind of answer
 This session's approval mode cannot be switched
 View refresh timed out
+The save is no longer in progress: save the file again
 You have no session 01010101010101010101010101010101
 No terminal roots this session
 Session 01010101010101010101010101010101 is rooted in /work on another command line or directory: resume it from the command line that ran it, in that directory
@@ -247,7 +270,7 @@ Session 01010101010101010101010101010101 is in the own place, which is not opene
 You may use no machine 5
 The machine `gpu` is offline: open a session on it once its daemon is connected
 Your sign-in has ended: sign in again
-This command line's key was revoked: register it again
+The key this command line connects with was revoked
 Your configuration is refused:
 user: `limit`: too many
 The server could not read or keep its sessions; try again

@@ -2,11 +2,11 @@
 
 use super::SessionRuntime;
 use crate::tool::executor::ToolExecutor;
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::provider::protocol::{ToolCall, ToolResult};
 use skyhook_display::session::{Message, MessageSeq, SessionEvent};
 use skyhook_display::tool::policy::CapabilitySet;
-use skyhook_worker::job::JobId;
 
 /// A model call between its job's publication and its result.
 pub(super) enum CreatedCall {
@@ -21,7 +21,7 @@ pub(super) enum CreatedCall {
 
 impl CreatedCall {
     /// The job the call blocks on that its turn may move to the background.
-    pub(super) fn movable(&self) -> Option<skyhook_worker::job::JobId> {
+    pub(super) fn movable(&self) -> Option<skyhook_base::job::JobId> {
         match self {
             Self::Created { created, .. } => created.movable().then(|| created.job()),
             Self::Settled(_) => None,
@@ -83,33 +83,16 @@ pub(super) fn unrun_results<'a>(
 ) -> Vec<(AgentId, SessionEvent)> {
     calls
         .map(|(agent, origin, name)| {
-            let failure = skyhook_display::job::JobView::failure(error.into(), None, false);
-            let output = crate::tool::ToolOutput::new(failure.into_value());
-            let message = Message::Tool(failed_tool_result(origin.call_id, name.into(), output));
+            let message = Message::Tool(unrun_result(origin.call_id, name.into(), error));
             (agent.clone(), SessionEvent::MessageCommitted { message })
         })
         .collect()
 }
 
-/// The result of a foreground delegation a restart kept as the released job `job`:
-/// not a failure; the retained child resumes on continue or owner input and reports
-/// as a job event.
-pub(super) fn released_result(
-    call_id: &str,
-    name: &str,
-    job: &skyhook_display::job::JobEnvelope,
-) -> SessionEvent {
-    let view = job.released_view(skyhook_display::job::Release::Restarted);
-    let result = ToolResult {
-        call_id: call_id.into(),
-        name: name.into(),
-        result: view.into_value(),
-        images: Vec::new(),
-        is_error: false,
-    };
-    SessionEvent::MessageCommitted {
-        message: Message::Tool(result),
-    }
+fn unrun_result(call_id: String, name: String, error: &str) -> ToolResult {
+    let failure = skyhook_display::job::JobView::failure(error.into(), None, false);
+    let output = crate::tool::ToolOutput::new(failure.into_value());
+    failed_tool_result(call_id, name, output)
 }
 
 /// A failed call's result, reported by no job.
@@ -128,6 +111,82 @@ pub(super) fn failed_tool_result(
 }
 
 impl SessionRuntime {
+    /// Close unanswered calls without dispatch. Render a saved diagnostic for
+    /// the agent that made the call, before applying any new root settings.
+    pub(super) async fn recover_calls(
+        &self,
+    ) -> Result<Vec<(AgentId, SessionEvent)>, super::HarnessError> {
+        use crate::job::Recovered;
+        use skyhook_tools::diagnostic::DiagnosticViewer;
+        use std::collections::hash_map::Entry;
+        let calls = self.store.read(|state| {
+            state
+                .requests
+                .unanswered()
+                .map(|(agent, origin, name)| {
+                    let recovered = state.jobs.recover(&origin);
+                    (agent.clone(), origin.call_id, name.to_owned(), recovered)
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut answers = Vec::with_capacity(calls.len());
+        let mut viewers = std::collections::HashMap::new();
+        for (agent, call_id, name, recovered) in calls {
+            let result = match recovered {
+                Recovered::Interrupted => unrun_result(
+                    call_id,
+                    name,
+                    "interrupted while the session was not running",
+                ),
+                Recovered::Retained(id) => {
+                    let job = self.jobs.snapshot(id).await?;
+                    let view = job.released_view(skyhook_display::job::Release::Restarted);
+                    ToolResult {
+                        call_id,
+                        name,
+                        result: view.into_value(),
+                        images: Vec::new(),
+                        is_error: false,
+                    }
+                }
+                Recovered::Saved(id) => {
+                    let job = self.jobs.snapshot(id).await?;
+                    let (targets, location) = match viewers.entry(agent.clone()) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let recorded = self.store.contract(&agent).await?.ok_or_else(|| {
+                                super::HarnessError::NoRecordedModel(agent.clone())
+                            })?;
+                            entry.insert((
+                                recorded.capabilities.target_view(),
+                                recorded.journaled.contract.location,
+                            ))
+                        }
+                    };
+                    let viewer = DiagnosticViewer::new(*targets, location);
+                    let result = self
+                        .jobs
+                        .response(&job, viewer)
+                        .await
+                        .unwrap_or_else(|error| {
+                            let view = crate::job::unpresentable_view(&job, viewer, &error);
+                            view.into_value()
+                        });
+                    ToolResult {
+                        call_id,
+                        name,
+                        result,
+                        images: job.images,
+                        is_error: job.state != skyhook_display::job::JobState::Completed,
+                    }
+                }
+            };
+            let message = Message::Tool(result);
+            answers.push((agent, SessionEvent::MessageCommitted { message }));
+        }
+        Ok(answers)
+    }
+
     /// Plan a response's calls concurrently, then publish their jobs in call
     /// order in one commit before any runs, so a `wait` among them sees its
     /// siblings as outstanding work from the start. A call that fails planning

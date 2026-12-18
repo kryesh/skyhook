@@ -519,7 +519,8 @@ pub(crate) mod tests {
         let (mut usage, mut ended, mut behind) = (Usage::default(), None, false);
         for (step, event) in (1..).zip(events) {
             assert!(ended.is_none(), "event after End: {event:?}");
-            skyhook_display::session::stream(&mut held.responses, key.clone(), event.clone());
+            let responses = &mut held.responses;
+            skyhook_display::session::stream(responses, key.clone(), event.clone(), step);
             let end = matches!(event, ResponseEvent::End(_));
             for (stride, (viewer, sent)) in (1..).zip(&mut viewers) {
                 let lossy = stride == 4;
@@ -547,7 +548,7 @@ pub(crate) mod tests {
             }
             // Keep what streamed, not the authoritative view the end supplies.
             let streamed = live.blocks().to_vec();
-            match std::mem::take(&mut live).push(event) {
+            match std::mem::take(&mut live).push(event, step) {
                 Step::Open(open) => live = open,
                 Step::Ended { completion, .. } => {
                     ended = Some(Reduced {

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Publish only freshly built documentation. Usage: pages-publish.sh [remote [branch]]
-# Requires installed just/mdbook and a configured Git identity. No tool installation.
+# Requires installed just and Trunk and a configured Git identity; Trunk fetches the wasm-bindgen
+# and wasm-opt it pins into its own cache where it holds none. Installs no other tool.
 set -euo pipefail
 
 fail() { printf 'pages-publish: %s\n' "$*" >&2; exit 1; }
@@ -30,9 +31,11 @@ require_clean() {
 
 # Ignored local files are allowed, but must never become publication inputs.
 # Build only committed sources in a fresh detached worktree; neither ignored
-# docs/src assets nor stale live docs/book output are copied into that worktree.
+# docs/src assets nor a stale live target/docs-site are copied into that worktree.
 require_clean
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/skyhook-pages.XXXXXXXX")
+# The source is built in a worktree under this checkout's target/, which builds into its own.
+mkdir -p "$root/target"
+scratch=$(mktemp -d "$root/target/skyhook-pages.XXXXXXXX")
 source_worktree="$scratch/source"
 worktree="$scratch/output"
 # Unique private ref: do not alter local branches or remote-tracking refs.
@@ -66,10 +69,10 @@ git worktree add --detach "$source_worktree" "$source_sha"
     just --justfile "$source_worktree/justfile" --working-directory "$source_worktree" pages-build
 )
 require_clean
-book="$source_worktree/docs/book"
-[[ -d $book && ! -L $book && -s $book/index.html ]] || fail 'expected a nonempty docs/book/index.html'
-[[ ! -e $book/.git && ! -L $book/.git ]] || fail 'book output must not contain .git'
-[[ -f $book/.nojekyll ]] || fail 'pages-build did not create .nojekyll'
+site="$source_worktree/target/docs-site"
+[[ -d $site && ! -L $site && -s $site/index.html ]] || fail 'expected a nonempty target/docs-site/index.html'
+[[ ! -e $site/.git && ! -L $site/.git ]] || fail 'site output must not contain .git'
+[[ -f $site/.nojekyll ]] || fail 'pages-build did not create .nojekyll'
 
 # No remote inspection, fetch, or push occurs until the isolated build succeeds.
 base=''
@@ -79,7 +82,7 @@ if git ls-remote --exit-code --heads "$remote" "refs/heads/$branch" >"$scratch/r
     # Branch names alone cannot distinguish source from generated output (the
     # caller may be on a feature branch or detached HEAD). Never append a Pages
     # commit to a destination that still contains this project's source files.
-    for indicator in Cargo.toml justfile docs/book.toml; do
+    for indicator in Cargo.toml justfile; do
         if git cat-file -e "$base:$indicator" 2>/dev/null; then
             fail "refusing to publish over source-containing destination $remote/$branch ($indicator)"
         fi
@@ -95,7 +98,7 @@ git worktree add --detach "$worktree" "${base:-$source_sha}"
 # Mirror the artifact, including dotfiles and deletions, but preserve the worktree
 # administration file. No rsync dependency and no changes to the source checkout.
 find "$worktree" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf -- {} +
-cp -a "$book/." "$worktree/"
+cp -a "$site/." "$worktree/"
 git -C "$worktree" add --all --force
 new_tree=$(git -C "$worktree" write-tree)
 if [[ -n $base && $new_tree == "$(git rev-parse "$base^{tree}")" ]]; then

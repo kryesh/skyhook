@@ -5,16 +5,16 @@ use super::*;
 /// Candidate `$c` owes a review: it starts within the scope, and no assessment stands, or it is
 /// assessed at or above the threshold with no verdict standing; or a result recorded since
 /// outside its review proposes another. One assessed below the threshold needs no verdict.
+/// In a WHERE clause SQLite can skip the expensive verdict check in that case.
 macro_rules! review_owed {
     ($c:expr) => {
         concat!(
             "(NOT ",
             $crate::store::work::scope::candidate_outside!($c),
-            " AND (SELECT NOT vk.assessed_current OR vk.assessment_proposed IS NOT NULL OR \
-             (vk.shortlisted AND (NOT vk.reviewed_current OR vk.verdict_proposed IS NOT NULL)) \
-             FROM candidate_core vk WHERE vk.candidate=",
+            " AND EXISTS (SELECT 1 FROM candidate_core vk WHERE vk.candidate=",
             $c,
-            "))"
+            " AND (NOT vk.assessed_current OR vk.assessment_proposed IS NOT NULL OR \
+             (vk.shortlisted AND (NOT vk.reviewed_current OR vk.verdict_proposed IS NOT NULL)))))"
         )
     };
 }
@@ -211,54 +211,29 @@ pub(super) const REVIEW: Sql = phase_sql!(
      candidate_root r ON r.root=h.root WHERE h.candidate IN (SELECT value FROM json_each(?1))"
 );
 
+/// A settling look at a premise candidate `$c`'s chain rests on is pending.
+macro_rules! settling {
+    ($c:expr) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM (",
+            chain_premises!($c),
+            ") tp WHERE ",
+            settle_pending!("tp.premise"),
+            ")"
+        )
+    };
+}
+pub(super) use settling;
+
 /// Ready once no settling look at a premise its chain rests on is pending.
 pub(super) const TEST: Sql = phase_sql!(
     "test",
     "candidate",
     test_owed!("n.id"),
-    concat!(
-        "NOT EXISTS (SELECT 1 FROM (",
-        chain_premises!("n.id"),
-        ") tp WHERE ",
-        settle_pending!("tp.premise"),
-        ")"
-    ),
+    concat!("NOT ", settling!("n.id")),
     "NULL",
     "NULL"
 );
-
-/// The blocking premise of candidate `$c` that a more severe unproven candidate is being tested
-/// for, as `bq.node`, with that candidate as `bo.candidate`, while no test of `$c` settles it:
-/// what [`premise_leads`] waits on.
-macro_rules! premise_lead {
-    ($c:expr, $select:literal) => {
-        concat!(
-            "(SELECT ",
-            $select,
-            " FROM (",
-            chain_premises!($c),
-            ") cp JOIN premise_standing bq ON bq.node=cp.premise JOIN candidate_core bo ON \
-             bo.candidate IN (",
-            $crate::store::ledger::facts::premise_candidates!("bq.node"),
-            ") WHERE NOT ",
-            settled!($c),
-            " AND bq.status='undecided' AND ",
-            settle_owed!("bq.node"),
-            " AND NOT ",
-            unexhausted!("settle", "bq.node"),
-            " AND bo.candidate!=",
-            $c,
-            " AND ",
-            unproven!("bo"),
-            " AND (bo.rank,-bo.candidate)>(SELECT bk.rank,-bc.candidate FROM candidate_result bc \
-             JOIN severity_kind bk ON bk.name=bc.severity WHERE bc.candidate=",
-            $c,
-            ") AND ",
-            unexhausted!("test", "bo.candidate"),
-            " ORDER BY bo.rank DESC,bo.candidate LIMIT 1)"
-        )
-    };
-}
 
 /// For each of the candidates bound as `?1`: the demonstrated member of its root group that
 /// notes it, the member its group's test goes to first while it contends for one ([`leads`]),
@@ -266,15 +241,41 @@ macro_rules! premise_lead {
 /// while no test of its own settles it ([`premise_leads`]).
 const BEHIND: &str = concat!(
     relations!("SELECT value FROM json_each(?1)"),
-    "SELECT j.value,(SELECT (SELECT o.candidate ",
-    crate::store::ledger::facts::noted!(members),
-    " ORDER BY d.rank DESC,o.candidate LIMIT 1) FROM candidate_state s WHERE s.candidate=j.value \
-     AND s.state='noted'),(SELECT ll.candidate FROM contender lv JOIN contender ll ON \
-     ll.root=lv.root AND ll.place=1 WHERE lv.candidate=j.value AND lv.place>1),",
-    premise_lead!("j.value", "bo.candidate"),
-    ",",
-    premise_lead!("j.value", "bq.node"),
-    " FROM json_each(?1) j"
+    // Read each shared premise once. Drive the join back to the displayed candidates from
+    // the possible tests, so only premises with a test need the costly settle check.
+    ",premise_tests AS MATERIALIZED (SELECT bq.node,bo.candidate,bo.rank FROM premise_standing \
+     bq JOIN candidate_core bo ON bo.candidate IN (",
+    crate::store::ledger::facts::premise_candidates!("bq.node"),
+    ") WHERE bq.node IN (",
+    chain_premises!(in "SELECT value FROM json_each(?1)"),
+    ") AND bq.status='undecided' AND NOT ",
+    unexhausted!("settle", "bq.node"),
+    " AND ",
+    unproven!("bo"),
+    " AND ",
+    unexhausted!("test", "bo.candidate"),
+    // Keep the lead and premise together. When the same lead covers several premises,
+    // preserve the ascending id order of chain_premises' UNION.
+    "),waiting AS (SELECT bc.candidate,p.candidate AS lead,p.node,row_number() OVER \
+     (PARTITION BY bc.candidate ORDER BY p.rank DESC,p.candidate,p.node) AS place FROM \
+     premise_tests p CROSS JOIN candidate_result bc ON bc.candidate IN (",
+    crate::store::ledger::facts::premise_candidates!("p.node"),
+    ") JOIN severity_kind bk ON bk.name=bc.severity WHERE bc.candidate IN (SELECT value FROM \
+     json_each(?1)) AND ",
+    settle_owed!("p.node"),
+    " AND NOT ",
+    settled!("bc.candidate"),
+    " AND p.candidate!=bc.candidate AND (p.rank,-p.candidate)>(bk.rank,-bc.candidate)) ",
+    // A noted candidate still has an upheld verdict, so both members are in upheld.
+    // Check its state only if another member demonstrated the group.
+    "SELECT j.value,(SELECT d.candidate FROM upheld r JOIN upheld d ON d.root=r.root \
+     WHERE r.candidate=j.value AND d.demonstrated AND d.candidate!=r.candidate AND EXISTS \
+     (SELECT 1 FROM candidate_core s WHERE s.candidate=r.candidate AND ",
+    crate::store::ledger::facts::state!("ifnull(d.rank>=s.rank,0)"),
+    "='noted') ORDER BY d.rank DESC,d.candidate LIMIT 1),(SELECT ll.candidate FROM contender \
+     lv JOIN contender ll ON ll.root=lv.root AND ll.place=1 WHERE lv.candidate=j.value AND \
+     lv.place>1),w.lead,w.node FROM json_each(?1) j LEFT JOIN waiting w ON w.candidate=j.value \
+     AND w.place=1"
 );
 
 /// Which other candidate each of `candidates` waits behind, and why; none for the rest.
@@ -677,7 +678,16 @@ mod tests {
         store.relink(&actor, &[rests(code)], &[]).unwrap();
         unproven();
         assert_eq!(owed(), 0, "its settle comes first");
-        exhaust(&store, &Begin::Settle(Listed::of([code])));
+        let settle = Begin::Settle(Listed::of([code]));
+        let (_, first, _) = begun(&store, &settle);
+        end_job(&store, first);
+        let (_, second, _) = begun(&store, &settle);
+        let prior = store.run_facts().unwrap();
+        assert_eq!(prior.summary.owed(Phase::Test), 0);
+        end_job(&store, second);
+        let next = store.refresh_facts(&prior).unwrap();
+        assert_eq!(next.summary.exhausted(Phase::Settle), 1);
+        assert_eq!(next.summary.owed(Phase::Test), 1);
         assert_eq!(tested(), [NodeId::from(severe)]);
         exhaust(&store, &Begin::Test(Listed::of([severe])));
         assert_eq!(tested(), [NodeId::from(lesser)]);
@@ -728,10 +738,10 @@ mod tests {
     }
 
     /// A candidate held only by a deployment premise the user left open is reviewed, and left
-    /// unproven on it leads its group's test as a validated one would; once demonstrated it
-    /// stands conditional, noting the group's less severe validated scenarios, and is reported.
-    /// The user's later answer sends it back to review: failing, it leaves the report, and
-    /// validated it owes a test of its own.
+    /// unproven on it stands conditional and confirmed before any test, leading its group's
+    /// test as a validated one would; once demonstrated it notes the group's less severe
+    /// validated scenarios, and is reported. The user's later answer sends it back to review:
+    /// failing, it leaves the report, and validated it owes a test of its own.
     #[test]
     fn a_candidate_held_only_by_a_premise_left_open_is_tested_and_reported_conditional() {
         let (_session, store, actor) = fixture();
@@ -767,6 +777,13 @@ mod tests {
             "released"
         );
         verdict(&store, severe, Verdict::Unproven);
+        let NodeView::Candidate(view) = store.node(severe.into()).unwrap() else {
+            panic!("a candidate")
+        };
+        assert_eq!(
+            (view.status, view.confidence),
+            (Status::Conditional, Some(ConfidenceTier::Confirmed))
+        );
         assert_eq!(queued(&store, Phase::Test), [NodeId::from(severe)]);
         test(&store, &actor, severe, TestResult::Confirmed);
         assert_eq!(

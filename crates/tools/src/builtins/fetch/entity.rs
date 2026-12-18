@@ -20,18 +20,14 @@ pub(super) struct ResponseEntity {
 
 impl ResponseEntity {
     pub(super) fn new(bytes: Vec<u8>, content_type: Option<&str>, format: ResponseFormat) -> Self {
-        let mut parts = content_type.unwrap_or_default().split(';');
-        let mime = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
-        // Keep the first charset parameter, including an unknown label: a later
-        // parameter must not override it.
-        let http_encoding = parts
-            .find_map(|parameter| {
-                let (name, value) = parameter.split_once('=')?;
-                name.trim()
-                    .eq_ignore_ascii_case("charset")
-                    .then(|| value.trim().trim_matches(|ch| ch == '\'' || ch == '"'))
-            })
-            .and_then(|label| Encoding::for_label(label.as_bytes()));
+        let content_type = content_type.unwrap_or_default();
+        let mime = content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let http_encoding = charset(content_type);
         let declared = matches!(mime.as_str(), "text/html" | "application/xhtml+xml");
         // The opening as text, under a BOM's encoding, else the HTTP charset's: any
         // other the meta charset can name reads markup and control bytes alike.
@@ -47,7 +43,7 @@ impl ResponseEntity {
             .or(http_encoding)
             .or_else(|| {
                 (declared || class == ContentClass::Html)
-                    .then(|| html_encoding(&bytes))
+                    .then(|| html_encoding(&head))
                     .flatten()
             })
             .unwrap_or(UTF_8);
@@ -177,27 +173,33 @@ fn sniff_html(head: &str) -> bool {
         })
 }
 
-// Encoding names are ASCII. Scan only initial meta tags, not arbitrary page
-// text/scripts, for the common HTML5 charset and http-equiv charset forms.
-fn html_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
-    let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
-    for fragment in prefix.split("<meta").skip(1) {
-        let tag = fragment.split('>').next().unwrap_or_default();
-        let Some((_, tail)) = tag.split_once("charset") else {
-            continue;
-        };
-        let Some(tail) = tail.trim_start().strip_prefix('=') else {
-            continue;
-        };
-        let label = tail.trim_start().trim_start_matches(['\'', '"']);
-        let label = label
-            .split(['\'', '"', ' ', '\t', '\r', '\n', ';', '/'])
-            .next()?;
-        if let Some(encoding) = Encoding::for_label(label.as_bytes()) {
-            return Some(encoding);
-        }
+/// Keep the first charset parameter, even if its label is unknown.
+fn charset(content_type: &str) -> Option<&'static Encoding> {
+    let label = content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches(['\'', '"']))
+    })?;
+    Encoding::for_label(label.as_bytes())
+}
+
+/// Read actual meta elements in the initial 1024 bytes, not markup inside
+/// comments, scripts or attribute values. `head` is already ASCII-lowercased.
+fn html_encoding(head: &str) -> Option<&'static Encoding> {
+    if !head.contains("<meta") {
+        return None;
     }
-    None
+    let document = dom_query::Document::from(head);
+    document.select("meta").nodes().iter().find_map(|meta| {
+        if let Some(label) = meta.attr("charset") {
+            return Encoding::for_label(label.as_bytes());
+        }
+        if meta.attr("http-equiv")?.as_ref() == "content-type" {
+            return charset(&meta.attr("content")?);
+        }
+        None
+    })
 }
 
 #[cfg(test)]
@@ -281,6 +283,21 @@ pub(super) mod tests {
         for (bytes, content_type, expected) in [
             (html, "text/html", latin),
             (http_equiv, "text/html", latin),
+            (
+                b"<!-- <meta charset=windows-1252> --><p>caf\xe9",
+                "text/html",
+                replaced,
+            ),
+            (
+                b"<!-- <meta charset=utf-8> --><META CHARSET='windows-1252'><p>caf\xe9",
+                "text/html",
+                latin,
+            ),
+            (
+                b"<script>'<meta charset=windows-1252>'</script>caf\xe9",
+                "text/html",
+                replaced,
+            ),
             // HTTP overrides HTML meta; a BOM overrides both HTTP and meta.
             (html, "text/html; charset=utf-8", replaced),
             (&bom_html, "text/html; charset=windows-1252", replaced),

@@ -5,6 +5,7 @@ use super::painting::{fill, r, render_line, scroll_thumb, spinner};
 use crate::tui::app::Shown;
 use crate::tui::app::{App, Hit};
 use crate::tui::format;
+use crate::tui::format::Clock;
 use crate::tui::model;
 use crate::tui::theme::theme;
 use crate::tui::viewport::Viewport;
@@ -14,17 +15,74 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use skyhook_display::product::page::{
-    Align, Block, Cell, Detail, Disclosed, Fact, Page, Panel, Section, Stage, StageState, Toggle,
-    Tone, Weight,
+    Align, Block, Cell, Detail, Disclosed, Fact, FactValue, Moment, Page, Panel, PanelRow, Section,
+    Stage, StageState, Toggle, Tone, Weight,
 };
+use std::cell::OnceCell;
+use std::rc::Rc;
 use unicode_width::UnicodeWidthStr;
 
-/// One laid-out row, what clicking it opens, and which of its spans are spinners: the
-/// row is laid out once and only those spans change as the spinner turns.
-pub(crate) struct PageLine {
-    pub line: Line<'static>,
-    pub toggle: Option<Toggle>,
-    pub spinners: Vec<usize>,
+/// One laid-out row, what clicking it opens, and which of its spans are painted as they
+/// are drawn: the row is laid out once and only those spans change, as a spinner turns
+/// or a clock moves.
+struct PageLine {
+    text: Text,
+    toggle: Option<Toggle>,
+    painted: Vec<(usize, Painted)>,
+}
+
+/// A record always occupies one row above its details. Measure all columns for
+/// stable alignment, but only format the cells once their row comes on screen.
+enum Text {
+    Ready(Line<'static>),
+    Record {
+        block: usize,
+        index: usize,
+        opened: bool,
+        widths: Rc<[Option<usize>]>,
+        line: OnceCell<Line<'static>>,
+    },
+}
+
+impl Text {
+    fn line(&self, page: &Page, width: usize) -> &Line<'static> {
+        match self {
+            Self::Ready(line) => line,
+            Self::Record {
+                block,
+                index,
+                opened,
+                widths,
+                line,
+            } => line.get_or_init(|| {
+                let Block::Section(section) = &page.blocks[*block] else {
+                    unreachable!("layout belongs to this page")
+                };
+                let record = &section.records[*index];
+                let glyph = model::Disclosure::new(*opened).glyph();
+                let mut spans = vec![Span::raw(" ".repeat(RECORD_INDENT)), muted(glyph)];
+                spans.extend(record_row(section, widths, record.cells.iter().map(span)));
+                clipped(Line::from(spans), width)
+            }),
+        }
+    }
+}
+
+/// A span painted as it is drawn.
+#[derive(Clone, Copy)]
+enum Painted {
+    Spinner,
+    /// How long ago the moment was, by the paint clock.
+    Ago(Moment),
+}
+
+impl Painted {
+    fn text(self, tick: usize, now: Clock) -> String {
+        match self {
+            Self::Spinner => spinner(tick).to_owned(),
+            Self::Ago(at) => at.ago(now.millis()),
+        }
+    }
 }
 
 const GAP: usize = 1;
@@ -34,6 +92,8 @@ const STAGE_SEPARATOR: &str = " ── ";
 const METER_MIN: usize = 8;
 /// Indents of records under their section and of detail under its record.
 const RECORD_INDENT: usize = 2;
+/// How far a panel row's label sits in for each level of its depth.
+const DEPTH_INDENT: usize = 2;
 const DETAIL_INDENT: usize = 6;
 /// The narrowest values keep beside their labels.
 const DETAIL_VALUE_MIN: usize = 16;
@@ -73,16 +133,9 @@ fn plain(line: Line<'static>) -> PageLine {
 
 fn toggled(line: Line<'static>, toggle: Option<Toggle>) -> PageLine {
     PageLine {
-        line,
+        text: Text::Ready(line),
         toggle,
-        spinners: Vec::new(),
-    }
-}
-
-impl PageLine {
-    /// A message shown in place of a page.
-    pub(crate) fn text(text: String) -> Self {
-        plain(Line::from(format::clean(&text)))
+        painted: Vec::new(),
     }
 }
 
@@ -90,78 +143,94 @@ impl PageLine {
 fn lay_out(page: &Page, open: &Disclosed, width: usize) -> Vec<PageLine> {
     let mut lines = Vec::new();
     let mut previous: Option<&Block> = None;
-    for block in &page.blocks {
+    for (index, block) in page.blocks.iter().enumerate() {
         // Blocks of one kind run on; a different kind starts after a blank row.
         let kind = std::mem::discriminant(block);
         if previous.is_some_and(|previous| std::mem::discriminant(previous) != kind) {
             lines.push(plain(Line::default()));
         }
         match block {
-            Block::Facts(facts) => lines.extend(flow(
-                facts.iter().map(|f| (fact(f), None)),
-                SEPARATOR,
-                width,
-            )),
+            Block::Facts(facts) => lines.extend(flow(facts.iter().map(fact), SEPARATOR, width)),
             Block::Pipeline(stages) => {
                 lines.extend(flow(stages.iter().map(stage), STAGE_SEPARATOR, width))
             }
             Block::Panels(panels) => lines.extend(panel_rows(panels, width)),
-            Block::Section(section) => lines.extend(section_rows(section, open, width)),
+            Block::Section(section) => lines.extend(section_rows(index, section, open, width)),
         }
         previous = Some(block);
     }
     lines
 }
 
-fn fact(fact: &Fact) -> Vec<Span<'static>> {
-    vec![muted(format!("{} ", fact.label)), span(&fact.value)]
+/// A fact's spans, and the one painted with how long ago its moment was.
+fn fact(fact: &Fact) -> (Vec<Span<'static>>, Option<(usize, Painted)>) {
+    let label = muted(format!("{} ", fact.label));
+    match fact.value {
+        FactValue::Cell(ref cell) => (vec![label, span(cell)], None),
+        FactValue::Since(at) => {
+            let ago = Painted::Ago(at);
+            let spans = vec![
+                label,
+                span(&Cell::from(format!("{} ", at.clock(&chrono::Local)))),
+                span(&Cell::from(ago.text(0, Clock::now()))),
+            ];
+            (spans, Some((2, ago)))
+        }
+    }
 }
 
 /// A stage's spans, and which of them is a running spinner.
-fn stage(stage: &Stage) -> (Vec<Span<'static>>, Option<usize>) {
+fn stage(stage: &Stage) -> (Vec<Span<'static>>, Option<(usize, Painted)>) {
     let (glyph, tone, label) = match stage.state {
         StageState::Done => ("✓", Tone::Success, Tone::Normal),
         StageState::Active => (spinner(0), Tone::Accent, Tone::Normal),
         StageState::Waiting => ("◷", Tone::Accent, Tone::Normal),
         StageState::Pending => ("·", Tone::Muted, Tone::Muted),
+        StageState::Incomplete => ("!", Tone::Warning, Tone::Warning),
     };
     let mut spans = vec![
         Span::styled(format!("{} {}", stage.label, stage.value), style(label)),
         Span::raw(" "),
     ];
     spans.push(Span::styled(glyph, style(tone)));
-    let spinner = (stage.state == StageState::Active).then(|| spans.len() - 1);
+    let spinner = (stage.state == StageState::Active).then(|| (spans.len() - 1, Painted::Spinner));
     (spans, spinner)
 }
 
 /// Groups of spans joined by `separator`, a group never split across rows, each with
-/// the span of it that is a spinner.
+/// the span of it that is painted as it is drawn.
 fn flow(
-    groups: impl Iterator<Item = (Vec<Span<'static>>, Option<usize>)>,
+    groups: impl Iterator<Item = (Vec<Span<'static>>, Option<(usize, Painted)>)>,
     separator: &str,
     width: usize,
 ) -> Vec<PageLine> {
     let mut lines = Vec::new();
-    let mut line = plain(Line::default());
-    for (group, spinner) in groups {
+    let mut line = Line::default();
+    let mut painted = Vec::new();
+    let finish = |line, painted| PageLine {
+        text: Text::Ready(clipped(line, width)),
+        toggle: None,
+        painted,
+    };
+    for (group, paint) in groups {
         let group = Line::from(group);
-        let joined = line.line.width() + separator.width() + group.width();
-        if !line.line.spans.is_empty() && joined > width {
-            lines.push(std::mem::replace(&mut line, plain(Line::default())));
+        let joined = line.width() + separator.width() + group.width();
+        if !line.spans.is_empty() && joined > width {
+            lines.push(finish(
+                std::mem::take(&mut line),
+                std::mem::take(&mut painted),
+            ));
         }
-        if !line.line.spans.is_empty() {
-            line.line.spans.push(muted(separator));
+        if !line.spans.is_empty() {
+            line.spans.push(muted(separator));
         }
-        if let Some(index) = spinner {
-            line.spinners.push(line.line.spans.len() + index);
+        if let Some((index, paint)) = paint {
+            painted.push((line.spans.len() + index, paint));
         }
-        line.line.spans.extend(group.spans);
+        line.spans.extend(group.spans);
     }
-    if !line.line.spans.is_empty() {
-        lines.push(line);
-    }
-    for row in &mut lines {
-        row.line = clipped(std::mem::take(&mut row.line), width);
+    if !line.spans.is_empty() {
+        lines.push(finish(line, painted));
     }
     lines
 }
@@ -185,6 +254,25 @@ fn value_widths(panel: &Panel) -> Vec<usize> {
         .collect()
 }
 
+/// A panel row's label as it is drawn: indented by its depth.
+fn label(row: &PanelRow) -> String {
+    format!(
+        "{}{}",
+        " ".repeat(DEPTH_INDENT * usize::from(row.depth)),
+        row.label
+    )
+}
+
+/// A panel's title, and the total its rows are shares of after it.
+fn title(panel: &Panel) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        panel.title.clone(),
+        Style::default().fg(theme().ui.strong),
+    )];
+    spans.extend((panel.total).map(|total| muted(format!(" {total}"))));
+    Line::from(spans)
+}
+
 /// Border, padding and content: the narrowest box that shows a panel whole.
 fn panel_width(panel: &Panel) -> usize {
     let values = joined_width(&value_widths(panel), "  ");
@@ -194,9 +282,9 @@ fn panel_width(panel: &Panel) -> usize {
         } else {
             0
         };
-        row.label.width() + 2 + meter + values
+        label(row).width() + 2 + meter + values
     });
-    let title = panel.title.width() + 4;
+    let title = title(panel).width() + 4;
     rows.chain([title, values]).max().unwrap_or_default() + 4
 }
 
@@ -256,15 +344,14 @@ fn panel_box(panel: &Panel, width: usize) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(4);
     let widths = value_widths(panel);
     let values_width = joined_width(&widths, "  ");
-    let title = clipped(Line::from(panel.title.clone()), width.saturating_sub(5));
-    let top = vec![
-        muted("╭ "),
-        Span::styled(title.to_string(), Style::default().fg(theme().ui.strong)),
-        muted(format!(
-            " {}╮",
-            "─".repeat(width.saturating_sub(4 + title.width()))
-        )),
-    ];
+    let title = clipped(title(panel), width.saturating_sub(5));
+    let rule = muted(format!(
+        " {}╮",
+        "─".repeat(width.saturating_sub(4 + title.width()))
+    ));
+    let mut top = vec![muted("╭ ")];
+    top.extend(title.spans);
+    top.push(rule);
     let mut lines = vec![Line::from(top)];
     if !panel.columns.is_empty() {
         let headers: Vec<String> = (widths.iter().enumerate())
@@ -280,12 +367,13 @@ fn panel_box(panel: &Panel, width: usize) -> Vec<Line<'static>> {
         lines.push(boxed(Line::from(muted(header)), width));
     }
     // Labels share a column; bars end beside the values.
-    let labels = (panel.rows.iter().map(|row| row.label.width()))
+    let labels = (panel.rows.iter().map(|row| label(row).width()))
         .max()
         .unwrap_or_default();
     for row in &panel.rows {
-        let label = format!("{}{}", row.label, " ".repeat(labels - row.label.width()));
-        let mut spans = vec![Span::raw(label)];
+        let label = label(row);
+        let pad = " ".repeat(labels - label.width());
+        let mut spans = vec![Span::raw(label + &pad)];
         // The label column, a space, the bar or blank room, a space, then the values.
         let room = inner.saturating_sub(labels + values_width + 1);
         match row.meter {
@@ -333,7 +421,34 @@ fn bar(value: u64, total: u64, width: usize) -> String {
     " ".repeat(width.saturating_sub(used)) + lead + &"█".repeat(full)
 }
 
-fn section_rows(section: &Section, open: &Disclosed, width: usize) -> Vec<PageLine> {
+fn record_row(
+    section: &Section,
+    widths: &[Option<usize>],
+    cells: impl Iterator<Item = Span<'static>>,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (index, (cell, width)) in cells.zip(widths).enumerate() {
+        let Some(width) = width else { continue };
+        if !spans.is_empty() {
+            spans.push(Span::raw("  "));
+        }
+        let cell = clipped(Line::from(cell), *width);
+        let pad = Span::raw(" ".repeat(width - cell.width()));
+        match (section.columns.get(index)).map_or(Align::Left, |column| column.align) {
+            Align::Right => {
+                spans.push(pad);
+                spans.extend(cell.spans);
+            }
+            Align::Left => {
+                spans.extend(cell.spans);
+                spans.extend((index + 1 < widths.len()).then_some(pad));
+            }
+        }
+    }
+    spans
+}
+
+fn section_rows(block: usize, section: &Section, open: &Disclosed, width: usize) -> Vec<PageLine> {
     let opened = open.limit(&section.key).is_some();
     let mut header = vec![
         muted(model::Disclosure::new(opened).glyph()),
@@ -342,12 +457,14 @@ fn section_rows(section: &Section, open: &Disclosed, width: usize) -> Vec<PageLi
             Style::default().fg(theme().ui.strong),
         ),
     ];
-    let mut counts = section.total.to_string();
-    if let Some(summary) = &section.summary {
-        counts.push_str(SEPARATOR);
-        counts.push_str(summary);
+    match &section.summary {
+        Some(summary) => {
+            header.push(muted(format!(" ({}{SEPARATOR}", section.total)));
+            header.push(span(summary));
+            header.push(muted(")"));
+        }
+        None => header.push(muted(format!(" ({})", section.total))),
     }
-    header.push(muted(format!(" ({counts})")));
     // An open section's own rows, like an open record's detail, close it when clicked.
     let own = || Some(Toggle::Section(section.key.clone()));
     let mut lines = vec![toggled(clipped(Line::from(header), width), own())];
@@ -360,46 +477,27 @@ fn section_rows(section: &Section, open: &Disclosed, width: usize) -> Vec<PageLi
         return lines;
     }
     let indent = RECORD_INDENT + 2;
-    let widths = record_widths(section, width.saturating_sub(indent));
-    let row = |cells: Vec<Span<'static>>| {
-        let mut spans = Vec::new();
-        for (index, (cell, width)) in cells.into_iter().zip(&widths).enumerate() {
-            let Some(width) = width else { continue };
-            if !spans.is_empty() {
-                spans.push(Span::raw("  "));
-            }
-            let cell = clipped(Line::from(cell), *width);
-            let pad = Span::raw(" ".repeat(width - cell.width()));
-            match (section.columns.get(index)).map_or(Align::Left, |column| column.align) {
-                Align::Right => {
-                    spans.push(pad);
-                    spans.extend(cell.spans);
-                }
-                Align::Left => {
-                    spans.extend(cell.spans);
-                    spans.extend((index + 1 < widths.len()).then_some(pad));
-                }
-            }
-        }
-        spans
-    };
+    let widths: Rc<[_]> = record_widths(section, width.saturating_sub(indent)).into();
     let titles = section
         .columns
         .iter()
         .map(|column| muted(column.title.clone()));
     let mut heading = vec![Span::raw(" ".repeat(indent))];
-    heading.extend(row(titles.collect()));
+    heading.extend(record_row(section, &widths, titles));
     lines.push(toggled(Line::from(heading), own()));
-    for record in &section.records {
-        let opened = open.detail(&section.key, &record.key).is_some();
-        let glyph = model::Disclosure::new(opened).glyph();
-        let mut spans = vec![Span::raw(" ".repeat(RECORD_INDENT)), muted(glyph)];
-        spans.extend(row(record.cells.iter().map(span).collect()));
+    for (index, record) in section.records.iter().enumerate() {
         let toggle = Toggle::Record(section.key.clone(), record.key.clone());
-        lines.push(toggled(
-            clipped(Line::from(spans), width),
-            Some(toggle.clone()),
-        ));
+        lines.push(PageLine {
+            text: Text::Record {
+                block,
+                index,
+                opened: open.detail(&section.key, &record.key).is_some(),
+                widths: widths.clone(),
+                line: OnceCell::new(),
+            },
+            toggle: Some(toggle.clone()),
+            painted: Vec::new(),
+        });
         if let Some(detail) = &record.detail {
             lines.extend(detail_rows(&detail.lines, width, &toggle));
             if detail.more {
@@ -530,12 +628,35 @@ pub(crate) struct PageView {
 }
 
 impl PageView {
-    pub(crate) fn lines(&self) -> &[PageLine] {
-        &self.lines
+    pub(crate) fn toggles(&self) -> impl DoubleEndedIterator<Item = &Toggle> {
+        self.lines.iter().filter_map(|line| line.toggle.as_ref())
+    }
+
+    /// The record and its detail rows are one stop. A vanished choice starts
+    /// at the edge, while a choice at the far end stays there.
+    pub(crate) fn step(&self, current: Option<&Toggle>, up: bool) -> Option<Toggle> {
+        let mut toggles = self.toggles();
+        let mut steps = std::iter::from_fn(|| {
+            if up {
+                toggles.next_back()
+            } else {
+                toggles.next()
+            }
+        });
+        let first = steps.next()?;
+        let next = match current {
+            Some(current) if current == first || steps.any(|toggle| toggle == current) => {
+                steps.find(|toggle| *toggle != current).unwrap_or(current)
+            }
+            _ => first,
+        };
+        Some(next.clone())
     }
 
     pub(crate) fn scroll(&mut self, delta: isize) {
-        self.view.scroll(delta, self.lines.len());
+        if !self.lines.is_empty() {
+            self.view.scroll(delta, self.lines.len());
+        }
     }
 
     /// Scroll to show the choice at the next draw.
@@ -546,6 +667,12 @@ impl PageView {
     /// Scroll back to the top, for another view.
     pub(crate) fn reset(&mut self) {
         self.view = Viewport::default();
+    }
+
+    /// Drop the layout without moving the view or losing a pending reveal.
+    pub(crate) fn release(&mut self) {
+        self.lines = Vec::new();
+        self.laid = None;
     }
 
     /// Lay the page out again at the next draw: another page arrived.
@@ -563,31 +690,42 @@ pub(super) fn draw_extension(frame: &mut Frame<'_>, app: &mut App, navigation: b
     let area = app.render.content_rect;
     let width = page_area(area).width.max(1).into();
     let (loaded, open, selected, page) = app.extensions.shown(view);
+    // A placeholder has no rows to scroll through or fit the saved position to.
+    let Some(Ok(source)) = loaded else {
+        page.release();
+        if let Some(row) = page_area(area).rows().next() {
+            let message = match loaded {
+                Some(Err(error)) => error.to_string(),
+                _ => "Loading view…".to_owned(),
+            };
+            super::painting::text(frame, row, message, theme().ui.fg, theme().ui.base);
+        }
+        return;
+    };
     // A page is laid out again only when it, what is open, or the width changes;
-    // its spinners turn as it is drawn.
+    // its spinners turn and its clocks move as it is drawn.
     let key = (view, open, width);
     if page.laid.as_ref() != Some(&key) {
-        page.lines = match loaded {
-            Some(Ok((_, page))) => lay_out(page, &key.1, width),
-            Some(Err(error)) => vec![PageLine::text(format::clean(&error.to_string()))],
-            None => vec![PageLine::text("Loading view…".to_owned())],
-        };
-        page.laid = loaded.is_some().then_some(key);
+        page.lines = lay_out(source, &key.1, width);
+        page.laid = Some(key);
     }
     let draw = PageDraw {
+        source,
         selected,
         reveal: std::mem::take(&mut page.reveal),
         hover: app.hover.filter(|_| navigation),
         hits: &mut app.render.hits,
         animating: &mut app.render.animating,
         tick: app.tick_count,
+        now: app.clock,
     };
     draw_page(frame, area, &page.lines, &mut page.view, draw);
 }
 
 /// How the page is drawn: what is chosen and whether to scroll to it, the pointer to
-/// highlight under, and where the draw reports hits and running spinners.
+/// highlight under, and where the draw reports hits and what it paints as time passes.
 struct PageDraw<'a> {
+    source: &'a Page,
     pub selected: Option<&'a Toggle>,
     pub reveal: bool,
     pub hover: Option<(u16, u16)>,
@@ -595,6 +733,8 @@ struct PageDraw<'a> {
     pub animating: &'a mut bool,
     /// The spinners' frame.
     pub tick: usize,
+    /// The clock the elapsed times are painted by.
+    pub now: Clock,
 }
 
 /// Draw `lines` in `area`, scrolled by `view`, adding a hit target for each toggle drawn.
@@ -606,12 +746,14 @@ fn draw_page(
     draw: PageDraw<'_>,
 ) {
     let PageDraw {
+        source,
         selected,
         reveal,
         hover,
         hits,
         animating,
         tick,
+        now,
     } = draw;
     let page = page_area(area);
     // A revealed record shows whole when it fits, else from its header.
@@ -636,7 +778,7 @@ fn draw_page(
         let chosen = line.toggle.is_some()
             && (line.toggle.as_ref() == selected
                 || hover.is_some_and(|point| row.contains(point.into())));
-        *animating |= !line.spinners.is_empty();
+        *animating |= !line.painted.is_empty();
         let style = if chosen {
             base.bg(theme().ui.selected)
         } else {
@@ -645,13 +787,14 @@ fn draw_page(
         if chosen {
             fill(frame, row, theme().ui.selected);
         }
-        if line.spinners.is_empty() {
-            render_line(&line.line, row, frame.buffer_mut(), style);
+        let text = line.text.line(source, page.width.max(1).into());
+        if line.painted.is_empty() {
+            render_line(text, row, frame.buffer_mut(), style);
         } else {
-            let mut turned = line.line.clone();
-            for index in &line.spinners {
+            let mut turned = text.clone();
+            for (index, painted) in &line.painted {
                 if let Some(span) = turned.spans.get_mut(*index) {
-                    span.content = spinner(tick).into();
+                    span.content = painted.text(tick, now).into();
                 }
             }
             render_line(&turned, row, frame.buffer_mut(), style);
@@ -679,14 +822,16 @@ fn page_area(area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skyhook_display::product::page::{Column, Meter, PanelRow, Record, RecordKey, SectionKey};
+    use skyhook_display::product::page::{Column, Meter, Record, RecordKey, SectionKey};
 
     fn panel(title: &str) -> Panel {
         Panel {
             title: title.to_owned(),
+            total: None,
             columns: vec!["pass".to_owned(), "run".to_owned()],
             rows: vec![PanelRow {
                 label: "owed".to_owned(),
+                depth: 0,
                 values: vec!["12".into(), "12".into()],
                 meter: Some(Meter { value: 3, total: 4 }),
             }],
@@ -702,8 +847,11 @@ mod tests {
         assert_eq!(bar(0, 4, 4), "    ");
     }
 
-    fn text(lines: &[PageLine]) -> Vec<String> {
-        lines.iter().map(|line| line.line.to_string()).collect()
+    fn text(page: &Page, width: usize, lines: &[PageLine]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| line.text.line(page, width).to_string())
+            .collect()
     }
 
     /// Panels sit three across while they fit, then two and one below, then stacked; a
@@ -714,7 +862,7 @@ mod tests {
             blocks: vec![Block::Panels(vec![panel("A"), panel("B"), panel("C")])],
         };
         let tops = |width| {
-            let lines = text(&lay_out(&page, &Disclosed::default(), width));
+            let lines = text(&page, width, &lay_out(&page, &Disclosed::default(), width));
             (lines.iter())
                 .map(|line| line.matches('╭').count())
                 .filter(|count| *count > 0)
@@ -729,6 +877,7 @@ mod tests {
             title: title.to_owned(),
             priority,
             align: Align::Left,
+            sort: None,
         };
         let section = Page {
             blocks: vec![Block::Section(Section {
@@ -756,18 +905,16 @@ mod tests {
         };
         let mut open = Disclosed::default();
         open.apply(&Toggle::Section(KEY));
-        let header = |width| text(&lay_out(&section, &open, width))[1].clone();
-        assert!(header(80).contains("status") && header(80).contains("severity"));
-        let narrow = header(36);
-        assert!(
-            !narrow.contains("status") && narrow.contains("severity"),
-            "{narrow}"
-        );
-        let narrower = header(22);
-        assert!(
-            !narrower.contains("severity") && narrower.contains("title"),
-            "{narrower}"
-        );
+        let rows = |width| text(&section, width, &lay_out(&section, &open, width));
+        let wide = rows(80);
+        assert!(wide[1].contains("status") && wide[1].contains("severity"));
+        assert!(wide[2].contains("shortlisted") && wide[2].contains("high"));
+        let narrow = rows(36);
+        assert!(!narrow[1].contains("status") && narrow[1].contains("severity"));
+        assert!(!narrow[2].contains("shortlisted") && narrow[2].contains("high"));
+        let narrower = rows(22);
+        assert!(!narrower[1].contains("severity") && narrower[1].contains("title"));
+        assert!(!narrower[2].contains("high") && narrower[2].contains("a long"));
     }
 
     /// A detail's hard line breaks start rows of their own; on a page too narrow to keep
@@ -785,7 +932,13 @@ mod tests {
             },
         ];
         let record = Toggle::Record(SectionKey::new("s"), RecordKey("1".to_owned()));
-        let rows = |width| text(&detail_rows(&detail, width, &record));
+        let rows = |width| {
+            text(
+                &Page::default(),
+                width,
+                &detail_rows(&detail, width, &record),
+            )
+        };
         assert_eq!(
             rows(40),
             [
@@ -828,12 +981,14 @@ mod tests {
         terminal
             .draw(|frame| {
                 let draw = PageDraw {
+                    source: &page,
                     selected: None,
                     reveal: false,
                     hover: None,
                     hits: &mut hits,
                     animating: &mut animating,
                     tick: 3,
+                    now: Clock::now(),
                 };
                 let area = frame.area();
                 draw_page(frame, area, &lines, &mut Default::default(), draw);

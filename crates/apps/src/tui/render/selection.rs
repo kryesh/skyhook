@@ -459,119 +459,110 @@ mod tests {
         assert_eq!(geometry(boxed(true)), geometry(boxed(false)));
     }
 
-    /// Table cells keep their identities when other rows or columns rewrap:
-    /// a selected cell stays selected, in place, never moving to an equal one.
+    /// A later occurrence must survive reflow in place, even across rows, columns
+    /// or a grapheme replaced because the cell was only one column wide.
     #[test]
-    fn table_cells_keep_their_identity_through_rewrapping() {
+    fn table_selection_keeps_the_exact_occurrence_across_widths() {
         let long = "one two three four five six seven";
-        for (body, column) in [
+        for (body, word, widths) in [
             (
                 format!("| A | B |\n| - | - |\n| keep | {long} |\n| keep | x |"),
-                0,
+                "keep",
+                24..=30,
             ),
             (
                 format!("| A | B |\n| - | - |\n| {long} | x |\n| y | keep |"),
-                1,
+                "keep",
+                24..=30,
             ),
+            ("| H |\n| - |\n| 😀aa |".into(), "a", 9..=12),
         ] {
-            let rows = transcript(&[answer(&body, None)], 80);
-            // The last "keep": in the later data row.
             let last = |rows: &RowBlocks| {
-                let row = (0..rows.len()).rfind(|&row| rows[row].text().contains("keep"));
-                let row = row.unwrap();
-                let byte = rows[row].text().rfind("keep").unwrap();
+                let (row, byte) = (0..rows.len())
+                    .rev()
+                    .find_map(|i| Some((i, rows[i].text().rfind(word)?)))
+                    .unwrap();
                 (
                     TextPosition { row, byte },
                     TextPosition {
                         row,
-                        byte: byte + 4,
+                        byte: byte + word.len(),
                     },
                 )
             };
-            let (start, end) = last(&rows);
-            let mut selection = Selection::new(&rows, start).unwrap();
-            selection.extend(&rows, end);
-            assert_eq!(selection.text(), "keep");
-            for width in [30, 24, 80] {
-                let rows = transcript(&[answer(&body, None)], width);
-                let wide = transcript(&[answer(&body, None)], 80).len();
-                assert!(
-                    width == 80 || rows.len() > wide,
-                    "the long cell wraps at {width}"
-                );
-                let reflowed = selection.clone().reflow(&rows);
-                let reflowed = reflowed.unwrap_or_else(|| panic!("column {column}, width {width}"));
-                assert_eq!(
-                    reflowed.rows(),
-                    last(&rows),
-                    "column {column}, width {width}"
-                );
+            let entries = [answer(&body, None)];
+            let wide = transcript(&entries, 80);
+            for width in widths {
+                let narrow = transcript(&entries, width);
+                for (from, to) in [(&narrow, &wide), (&wide, &narrow)] {
+                    let (start, end) = last(from);
+                    let mut selection = Selection::new(from, start).unwrap();
+                    selection.extend(from, end);
+                    assert_eq!(selection.text(), word);
+                    assert_eq!(
+                        selection.reflow(to).unwrap().rows(),
+                        last(to),
+                        "{width}: {body}"
+                    );
+                }
             }
         }
     }
 
-    /// A wrapped cell's fragments are one text: selecting part of one copies
-    /// just that part, and a whole cell copies whole however it wraps,
-    /// without borders, padding, other columns or visual wraps.
+    /// Copying follows logical cells, not grid lines. Reflow preserves the source,
+    /// including invisible cells, and highlights exactly its visible letters.
     #[test]
-    fn wrapped_table_cells_copy_only_their_text() {
-        for (body, width) in [
-            ("| H |\n| - |\n| abcdef |", 15),
-            ("| H | I |\n| - | - |\n| abcdef | xy |", 20),
+    fn wrapped_and_invisible_cells_copy_as_logical_lines() {
+        for (body, from, to, expected) in [
+            ("| H |\n| - |\n| abcdef |", "abc", "abc", "abc"),
+            ("| H |\n| - |\n| abcdef |", "a", "f", "abcdef"),
+            ("| H | I |\n| - | - |\n| abcdef | xy |", "a", "f", "abcdef"),
+            (
+                "- [ ] task\n\n  | H |\n  | - |\n  | abcdef |",
+                "abc",
+                "f",
+                "abcdef",
+            ),
+            (
+                "| A | B |\n| - | - |\n| a | |\n| b | c |",
+                "a",
+                "c",
+                "a\n\nb\nc",
+            ),
+            (
+                "| A | B |\n| - | - |\n| a | ` ` |\n| b | c |",
+                "a",
+                "c",
+                "a\n \nb\nc",
+            ),
+            (
+                "| A | B | C |\n| - | - | - |\n| x |\n\nafter",
+                "x",
+                "after",
+                "x\n\n\n\nafter",
+            ),
         ] {
-            let rows = transcript(&[answer(body, None)], width);
-            let visible = select(&rows, "abc", "abc");
-            assert_eq!(visible.text(), "abc", "{body:?} at {width}");
-            let whole = select(&transcript(&[answer(body, None)], 80), "abcdef", "abcdef");
-            // Narrow enough to wrap the cell, and to drop the grid.
-            for width in [width, 12, 80] {
-                let rows = transcript(&[answer(body, None)], width);
-                let reflowed = whole.clone().reflow(&rows);
-                let text = reflowed.as_ref().map(Selection::text);
-                assert_eq!(text, Some("abcdef"), "{body:?} at {width}");
+            let entries = [answer(body, None)];
+            let wide = transcript(&entries, 80);
+            let selection = select(&wide, from, to);
+            assert_eq!(selection.text(), expected, "{body}");
+            for width in [12, 14, 15, 20, 30] {
+                let rows = transcript(&entries, width);
+                let reflowed = selection.clone().reflow(&rows).expect(body);
+                let mut lit = String::new();
+                for i in 0..rows.len() {
+                    for range in highlights(&reflowed, &rows, i) {
+                        lit.push_str(&rows[i].text()[range]);
+                    }
+                }
+                assert_eq!(
+                    lit.split_whitespace().collect::<String>(),
+                    expected.split_whitespace().collect::<String>(),
+                    "{body} at {width}"
+                );
+                assert_eq!(reflowed.reflow(&wide).unwrap().rows(), selection.rows());
             }
         }
-        // A table in a task item keeps the item's checkbox indent in its width, so its
-        // cells stay selectable when narrow.
-        let body = "- [ ] task\n\n  | H |\n  | - |\n  | abcdef |";
-        let selection = select(&transcript(&[answer(body, None)], 80), "abcdef", "abcdef");
-        let narrow = transcript(&[answer(body, None)], 14);
-        let reflowed = selection.reflow(&narrow).expect("the cell keeps its text");
-        assert_eq!(reflowed.text(), "abcdef");
-        let (start, end) = reflowed.rows();
-        let lit =
-            (start.row..=end.row).filter(|&row| !highlights(&reflowed, &narrow, row).is_empty());
-        let shown: String = lit
-            .map(|row| narrow[row].text())
-            .collect::<Vec<_>>()
-            .concat();
-        let letters: String = shown.split_whitespace().collect();
-        assert_eq!(
-            letters, "abcdef",
-            "every letter shown is selected: {shown:?}"
-        );
-    }
-
-    /// A grapheme too wide for a narrow cell is shown replaced, but positions
-    /// still refer to the cell's own text.
-    #[test]
-    fn replaced_graphemes_keep_cell_positions() {
-        let body = "| H |\n| - |\n| 😀aa |";
-        let narrow = transcript(&[answer(body, None)], 9);
-        let second = (0..narrow.len())
-            .rfind(|&row| narrow[row].text() == "a")
-            .unwrap();
-        let at = |byte| TextPosition { row: second, byte };
-        let mut selection = Selection::new(&narrow, at(0)).unwrap();
-        selection.extend(&narrow, at(1));
-        assert_eq!(selection.text(), "a");
-        let wide = transcript(&[answer(body, None)], 84);
-        let row = (0..wide.len())
-            .find(|&row| wide[row].text().contains("😀aa"))
-            .unwrap();
-        let byte = wide[row].text().rfind('a').unwrap();
-        let reflowed = selection.reflow(&wide).expect("the cell keeps its text");
-        assert_eq!(reflowed.rows().0, TextPosition { row, byte });
     }
 
     /// What the frame highlights of row `index`.
@@ -616,39 +607,13 @@ mod tests {
             let rows = transcript(&[answer(body, None)], 40);
             let last = body.rsplit(['\n', ' ']).next().unwrap();
             let (copied, lit) = copy_and_highlights(&rows, "first", last);
-            let expected = markdown::render(body, false, 32);
+            let expected = markdown::tests::render(body, false, 32);
             let expected: Vec<_> = expected.iter().map(ToString::to_string).collect();
             let expected = expected.join("\n");
             let expected = &expected[expected.find("first").unwrap()..];
             assert_eq!(copied, expected, "{body:?}");
             assert!(lit.iter().skip(1).all(|&lit| lit), "{body:?}: {lit:?}");
         }
-    }
-
-    /// A cell with no visible text still holds its source: an empty cell is
-    /// an empty copied line however narrow the table, cells padded onto a short row
-    /// each copy as a line of their own, and hidden whitespace is still copied.
-    #[test]
-    fn invisible_table_cells_keep_their_source() {
-        for (body, expected) in [
-            ("| A | B |\n| - | - |\n| a | |\n| b | c |", "a\n\nb\nc"),
-            ("| A | B |\n| - | - |\n| a | ` ` |\n| b | c |", "a\n \nb\nc"),
-        ] {
-            let wide = transcript(&[answer(body, None)], 80);
-            let selection = select(&wide, "a", "c");
-            assert_eq!(selection.text(), expected, "{body:?}");
-            // Markdown layout width 6: borderless.
-            let narrow = transcript(&[answer(body, None)], 14);
-            let reflowed = selection.reflow(&narrow).expect(body);
-            assert_eq!(reflowed.text(), expected);
-            for cell in ["a", "b", "c"] {
-                let row = find(&narrow, cell, false).row;
-                assert!(!highlights(&reflowed, &narrow, row).is_empty(), "{cell}");
-            }
-        }
-        let body = "| A | B | C |\n| - | - | - |\n| x |\n\nafter";
-        let rows = transcript(&[answer(body, None)], 80);
-        assert_eq!(select(&rows, "x", "after").text(), "x\n\n\n\nafter");
     }
 
     /// Dragging past a table, onto a row without source or past a row's end,

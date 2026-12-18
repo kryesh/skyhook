@@ -12,17 +12,19 @@ use crate::{
         ProviderErrorKind,
         model::{ModelProfile, ModelRef},
         protocol::{
-            CutReason, HistoryLifetime, ModelRequest, Outcome, ResponseSchema, SystemSegment, Usage,
+            CutReason, HistoryLifetime, ModelRequest, Outcome, ReasoningSpan, ResponseSchema,
+            SystemSegment, Usage,
         },
     },
-    session::Message,
     session::{CompactionFault, Failure},
+    session::{Message, UserPart},
 };
 use skyhook_base::enums::{Kinds, NamedEnum};
-use skyhook_config::target::Revisions;
+use skyhook_base::job::JobId;
+use skyhook_base::path::TargetPath;
+use skyhook_config::target::{Revisions, TargetRef};
 use skyhook_media::ImageRef;
 use skyhook_tools::target::ExecutionLocation;
-use skyhook_worker::job::JobId;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, Hash, NamedEnum)]
 #[serde(rename_all = "snake_case")]
@@ -104,13 +106,6 @@ macro_rules! sequence {
                     Some(sequence) => Some(Self(sequence)),
                     None => None,
                 }
-            }
-        }
-
-        #[cfg(test)]
-        impl From<u64> for $name {
-            fn from(sequence: u64) -> Self {
-                Self(sequence)
             }
         }
 
@@ -228,6 +223,9 @@ pub enum CompactionFailure {
 }
 
 impl CompactionFailure {
+    /// What a person is told of a compaction that failed.
+    pub const STATUS: &'static str = "Compaction failed; previous context retained";
+
     pub fn request(self) -> Option<RequestSeq> {
         match self {
             Self::BeforeRequest => None,
@@ -274,7 +272,22 @@ pub enum CompactionTrigger {
     Overflow,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq, Deserialize)]
+impl CompactionTrigger {
+    /// What a person is told of the compaction it made.
+    pub fn status(self) -> String {
+        match self {
+            Self::Occupancy(tokens) => {
+                format!(
+                    "Context compacted at {} tokens",
+                    crate::words::count(tokens)
+                )
+            }
+            Self::Overflow => "Context compacted after it overflowed".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Hash, Deserialize)]
 pub struct ModelCallOrigin {
     pub message: MessageSeq,
     pub call_id: String,
@@ -293,18 +306,6 @@ pub struct ModelContext {
 }
 
 impl ModelContext {
-    /// A context with no system prompt, tools or response schema.
-    #[cfg(test)]
-    pub fn test(purpose: ModelPurpose, profile: ProfileSnapshot) -> Self {
-        Self {
-            purpose,
-            profile,
-            system: Vec::new(),
-            tools: Vec::new(),
-            response_schema: None,
-        }
-    }
-
     /// The history-free request these settings describe.
     pub fn template(&self) -> ModelRequest {
         let profile = &self.profile.profile;
@@ -322,14 +323,48 @@ impl ModelContext {
     }
 }
 
-/// The mode an entry applies. An entry whose definition differs from the name's
-/// latest edition records a new edition; one without names the latest. Sessions run
-/// the configured definitions, so earlier editions only show what entries ran under.
+/// What an entry applies of something named whose editions the session keeps. An entry
+/// whose definition differs from the name's latest edition records a new edition; one
+/// without names the latest. Sessions run the configured definitions, so earlier
+/// editions only show what entries ran under.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ModeSelection {
-    pub name: crate::config::mode::ModeName,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub definition: Option<crate::config::mode::Edition>,
+pub struct Edited<N, E> {
+    pub name: N,
+    #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
+    pub definition: Option<E>,
+}
+
+/// The mode an entry applies.
+pub type ModeSelection = Edited<crate::config::mode::ModeName, crate::config::mode::Edition>;
+
+/// The delegation an entry offers its agent for the agent's children.
+pub type DelegationSelection =
+    Edited<crate::config::delegation::DelegationName, crate::config::delegation::Delegates>;
+
+/// Who changed a session's files: a job, as its call, the host, as its own code, or a
+/// person viewing the session, as their save.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Kinds)]
+#[serde(rename_all = "snake_case")]
+#[kinds(name = ChangeAuthorKind)]
+pub enum ChangeAuthor {
+    Job(JobId),
+    Host,
+    Viewer,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Written,
+    Removed,
+}
+
+/// A file written or removed, at the path its target resolved: a removed
+/// directory is one change, whatever it held.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: TargetPath,
+    pub kind: ChangeKind,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Kinds)]
@@ -364,6 +399,9 @@ pub enum SessionEvent {
         /// The mode the agent starts in, when it has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<ModeSelection>,
+        /// The delegation it is offered for its children; none offers no model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegation: Option<DelegationSelection>,
         capabilities: CapabilitySet,
         location: ExecutionLocation,
     },
@@ -375,9 +413,12 @@ pub enum SessionEvent {
     AgentFailed {
         failure: Failure,
     },
-    /// Model applied to a submitted user turn.
+    /// The model and the delegation offered, none offering no model, applied to a
+    /// submitted user turn.
     ModelChanged {
         profile: ProfileSnapshot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegation: Option<DelegationSelection>,
     },
     /// Mode applied to a submitted user turn, with the capabilities it granted.
     ModeChanged {
@@ -405,8 +446,8 @@ pub enum SessionEvent {
         /// History after the checkpoint is its retained messages, then the agent's
         /// later commits up to `through`.
         through: Option<MessageSeq>,
-        /// The first of those messages the request sent, when older ones were dropped for
-        /// it to fit; the checkpoint's own message is always sent.
+        /// Where full history resumes after an overflow. Between the opening exchange
+        /// and this message only user, parent and assistant dialogue is sent.
         from: Option<MessageSeq>,
         /// Request-specific messages sent after history.
         tail: Vec<Message>,
@@ -426,6 +467,8 @@ pub enum SessionEvent {
         /// The committed assistant message this response produced.
         message: MessageSeq,
         outcome: CompletedOutcome,
+        /// How long each reasoning item of the message streamed, as its viewers saw it.
+        reasoning: Vec<ReasoningSpan>,
     },
     Usage {
         request: RequestSeq,
@@ -453,6 +496,9 @@ pub enum SessionEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         diagnostic: Option<skyhook_tools::diagnostic::Diagnostic>,
         images: Vec<ImageRef>,
+        /// What its result says of how it went.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<crate::job::Outcome>,
     },
     JobClaimed {
         job: JobId,
@@ -480,6 +526,21 @@ pub enum SessionEvent {
         job: JobId,
         source: MessageSeq,
         notification: Option<MessageSeq>,
+    },
+    /// The files the invocation of `job` running now may change on `target`, journaled
+    /// as it launches: its finish journals them changed, unless its end proves them
+    /// unchanged, however its process ended.
+    JobChanging {
+        job: JobId,
+        target: TargetRef,
+        changes: Vec<FileChange>,
+    },
+    /// Files `by` changed on `target`, journaled once the change is made: a job's
+    /// with its finish, the host's and a viewer's after each operation.
+    FilesChanged {
+        by: ChangeAuthor,
+        target: TargetRef,
+        changes: Vec<FileChange>,
     },
 }
 
@@ -528,4 +589,82 @@ pub struct EventRecord {
     pub timestamp_millis: i64,
     pub agent: AgentId,
     pub event: SessionEvent,
+}
+
+impl EventRecord {
+    /// Whether it may give its session another title, `untitled` or not: a title set or
+    /// cleared, or while it is untitled, the root's prompt with text, which an untitled
+    /// session is named after.
+    pub fn retitles(&self, untitled: bool) -> bool {
+        match &self.event {
+            SessionEvent::TitleSet { .. } | SessionEvent::TitleCleared => true,
+            SessionEvent::MessageCommitted {
+                message: Message::User(parts),
+            } => {
+                untitled
+                    && self.agent.parent().is_none()
+                    && (parts.iter()).any(|part| matches!(part, UserPart::Text { .. }))
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    macro_rules! minted {
+        ($($name:ident),*) => {$(
+            impl From<u64> for $name {
+                fn from(sequence: u64) -> Self {
+                    Self(sequence)
+                }
+            }
+        )*};
+    }
+    minted!(RecordSeq, RequestSeq, MessageSeq);
+
+    /// A context with no system prompt, tools or response schema.
+    pub(in crate::session) fn context(
+        purpose: ModelPurpose,
+        profile: ProfileSnapshot,
+    ) -> ModelContext {
+        ModelContext {
+            purpose,
+            profile,
+            system: Vec::new(),
+            tools: Vec::new(),
+            response_schema: None,
+        }
+    }
+
+    /// A title set or cleared retitles a session; a prompt only while it is untitled, and
+    /// only the root's with text in it.
+    #[test]
+    fn a_record_retitles_by_a_title_or_an_untitled_roots_prompt_with_text() {
+        let root = AgentId::root(crate::identity::SessionId::from_bytes([3; 16]));
+        let prompt = |agent: &AgentId, parts| EventRecord {
+            sequence: RecordSeq(1),
+            timestamp_millis: 0,
+            agent: agent.clone(),
+            event: SessionEvent::MessageCommitted {
+                message: Message::User(parts),
+            },
+        };
+        let text = || vec![UserPart::Text { text: "hi".into() }];
+        let delivered = vec![UserPart::JobEvents { events: Vec::new() }];
+        let cleared = EventRecord {
+            event: SessionEvent::TitleCleared,
+            ..prompt(&root, text())
+        };
+        let retitles = [
+            cleared.retitles(false),
+            prompt(&root, text()).retitles(true),
+            prompt(&root, text()).retitles(false),
+            prompt(&root.child(1), text()).retitles(true),
+            prompt(&root, delivered).retitles(true),
+        ];
+        assert_eq!(retitles, [true, true, false, false, false]);
+    }
 }

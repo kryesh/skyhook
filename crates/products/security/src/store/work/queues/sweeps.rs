@@ -272,7 +272,7 @@ mod tests {
     use crate::store::tests::{
         HIGH, access, assess, begun, check, component, daemon, decide, end_job, fixture,
         fixture_working, flaw, location, operation, path, path_from, premise, restep, scenario,
-        serve, state, sweep, text, validated, verdict, workable_blocking,
+        serve, state, sweep, text, upserted, validated, verdict, workable_blocking,
     };
     use crate::store::work::queues::inventory::tests::{entered, look};
     use crate::store::work::queues::tests::{exhaust, queued, status};
@@ -642,11 +642,11 @@ mod tests {
             location: operation("admin-api"),
             trust: Trust::Untrusted,
         });
-        let admin: StateId = (store.upsert(&actor, &Upsert::Create(NewNode::State(admin))))
-            .unwrap()
-            .0
-            .try_into()
-            .unwrap();
+        let admin: StateId = upserted(
+            store
+                .upsert(&actor, &Upsert::Create(NewNode::State(admin)))
+                .unwrap(),
+        );
         let link = access(exhausted, admin, Access::Read, operation("admin-api"));
         store.relink(&actor, &[link], &[]).unwrap();
         let retracted = StatusChange::State(StateMark::Retracted { id: admin });

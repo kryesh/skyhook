@@ -5,7 +5,9 @@
 //! may use, for a session on a machine; or the directory a tethered command line serves,
 //! for a session in the own place.
 
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use skyhook::config::workspace::{Got, Workspace};
+use skyhook_config::file::unloaded;
+use std::{path::PathBuf, sync::Arc};
 
 use skyhook::{
     agent::Root,
@@ -15,34 +17,43 @@ use skyhook::{
         Approvals, Backends, ConfiguredHost, Hosting, request::ExecutionRequest, startup::Startup,
     },
     product::Launching,
+    remote::RootConnector,
     session::{Foreign, SessionError},
-    tool::builtins::{HostSkills, Shown},
+    tool::builtins::Shown,
 };
+use skyhook_display::accounts::AccountDelta;
+use skyhook_display::config::row::Named;
+use skyhook_display::config::skill::TheirSkills;
 use skyhook_display::{
-    Account as Chore, Accounted, Closure, Described, Machine, Place, PlaceKind, Refusal,
+    Account as Chore, Accounted, Closure, Described, DraftPlace, ListPage, ListQuery, MachineId,
+    Place, PlaceKind, Refusal, Settle, WorkspacesAfter, WorkspacesPage,
     identity::{HostName, SessionId},
-    product::{Profile, Rooting},
-    wire::Changed,
+    product::{Presentation, Profile, Rooting},
+    session::{FirstPrompt, SessionSummary},
 };
 
 use crate::{
     Error, Server,
     account::{Account, AccountId, AccountName, Asker, Caller, Denied, Leave},
-    config::{Effective, Hidden, Shared},
+    config::{Effective, Hidden},
     layer::Layer,
-    link::{Carried, Carries, Cut, On, Role, Scope, Sought, Unreachable},
+    link::{Carried, Carries, Cut, On, Online, Role, Scope, Sought, Unreachable, Watched},
+    notices::Notices,
 };
 
 mod delete;
 mod index;
+mod listed;
 mod logins;
 mod machine;
 mod origins;
 mod own;
 mod scratch;
 
-pub(crate) use index::uproot;
 use index::{Kept, Rooted};
+pub(crate) use index::{Watching, Which, placed, uproot};
+pub(crate) use listed::Listing;
+pub(crate) use machine::Attached;
 pub(crate) use own::Tethered;
 
 #[derive(Clone, Default)]
@@ -57,6 +68,15 @@ pub(crate) struct Held {
 enum Viewing {
     Signed(Caller),
     Tethered(Tethered),
+    Machine(Attached),
+}
+
+/// A connection that acts as its account: it signs its providers in and out and follows its
+/// accounts, configuration and hosts. Any but one attached through a machine's key, which reads
+/// of its account only what its sessions launch with, the configuration and the skills.
+enum Holder<'a> {
+    Signed(&'a Caller),
+    Tethered(&'a Tethered),
 }
 
 impl Viewing {
@@ -64,19 +84,40 @@ impl Viewing {
         match self {
             Self::Signed(caller) => &caller.account,
             Self::Tethered(tethered) => &tethered.account,
+            Self::Machine(attached) => &attached.account,
         }
     }
 
-    fn terminal(&self) -> Option<&Tethered> {
+    /// The connection as one that acts as its account: a command line attached through
+    /// a machine's key is answered as a host keeping no account answers.
+    fn holder(&self) -> Result<Holder<'_>, Refusal> {
         match self {
-            Self::Signed(_) => None,
-            Self::Tethered(tethered) => Some(tethered),
+            Self::Signed(caller) => Ok(Holder::Signed(caller)),
+            Self::Tethered(tethered) => Ok(Holder::Tethered(tethered)),
+            Self::Machine(_) => Err(Refusal::NoAccount),
         }
+    }
+
+    /// The sessions of its account it reaches, of a connection no sign-in admitted.
+    fn narrowed(&self) -> Option<index::Narrowed> {
+        Some(match self {
+            Self::Signed(_) => return None,
+            Self::Tethered(tethered) => index::Narrowed::Terminal {
+                client: tethered.client,
+                root: tethered.root.clone(),
+                product: tethered.product.clone(),
+            },
+            Self::Machine(attached) => index::Narrowed::Machine {
+                machine: attached.machine,
+                product: attached.product.clone(),
+            },
+        })
     }
 
     /// The kind of place the product of `profile` is opened in from the connection, if
-    /// any: where it may be rooted, a terminal's own, for its own product alone, and for
-    /// a signed-in front end the server's scratch place or machines.
+    /// any: where it may be rooted, for its own product alone a terminal's own place or
+    /// the machine a command line is attached to, and for a signed-in front end the
+    /// server's scratch place or machines.
     fn kind(&self, profile: &Profile) -> Option<PlaceKind> {
         Some(match (self, profile.rooting) {
             (Self::Signed(_), Rooting::Scratch) => PlaceKind::Scratch,
@@ -84,20 +125,74 @@ impl Viewing {
             (Self::Tethered(tethered), Rooting::Workspace) if tethered.product == profile.host => {
                 PlaceKind::Own
             }
-            (Self::Tethered(_), _) => return None,
+            (Self::Machine(attached), Rooting::Workspace) if attached.product == profile.host => {
+                PlaceKind::Machine
+            }
+            (Self::Tethered(_) | Self::Machine(_), _) => return None,
         })
     }
 
     /// The terminal a session in the own place is rooted in the directory of: only a
     /// terminal is offered that place.
     fn own(&self) -> Result<&Tethered, Refusal> {
-        self.terminal().ok_or(Refusal::NoTerminal)
+        match self {
+            Self::Tethered(tethered) => Ok(tethered),
+            Self::Signed(_) | Self::Machine(_) => Err(Refusal::NoTerminal),
+        }
+    }
+
+    /// The machine every session the connection opens is rooted on: a command line
+    /// attached through a machine's key, that machine's; none for any other, which roots
+    /// each session where it opens it.
+    fn rooted_on(&self) -> Option<MachineId> {
+        match self {
+            Self::Machine(attached) => Some(attached.machine.into()),
+            Self::Signed(_) | Self::Tethered(_) => None,
+        }
+    }
+
+    /// The configuration file of the workspace a session of `product` the connection opens
+    /// in `place` is rooted in, read through the root it would have by `aside` once the
+    /// place names its workspace: none of the scratch place.
+    async fn workspace(
+        &self,
+        product: &HostName,
+        place: &DraftPlace,
+        aside: local::Aside<'_>,
+    ) -> Got {
+        let place = match place {
+            DraftPlace::Machine {
+                machine,
+                workspace: Some(workspace),
+            } => Place::Machine {
+                machine: *machine,
+                workspace: workspace.clone(),
+            },
+            DraftPlace::Own => Place::Own,
+            DraftPlace::Machine {
+                workspace: None, ..
+            }
+            | DraftPlace::Scratch => return Got::Read(Ok(None)),
+        };
+        aside.workspace(product, &place).await
+    }
+
+    /// Whether a session of the connection may be launched on the machine `on`, where it
+    /// names one, so far as the connection decides: one rooted on a machine reaches that
+    /// machine alone, any other answered as one its account may not use. Whether the
+    /// account may use it is the machine place's own rule.
+    fn reaches(&self, on: Option<MachineId>) -> Result<(), Refusal> {
+        match (self.rooted_on(), on) {
+            (Some(own), Some(asked)) if own != asked => Err(Refusal::NoMachine(asked)),
+            _ => Ok(()),
+        }
     }
 
     fn asker(&self) -> Asker {
         match self {
             Self::Signed(caller) => Asker::Signed(caller.leave()),
-            Self::Tethered(tethered) => Asker::Client(tethered.client),
+            Self::Tethered(tethered) => Asker::Peer(tethered.client),
+            Self::Machine(attached) => Asker::Peer(attached.machine),
         }
     }
 
@@ -106,6 +201,7 @@ impl Viewing {
         match self {
             Self::Signed(caller) => Carries::SignedIn(caller.sign_in),
             Self::Tethered(tethered) => Carries::Display(tethered.client),
+            Self::Machine(attached) => Carries::Display(attached.machine),
         }
     }
 }
@@ -116,8 +212,6 @@ pub(crate) struct Connection {
     /// Cut once what admitted the connection ends: its sign-in, or its client's
     /// enrolment once what the client roots has ended.
     pub(crate) held: Carried,
-    /// What the account's connections are told changed.
-    pub(crate) changes: tokio::sync::broadcast::Receiver<Changed>,
 }
 
 /// What a store's failure tells the client, after it is logged.
@@ -214,6 +308,16 @@ impl Server {
         self.serve(Viewing::Tethered(tethered)).await
     }
 
+    /// What the display connection of a command line attached through the key of one of
+    /// its account's own machines is served: its product, on that machine, and the
+    /// sessions of that product rooted there; unless the machine is no longer enrolled.
+    pub(crate) async fn attached(
+        self: &Arc<Self>,
+        attached: Attached,
+    ) -> Result<Connection, Refusal> {
+        self.serve(Viewing::Machine(attached)).await
+    }
+
     async fn serve(self: &Arc<Self>, viewing: Viewing) -> Result<Connection, Refusal> {
         let (held, carried) = self.hold(&viewing).await?;
         let account = viewing.account().id;
@@ -234,7 +338,6 @@ impl Server {
             sessions,
             departure: held.departure,
             held: carried,
-            changes: self.links.notices.follow(account),
         })
     }
 
@@ -279,9 +382,7 @@ impl Server {
     }
 
     /// Delete the account named `name`, as `leave` asks, closing the account's use of
-    /// every root in the turn that deletes it: its sessions rooted on peers are ended and
-    /// its streams told, and stay so should that turn's commit fail, the account still
-    /// there. Once the deletion is committed this answers; then all that is held of it
+    /// every root once committed. This answers then; all that is held of it
     /// goes, in a task of the server's: its providers' sign-ins under way, and its open
     /// sessions, their viewers told the account was deleted, its peers' connections and
     /// its display connections once they have ended, and last its directory.
@@ -292,18 +393,22 @@ impl Server {
     ) -> Result<(), Error> {
         let server = self.clone();
         self.event(async move {
-            let online = server.links.online.clone();
-            // Closed in the turn that deletes it, so nothing is admitted past its commit.
-            let delete = move |db: &Db| {
+            let removed = name.to_string();
+            let delete = move |db: &Db, online: &Online, watched: &Arc<Notices>| {
+                let hosts = Watched::of_account(db, watched, online, &name)?;
                 let account = crate::account::delete(db, leave, &name)?;
-                let refused = crate::link::refusing(db, &online);
-                let closure = Closure::AccountDeleted;
-                Ok::<_, Error>((
-                    account,
-                    online.close(Scope::Account(account), closure, &refused),
-                ))
+                let changes = (account, hosts.after(db, online)?);
+                Ok((Scope::Account(account), Closure::AccountDeleted, changes))
             };
-            let (account, closing) = server.layers.system.write(delete).await?;
+            let (account, closing) = server
+                .links
+                .ending(delete, move |notices, (account, hosts)| {
+                    notices.push_account(account, || AccountDelta::Removed(removed));
+                    notices.push_hosts(hosts);
+                    notices.reread_admins();
+                    account
+                })
+                .await?;
             server.logins.forget(account);
             server.links.notices.forget(account);
             let held = server.held.lock().unwrap().remove(&account);
@@ -315,10 +420,10 @@ impl Server {
                 stopping.await;
                 departure.end(Refusal::Closed(Closure::AccountDeleted));
                 open.stopped().await;
-                if let Err(error) = layers.forget(vec![account]).await {
+                if let Err(error) = layers.forget(account).await {
                     tracing::error!(
                         account = account.0, %error,
-                        "a deleted account's directory was left until the server next starts"
+                        "a deleted account's mark could not be cleared"
                     );
                 }
             });
@@ -332,46 +437,55 @@ impl Server {
         viewing: &Viewing,
         (product, place): (&HostName, &Place),
         resume: Option<SessionId>,
+        aside: local::Aside<'_>,
     ) -> Result<(Startup, Hosting), Refusal> {
         let account = viewing.account();
+        // Configured first, which a connection asks of no machine it does not reach.
+        let drafted = DraftPlace::from(place);
+        let got = viewing.workspace(product, &drafted, aside);
+        let got = match resume {
+            Some(_) => local::reopening(got).await,
+            None => got.await,
+        };
+        let on = drafted.machine();
+        let startup = self.configured(viewing, product, (place.kind(), on), resume, got);
+        let startup = startup.await?;
         let machines = |rooted_on| Some(origins::machines(&self.links, account.id, rooted_on));
         let (root, machines) = match place {
             Place::Scratch => (Root::Scratch, None),
             Place::Machine { machine, workspace } => {
                 let root = machine::root(&self.links, account.id, *machine, workspace, resume);
-                (root.await?, machines(Some((*machine).into())))
+                (Root::Remote(root.await?), machines(Some((*machine).into())))
             }
             // Its root is the client's own machine, which runs whatever the account's
             // configuration asks; of the server's files it reads only the skills it is
             // offered, through the `skill` tool, which reads nothing outside them.
             Place::Own => {
                 let root = viewing.own()?.root(&self.links).map_err(Refusal::Closed);
-                (root?, machines(None))
+                (Root::Remote(root?), machines(None))
             }
         };
-        let startup = self.configured(account, product, place.kind(), resume);
         let hosting = self.hosting(root, account.id, machines);
-        Ok((startup.await?, hosting.await?))
+        Ok((startup, hosting.await?))
     }
 
-    /// What `account`'s opening of `product` in a place of `kind` is launched from: a new
-    /// session's, or `resume`'s.
+    /// What the opening by the connection `viewing` of `product` in a place of `kind`, on
+    /// the machine `on` where it is rooted on one, in the workspace whose file it `got`, is
+    /// launched from: a new session's, or `resume`'s; refused on a machine the connection
+    /// does not reach.
     async fn configured(
         &self,
-        account: &Account,
+        viewing: &Viewing,
         product: &HostName,
-        kind: PlaceKind,
+        (kind, on): (PlaceKind, Option<MachineId>),
         resume: Option<SessionId>,
+        got: Got,
     ) -> Result<Startup, Refusal> {
+        viewing.reaches(on)?;
+        let account = viewing.account();
         let request = ExecutionRequest { resume };
-        let configured = self.configure(account, product, &request);
-        let (mut host, _) = configured.await?;
-        if let Some(session) = resume {
-            let owner = account.id;
-            let kept = (self.layers.system).read(move |db| index::mcp(db, owner, session));
-            let kept = kept.await.map_err(failed)?;
-            host.config.mcp.retain(|name, _| kept.contains(name));
-        }
+        let configured = self.configure(account, product, &request, on, got);
+        let (mut host, _, workspace) = configured.await?;
         let approvals = match kind {
             PlaceKind::Scratch => {
                 let (sessions, skills) = (
@@ -384,32 +498,38 @@ impl Server {
         };
         Ok(Startup {
             host,
-            remembered: (None, None),
             approvals,
+            workspace,
         })
     }
 
-    /// `product` configured for `account`'s launch that `request` asks: the account's
-    /// layer over the system's,
+    /// `product` configured for `account`'s launch that `request` asks, rooted on the
+    /// machine `on` where it is rooted on one: the account's layer over the system's,
+    /// the modes of the workspace's file it got over that, with the machine's own servers,
     /// as the product leaves it, each provider signing in where the layer that defines it
     /// keeps its login, and each MCP server starting on by the account's `mcp_defaults`
-    /// entry for it, else as it was left; and what the account reads of it by name alone.
+    /// entry for it, else as it was left; what the account reads of it by name alone; and
+    /// what else the workspace's file gives a root as `workspace` says, or why nothing
+    /// ([`workspace::laid`](skyhook::config::workspace::laid)).
     async fn configure(
         &self,
         account: &Account,
         product: &HostName,
         request: &ExecutionRequest,
-    ) -> Result<(ConfiguredHost, Hidden), Refusal> {
+        on: Option<MachineId>,
+        workspace: Got,
+    ) -> Result<(ConfiguredHost, Hidden, Workspace), Refusal> {
         let hosted = self.configs.products().get(product);
         let hosted = hosted.map_err(|unhosted| Refusal::Said(unhosted.to_string()))?;
         let Effective {
-            shared: Shared {
-                mut config,
-                mcp_defaults,
-            },
+            shared,
             settings,
             hidden,
-        } = self.configs.effective(account.id, product).await?;
+            workspace,
+        } = (self.configs)
+            .effective(account.id, product, on, workspace)
+            .await?;
+        let (mut config, mcp_defaults) = shared.rooted();
         let mut own = Vec::new();
         for (name, entry) in &mut config.providers {
             let layer = entry.layer;
@@ -425,13 +545,9 @@ impl Server {
             request,
         };
         let mut host = hosted.configure(launching).await?;
-        for (name, server) in &mut host.config.mcp {
-            if let Some(chosen) = mcp_defaults.get(name) {
-                server.default = *chosen;
-            }
-        }
+        crate::config::choose(&mut host.config.mcp, &mcp_defaults);
         host.product.backends = Backends::Of(own);
-        Ok((host, hidden))
+        Ok((host, hidden, workspace))
     }
 
     /// The directories of the skills the server holds for `account`'s sessions, the
@@ -452,7 +568,7 @@ impl Server {
         let instructions = self.layers.host_instructions(account).await;
         Ok(Hosting {
             root,
-            skills: HostSkills::kept(skills).await,
+            skills: crate::skills::kept(skills).await,
             instructions: instructions.map_err(failed)?,
             catalog: self.shims.clone(),
             spill: Some(self.layers.spill(account)),
@@ -491,19 +607,37 @@ impl Front {
         self.viewing.account()
     }
 
+    /// Which sessions this connection lists: its account's, of the products the server
+    /// hosts, and of a connection no sign-in admitted, those it reaches.
+    fn scope(&self) -> index::Scope {
+        let products = self.server.configs.products();
+        let chats = products.hosts().filter(|product| {
+            let hosted = products.get(product).expect("a hosted product is named");
+            hosted.profile().presentation == Presentation::Chat
+        });
+        index::Scope {
+            account: self.account().id,
+            narrowed: self.viewing.narrowed(),
+            chats: chats.cloned().collect(),
+            hosted: products.hosts().cloned().collect(),
+        }
+    }
+
     /// Whether this connection may view `session` of `product`, rooted as `rooted` says,
     /// and how: it is opened afresh from here only in a kind of place the connection
     /// opens `product`'s sessions in and, in the own place, only on a terminal of the
     /// client that rooted it, serving the directory it was rooted in. A terminal views
-    /// nothing else, refusing another product's session as the store does; a signed-in
-    /// front end joins any of its account's while it is open.
-    fn resumed(
-        &self,
+    /// nothing else, refusing another product's session as the store does, and a command
+    /// line attached to a machine is found no other; a signed-in front end joins any of
+    /// its account's while it is open.
+    fn resumed<'a>(
+        &'a self,
         session: SessionId,
         product: HostName,
         rooted: Rooted,
-    ) -> Result<local::Resumed<'_>, Refusal> {
-        let terminal = self.viewing.terminal();
+        aside: local::Aside<'a>,
+    ) -> Result<local::Resumed<'a>, Refusal> {
+        let terminal = self.viewing.own().ok();
         if let Some(terminal) = terminal
             && terminal.product != product
         {
@@ -530,15 +664,15 @@ impl Front {
             }),
             _ => None,
         };
-        match (unrooted, terminal) {
-            (Some(refusal), Some(_)) => return Err(refusal),
-            (Some(refusal), None) => return Ok(local::Resumed::Joined(refusal)),
+        match (unrooted, &self.viewing) {
+            (Some(refusal), Viewing::Signed(_)) => return Ok(local::Resumed::Joined(refusal)),
+            (Some(refusal), Viewing::Tethered(_) | Viewing::Machine(_)) => return Err(refusal),
             (None, _) => {}
         }
         let (named, at) = (product.clone(), place.clone());
         let launch: local::HostFuture<'_, (Startup, Hosting)> = Box::pin(async move {
             let (resume, viewing) = (Some(session), &self.viewing);
-            let launch = (self.server).launch(viewing, (&named, &at), resume);
+            let launch = (self.server).launch(viewing, (&named, &at), resume, aside);
             let launch = launch.await?;
             self.roots(session, &at)?;
             let (account, kind) = (&self.account().name, at.kind());
@@ -552,21 +686,16 @@ impl Front {
         })
     }
 
-    /// How this connection reads `session` of `product`, whose root, a peer of `kind`,
-    /// was deleted: a signed-in front end opens it on a root that refuses every connection,
-    /// in a command line's directory as on a machine. That is the one session in the own
-    /// place a signed-in front end opens, and it starts no work and reaches no root: what
-    /// would begin work activates the session first, which its root refuses before
-    /// anything is journaled. A terminal reads none.
+    /// A signed-in viewer with no root to serve joins an open instance as usual.
+    /// Only a fresh opening uses this launch: keep the recorded mode without reading
+    /// the workspace, and refuse activation before any work can be journaled.
     fn read(
         &self,
         session: SessionId,
         product: HostName,
         kind: Role,
-    ) -> Result<local::Resumed<'_>, Refusal> {
-        if self.viewing.terminal().is_some() {
-            return Err(Unreachable::Deleted(kind).into());
-        }
+        why: Unreachable,
+    ) -> local::Resumed<'_> {
         let place = match kind {
             Role::Machine => PlaceKind::Machine,
             Role::Client => PlaceKind::Own,
@@ -574,21 +703,27 @@ impl Front {
         let named = product.clone();
         let launch: local::HostFuture<'_, (Startup, Hosting)> = Box::pin(async move {
             let (server, account) = (&self.server, self.account());
-            let launch = server
-                .configured(account, &named, place, Some(session))
-                .await?;
+            let unreached = Got::Unreached(unloaded([&why]));
+            let launch = server.configured(
+                &self.viewing,
+                &named,
+                (place, None),
+                Some(session),
+                unreached,
+            );
+            let launch = launch.await?;
             let hosting = server
-                .hosting(crate::link::deleted(kind), account.id, None)
+                .hosting(Root::Gone(why.into()), account.id, None)
                 .await?;
             let (account, product) = (&account.name, &named);
             tracing::info!(%account, %product, %place, %session, "opened a session to read");
             Ok((launch, hosting))
         });
-        Ok(local::Resumed::Reopened {
+        local::Resumed::Reopened {
             product,
             place,
             launch,
-        })
+        }
     }
 
     fn rooted(&self, place: &Place) -> Result<Rooted, Refusal> {
@@ -645,19 +780,25 @@ impl local::Host for Front {
         &'a self,
         product: &'a HostName,
         place: &'a Place,
+        aside: local::Aside<'a>,
     ) -> local::HostFuture<'a, (Startup, Hosting)> {
-        let launch = (self.server).launch(&self.viewing, (product, place), None);
+        let launch = (self.server).launch(&self.viewing, (product, place), None, aside);
         Box::pin(launch)
     }
 
     fn startup<'a>(
         &'a self,
         product: &'a HostName,
-        place: PlaceKind,
+        drafted: &'a DraftPlace,
+        aside: local::Aside<'a>,
     ) -> local::HostFuture<'a, Startup> {
         Box::pin(async move {
             let account = self.account();
-            let configured = self.server.configured(account, product, place, None).await;
+            let got = self.viewing.workspace(product, drafted, aside).await;
+            let (on, place) = (drafted.machine(), drafted.kind());
+            let configured =
+                (self.server).configured(&self.viewing, product, (place, on), None, got);
+            let configured = configured.await;
             configured.inspect_err(|refusal| {
                 tracing::info!(
                     account = %account.name, %product, %place, %refusal,
@@ -667,16 +808,25 @@ impl local::Host for Front {
         })
     }
 
-    fn resume(&self, session: SessionId) -> local::HostFuture<'_, local::Resumed<'_>> {
+    fn resume<'a>(
+        &'a self,
+        session: SessionId,
+        aside: local::Aside<'a>,
+    ) -> local::HostFuture<'a, local::Resumed<'a>> {
         Box::pin(async move {
-            let account = self.account().id;
-            let find = move |db: &Db| index::find(db, account, session);
+            let scope = self.scope();
+            let find = move |db: &Db| index::find(db, &scope, session);
             let found = self.server.layers.system.read(find).await.map_err(failed)?;
             let (product, kept) = found.ok_or(Refusal::NotYours(session))?;
-            match kept {
-                Kept::Rooted(rooted) => self.resumed(session, product, rooted),
-                Kept::Deleted(kind) => self.read(session, product, kind),
-            }
+            let (kind, why) = match (kept, &self.viewing) {
+                (Kept::Rooted(Rooted::Own { .. }), Viewing::Signed(_)) => {
+                    (Role::Client, Unreachable::NeedsTerminal)
+                }
+                (Kept::Rooted(rooted), _) => return self.resumed(session, product, rooted, aside),
+                (Kept::Deleted(kind), Viewing::Signed(_)) => (kind, Unreachable::Deleted(kind)),
+                (Kept::Deleted(kind), _) => return Err(Unreachable::Deleted(kind).into()),
+            };
+            Ok(self.read(session, product, kind, why))
         })
     }
 
@@ -685,12 +835,13 @@ impl local::Host for Front {
         session: SessionId,
         product: &'a HostName,
         place: &'a Place,
-        mcp: &'a BTreeSet<String>,
     ) -> local::HostFuture<'a, ()> {
         Box::pin(async move {
-            let (named, rooted, mcp) = (product.clone(), self.rooted(place)?, mcp.clone());
+            let (named, rooted) = (product.clone(), self.rooted(place)?);
             let on = self.on(place)?;
             let (online, open) = (self.server.links.online.clone(), self.open.clone());
+            let notices = self.server.links.notices.clone();
+            let watched = notices.clone();
             // Rooted in the turn that admits it, so a close of its root commits in a turn
             // before, which this refuses, or after, which ends it.
             let insert = move |account: &Account, db: &Db| {
@@ -700,11 +851,16 @@ impl local::Host for Front {
                     }
                     online.root(session, on, account.id, open);
                 }
-                index::insert(db, account.id, session, &named, &rooted, &mcp)?;
-                Ok(Ok(()))
+                let which = Which::Session(account.id, session);
+                let watching = Watching::before(db, &watched, which)?;
+                index::insert(db, (account.id, session), &named, &rooted)?;
+                Ok(Ok(watching.after(db)?))
             };
+            let pushed = move |admitted: Result<_, _>| admitted.map(|new| notices.push(new));
             let layers = &self.server.layers;
-            let admitted = layers.turn(self.viewing.asker(), insert).await?;
+            let admitted = layers
+                .turn_told(self.viewing.asker(), insert, pushed)
+                .await?;
             admitted?;
             let (account, place) = (&self.account().name, place.kind());
             tracing::info!(%account, %product, %place, %session, "opened a session");
@@ -714,24 +870,10 @@ impl local::Host for Front {
 
     fn kept(&self, one: Option<SessionId>) -> local::HostFuture<'_, Vec<local::Kept>> {
         Box::pin(async move {
-            let account = self.account().id;
-            let terminal = (self.viewing.terminal()).map(|terminal| {
-                let Tethered {
-                    client,
-                    root,
-                    product,
-                    ..
-                } = terminal;
-                (*client, root.clone(), product.clone())
-            });
-            let list = move |db: &Db| {
-                let terminal = terminal.as_ref();
-                let terminal = terminal.map(|(client, root, product)| (*client, &**root, product));
-                index::list(db, account, terminal, one)
-            };
+            let scope = self.scope();
+            let list = move |db: &Db| index::list(db, &scope, one);
             let listed = self.server.layers.system.read(list).await.map_err(failed)?;
             let products = self.server.configs.products();
-            // A product no longer hosted has nothing to read its sessions as.
             let kept = listed.into_iter().filter_map(|(session, product, site)| {
                 let schema = products.get(&product).ok()?.schema();
                 Some(local::Kept {
@@ -749,13 +891,154 @@ impl local::Host for Front {
         &self.sessions
     }
 
-    fn listed(&self) {
-        let account = self.account().id;
-        self.server.links.notices.tell([account], Changed::Sessions);
+    fn page(&self, query: &ListQuery) -> Option<local::HostFuture<'_, ListPage>> {
+        let (scope, query) = (self.scope(), query.clone());
+        Some(Box::pin(async move {
+            let page = move |db: &Db| index::page(db, &scope, &query);
+            self.server.layers.system.read(page).await.map_err(failed)
+        }))
     }
 
-    fn machines(&self) -> local::HostFuture<'_, Vec<Machine>> {
-        Box::pin(machine::usable(&self.server.links, self.account().id))
+    /// Read in a snapshot pinned between two commits, where the changes are followed
+    /// from: the page holds every change pushed before it, and none pushed after.
+    fn subscribe_list(&self, query: &ListQuery) -> Option<local::HostFuture<'_, local::Listing>> {
+        let (scope, query) = (self.scope(), query.clone());
+        let (account, notices) = (self.account().id, self.server.links.notices.clone());
+        Some(Box::pin(async move {
+            let listed = scope.clone();
+            let followed = move || notices.rows(account);
+            let read = move |db: &Db, changes| {
+                Ok::<_, skyhook::db::DbError>((index::page(db, &listed, &query)?, changes))
+            };
+            let read = self.server.layers.system.read_pinned(followed, read).await;
+            let (page, changes) = read.map_err(failed)?;
+            Ok(local::Listing {
+                page,
+                rows: scope.follow(changes),
+            })
+        }))
+    }
+
+    fn subscribe_activity(&self) -> local::HostFuture<'_, local::RowStream> {
+        let (account, notices) = (self.account().id, self.server.links.notices.clone());
+        Box::pin(async move {
+            let changes = self
+                .server
+                .layers
+                .system
+                .between(move |_| notices.rows(account))
+                .await;
+            Ok(self.scope().follow(changes))
+        })
+    }
+
+    fn subscribe_configuration(
+        &self,
+        document: Named,
+        theirs: TheirSkills,
+    ) -> local::HostFuture<'_, local::ConfigurationListing> {
+        Box::pin(async move {
+            self.viewing.holder()?;
+            let (asker, own) = (self.viewing.asker(), self.account().id);
+            let followed = self
+                .server
+                .configs
+                .follow(asker, own, (document, theirs))
+                .await;
+            let (configuration, following) = followed?;
+            let pushes = futures_util::stream::unfold(following, |mut following| async move {
+                let next = following.next().await;
+                Some((next, following))
+            });
+            Ok(local::ConfigurationListing {
+                configuration,
+                pushes: Box::pin(pushes),
+            })
+        })
+    }
+
+    fn reconfigured(&self) -> Option<tokio::sync::broadcast::Receiver<Named>> {
+        Some(self.server.links.notices.reconfigured(self.account().id))
+    }
+
+    fn subscribe_accounts(&self) -> local::HostFuture<'_, local::AccountsListing> {
+        Box::pin(async move {
+            self.viewing.holder()?;
+            let (asker, own) = (self.viewing.asker(), self.account().id);
+            let followed = self.server.accounts.follow(asker, own).await;
+            let (accounts, following) = followed.map_err(failed)?.map_err(ended)?;
+            let pushes = futures_util::stream::unfold(following, |mut following| async move {
+                let next = following.next().await;
+                Some((next, following))
+            });
+            Ok(local::AccountsListing {
+                accounts,
+                pushes: Box::pin(pushes),
+            })
+        })
+    }
+
+    fn listed(&self, session: SessionId, summary: SessionSummary, held: skyhook_display::Held) {
+        self.server
+            .listed((self.account().id, session), summary, held);
+    }
+
+    fn prompted(&self, session: SessionId, prompt: FirstPrompt) {
+        self.server.prompted(self.account().id, session, prompt);
+    }
+
+    /// Read in a snapshot pinned between two commits, with what the server holds online
+    /// then, where the changes are followed from, as a list is. A command line attached to
+    /// a machine lists none, as a host keeping no account lists none.
+    fn subscribe_hosts(&self) -> Option<local::HostFuture<'_, local::HostsListing>> {
+        self.viewing.holder().ok()?;
+        let (account, links) = (self.account().id, self.server.links.clone());
+        Some(Box::pin(async move {
+            let followed = {
+                let links = links.clone();
+                move || links.notices.hosts(account)
+            };
+            let read = move |db: &Db, told| {
+                let hosts = crate::link::hosts(db, account, &links.online)?;
+                Ok::<_, skyhook::db::DbError>(local::HostsListing { hosts, told })
+            };
+            let read = self.server.layers.system.read_pinned(followed, read).await;
+            read.map_err(failed)
+        }))
+    }
+
+    /// A terminal roots nothing on a machine, and lists no session there; a command line
+    /// attached to a machine lists that machine's alone.
+    fn workspaces(
+        &self,
+        machine: MachineId,
+        after: Option<WorkspacesAfter>,
+    ) -> local::HostFuture<'_, WorkspacesPage> {
+        Box::pin(async move {
+            let scope = self.scope();
+            let read = move |db: &Db| index::workspaces(db, &scope, machine, after);
+            self.server.layers.system.read(read).await.map_err(failed)
+        })
+    }
+
+    /// Refused, as a launch there is, on a machine the connection does not reach or its
+    /// account may not use, or that is revoked, out of date or offline; in the own place,
+    /// to any connection but a terminal's, and once its terminal is gone.
+    fn workspace_root<'a>(
+        &'a self,
+        place: &'a Place,
+    ) -> local::HostFuture<'a, Arc<dyn RootConnector>> {
+        Box::pin(async move {
+            let (links, account) = (&self.server.links, self.account().id);
+            match place {
+                Place::Machine { machine, workspace } => {
+                    self.viewing.reaches(Some(*machine))?;
+                    machine::root(links, account, *machine, workspace, None).await
+                }
+                Place::Own => self.viewing.own()?.root(links).map_err(Refusal::Closed),
+                Place::Scratch => Err(Refusal::NoTerminal),
+            }
+        })
     }
 
     fn admit(&self) -> local::HostFuture<'_, ()> {
@@ -773,48 +1056,90 @@ impl local::Host for Front {
         tracing::info!(%account, %product, %place, %session, "closed a session");
     }
 
-    /// Provider sign-ins of the entry that defines the provider for the account, by the
-    /// browser flow on a terminal's connection alone; the
+    /// Provider sign-ins of the entry of the layer each names, by the browser flow on a
+    /// terminal's connection alone, of its own layer's entry; the
     /// configuration as the account may read it, what the system layer defines by name
     /// alone; the system's skills, and over them the account's own, each named by the
-    /// layer that holds it, so no path on the server reaches the account.
-    fn account(&self, chore: Chore) -> local::HostFuture<'_, Accounted> {
+    /// layer that holds it, so no path on the server reaches the account. Every connection
+    /// reads the configuration of each product it opens, and the skills; only one that acts
+    /// as its account signs a provider in or out, or reads or checks a login
+    /// (`Front::signs_in`).
+    fn account<'a>(
+        &'a self,
+        chore: Chore,
+        aside: local::Aside<'a>,
+    ) -> local::HostFuture<'a, Accounted> {
         Box::pin(async move {
             let logins = &self.server.logins;
             Ok::<_, Refusal>(match chore {
                 // The browser returns to a loopback address on the machine of the front end
                 // that began it, which only a command line listens on.
                 Chore::Authorize { provider } | Chore::Returned { provider, .. }
-                    if self.viewing.terminal().is_none() =>
+                    if matches!(self.viewing.holder(), Ok(Holder::Signed(_))) =>
                 {
                     return Err(Refusal::DeviceCodeOnly(provider));
                 }
-                Chore::LogIn { provider } => {
-                    let (defined, asker) = self.signs_in(&provider).await?;
+                Chore::LogIn { provider, layer } => {
+                    let (defined, asker) = self.signs_in(&provider, layer).await?;
                     Accounted::Device(logins.log_in(defined, asker).await?)
                 }
                 Chore::Authorize { provider } => {
-                    let (defined, asker) = self.signs_in(&provider).await?;
+                    let (defined, asker) = self.signs_in(&provider, Layer::User).await?;
                     Accounted::Authorizing(logins.authorize(defined, asker).await?)
                 }
                 Chore::Returned { provider, returned } => {
-                    let (defined, _) = self.signs_in(&provider).await?;
+                    let (defined, _) = self.signs_in(&provider, Layer::User).await?;
                     Accounted::Login(logins.returned(defined, returned).await?)
                 }
-                Chore::Login { provider, settle } => {
-                    let (defined, _) = self.signs_in(&provider).await?;
+                Chore::Login {
+                    provider,
+                    layer,
+                    settle,
+                } => {
+                    let (defined, _) = self.signs_in(&provider, layer).await?;
                     Accounted::Login(logins.state(defined, settle).await?)
                 }
-                Chore::Check { provider } => {
-                    let (defined, _) = self.signs_in(&provider).await?;
+                Chore::Check { provider, layer } => {
+                    let (defined, _) = self.signs_in(&provider, layer).await?;
                     Accounted::Checked(logins.check(defined).await?)
                 }
-                Chore::Configuration { product } => {
+                Chore::LogOut { provider, layer } => {
+                    let (defined, asker) = self.signs_in(&provider, layer).await?;
+                    let read = defined.clone();
+                    logins.log_out(asker, defined).await?;
+                    Accounted::Login(logins.state(read, Settle::Now).await?)
+                }
+                Chore::Cancel { provider, layer } => {
+                    let (defined, _) = self.signs_in(&provider, layer).await?;
+                    Accounted::Login(logins.cancel(defined).await?)
+                }
+                Chore::Configuration { product, workspace } => {
+                    // Only of a product the connection opens; one not hosted is refused as
+                    // it is composed.
+                    let hosted = self.server.configs.products().get(&product);
+                    if hosted.is_ok_and(|hosted| self.viewing.kind(&hosted.profile()).is_none()) {
+                        return Err(Refusal::NoProduct(product));
+                    }
                     let request = ExecutionRequest { resume: None };
                     let account = self.account();
-                    let configured = self.server.configure(account, &product, &request);
-                    let (host, hidden) = configured.await?;
-                    Accounted::Configuration(hidden.shown(&host.config).map_err(failed)?)
+                    // What a new session of the connection launches with in `workspace`,
+                    // on the machine it is rooted on where every one is, or in its
+                    // terminal's own place; in no workspace on any other connection.
+                    let on = self.viewing.rooted_on();
+                    let place = match (on, &self.viewing) {
+                        (Some(machine), _) => DraftPlace::Machine { machine, workspace },
+                        (None, Viewing::Tethered(_)) => DraftPlace::Own,
+                        (None, Viewing::Signed(_) | Viewing::Machine(_)) => DraftPlace::Scratch,
+                    };
+                    let got = self.viewing.workspace(&product, &place, aside).await;
+                    let configured = (self.server).configure(account, &product, &request, on, got);
+                    let (host, hidden, workspace) = configured.await?;
+                    let given = workspace.given();
+                    let document = hidden.shown(&host.config, &given.targets);
+                    Accounted::Configuration {
+                        document: document.map_err(failed)?,
+                        skipped: workspace.said().map(ToOwned::to_owned),
+                    }
                 }
                 Chore::Skills => {
                     let [system, own] = self.server.skill_directories(self.account().id);
@@ -823,7 +1148,7 @@ impl local::Host for Front {
                         (system, "the server's system skills"),
                         (own, "your account's skills on the server"),
                     ] {
-                        let held = HostSkills::kept([directory]).await;
+                        let held = crate::skills::kept([directory]).await;
                         let Described { skills, errors } = held.describe(Shown::Held(holder)).await;
                         described.skills.extend(skills);
                         described.errors.extend(errors);
@@ -862,7 +1187,10 @@ pub(crate) mod tests {
         session::SessionStore,
     };
     use skyhook_display::{
-        Begin, List, Opening, Prompt, provider::model::ModelRef, remote, wire::Versions,
+        Begin, List, Opening, Prompt,
+        provider::model::ModelRef,
+        remote,
+        wire::{BrowserHello, ServedPage, TerminalHello},
     };
     use tokio::{
         net::TcpListener,
@@ -873,7 +1201,9 @@ pub(crate) mod tests {
 
     pub(crate) use super::machine::tests::system;
     pub(crate) use super::origins::tests::owned;
-    pub(crate) use super::own::tests::{SPEAKS, directory, displayed, registered, tether};
+    pub(crate) use super::own::tests::{
+        SPEAKS, directory, displayed, registered, tether, tether_showing,
+    };
     use super::*;
     use crate::{
         account::tests::{caller, password},
@@ -900,10 +1230,9 @@ pub(crate) mod tests {
     }
 
     /// What a client of the plain product's sessions speaks.
-    pub(crate) fn plain() -> Versions {
-        let plain = skyhook::product::Skyhook;
-        let host = skyhook::product::Product::profile(&plain).host;
-        skyhook::product::Product::schema(&plain).versions(host)
+    pub(crate) fn plain() -> TerminalHello {
+        use skyhook::product::{Product, Skyhook};
+        TerminalHello::new(Skyhook.profile().host)
     }
 
     /// What a request to the [`Model`] said.
@@ -1106,18 +1435,29 @@ pub(crate) mod tests {
             name: &str,
             body: &str,
         ) -> Result<(), crate::Error> {
+            let row = crate::config::tests::entry(section, name);
+            self.set(account, layer, row, body).await
+        }
+
+        /// Whether `account` may put `body` as `row` of `layer`'s shared configuration.
+        pub(crate) async fn set(
+            &self,
+            account: &str,
+            layer: Layer,
+            row: Row,
+            body: &str,
+        ) -> Result<(), crate::Error> {
             let caller = caller(&self.app.accounts, account).await;
             let leave = caller.leave_in(layer).unwrap();
-            let row = Row::Entry {
-                section: section.parse().unwrap(),
-                name: name.parse().unwrap(),
-            };
-            let change = Change::Put(body.to_owned());
-            let changed = self
-                .app
-                .configs
-                .change(leave, layer, Named::Config, row, change);
-            changed.await
+            let change = crate::config::tests::put(body);
+            let changed = self.app.configs.change(
+                leave,
+                layer,
+                Named::Config,
+                vec![(row, change)],
+                Vec::new(),
+            );
+            changed.await.map(drop)
         }
 
         /// Stop the server, as its stop signal does, and wait until it has.
@@ -1139,15 +1479,14 @@ pub(crate) mod tests {
         /// Serve a server again over the stopped one's data directory, at its address.
         pub(crate) async fn restart(&mut self) {
             let listener = TcpListener::bind(self.address).await.unwrap();
-            let system = crate::store::Database::open(self.data.join("system.db")).unwrap();
-            let (url, products) = (
-                self.origin().parse().unwrap(),
-                crate::config::tests::products(),
-            );
-            let shims = Default::default();
-            let app = crate::Server::over(system, &self.data, products, url, None, shims, None);
-            self.app = Arc::new(app);
-            let held = crate::hold(&self.data).unwrap();
+            let mut settings = crate::tests::settings(&self.data);
+            settings.public_url = self.origin().parse().unwrap();
+            let products = crate::config::tests::products();
+            let web = crate::WebClient::default();
+            let (app, held) = bounded(crate::Server::start(settings, |_| None, products, web))
+                .await
+                .unwrap();
+            self.app = app;
             let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
             let stopping = async {
                 let _ = stopping.await;
@@ -1173,6 +1512,8 @@ pub(crate) mod tests {
             headers: &[(HeaderName, String)],
         ) -> Result<Sessions, StatusCode> {
             let tcp = tokio::net::TcpStream::connect(self.address).await.unwrap();
+            // As the product's dialer sets it, so no request waits on a delayed ACK.
+            tcp.set_nodelay(true).unwrap();
             self.display_on(tcp, headers, watch::channel(true).1).await
         }
 
@@ -1213,8 +1554,8 @@ pub(crate) mod tests {
             let outgoing =
                 sink.with(|frame| ready(Ok::<_, tungstenite::Error>(Message::Binary(frame))));
             let (incoming, outgoing) = (Box::pin(incoming), Box::pin(outgoing));
-            let connected = remote::Sessions::connect(incoming, outgoing, plain());
-            let (remote, work) = bounded(connected).await.unwrap();
+            let connected = remote::Sessions::connect(incoming, outgoing, BrowserHello::SPOKEN);
+            let (remote, ServedPage { .. }, work) = bounded(connected).await.unwrap();
             tokio::spawn(work);
             Ok(Sessions::Remote(remote))
         }
@@ -1256,11 +1597,30 @@ pub(crate) mod tests {
         'result': result}), flush=True)\n";
 
     /// The catalog of an attended new session of `product` in a place of the kind
-    /// `place`, blocking nothing, or why it was refused.
+    /// `place`, on a machine no store has where it is one, blocking nothing, or why it
+    /// was refused.
     pub(crate) async fn catalog(
         sessions: &Sessions,
         product: &str,
         place: PlaceKind,
+    ) -> Result<skyhook_display::DraftCatalog, Refusal> {
+        let place = match place {
+            PlaceKind::Own => DraftPlace::Own,
+            PlaceKind::Scratch => DraftPlace::Scratch,
+            PlaceKind::Machine => DraftPlace::Machine {
+                machine: MachineId(0),
+                workspace: None,
+            },
+        };
+        drafted(sessions, product, place).await
+    }
+
+    /// The catalog of an attended new session of `product` in `place`, blocking nothing,
+    /// or why it was refused.
+    pub(crate) async fn drafted(
+        sessions: &Sessions,
+        product: &str,
+        place: DraftPlace,
     ) -> Result<skyhook_display::DraftCatalog, Refusal> {
         let draft = skyhook_display::Draft {
             product: product.parse().unwrap(),
@@ -1272,7 +1632,9 @@ pub(crate) mod tests {
     }
 
     /// The model and mode `viewer`'s root runs in, as its outline says.
-    pub(crate) async fn root_runs(viewer: &Viewer) -> (ModelRef, ModeName) {
+    pub(crate) async fn root_runs(
+        viewer: &Viewer,
+    ) -> (skyhook_display::config::delegation::ModelChoice, ModeName) {
         let outlined = bounded(viewer.call(skyhook_display::Outline))
             .await
             .unwrap();
@@ -1280,7 +1642,7 @@ pub(crate) mod tests {
         let root = agents
             .find(|agent| agent.agent == viewer.facts().root)
             .unwrap();
-        (root.outline.model, root.outline.mode.unwrap())
+        (root.outline.choice(), root.outline.mode.unwrap())
     }
 
     /// A new session in `place`, of the chat product in the scratch place and else of the
@@ -1296,10 +1658,13 @@ pub(crate) mod tests {
         };
         let mut drafted = catalog(sessions, product, place.kind()).await?;
         if let Some(model) = model {
-            drafted.model = model.parse().unwrap();
+            drafted.choice = model
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into();
         }
         let viewer = bounded(sessions.open(opening(&drafted, place))).await?;
-        bounded(viewer.call(Begin { model: None })).await.unwrap();
+        bounded(viewer.call(Begin { choice: None })).await.unwrap();
         Ok(viewer)
     }
 
@@ -1310,12 +1675,13 @@ pub(crate) mod tests {
             product: drafted.catalog.profile.host.clone(),
             place,
             scope: None,
-            model: drafted.model.clone(),
+            choice: drafted.choice.clone(),
             mode: None,
             approvals: None,
             mcp: drafted.catalog.default_mcp(),
             attendance: Attended,
             blocked: ModeCapabilities::empty(),
+            message: None,
         }
     }
 
@@ -1335,7 +1701,7 @@ pub(crate) mod tests {
             let prompt = Prompt {
                 text,
                 attachments,
-                model: None,
+                choice: None,
                 mode: None,
             };
             viewer.call(prompt).await
@@ -1393,8 +1759,9 @@ pub(crate) mod tests {
         ] {
             let caller = caller(&hosted.app.accounts, account).await;
             let leave = caller.leave_in(layer).unwrap();
-            let put = Change::Put(rules.to_owned());
-            let changed = hosted.app.layers.change_instructions(leave, layer, put);
+            let put = Some(rules.to_owned());
+            let notices = &hosted.app.links.notices;
+            let changed = (hosted.app.layers).change_instructions(leave, layer, put, notices);
             changed.await.unwrap();
         }
         let viewer = chat(&alice, None).await;
@@ -1427,7 +1794,12 @@ pub(crate) mod tests {
         for offered in alice.offered() {
             let catalog = catalog(&alice, offered.profile.host.as_str(), offered.place).await;
             let catalog = catalog.unwrap();
-            let model = |name: &str| &catalog.catalog.models[&name.parse::<ModelRef>().unwrap()];
+            let model = |name: &str| {
+                catalog
+                    .catalog
+                    .model(&name.parse::<ModelRef>().unwrap())
+                    .unwrap()
+            };
             let (system, own) = (model("local/m"), model("mine/m"));
             for entry in [system, own] {
                 assert_eq!(entry.context.get(), 128_000);
@@ -1458,18 +1830,19 @@ pub(crate) mod tests {
     }
 
     /// A product the account's configuration does not launch is offered still, where it
-    /// would be: its catalog is refused with why, and a client reading its sessions must
-    /// still speak the number they are of.
+    /// would be: its catalog is refused with why.
     #[tokio::test]
     async fn a_product_that_cannot_launch_is_refused_its_catalog() {
         let hosted = Hosted::start().await;
         let root = caller(&hosted.app.accounts, "root").await.admin().unwrap();
         let local = entry("providers", "local");
-        let changed =
-            hosted
-                .app
-                .configs
-                .change(root, Layer::System, Named::Config, local, Change::Delete);
+        let changed = hosted.app.configs.change(
+            root,
+            Layer::System,
+            Named::Config,
+            vec![(local, Change::Delete)],
+            Vec::new(),
+        );
         changed.await.unwrap();
         let web = hosted.connect("alice").await;
         let expected = [
@@ -1477,19 +1850,12 @@ pub(crate) mod tests {
             ("tools", PlaceKind::Machine),
             ("skyhook-chat", PlaceKind::Scratch),
         ];
-        let products = hosted.app.configs.products();
-        let alice = caller(&hosted.app.accounts, "alice").await;
-        let local = hosted.app.connect(alice).await.unwrap().sessions;
         for (host, place) in expected {
             let refused = catalog(&web, host, place).await.err();
             assert!(
                 matches!(refused, Some(Refusal::Said(_))),
                 "{host}: {refused:?}"
             );
-            let host = host.parse().unwrap();
-            let schema = products.get(&host).unwrap().schema();
-            let speaks = schema.versions(host.clone());
-            assert_eq!(local.versions(&host), Some(speaks), "{host}");
         }
     }
 
@@ -1525,6 +1891,77 @@ pub(crate) mod tests {
         assert_eq!(refused.to_string(), "Your sign-in has ended: sign in again");
         assert!(!app.held.lock().unwrap().contains_key(&bob.account.id));
         until(async || (!directory.parent().unwrap().exists()).then_some(())).await;
+    }
+
+    /// A display connection is pushed nothing from the turn that cuts it on, though it
+    /// ends only later: an admin's whose account is deleted is not pushed that deletion,
+    /// and one whose sign-in ends is pushed nothing of its account's sessions after. A
+    /// deletion that fails cuts nothing: the connection is pushed and answered as before.
+    #[tokio::test]
+    async fn a_cut_connection_is_pushed_nothing_from_the_turn_that_cuts_it() {
+        use skyhook_display::accounts::{AccountDelta, AccountsPush};
+        let hosted = Hosted::start().await;
+        let accounts = &hosted.app.accounts;
+        crate::account::tests::account(accounts, "erin", crate::account::Role::Admin).await;
+        let erin = hosted.connect("erin").await;
+        let Sessions::Remote(remote) = &erin else {
+            unreachable!("a display connection is remote");
+        };
+        let (_, mut followed) = bounded(remote.subscribe_accounts()).await.unwrap();
+        // Another connection of erin's, as the server holds it.
+        let caller_erin = caller(accounts, "erin").await;
+        let online = &hosted.app.links.online;
+        let waiting = online.watch(crate::link::PeerId(1), caller_erin.account.id);
+        let held = bounded(hosted.app.connect(caller_erin)).await.unwrap().held;
+        let root = caller(accounts, "root").await.admin().unwrap();
+        // The deletion runs to completion; only its COMMIT fails. It must not even
+        // wake a session waiting on one of erin's roots.
+        let refused = |db: &Db| {
+            db.batch(
+                "CREATE TEMP TABLE missing (id INTEGER PRIMARY KEY, other INTEGER \
+                     REFERENCES missing(id) DEFERRABLE INITIALLY DEFERRED); \
+                 CREATE TEMP TRIGGER refused AFTER DELETE ON account \
+                 WHEN OLD.name = 'erin' BEGIN INSERT INTO missing VALUES (1, 2); END",
+            )
+        };
+        hosted.app.layers.system.write(refused).await.unwrap();
+        let deleted = hosted.app.delete_account(root, "erin".parse().unwrap());
+        assert!(bounded(deleted).await.is_err());
+        let created = accounts.create(
+            root,
+            "frank".parse().unwrap(),
+            crate::account::Role::User,
+            None,
+        );
+        bounded(created).await.unwrap();
+        let pushed = bounded(followed.recv()).await.unwrap();
+        assert!(
+            matches!(&pushed, AccountsPush::Changed(AccountDelta::Upsert(record)) if record.name == "frank"),
+            "{pushed:?}"
+        );
+        bounded(remote.subscribe_accounts()).await.unwrap();
+        assert!(!held.hushed().is_cancelled());
+        assert!(!waiting.has_changed().unwrap());
+        let allowed = |db: &Db| db.batch("DROP TRIGGER refused");
+        hosted.app.layers.system.write(allowed).await.unwrap();
+        let deleted = hosted.app.delete_account(root, "erin".parse().unwrap());
+        bounded(deleted).await.unwrap();
+        assert!(held.hushed().is_cancelled());
+        assert!(waiting.has_changed().unwrap());
+        assert!(bounded(followed.recv()).await.is_err());
+
+        let (token, _) = accounts.sign_in("alice", password("alice")).await.unwrap();
+        let signed = accounts.authenticate(&token, chrono::Utc::now()).await;
+        let signed = signed.unwrap().unwrap();
+        let bearer = (AUTHORIZATION, format!("Bearer {}", token.reveal()));
+        let leaving = hosted.display(&[bearer]).await.unwrap();
+        let listed = bounded(leaving.subscribe_list(List::newest().query)).await;
+        let (_, mut listed) = listed.unwrap();
+        let signed_out = accounts.sign_out(signed.leave(), signed.sign_in);
+        bounded(signed_out).await.unwrap();
+        let web = hosted.connect("alice").await;
+        open(&web, Place::Scratch, None).await.unwrap();
+        assert!(bounded(listed.recv()).await.is_err());
     }
 
     /// A viewer on a display connection whose account is deleted is told so before the
@@ -1570,7 +2007,7 @@ pub(crate) mod tests {
     /// An account's directory goes only once its deletion is committed: a deletion that
     /// fails before its commit ends nothing of the account and leaves it with its data,
     /// and the directory of one deleted by a server that stopped before removing it is
-    /// removed by the next server to start, while every account standing keeps its own.
+    /// retried until removed. A later account cannot inherit unrecorded files.
     #[tokio::test]
     async fn no_account_is_left_without_its_data_and_a_deleted_ones_goes() {
         let mut hosted = Hosted::start().await;
@@ -1596,18 +2033,41 @@ pub(crate) mod tests {
         let departed = futures_util::FutureExt::now_or_never(served.departure.ended());
         assert!(departed.is_none());
         let carol = move |db: &Db| crate::account::delete(db, root, &name("carol"));
-        app.layers.system.write(carol).await.unwrap();
+        let carol = app.layers.system.write(carol).await.unwrap();
         hosted.stop().await;
         app.accounts.sign_in("bob", password("bob")).await.unwrap();
         assert!(stores.iter().all(|store| store.is_dir()));
 
-        let settings = crate::tests::settings(&hosted.data);
-        let products = crate::config::tests::products();
-        let _next = bounded(crate::Server::start(settings, |_| None, products))
-            .await
-            .unwrap();
+        // The directory cannot be removed on the first attempt. Once it can be,
+        // the next start retries the deletion without touching Bob's files.
+        let directory = stores[1].parent().unwrap();
+        let aside = hosted.data.join("aside");
+        std::fs::rename(directory, &aside).unwrap();
+        std::fs::write(directory, "blocked").unwrap();
+        hosted.restart().await;
+        assert_eq!(std::fs::read_to_string(directory).unwrap(), "blocked");
+        hosted.stop().await;
+        std::fs::remove_file(directory).unwrap();
+        std::fs::rename(aside, directory).unwrap();
+        hosted.restart().await;
         assert!(stores[0].is_dir());
-        assert!(!stores[1].parent().unwrap().exists());
+        assert!(!directory.exists());
+        hosted.stop().await;
+
+        // Neither a reused directory with an old number nor a newer directory
+        // beyond this store's last allocation authorises another deletion.
+        std::fs::create_dir(directory).unwrap();
+        let newer = AccountId(carol.0 + 1);
+        let skills = app.layers.skills(Layer::User, newer);
+        std::fs::create_dir_all(&skills).unwrap();
+        let file = skills.join("kept");
+        std::fs::write(&file, "private").unwrap();
+        hosted.restart().await;
+        let user = crate::account::Role::User;
+        let other = crate::account::tests::account(&hosted.app.accounts, "carol", user).await;
+        assert!(other.id.0 > newer.0);
+        assert!(directory.is_dir());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "private");
     }
 
     /// An account lists, opens and resumes only its own sessions: another account's,
@@ -1617,12 +2077,18 @@ pub(crate) mod tests {
         let hosted = Hosted::start().await;
         let alice = hosted.connect("alice").await;
         let own = chat(&alice, None).await.facts().id;
-        let listed = bounded(alice.call(List)).await.unwrap();
+        let listed = bounded(alice.call(List::newest())).await.unwrap().rows;
         assert_eq!(Vec::from_iter(listed.iter().map(|row| row.id)), [own]);
         let row = (listed[0].product.as_str(), &listed[0].site);
         assert_eq!(row, ("skyhook-chat", &skyhook_display::Site::Scratch));
         let root = hosted.connect("root").await;
-        assert!(bounded(root.call(List)).await.unwrap().is_empty());
+        assert!(
+            bounded(root.call(List::newest()))
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
         for session in [own, SessionId::from_bytes([7; 16])] {
             let refused = bounded(root.open(Opening::resume(session, Attended))).await;
             let refused = refused.err().unwrap().to_string();
@@ -1681,7 +2147,10 @@ pub(crate) mod tests {
         let stopping = Refusal::Closed(Closure::Stopping);
         let told = bounded(open_when_told).await.unwrap();
         assert_eq!(told, (stopping.clone(), false));
-        assert_eq!(bounded(idle.call(List)).await.err(), Some(stopping));
+        assert_eq!(
+            bounded(idle.call(List::newest())).await.err(),
+            Some(stopping)
+        );
     }
 
     /// A server starts on for an account by the account's `mcp_defaults` entry for it,
@@ -1695,11 +2164,16 @@ pub(crate) mod tests {
         let root = caller(&server.accounts, "root").await.admin().unwrap();
         let alice = caller(&server.accounts, "alice").await;
         let put = async |leave, layer, named, row, body: &str| {
-            let change = Change::Put(body.to_owned());
-            let changed = server.configs.change(leave, layer, named, row, change);
+            let change = crate::config::tests::put(body);
+            let changed =
+                server
+                    .configs
+                    .change(leave, layer, named, vec![(row, change)], Vec::new());
             changed.await.unwrap();
         };
-        let entry_of = |default: &str| format!("transport: stdio\nstart_command: [s]\n{default}");
+        let entry_of = |default: &str| {
+            format!("transport: streamable_http\nurl: 'http://127.0.0.1:1/mcp'\n{default}")
+        };
         let (off, on) = (entry_of("default: false\n"), entry_of("default: true\n"));
         for (name, body) in [
             ("plain", entry_of("")),
@@ -1717,27 +2191,31 @@ pub(crate) mod tests {
             .await;
         }
         let tools = || Named::Product("tools".parse().unwrap());
+        let started = "transport: stdio\nstart_command: [s]\n";
         for name in ["declined", "added"] {
-            put(
-                root,
-                Layer::System,
-                tools(),
-                entry("mcp", name),
-                &entry_of(""),
-            )
-            .await;
+            put(root, Layer::System, tools(), entry("mcp", name), started).await;
         }
         let own = alice.leave();
-        put(own, Layer::User, Named::Config, entry("mcp", "own"), &off).await;
+        let reached = entry_of("default: false\n");
+        let reached = reached.as_str();
+        put(
+            own,
+            Layer::User,
+            Named::Config,
+            entry("mcp", "own"),
+            reached,
+        )
+        .await;
         let defaults = Row::Value {
+            machine: None,
             key: "mcp_defaults".parse().unwrap(),
         };
         let chosen = "{chosen: true, declined: false, added: false, gone: false}";
         put(own, Layer::User, Named::Config, defaults, chosen).await;
         let request = ExecutionRequest { resume: None };
         let product = "tools".parse().unwrap();
-        let (host, _) = server
-            .configure(&alice.account, &product, &request)
+        let (host, _, _) = server
+            .configure(&alice.account, &product, &request, None, Default::default())
             .await
             .unwrap();
         let mcp = &host.config.mcp;
@@ -1755,38 +2233,259 @@ pub(crate) mod tests {
         assert!(defaults.eq(expected), "{mcp:?}");
     }
 
-    /// A session resumed keeps the MCP servers it was opened with: not one its opening
-    /// left out, nor one its account has configured since.
+    /// An MCP server and a mode naming a capability one hosted product declares are
+    /// offered to that product's sessions alone: a new session of the plain product, which
+    /// declares none, starts without them though the account's default mode is the one
+    /// left out.
     #[tokio::test]
-    async fn a_resumed_session_keeps_the_servers_it_was_opened_with() {
+    async fn an_entry_another_product_declares_leaves_a_new_session_able_to_start() {
         use super::machine::tests::{on, workspace};
-        use skyhook_display::Shutdown;
         let hosted = Hosted::start().await;
-        let entry = json!({"transport": "stdio", "start_command": ["python3", "-c", MCP]});
-        let entry = entry.to_string();
-        for name in ["first", "second"] {
-            hosted.put("alice", Layer::User, "mcp", name, &entry).await;
-        }
+        let docs = "{transport: streamable_http, url: 'http://127.0.0.1:1/mcp', \
+                    capabilities: [read, tools.run]}";
+        hosted.put("root", Layer::System, "mcp", "docs", docs).await;
+        let reviewing = "{capabilities: [read, tools.run]}";
+        hosted
+            .put("alice", Layer::User, "modes", "reviewing", reviewing)
+            .await;
+        let default = Row::Value {
+            machine: None,
+            key: "default_mode".parse().unwrap(),
+        };
+        let set = hosted.set("alice", Layer::User, default, "reviewing");
+        set.await.unwrap();
         let daemon = system(&hosted, "peer", &["alice"]).await;
+        let alice = hosted.connect("alice").await;
+        let machine = DraftPlace::Machine {
+            machine: daemon.id,
+            workspace: None,
+        };
+        let tools = drafted(&alice, "tools", machine.clone()).await.unwrap();
+        assert!(tools.catalog.mcp.contains_key("docs"));
+        let plain = drafted(&alice, "skyhook", machine).await.unwrap();
+        assert!(!plain.catalog.mcp.contains_key("docs"));
+        let directory = tempfile::tempdir().unwrap();
+        let place = on(daemon.id, &workspace(directory.path()));
+        let viewer = bounded(alice.open(opening(&plain, place))).await.unwrap();
+        bounded(viewer.call(Begin { choice: None })).await.unwrap();
+    }
+
+    /// The MCP selection at creation applies to that opening. A new opening gets the
+    /// current catalog, including a newly configured server.
+    #[tokio::test]
+    async fn a_resumed_session_gets_the_current_mcp_servers() {
+        use super::machine::tests::{on, workspace};
+        use crate::config::tests::machined;
+        use skyhook_display::Shutdown;
+        let mut hosted = Hosted::start().await;
+        let daemon = system(&hosted, "peer", &["alice"]).await;
+        let put = async |hosted: &Hosted, name, tool: &str| {
+            let program = MCP.replace("'echo'", &format!("'{tool}'"));
+            let entry = json!({"transport": "stdio", "start_command": ["python3", "-c", program]});
+            let row = machined("peer", "mcp", name);
+            hosted
+                .set("alice", Layer::User, row, &entry.to_string())
+                .await
+                .unwrap();
+        };
+        let tools = async |hosted: &mut Hosted, viewer: &Viewer| {
+            bounded(viewer.call(Begin { choice: None })).await.unwrap();
+            let answered = prompt(viewer, "go", Vec::new());
+            let request = hosted.model.asked().await;
+            hosted.model.says("done");
+            bounded(answered).await.unwrap().unwrap();
+            let tools = request.body["tools"].as_array().unwrap();
+            let names = tools
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str());
+            names
+                .filter(|name| name.starts_with("mcp_"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        for name in ["first", "second"] {
+            put(&hosted, name, "echo").await;
+        }
         let alice = hosted.connect("alice").await;
         let directory = tempfile::tempdir().unwrap();
         let place = on(daemon.id, &workspace(directory.path()));
-        let drafted = catalog(&alice, "skyhook", PlaceKind::Machine)
-            .await
-            .unwrap();
+        let drafted = drafted(
+            &alice,
+            "skyhook",
+            DraftPlace::Machine {
+                machine: daemon.id,
+                workspace: None,
+            },
+        )
+        .await
+        .unwrap();
         let mut opening = opening(&drafted, place);
         if let Opening::New { mcp, .. } = &mut opening {
             *mcp = ["second".to_owned()].into();
         }
         let viewer = bounded(alice.open(opening)).await.unwrap();
+        assert_eq!(tools(&mut hosted, &viewer).await, ["mcp_second_echo"]);
         bounded(viewer.call(Shutdown)).await.unwrap();
-        hosted
-            .put("alice", Layer::User, "mcp", "third", &entry)
-            .await;
+        put(&hosted, "second", "changed").await;
+        put(&hosted, "third", "echo").await;
         let session = Opening::resume(viewer.facts().id, Attended);
         let resumed = bounded(alice.open(session)).await.unwrap();
-        let mcp = bounded(resumed.observe()).await.unwrap().snapshot.mcp;
-        assert_eq!(Vec::from_iter(mcp.keys()), ["second"]);
+        assert_eq!(
+            tools(&mut hosted, &resumed).await,
+            ["mcp_first_echo", "mcp_second_changed", "mcp_third_echo"]
+        );
+    }
+
+    /// A machine's servers are offered to a new session rooted on it alone, each in
+    /// place of the server of its name offered everywhere, started as the machine's own
+    /// choice of them says: two machines each have a `postgres` of their own, and an
+    /// account's server on a machine sits beside the system's there. A layer's rows of a
+    /// name are the machine that name means to it: the system's of its own machine of the
+    /// name, never an account's machine of it, and an account's of its own machine before
+    /// a system machine of the name, while its own is hidden too.
+    #[tokio::test]
+    async fn a_machines_servers_reach_only_the_sessions_rooted_there() {
+        use crate::config::tests::{HTTP, machined};
+        use skyhook_display::mcp::McpDefault;
+        let hosted = Hosted::start().await;
+        let [build, other, shadowed] = ["build-1", "build-2", "b"];
+        let build = system(&hosted, build, &["alice"]).await;
+        let other = system(&hosted, other, &["alice"]).await;
+        let shadowed = system(&hosted, shadowed, &["alice"]).await;
+        let own = owned(&hosted, "alice", "b").await;
+        let set = async |account, layer, row, body: &str| {
+            hosted.set(account, layer, row, body).await.unwrap();
+        };
+        let started = "{transport: stdio, start_command: [postgres], capabilities: [exec]}";
+        let everywhere = "{transport: streamable_http, url: 'http://127.0.0.1:1/mcp', \
+                          capabilities: [read]}";
+        set("root", Layer::System, entry("mcp", "postgres"), everywhere).await;
+        set(
+            "root",
+            Layer::System,
+            machined("build-1", "mcp", "postgres"),
+            started,
+        )
+        .await;
+        let chosen = Row::Value {
+            machine: Some("build-1".parse().unwrap()),
+            key: "mcp_defaults".parse().unwrap(),
+        };
+        set("alice", Layer::User, chosen, "{postgres: false}").await;
+        set("alice", Layer::User, machined("build-2", "mcp", "pg"), HTTP).await;
+        set(
+            "alice",
+            Layer::User,
+            machined("build-1", "mcp", "mine"),
+            HTTP,
+        )
+        .await;
+        set("root", Layer::System, machined("b", "mcp", "shared"), HTTP).await;
+        set("alice", Layer::User, machined("b", "mcp", "own"), HTTP).await;
+        let alice = hosted.connect("alice").await;
+        let offered = async |machine| {
+            let place = DraftPlace::Machine {
+                machine,
+                workspace: None,
+            };
+            let drafted = drafted(&alice, "skyhook", place).await.unwrap();
+            let mcp = drafted.catalog.mcp.iter();
+            let mcp = mcp.map(|(name, server)| {
+                let requires = serde_json::to_value(&server.requires).unwrap();
+                (name.clone(), (requires, server.default))
+            });
+            Vec::from_iter(mcp)
+        };
+        let postgres =
+            |requires: &str, default| ("postgres".to_owned(), (json!([requires, "mcp"]), default));
+        let http = |name: &str| (name.to_owned(), (json!(["mcp"]), McpDefault::On));
+        let built = [http("mine"), postgres("exec", McpDefault::Off)];
+        assert_eq!(offered(build.id).await, built);
+        let elsewhere = [http("pg"), postgres("read", McpDefault::On)];
+        assert_eq!(offered(other.id).await, elsewhere);
+        assert_eq!(
+            offered(own.id).await,
+            [http("own"), postgres("read", McpDefault::On)]
+        );
+        let systems = [postgres("read", McpDefault::On), http("shared")];
+        assert_eq!(offered(shadowed.id).await, systems);
+        let hidden = crate::link::MachineSettings {
+            target: Some(crate::link::Visibility::Hidden),
+            ..Default::default()
+        };
+        let owner = caller(&hosted.app.accounts, "alice").await.leave();
+        hosted
+            .app
+            .links
+            .set(owner, own.id.into(), hidden)
+            .await
+            .unwrap();
+        assert_eq!(offered(shadowed.id).await, systems);
+
+        // Both layers, including the account's choice, follow the registered machine.
+        // Neither an account rename nor a system rename may shadow those rows.
+        use skyhook_display::config::{row::Named, skill::TheirSkills};
+        let links = &hosted.app.links;
+        let root = caller(&hosted.app.accounts, "root").await.admin().unwrap();
+        let rename = async |leave, machine: MachineId, name: &str| {
+            let settings = crate::link::MachineSettings {
+                name: Some(name.parse().unwrap()),
+                ..Default::default()
+            };
+            links.set(leave, machine.into(), settings).await
+        };
+        // Saving an unchanged name must not collide with the machine's own rows.
+        rename(owner, own.id, "b").await.unwrap();
+        let reserved = owned(&hosted, "alice", "reserved").await;
+        for refused in [
+            rename(owner, reserved.id, "build-1").await,
+            rename(root, build.id, "reserved").await,
+        ] {
+            assert!(matches!(refused, Err(crate::Error::MachineTaken(_))));
+        }
+        let skyhook::display::Sessions::Remote(admin) = hosted.connect("root").await else {
+            unreachable!("a display connection is remote");
+        };
+        let subscription = admin.subscribe_configuration(Named::Config, TheirSkills::Hidden);
+        let mut following = crate::tests::bounded(subscription).await.unwrap();
+        rename(root, build.id, "renamed").await.unwrap();
+        crate::config::tests::caught_up((&admin, TheirSkills::Hidden), &mut following).await;
+        let replacement = system(&hosted, "build-1", &["alice"]).await;
+        assert_eq!(offered(build.id).await, built);
+        assert_eq!(
+            offered(replacement.id).await,
+            [postgres("read", McpDefault::On)]
+        );
+
+        let alice: crate::account::AccountName = "alice".parse().unwrap();
+        links
+            .withdraw(root, build.id.into(), alice.clone())
+            .await
+            .unwrap()
+            .await;
+        crate::config::tests::caught_up((&admin, TheirSkills::Hidden), &mut following).await;
+        rename(owner, reserved.id, "renamed").await.unwrap();
+        assert_eq!(
+            offered(reserved.id).await,
+            [postgres("read", McpDefault::On)]
+        );
+        let grant = links.grant(root, build.id.into(), alice.clone()).await;
+        assert!(matches!(grant, Err(crate::Error::MachineTaken(_))));
+        rename(owner, reserved.id, "free").await.unwrap();
+        links.grant(root, build.id.into(), alice).await.unwrap();
+        crate::config::tests::caught_up((&admin, TheirSkills::Hidden), &mut following).await;
+        assert_eq!(offered(build.id).await, built);
+        links
+            .revoke(root, crate::link::Role::Machine, build.id.into())
+            .await
+            .unwrap()
+            .await;
+        rename(root, replacement.id, "renamed").await.unwrap();
+        assert_eq!(
+            offered(replacement.id).await,
+            [postgres("read", McpDefault::On)]
+        );
+        crate::config::tests::caught_up((&admin, TheirSkills::Hidden), &mut following).await;
     }
 
     /// A signed-in front end is refused both steps of the browser sign-in, whose return

@@ -2,12 +2,13 @@
 
 use super::*;
 use crate::provider::codec::common::{arguments_field, parse_tool_arguments, tagged};
+use serde_json::Map;
 use skyhook_base::enums::NamedEnum;
 
 /// The output item types this protocol represents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, NamedEnum)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum ItemType {
+enum ItemType {
     Message,
     Reasoning,
     FunctionCall,
@@ -32,54 +33,51 @@ pub(super) enum PartType {
     SummaryText,
 }
 
-pub(super) fn array<'a>(value: &'a Value, key: &str) -> Result<&'a Vec<Value>, ProviderError> {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .ok_or_else(|| NATIVE.error(format_args!("missing or invalid {key}")))
-}
-
-/// Items of a type this protocol does not represent (hosted tools, future
-/// types) are ignored; items without a type are malformed.
-pub(super) fn is_foreign(item: &Value) -> bool {
-    item.get("type").is_some_and(Value::is_string) && tagged::<ItemType>(item).is_none()
-}
-
-fn kind(item: &Value) -> Result<ItemKind, ProviderError> {
-    match tagged(item) {
-        Some(ItemType::Message) => Ok(ItemKind::Text),
-        Some(ItemType::Reasoning) => Ok(ItemKind::Reasoning),
-        Some(ItemType::FunctionCall) => Ok(ItemKind::ToolCall),
-        None => Err(NATIVE.error("missing or unsupported output item type")),
-    }
-}
-
-/// Validated view of consumed item identity.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct NativeItem<'a> {
-    pub(super) id: &'a str,
-    pub(super) kind: ItemKind,
-    /// Leaving the status out claims nothing.
-    pub(super) status: Option<ItemStatus>,
-}
-impl<'a> NativeItem<'a> {
-    pub(super) fn parse(raw: &'a Value) -> Result<Self, ProviderError> {
-        let id = NATIVE.string(raw, "id")?;
-        if id.is_empty() {
-            return Err(NATIVE.error("empty item ID"));
-        }
+impl Decoder {
+    /// An added, finished or terminal item, by its position. Hosted tools and
+    /// other unknown types are ignored; a missing type is malformed.
+    pub(super) fn output_item(
+        &mut self,
+        mut raw: Value,
+        wire: Option<usize>,
+        stated: bool,
+    ) -> Result<Option<usize>, ProviderError> {
+        let kind = match ItemType::parse(NATIVE.string(&raw, "type")?) {
+            Some(ItemType::Message) => ItemKind::Text,
+            Some(ItemType::Reasoning) => ItemKind::Reasoning,
+            Some(ItemType::FunctionCall) => ItemKind::ToolCall,
+            None => return Ok(None),
+        };
+        let id = NATIVE.string(&raw, "id")?;
         let status = match raw.get("status") {
             None | Some(Value::Null) => None,
             Some(status) => Some(
-                (status.as_str().and_then(ItemStatus::parse))
+                status
+                    .as_str()
+                    .and_then(ItemStatus::parse)
                     .ok_or_else(|| NATIVE.error("unsupported output item status"))?,
             ),
         };
-        Ok(Self {
-            id,
-            kind: kind(raw)?,
-            status,
-        })
+        let call = if kind == ItemKind::ToolCall {
+            raw.get("call_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+        } else {
+            None
+        };
+        let (at, item) = self.item(Some(id), wire, kind, call)?;
+        if kind == ItemKind::ToolCall {
+            item.function
+                .header(call, raw.get("name").and_then(Value::as_str));
+            if stated {
+                let arguments = raw.get_mut("arguments").map(Value::take);
+                item.function.state(arguments_field(arguments.as_ref()));
+            }
+        }
+        if stated {
+            item.state(raw, status);
+        }
+        Ok(Some(at))
     }
 }
 
@@ -94,7 +92,10 @@ pub(super) fn final_parts(
         }
         // Content parts other than text and refusals carry nothing representable,
         // and the parts beside them keep their places in the content.
-        ItemKind::Text => array(item, "content")?
+        ItemKind::Text => item
+            .get("content")
+            .and_then(Value::as_array)
+            .ok_or_else(|| NATIVE.error("missing or invalid content"))?
             .iter()
             .enumerate()
             .filter_map(|(position, part)| {
@@ -111,34 +112,88 @@ pub(super) fn final_parts(
     }
 }
 
-pub(super) fn function_call(item: &Value) -> Result<ToolCall, ProviderError> {
-    let arguments = item_arguments(item)?;
-    let id = NATIVE.string(item, "call_id")?;
-    let name = NATIVE.string(item, "name")?;
-    ToolCall::new(id, name, Value::Object(arguments)).map_err(|error| NATIVE.error(error))
+/// The header can arrive before the first statement of the call. Likewise a
+/// malformed statement can invalidate the latest input but cannot revoke the
+/// evidence of a complete object. Only a matching object can repair it.
+#[derive(Default)]
+pub(super) struct Function {
+    id: String,
+    name: String,
+    arguments: Arguments,
 }
 
-/// A function item's arguments.
-pub(super) fn item_arguments(
-    item: &Value,
-) -> Result<serde_json::Map<String, Value>, ProviderError> {
-    arguments_field(item.get("arguments"))
-        .ok_or_else(|| NATIVE.error("function arguments must be a JSON object"))
+enum Arguments {
+    Fragments(String),
+    Valid(Map<String, Value>),
+    Invalid(Map<String, Value>),
+    Conflict,
 }
 
-/// Executable function arguments must decode to an object.
-pub(super) fn arguments(text: &str) -> Result<serde_json::Map<String, Value>, ProviderError> {
-    parse_tool_arguments(text)
-        .ok_or_else(|| NATIVE.error("function arguments must be a JSON object"))
+impl Default for Arguments {
+    fn default() -> Self {
+        Self::Fragments(String::new())
+    }
 }
 
-pub(super) fn part_id(kind: ItemKind, position: usize) -> String {
-    match kind {
+impl Function {
+    fn header(&mut self, id: Option<&str>, name: Option<&str>) {
+        for (current, field) in [(&mut self.id, id), (&mut self.name, name)] {
+            if let Some(value) = field.filter(|value| !value.trim().is_empty()) {
+                if current.is_empty() {
+                    current.push_str(value);
+                } else if current != value {
+                    self.arguments = Arguments::Conflict;
+                }
+            }
+        }
+    }
+
+    pub(super) fn delta(&mut self, text: &str) {
+        match &mut self.arguments {
+            Arguments::Fragments(raw) => raw.push_str(text),
+            Arguments::Valid(_) if !text.trim().is_empty() => self.state(None),
+            _ => {}
+        }
+    }
+
+    pub(super) fn state(&mut self, input: Option<Map<String, Value>>) {
+        if input.as_ref().is_some_and(Map::is_empty) {
+            return;
+        }
+        let previous = match &mut self.arguments {
+            Arguments::Fragments(raw) => parse_tool_arguments(raw).unwrap_or_default(),
+            Arguments::Valid(object) | Arguments::Invalid(object) => std::mem::take(object),
+            Arguments::Conflict => return,
+        };
+        self.arguments = match input {
+            None => Arguments::Invalid(previous),
+            Some(input) if !previous.is_empty() && previous != input => Arguments::Conflict,
+            Some(input) => Arguments::Valid(input),
+        };
+    }
+
+    pub(super) fn finish(self, item: &Value) -> Result<ToolCall, ProviderError> {
+        let input = match self.arguments {
+            Arguments::Fragments(raw) => parse_tool_arguments(&raw),
+            Arguments::Valid(input) => Some(input),
+            Arguments::Invalid(_) => None,
+            Arguments::Conflict => return Err(NATIVE.error("conflicting function calls")),
+        }
+        .ok_or_else(|| NATIVE.error("function arguments must be a JSON object"))?;
+        let id = NATIVE.string(item, "call_id")?;
+        let name = NATIVE.string(item, "name")?;
+        ToolCall::new(id, name, Value::Object(input)).map_err(|error| NATIVE.error(error))
+    }
+}
+
+pub(super) fn part_id(kind: ItemKind, position: usize) -> BlockId {
+    let id = match kind {
         ItemKind::Text => format!("content_{position}"),
         ItemKind::Reasoning if position.is_multiple_of(2) => format!("summary_{}", position / 2),
         ItemKind::Reasoning => format!("content_{}", position / 2),
         ItemKind::ToolCall => format!("arguments_{position}"),
-    }
+    };
+    BlockId::try_from(id).expect("part ids are nonblank")
 }
 
 #[cfg(test)]
@@ -168,30 +223,34 @@ mod tests {
     /// follows no Chat rules.
     #[test]
     fn completed_function_calls_need_an_identity_and_object_arguments() {
-        let item = json!({"type":"function_call", "call_id":"call", "name":"vendor.tool/雪", "arguments":"{}"});
-        assert_eq!(function_call(&item).unwrap().name(), "vendor.tool/雪");
+        let item =
+            json!({"type":"function_call", "id":"f", "call_id":"call", "name":"vendor.tool/雪"});
+        let complete = |item| {
+            assemble(vec![
+                json!({"type":"response.function_call_arguments.delta", "item_id":"f", "delta":r#"{"n":"#}),
+                completed(vec![item]),
+            ])
+        };
+        let expected = ToolCall::new("call", "vendor.tool/雪", json!({"n":1})).unwrap();
+        for field in [json!({"n":1}), json!(r#"{"n":1}"#)] {
+            let mut item = item.clone();
+            item["arguments"] = field;
+            assert_eq!(complete(item).unwrap().items()[0].call(), Some(&expected));
+        }
         for (field, value) in [
             ("call_id", json!("")),
             ("name", json!("")),
             ("arguments", json!("[]")),
+            ("arguments", json!([1])),
+            ("arguments", json!(5)),
+            ("arguments", json!(true)),
         ] {
             let mut item = item.clone();
             item[field] = value;
             assert_eq!(
-                function_call(&item).unwrap_err().kind(),
+                complete(item).err().unwrap().kind(),
                 ProviderErrorKind::Protocol,
                 "{field}"
-            );
-        }
-        let mut item = json!({"type":"function_call", "call_id":"call", "name":"lookup"});
-        for (arguments, expected) in [
-            (Value::Null, json!({})),
-            (json!(r#"{"query":"rust"}"#), json!({"query":"rust"})),
-        ] {
-            item["arguments"] = arguments;
-            assert_eq!(
-                function_call(&item).unwrap(),
-                ToolCall::new("call", "lookup", expected).unwrap()
             );
         }
     }

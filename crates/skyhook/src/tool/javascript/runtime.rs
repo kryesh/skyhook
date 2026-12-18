@@ -14,29 +14,25 @@ use super::{
     source::{FILENAME, MAX_SOURCE_BYTES, SubmittedSource},
 };
 
-use serde::{Deserialize, de::IgnoredAny};
-
 use crate::tool::catalog::InvocationKind;
-use crate::tool::catalog::ToolResultPolicy;
 use crate::{
     job::{
-        Issuing, JobManager,
-        output::{CompletedCapture, HostOutput, fill_absent, presented_fields},
+        Issuing,
+        output::{CompletedCapture, HostOutput, annotate, fill_absent},
     },
     tool::{
         ToolContext, ToolError, ToolOutput,
         executor::{ToolExecutor, failure_response},
     },
 };
+use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_display::job::JOB_VIEW_SCHEMAS;
 use skyhook_media::ImageRef;
 use skyhook_tools::diagnostic::PartialContext;
 use skyhook_tools::{
     diagnostic::FailureSite,
-    output::{FieldPointer, OutputWriter, ProducedOutput, TextCaptureField},
+    output::{FieldPointer, OutputWriter, TextCaptureField},
 };
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
-use skyhook_worker::job::JobId;
 
 type Console = Arc<std::sync::Mutex<OutputWriter>>;
 
@@ -89,8 +85,7 @@ async fn close(console: Console, output: &HostOutput) -> std::io::Result<Option<
         .expect("console lock poisoned")
         .close_nonempty()?;
     output.context().settle().await?;
-    let produced = ProducedOutput::default().with_captures(finished.into_iter().collect());
-    Ok(output.finish(produced)?.captures.pop())
+    Ok(output.selected(finished)?.pop())
 }
 
 fn finish_evaluation(
@@ -211,8 +206,6 @@ async fn request(
             // Failures before and after the job exists are ordinary
             // tool responses rather than JS exceptions.
             let failed = |error| failure_response(error, context.diagnostic_viewer());
-            // Native schemas describe only envelope.result.
-            let (mut policy, mut job) = (ToolResultPolicy::Value, None);
             let created = executor
                 .create(
                     InvocationKind::Script,
@@ -223,30 +216,22 @@ async fn request(
                 )
                 .await;
             drop(issuing);
-            let mut output = match created {
+            let (mut output, schema) = match created {
                 Ok(created) => {
-                    job = Some(created.job());
                     let reported = executor.run_reported(created, parent).await;
-                    policy = reported.policy;
                     context.read(reported.acknowledges).await;
-                    match reported.outcome {
+                    let output = match reported.outcome {
                         Ok(result) => result.output,
                         Err(error) => failed(error),
-                    }
+                    };
+                    (output, reported.schema)
                 }
-                Err(error) => failed(error),
+                Err(error) => (failed(error), None),
             };
-            images
-                .lock()
-                .await
-                .extend(std::mem::take(&mut output.images));
-            let jobs = executor.jobs();
-            let result = match (policy, job) {
-                (ToolResultPolicy::JobView, _) => inspected_schema(jobs, &output.value).await,
-                (_, Some(job)) => jobs.output_schema(job).await.ok().flatten(),
-                (_, None) => None,
-            };
-            script_view(output, result.as_deref())
+            if !output.images.is_empty() {
+                images.lock().await.append(&mut output.images);
+            }
+            script_view(output, schema.as_deref())
         }
         Ok(HostRequest::Receive) => {
             drop(issuing);
@@ -277,7 +262,7 @@ async fn request(
 fn script_view(output: ToolOutput, result: Option<&Value>) -> HostResponse {
     let view = &JOB_VIEW_SCHEMAS.view;
     let (mut value, mut presented) = (output.value, output.presented);
-    presented.extend(presented_fields(&value, &FieldPointer::root(), view));
+    annotate(&value, &FieldPointer::root(), view, &mut presented, None);
     let mut absent = match (result, value.get_mut("result")) {
         (Some(schema), Some(result)) => fill_absent(result, &FieldPointer::result(), schema),
         _ => Absent::new(),
@@ -291,30 +276,6 @@ fn script_view(output: ToolOutput, result: Option<&Value>) -> HostResponse {
         presented: presented.collect(),
         absent,
     }
-}
-
-/// The schema an inspected job's result follows, when the view shows it whole: a
-/// preview or page may stub members, so their absence there is unknown.
-async fn inspected_schema(jobs: &JobManager, view: &Value) -> Option<Arc<Value>> {
-    #[derive(Deserialize)]
-    struct Inspected {
-        id: JobId,
-        presentation: Option<Shown>,
-    }
-    #[derive(Deserialize)]
-    struct Shown {
-        preview: Option<IgnoredAny>,
-        truncated: Option<IgnoredAny>,
-    }
-    let view = Inspected::deserialize(view).ok()?;
-    let whole = view
-        .presentation
-        .is_none_or(|shown| shown.preview.is_none() && shown.truncated.is_none());
-    jobs.output_schema(view.id)
-        .await
-        .ok()
-        .flatten()
-        .filter(|_| whole)
 }
 
 #[cfg(test)]
@@ -335,9 +296,9 @@ mod tests {
         Echo, LIMITS, echo_runtime, evaluate, evaluate_wrapper, evaluate_wrapper_envelope, plain,
         test_runtime,
     };
+    use skyhook_base::failure::IoKind;
     use skyhook_display::job::JobState;
     use skyhook_tools::diagnostic::Cause;
-    use skyhook_worker::op::IoKind;
 
     #[tokio::test]
     async fn local_source_and_sleep_limits_fail_before_user_effects() {
@@ -347,18 +308,18 @@ mod tests {
         assert_eq!(diagnostic.context.effects, Effects::NotStarted);
         let output = plain(
             r#"
-            const errors = [];
-            for (const milliseconds of [-1, NaN, Infinity, 1800001, "10"]) {
-                try { await sleep(milliseconds); throw new Error("invalid sleep admitted"); }
-                catch (error) { errors.push(error instanceof TypeError && error.message.startsWith("sleep(ms)")); }
+            function rejects(call) {
+                try { call(); } catch (error) { return error instanceof TypeError; }
+                return false;
             }
             await sleep(0);
-            return errors;
+            return [-1, NaN, Infinity, Number.MAX_VALUE, "10"].every(ms => rejects(() => sleep(ms)))
+                && [setTimeout, setInterval].every(set => rejects(() => set(() => {}, 1e22)));
         "#,
         )
         .await
         .unwrap();
-        assert_eq!(output.value["value"], json!([true, true, true, true, true]));
+        assert_eq!(output.value["value"], true);
     }
 
     #[tokio::test]
@@ -691,7 +652,7 @@ return {visible: typeof tool.script, imported, deniedResponse};
         assert_eq!(diagnostic.context.effects, Effects::OutputIncomplete);
         assert_matches!(
             diagnostic.cause,
-            Cause::Io(skyhook_worker::op::OsError {
+            Cause::Io(skyhook_base::failure::OsError {
                 kind: IoKind::BrokenPipe,
                 ..
             })
@@ -1293,14 +1254,6 @@ return [multiple, recommended];";
         let view = &output.value["result"]["value"];
         assert_eq!(view.get("error"), Some(&Value::Null), "{view}");
         assert_eq!(view.get("jobs"), None, "{view}");
-        let shown = |presentation: Value| json!({"id":listed.job, "presentation":presentation});
-        assert!(
-            inspected_schema(&runtime.jobs, &shown(json!({})))
-                .await
-                .is_some()
-        );
-        let truncated = shown(json!({"truncated":[{"field":"/result/entries"}]}));
-        assert!(inspected_schema(&runtime.jobs, &truncated).await.is_none());
     }
 
     /// A member that stands for an absence is returned once it holds another value,

@@ -5,6 +5,7 @@ use std::{io, sync::Arc};
 
 use futures_util::{StreamExt as _, stream};
 use serde::{Deserialize, Serialize};
+use skyhook_config::shown::Shown;
 use skyhook_worker::origin::transport::Transport;
 use tokio::task::JoinSet;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -60,19 +61,27 @@ impl Peer {
     }
 }
 
-/// What a client's display connection says first: which of its client's terminals it
-/// belongs to, the directory that terminal serves as its sessions' root, and the name of
-/// the product whose sessions it opens.
+/// What a display connection says first, each the name of the product whose sessions it
+/// opens.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Offer {
-    pub terminal: Terminal,
-    pub root: String,
-    pub product: String,
+pub enum Offer {
+    /// A client's terminal: which of its client's terminals it belongs to, the directory
+    /// that terminal serves as its sessions' root, and the targets and MCP servers of the
+    /// configuration file it was started with, as a person is shown them, no secret's value
+    /// or source among them. Nothing else of the file crosses.
+    Terminal {
+        terminal: Terminal,
+        root: String,
+        product: String,
+        file: Shown,
+    },
+    /// A command line attached through a machine's key, which roots nothing itself.
+    Machine { product: String },
 }
 
 impl Offer {
-    /// The offer a client's display connection, admitted on `socket`, makes: its first
-    /// message, which it has as long to send as a handshake's answer.
+    /// The offer a display connection, admitted on `socket`, makes: its first message,
+    /// which it has as long to send as a handshake's answer.
     pub async fn heard(socket: &mut impl Socket) -> io::Result<Self> {
         decode(&receive(socket).await?)
     }
@@ -87,6 +96,8 @@ pub struct Tether<D, F> {
     pub root: String,
     /// The name of the product whose sessions it lists and resumes.
     pub product: String,
+    /// The targets and MCP servers of its own file, as its offer shows them.
+    pub file: Shown,
     /// The version of the protocol `serve` speaks on a stream.
     pub protocol: u32,
     /// The version of the display protocol its display connection carries.
@@ -150,7 +161,13 @@ where
         // connection's end is told.
         let control = AbortOnDropHandle::new(tokio::spawn(async move {
             let (mut serving, ending) = (JoinSet::new(), CancellationToken::new());
-            let ended = held.held(socket, &mut serving, &ending, left).await;
+            let mut sampler = crate::sampler::Sampler::new();
+            let ended = held.held(socket, &mut serving, &ending, left, &mut sampler);
+            // A terminal never asks the server to stop its machine.
+            let ended = match ended.await {
+                Ok(()) => io::Error::from(io::ErrorKind::InvalidData).into(),
+                Err(ended) => ended,
+            };
             ending.cancel();
             while serving.join_next().await.is_some() {}
             ended
@@ -163,11 +180,12 @@ where
         let (dial, identity, name) = (&connector.dial, &connector.identity, &connector.name);
         let admitted = admit(dial, &endpoint, identity, name, None).await;
         let mut socket = admitted.map_err(Untethered::Display)?.socket;
-        let (root, product) = (self.root, self.product);
-        let offer = Offer {
+        let (root, product, file) = (self.root, self.product, self.file);
+        let offer = Offer::Terminal {
             terminal,
             root,
             product,
+            file,
         };
         let offered = send(&mut socket, &offer).await;
         offered.map_err(|error| Untethered::Display(error.into()))?;
@@ -217,6 +235,7 @@ mod tests {
             name: "laptop".into(),
             root: "/work".into(),
             product: "skyhook".into(),
+            file: Shown::default(),
             protocol: PROTOCOL,
             display: PROTOCOL,
             dial: Dialer(dial),
@@ -261,7 +280,7 @@ mod tests {
         bounded(async { while control.received.recv().await.is_some() {} }).await;
         let key = Identity::generate().public_key();
         let (refusing, connection) = Tickets::default().control(key, control);
-        refusing.refuse(Refusal::Revoked);
+        refusing.part(crate::Parting::Refused(Refusal::Revoked));
         let _connection = tokio::spawn(connection);
         let ended = bounded(tethered.control).await.unwrap();
         assert!(
@@ -303,14 +322,8 @@ mod tests {
         let connection = AbortOnDropHandle::new(tokio::spawn(connection));
         let redeeming = async {
             let (purpose, socket) = dialed.recv().await.unwrap();
-            let (server, protocol) = (&server(), PROTOCOL);
-            let endpoint = Endpoint {
-                server,
-                purpose,
-                protocol,
-            };
-            let proven = challenge(socket, &endpoint).await.unwrap();
-            let socket = proven.admit("laptop".into()).await.unwrap();
+            let proven = challenge(socket, purpose, Some(&server())).await.unwrap();
+            let socket = proven.admit("laptop".parse().unwrap()).await.unwrap();
             tickets.redeem(key, socket).await.unwrap();
         };
         let opening = asking.open("/work".into(), CancellationToken::new().cancelled_owned());

@@ -14,12 +14,12 @@ use super::changes::Changes;
 use super::live::{live_tail, live_tail_responses};
 use super::window::{Content, Window};
 use super::{Entry, EntryKey, EntryView, Focus, Gap, Projection, Surface, Tab, UnsavedStatus};
+use skyhook_base::job::JobId;
 use skyhook_display::Catalog;
-use skyhook_display::job::JobEnvelope;
 use skyhook_display::job::JobRole;
+use skyhook_display::job::{JobEnvelope, Nested};
 use skyhook_display::session::ObservationSnapshot;
 use skyhook_display::session::{MessageSeq, RecordSeq, RequestRecord, RequestSeq, SessionEvent};
-use skyhook_worker::job::JobId;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -97,7 +97,7 @@ impl Place {
 
     /// The cells a card at this place is indented by.
     fn indent(&self) -> u16 {
-        (self.depth().min(MAX_NESTING) * NEST_INDENT) as u16
+        (Nested::at(self.depth()).indent * NEST_INDENT) as u16
     }
 
     /// The tab's own entry this place belongs to, which anchors the view.
@@ -119,9 +119,8 @@ struct Segment {
     deps: Vec<Dep>,
 }
 
-/// Job cards indent this many cells per level, up to `MAX_NESTING` levels.
+/// Job cards indent this many cells per level.
 const NEST_INDENT: usize = 2;
-const MAX_NESTING: usize = 8;
 
 /// One source's entries, their tool groups, and what they were built from.
 #[derive(Default)]
@@ -204,7 +203,7 @@ impl<'a> Inputs<'a> {
                     Place::under(anchor.as_ref(), Source::Unsaved(index))
                 }));
             }
-            Content::Requests(list) => {
+            Content::Requests(list, _) => {
                 let requests = list.kept().iter();
                 places
                     .extend(requests.map(|request| Place::under(None, Source::Request(*request))));
@@ -235,7 +234,7 @@ impl<'a> Inputs<'a> {
         for child in children.kept() {
             let place = Place::under(Some(parent), Source::Job(*child));
             places.push(place.clone());
-            if place.depth() < 2 * MAX_NESTING {
+            if Nested::at(place.depth()).children {
                 self.children(&place, *child, places);
             }
         }
@@ -517,10 +516,9 @@ impl History {
     /// it.
     pub fn place(&self, focus: Focus) -> Option<Range<usize>> {
         let (at, own) = self.segment(focus);
-        let under = self.segments[at..].iter();
-        let last = under
-            .take_while(|segment| segment.place.0[0] == own)
-            .last()?;
+        let under = &self.segments[at..];
+        let count = under.partition_point(|segment| segment.place.0[0] == own);
+        let last = under[..count].last()?;
         Some(self.segments[at].start..last.start + last.len)
     }
 
@@ -574,92 +572,26 @@ mod tests {
     use super::super::tests::replay;
     use super::*;
     use crate::tests::bounded;
+    use crate::tui::app::tests::{observe_seen_until, seen};
     use crate::tui::app::{
         App,
-        played::{
-            answered, ask, at, call, committed, completed, count, exchange, failing_call,
-            latest_request, model_failed, observe_until, played_fixture, recorded, requested,
-            results, stopped, streamed,
+        tests::{
+            activity, answered, ask, call, count, journal, latest_request, model_failed,
+            observe_until, played_fixture, read, recorded, requested, stopped, streamed,
+            whole_entries,
         },
-        tests::{journal, whole_entries},
     };
     use serde_json::json;
+    use skyhook_display::Continue;
     use skyhook_display::provider::ProviderErrorKind;
     use skyhook_display::provider::protocol::{AssistantItem, Completion, CutReason, ItemKind};
-    use skyhook_display::session::AttemptFailure;
-
-    /// An answer's footer times its response, and the turn when a tool round began
-    /// it; an answer that is a turn of its own shows only its response.
-    #[tokio::test]
-    async fn answer_footers_time_their_response_and_a_longer_turn() {
-        let (_root, mut app, mut model, _session) = played_fixture().await;
-        let first = ask(app.viewer().unwrap(), "first");
-        let exec = call("call", "exec", json!({"command": ["true"]}), 0);
-        model.turn().await.end(vec![exec]);
-        model.turn().await.answer("done");
-        bounded(first).await.unwrap().unwrap();
-        let answer = vec![AssistantItem::text("text", 0, "done")];
-        exchange(&mut app, &mut model, "second", answer).await;
-        observe_until(&mut app, |app| count(&app.journal, answered) == 2).await;
-        let records = journal(app.viewer().unwrap()).await;
-        let seconds = crate::tui::format::span;
-        let response = seconds(at(&records, requested, 1), at(&records, completed, 1));
-        let turn = seconds(at(&records, requested, 0), at(&records, completed, 1));
-        let alone = seconds(at(&records, requested, 2), at(&records, completed, 2));
-        let footers = |entries: &[Entry]| -> Vec<_> {
-            let footers = entries.iter().filter_map(|entry| entry.footer.as_deref());
-            footers.map(str::to_owned).collect()
-        };
-        // The tool round between the turn's requests ran a process.
-        assert!(at(&records, requested, 0) < at(&records, requested, 1));
-        let expected = [
-            format!("fixture · {response} · turn {turn}"),
-            format!("fixture · {alone}"),
-        ];
-        assert_eq!(footers(&whole_entries(&mut app, false).await), expected);
-        // As the updates showed them.
-        app.rebuild_content();
-        assert_eq!(footers(app.entries()), expected);
-    }
-
-    /// A tool card follows its job by the job's exact call, so a call ID reused
-    /// by a later response that fails before any job starts gets a card of its
-    /// own.
-    #[tokio::test]
-    async fn admitted_results_use_exact_job_provenance() {
-        let (_root, mut app, mut model, _session) = played_fixture().await;
-        let asked = ask(app.viewer().unwrap(), "run");
-        let admitted = call("reused", "exec", json!({"command": ["true"]}), 0);
-        model.turn().await.end(vec![admitted]);
-        model.turn().await.end(vec![failing_call("reused")]);
-        model.turn().await.answer("done");
-        bounded(asked).await.unwrap().unwrap();
-        observe_until(&mut app, |app| count(&app.journal, committed(results)) == 2).await;
-        let job = (app.journal.iter())
-            .find_map(|record| match &record.event {
-                SessionEvent::JobCreated { job, .. } => Some(*job),
-                _ => None,
-            })
-            .unwrap();
-        let cards: Vec<_> = whole_entries(&mut app, false)
-            .await
-            .into_iter()
-            .filter(|card| card.surface == Surface::Tool)
-            .collect();
-        assert_eq!(cards.len(), 2);
-        assert_eq!(cards[0].job_id(), Some(job));
-        assert_eq!(
-            (cards[1].job_id(), cards[1].text()),
-            (None, "▸ × exec · Failed")
-        );
-        assert_ne!(cards[0].key(), cards[1].key());
-        assert!(cards[1].expandable());
-    }
+    use skyhook_display::session::{AgentActivity, AttemptFailure};
 
     #[tokio::test]
     async fn whitespace_only_turns_neither_create_agent_cards_nor_steal_the_answer_footer() {
+        use crate::tui::format::span;
         let (_root, mut app, mut model, _session) = played_fixture().await;
-        let _asked = ask(app.viewer().unwrap(), "look");
+        let asked = ask(app.viewer().unwrap(), "look");
         let reasoning = "Inspect the repository.";
         let whitespace = ["\n\n", "\n\n\n", " \t\r\n", "\u{2003}"];
         for (index, whitespace) in whitespace.into_iter().enumerate() {
@@ -675,9 +607,17 @@ mod tests {
             AssistantItem::text("answer", 0, answer),
             AssistantItem::text("separator", 1, "\n\n"),
         ]);
-        observe_until(&mut app, |app| recorded(&app.journal, answered)).await;
+        bounded(asked).await.unwrap().unwrap();
+        // A standalone answer moves the tool turn out of the live request slice.
+        let next = ask(app.viewer().unwrap(), "again");
+        model.turn().await.answer("Another answer");
+        bounded(next).await.unwrap().unwrap();
+        let records = journal(app.viewer().unwrap()).await;
+        let last = records.last().unwrap().sequence;
+        observe_until(&mut app, |app| app.snapshot.applied >= last).await;
 
-        let cards = whole_entries(&mut app, true).await;
+        let replayed = read(&app, &app.selected).await;
+        let cards = replayed.entries(&app.outputs, true);
         let surfaced = |surface, text| {
             let cards = cards.iter();
             cards
@@ -686,15 +626,38 @@ mod tests {
         };
         assert_eq!(surfaced(Surface::Reasoning, reasoning), whitespace.len());
         assert_eq!(surfaced(Surface::Tool, "read"), whitespace.len());
-        let cards = whole_entries(&mut app, false).await;
-        let answers: Vec<_> = cards
-            .iter()
-            .filter(|card| card.surface == Surface::Agent)
-            .collect();
-        assert_eq!(answers.len(), 1);
-        assert!(answers[0].text().ends_with(answer));
-        let footer = answers[0].footer.as_deref().unwrap();
-        assert!(footer.starts_with("fixture · "), "{footer}");
+        // Only the last visible answer block gets the response time, and a longer
+        // turn also gets its time from the first request, both live and on replay.
+        let times = |event: fn(&SessionEvent) -> bool| {
+            records
+                .iter()
+                .filter(move |r| event(&r.event))
+                .map(|r| r.timestamp_millis)
+        };
+        let mut starts = times(requested);
+        let turn = starts.next().unwrap();
+        let single = starts.next_back().unwrap();
+        let response = starts.next_back().unwrap();
+        let mut ends = times(answered);
+        let (first, second) = (ends.next().unwrap(), ends.next().unwrap());
+        let mut tool_footer = format!("fixture · {}", span(response, first));
+        if turn < response {
+            tool_footer.push_str(&format!(" · turn {}", span(turn, first)));
+        }
+        let single_footer = format!("fixture · {}", span(single, second));
+        let replay = replayed.entries(&app.outputs, false);
+        for entries in [app.entries(), &replay] {
+            let mut answers = entries
+                .iter()
+                .filter(|entry| entry.surface == Surface::Agent);
+            assert!(answers.next().unwrap().text().ends_with(answer));
+            assert_eq!(answers.count(), 1);
+            let footers = entries.iter().filter_map(|entry| entry.footer.as_deref());
+            assert_eq!(
+                footers.collect::<Vec<_>>(),
+                [tool_footer.as_str(), single_footer.as_str()]
+            );
+        }
     }
 
     #[tokio::test]
@@ -704,8 +667,8 @@ mod tests {
         // to prevent.
         let (_root, mut app, mut model, _session) = played_fixture().await;
         let failed = async |app: &mut App, failures: usize| {
-            observe_until(app, |app| count(&app.journal, model_failed) == failures).await;
-            let request = latest_request(&app.journal).unwrap();
+            observe_seen_until(app, |_, seen| count(seen, model_failed) == failures).await;
+            let request = latest_request(&seen(app).await).unwrap();
             let entries = whole_entries(app, false).await;
             let card = entries
                 .into_iter()
@@ -745,14 +708,19 @@ mod tests {
         observe_until(&mut app, |app| streamed(&app.snapshot, "failed partial")).await;
         turn.fail(ProviderErrorKind::Protocol.error("stream lost"));
         let _ = bounded(asked).await.unwrap();
-        observe_until(&mut app, |app| count(&app.journal, model_failed) == 1).await;
+        observe_seen_until(&mut app, |_, seen| count(seen, model_failed) == 1).await;
         assert_eq!(shown(&mut app).await.0.matches("failed partial").count(), 1);
-        let continued = tokio::spawn({
-            let session = session.clone();
-            async move { session.continue_turn().await }
-        });
+        let (choice, mode) = (app.choice.clone(), app.mode.clone());
+        let retry = || Continue {
+            choice: choice.clone(),
+            mode: mode.clone(),
+        };
+        bounded(app.viewer().unwrap().call(retry())).await.unwrap();
         model.turn().await.answer("successful retry");
-        bounded(continued).await.unwrap().unwrap();
+        observe_until(&mut app, |app| {
+            activity(&app.snapshot, &agent) == Some(&AgentActivity::Idle)
+        })
+        .await;
         let asked = ask(app.viewer().unwrap(), "new followup");
         let turn = model.turn().await;
         turn.delta("reasoning", ItemKind::Reasoning, "interrupted thinking");
@@ -778,7 +746,7 @@ mod tests {
             );
         }
         assert!(!text.contains("failed partial"), "{text}");
-        let _continued = tokio::spawn(async move { session.continue_turn().await });
+        bounded(app.viewer().unwrap().call(retry())).await.unwrap();
         let turn = model.turn().await;
         turn.delta("text", ItemKind::Text, "current stream");
         observe_until(&mut app, |app| streamed(&app.snapshot, "current stream")).await;
@@ -816,10 +784,9 @@ mod tests {
                 }
             )
         };
-        observe_until(&mut app, |app| count(&app.journal, scheduled) == 3).await;
-        let request = latest_request(&app.journal).unwrap();
-        let key = EntryKey::Retry(request);
-        let title = "Retrying · attempt 4 · RateLimited · test/first (fixture)";
+        observe_seen_until(&mut app, |_, seen| count(seen, scheduled) == 3).await;
+        let records = seen(&app).await;
+        let key = EntryKey::Retry(latest_request(&records).unwrap());
         // Safe to paint: the escape is cleaned away.
         let failures = format!(
             "attempts 1–2  Unavailable: upstream busy\n\
@@ -828,32 +795,35 @@ mod tests {
             "x".repeat(1000)
         );
         let whole = format!("http://127.0.0.1:1 · chat_completions\n{failures}");
-        let cards = whole_entries(&mut app, false).await;
-        let mut retries = cards.iter().filter(|card| card.key() == &key);
-        assert_eq!(retries.next().unwrap().text(), format!("▸ {title}"));
-        assert!(retries.next().is_none());
-        let cards = whole_entries(&mut app, true).await;
-        let card = cards.iter().find(|card| card.key() == &key).unwrap();
-        assert_eq!(card.text(), format!("▾ {title}\n{whole}"));
-        assert_eq!(card.body(), whole);
         let stored = |event: &SessionEvent| {
             matches!(event, SessionEvent::ModelFailed {
                 failure: AttemptFailure::Retrying { message, .. }, ..
             } if *message == error)
         };
-        assert!(recorded(&app.journal, stored));
+        assert!(recorded(&records, stored));
+        let check = async |app: &App, title: &str| {
+            let shown = app
+                .entries()
+                .iter()
+                .find(|card| card.key() == &key)
+                .unwrap();
+            assert!(shown.expandable());
+            let replay = read(app, &app.selected).await;
+            let closed = replay.entries(&app.outputs, false);
+            let mut retries = closed.iter().filter(|card| card.key() == &key);
+            assert_eq!(retries.next().unwrap().text(), format!("▸ {title}"));
+            assert!(retries.next().is_none());
+            let cards = replay.entries(&app.outputs, true);
+            let card = cards.iter().find(|card| card.key() == &key).unwrap();
+            assert_eq!(card.text(), format!("▾ {title}\n{whole}"));
+            assert_eq!(card.body(), whole);
+        };
+        let retrying = "Retrying · attempt 4 · RateLimited · test/first (fixture)";
+        check(&app, retrying).await;
         // Interrupting the backoff ends the turn, and with it the retry's countdown.
         session.interrupt().await;
         let ended = |event: &SessionEvent| matches!(event, SessionEvent::AgentInterrupted);
-        observe_until(&mut app, |app| recorded(&app.journal, ended)).await;
-        let title = "Interrupted · attempt 3 · test/first (fixture)";
-        let cards = whole_entries(&mut app, false).await;
-        let card = cards.iter().find(|card| card.key() == &key).unwrap();
-        assert_eq!(card.text(), format!("▸ {title}"));
-        let shown = app.entries().iter().find(|card| card.key() == &key);
-        assert!(shown.unwrap().expandable());
-        let cards = whole_entries(&mut app, true).await;
-        let card = cards.iter().find(|card| card.key() == &key).unwrap();
-        assert_eq!(card.text(), format!("▾ {title}\n{whole}"));
+        observe_seen_until(&mut app, |_, seen| recorded(seen, ended)).await;
+        check(&app, "Interrupted · attempt 3 · test/first (fixture)").await;
     }
 }

@@ -5,16 +5,17 @@ use crate::target::{Source, TargetDefinition, TargetError, TargetRegistry};
 use crate::tool::catalog::{Admitted, RegistryError, ToolOptions, serialized};
 use crate::{
     target::TargetRouter,
-    tool::{ToolError, ToolRegistryBuilder, catalog::Invocation},
+    tool::{ToolRegistryBuilder, catalog::Invocation},
 };
+use skyhook_base::failure::Effects;
+use skyhook_base::host::Os;
 use skyhook_config::target::TargetRef;
 use skyhook_config::target::{
     Connection, ConnectionKind, Endpoint, Password, SshAuthKind, TargetConfig,
 };
 use skyhook_display::tool::policy::{Capability, PermissionUse, ResourceId};
-use skyhook_worker::diagnostic::Effects;
+use skyhook_tools::error::AdmissionError;
 use skyhook_worker::origin::winrm::{AuthKind, TlsKind};
-use skyhook_worker::target::Os;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -132,7 +133,7 @@ struct TargetView {
     host: Option<String>,
     user: Option<String>,
     port: Option<u16>,
-    workspace: skyhook_worker::op::TargetPath,
+    workspace: skyhook_base::path::TargetPath,
     via: Option<String>,
     origin: Option<String>,
     #[schemars(with = "Option<String>")]
@@ -185,6 +186,12 @@ impl TargetView {
     }
 }
 
+/// `target` as the `targets` tool shows it, which is what an account reads of a target of a
+/// layer more trusted than its own.
+pub(crate) fn shown(target: TargetDefinition) -> serde_json::Value {
+    serde_json::to_value(TargetView::from(target)).expect("a target's view serializes")
+}
+
 impl From<TargetDefinition> for TargetView {
     fn from(target: TargetDefinition) -> Self {
         let Endpoint::Remote(remote) = target.endpoint else {
@@ -234,6 +241,7 @@ impl From<TargetDefinition> for TargetView {
 pub(super) fn register(
     builder: &mut ToolRegistryBuilder,
     router: TargetRouter,
+    root_os: Os,
 ) -> Result<(), RegistryError> {
     let listed = router.clone();
     builder.register(
@@ -244,12 +252,10 @@ pub(super) fn register(
             .result::<Vec<TargetView>>(),
         move |_: TargetsArgs| {
             let router = listed.clone();
-            Ok(Admitted::host(Invocation::new(move |context| async move {
-                let cancellation = context.cancellation_token();
-                let os = router.root().facts(&cancellation).await?.platform.os;
+            Ok(Admitted::host(Invocation::new(move |_| async move {
                 let targets = router.targets(TargetRegistry::list).into_iter();
                 serialized(
-                    std::iter::once(TargetView::root(os))
+                    std::iter::once(TargetView::root(root_os))
                         .chain(targets.map(TargetView::from))
                         .collect::<Vec<_>>(),
                 )
@@ -266,11 +272,11 @@ ssh.options can run commands and a password env, file or command is read on the 
             .requires(Capability::Targets)
             .permission_resource(ResourceId::session("targets")),
         move |args: TargetAddArgs| {
-            let router = router.clone();
+            let definition = args.config.check(args.name.into(), Source::Session)
+                .map_err(|error| AdmissionError::from(TargetError::from(error)).effects(Effects::Unchanged))?;
             let permissions = add_permissions(&args.config);
+            let router = router.clone();
             let invocation = Invocation::unit(move |context| async move {
-                let definition = (args.config.check(args.name.into(), Source::Session))
-                    .map_err(|error| ToolError::from(TargetError::from(error)).effects(Effects::Unchanged))?;
                 router
                     .add(definition, context.invocation_subject()?)
                     .await?;
@@ -306,22 +312,36 @@ mod tests {
 
     #[tokio::test]
     async fn saved_target_failures_hide_submitted_aliases_from_reduced_capabilities() {
-        use crate::{tests::TestRuntime, tool::policy::AllowAll};
+        use crate::tests::{RecordingPolicy, TestRuntime};
+        use skyhook_base::failure::Subject;
         use skyhook_display::tool::policy::CapabilitySet;
         use skyhook_tools::diagnostic::FailureSite;
-        use skyhook_worker::diagnostic::Subject;
-        use std::sync::Arc;
 
         let runtime = TestRuntime::new().await;
-        let router = TargetRouter::test(&runtime, [], Arc::new(AllowAll)).await;
+        let policy = RecordingPolicy::allowing();
+        let router = TargetRouter::over(&runtime.jobs, runtime.root.path(), policy.clone());
         let mut builder = ToolRegistryBuilder::default();
-        register(&mut builder, router.clone()).unwrap();
+        register(&mut builder, router.clone(), Os::Linux).unwrap();
         let mut privileged = CapabilitySet::default();
         privileged.insert(Capability::Targets);
         let executor = runtime
-            .executor(builder)
+            .routed_executor(builder, router.clone())
             .with_capabilities(privileged.clone());
-        let mut reduced = privileged.clone();
+        // The definition alone rules out a jump through root. Unknown names,
+        // below, can only be refused against the registry at commit.
+        let invalid =
+            serde_json::json!({"name":"db", "host":"db", "transport":{"ssh":{}}, "via":"root"});
+        let error = executor
+            .run_model(&runtime.agent, "target_add", invalid)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.diagnostic().context.subject,
+            Subject::argument(["via"])
+        );
+        assert!(policy.requests.lock().unwrap().is_empty());
+        assert!(runtime.jobs.list(&runtime.agent).await.unwrap().is_empty());
+        let mut reduced = privileged;
         reduced.remove(&Capability::Targets);
         for (arguments, field) in [
             (
@@ -354,14 +374,14 @@ mod tests {
     #[tokio::test]
     async fn refused_ssh_text_names_its_argument() {
         use crate::{tests::TestRuntime, tool::policy::AllowAll};
+        use skyhook_base::failure::Subject;
         use skyhook_display::tool::policy::CapabilitySet;
-        use skyhook_worker::diagnostic::Subject;
         use std::sync::Arc;
 
         let runtime = TestRuntime::new().await;
         let router = TargetRouter::test(&runtime, [], Arc::new(AllowAll)).await;
         let mut builder = ToolRegistryBuilder::default();
-        register(&mut builder, router.clone()).unwrap();
+        register(&mut builder, router.clone(), Os::Linux).unwrap();
         let mut capabilities = CapabilitySet::default();
         capabilities.insert(Capability::Targets);
         let executor = runtime.executor(builder).with_capabilities(capabilities);
@@ -402,15 +422,41 @@ mod tests {
         router.shutdown().await;
     }
 
+    /// Listing uses the root's startup facts even while the root can't answer.
+    #[tokio::test]
+    async fn targets_list_the_sealed_root_without_connecting() {
+        use crate::{
+            tests::{TestRuntime, bounded},
+            tool::executor::ToolExecutor,
+        };
+        use skyhook_display::tool::policy::CapabilitySet;
+        let runtime = TestRuntime::new().await;
+        let root = crate::remote::tests::ShimFactory::new();
+        let policy = std::sync::Arc::new(crate::tool::policy::AllowAll);
+        let router = TargetRouter::connected(&runtime.jobs, root, policy);
+        let mut facts = skyhook_worker::local::Local::new(runtime.root.path().into()).facts();
+        facts.platform.os = Os::Windows;
+        let mut builder = ToolRegistryBuilder::default();
+        register(&mut builder, router.clone(), facts.platform.os).unwrap();
+        let mut capabilities = CapabilitySet::default();
+        capabilities.insert(Capability::Targets);
+        let executor =
+            ToolExecutor::new(builder.build(), runtime.jobs.clone(), router.clone(), facts)
+                .with_capabilities(capabilities);
+        let listing = executor.run_host(&runtime.agent, "targets", serde_json::json!({}));
+        let listed = bounded(listing).await.unwrap();
+        assert_eq!(
+            listed.output.value,
+            serde_json::json!([{
+                "name":"root", "type":"local", "os":"windows", "source":"builtin", "host":"localhost",
+                "workspace":".", "auth":"local", "forward_agent":false
+            }])
+        );
+        router.shutdown().await;
+    }
+
     #[test]
     fn target_views_omit_absent_routing_and_hide_key_paths() {
-        assert_eq!(
-            serde_json::to_value(TargetView::root(Os::Linux)).unwrap(),
-            serde_json::json!({
-                "name":"root", "type":"local", "os":"linux", "source":"builtin", "host":"localhost",
-                "workspace":".", "auth":"local", "forward_agent":false
-            })
-        );
         let view =
             |target: TargetDefinition| serde_json::to_value(TargetView::from(target)).unwrap();
         let mut build = crate::target::tests::definition("build", "/srv", Some("gateway"));

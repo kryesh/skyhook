@@ -8,15 +8,14 @@ use skyhook_tools::{
 
 use crate::tool::authorization::AuthorizationError;
 use serde_json::Value;
+use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_tools::{diagnostic, error::AdmissionError, path::JobWorkspace};
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
-use tokio::sync::{Mutex, mpsc};
 
 use super::target_tools::ExecutionTarget;
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::tool::policy::CapabilitySet;
 use skyhook_tools::target::ExecutionLocation;
-use skyhook_worker::job::JobId;
 
 /// What a context may do: an admitted invocation runs on machines and acts on its
 /// caller's authority; a resumed job's context has neither.
@@ -53,7 +52,7 @@ pub struct ToolContext {
     job_workspace: JobWorkspace,
     pub(crate) process_environment: skyhook_worker::origin::ProcessEnvironment,
     authority: Authority,
-    input: Arc<Mutex<mpsc::Receiver<Value>>>,
+    input: crate::job::Mailbox,
     jobs: crate::job::JobManager,
     fit: crate::job::output::Fit,
 }
@@ -72,7 +71,7 @@ impl ToolContext {
         subject: super::authorization::AuthorizationSubject,
         execution_location: ExecutionLocation,
         caller_location: ExecutionLocation,
-        input: mpsc::Receiver<Value>,
+        input: crate::job::Mailbox,
         jobs: crate::job::JobManager,
     ) -> Self {
         Self {
@@ -83,7 +82,7 @@ impl ToolContext {
             caller_location,
             process_environment: Default::default(),
             authority: Authority::Resumed,
-            input: Arc::new(Mutex::new(input)),
+            input,
             jobs,
             fit: crate::job::output::Fit::Preview,
         }
@@ -213,9 +212,9 @@ impl ToolContext {
     /// checked what it can without changing anything.
     pub(crate) async fn create_job_workspace(
         &self,
-    ) -> Result<skyhook_worker::op::Directories, ToolError> {
+    ) -> Result<skyhook_base::files::Directories, ToolError> {
         match self.job_workspace {
-            JobWorkspace::Exists => Ok(skyhook_worker::op::Directories::Existed),
+            JobWorkspace::Exists => Ok(skyhook_base::files::Directories::Existed),
             JobWorkspace::Missing => {
                 use skyhook_worker::target::Target as _;
                 let workspace = &self.job_location.workspace;
@@ -261,13 +260,13 @@ impl ToolContext {
         self.subject.cancellation.cancelled().await;
     }
 
-    /// Take the accepted input, or close the mailbox when there is none: a core live
-    /// command, so no send is accepted part-way through it.
-    pub(crate) async fn drain_input_or_close(&self) -> Vec<Value> {
+    /// Take all accepted input and close the mailbox unless the worker can
+    /// continue with it. A core live command so no send is accepted part-way.
+    pub(crate) async fn drain_input(&self, can_continue: bool) -> Vec<Value> {
         let mut input = self.input.clone().lock_owned().await;
         let drain = move |_: &mut _| {
             let pending: Vec<_> = std::iter::from_fn(|| input.try_recv().ok()).collect();
-            if pending.is_empty() {
+            if pending.is_empty() || !can_continue {
                 input.close();
             }
             pending
@@ -347,9 +346,9 @@ mod tests {
     use std::{assert_matches, io};
 
     use serde_json::json;
+    use skyhook_base::failure::{Effects, Operation, Subject};
+    use skyhook_base::job::JobId;
     use skyhook_display::tool::policy::CapabilitySet;
-    use skyhook_worker::diagnostic::{Effects, Operation, Subject};
-    use skyhook_worker::job::JobId;
 
     use super::*;
 

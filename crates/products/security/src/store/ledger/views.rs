@@ -87,7 +87,7 @@ SELECT c.node AS candidate,a.event AS assessed,a.vector,a.severity,",
 -- chain flaw refuted; excluded, a deployment premise failing; unproven, a premise undecided. A
 -- candidate is blocked while a premise of its chain is undecided and not left open, and
 -- conditional while it stands unproven, shortlisted and uncontradicted on left-open premises
--- alone: tested as a validated one is, and reported on them once demonstrated.
+-- alone: reported on them, and tested as a validated one is.
 CREATE VIEW candidate_core AS
 SELECT b.*,b.assessed_current AND b.reviewed_current AND ifnull(b.verdict='validated',0) AS upheld,
     ifnull(b.verdict='unproven' AND b.shortlisted,0) AND b.assessed_current AND b.reviewed_current
@@ -147,9 +147,8 @@ SELECT s.*,",
     s.merged_into IS NULL AND s.severity IS NOT NULL AND (NOT s.assessed_current OR
         (s.verdict IS NOT NULL AND NOT s.reviewed_current)) AS stale,
     CASE WHEN s.merged_into IS NOT NULL OR NOT s.assessed_current THEN NULL
-        WHEN s.upheld THEN
+        WHEN s.upheld OR s.conditional THEN
             CASE WHEN s.demonstrated THEN 'demonstrated' ELSE 'confirmed' END
-        WHEN s.conditional AND s.demonstrated THEN 'demonstrated'
         WHEN s.undecided OR s.contradicted THEN 'conjectured'
         ELSE 'established' END AS confidence
 FROM candidate_core s;
@@ -157,10 +156,21 @@ FROM candidate_core s;
 -- The scenarios a root's finding reports.
 CREATE VIEW finding_scenario AS
 SELECT r.root,s.candidate,s.state,s.confidence,s.severity,s.rank
-FROM candidate_root r JOIN candidate_state s ON s.candidate=r.candidate
-WHERE s.state IN ('validated','noted','conditional');
+",
+            $crate::store::ledger::views::scenarios!(),
+            ";
 "
         )
     };
 }
 pub(in crate::store) use derived_views;
+
+/// The members of each root's finding, from either the standing view or the live states
+/// already computed for the page totals.
+macro_rules! scenarios {
+    () => {
+        "FROM candidate_root r JOIN candidate_state s ON s.candidate=r.candidate
+WHERE s.state IN ('validated','noted','conditional','unproven')"
+    };
+}
+pub(in crate::store) use scenarios;

@@ -5,8 +5,8 @@ use std::num::NonZeroU16;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use skyhook_base::enums::Kinds;
+use skyhook_base::path::TargetPath;
 use skyhook_worker::{
-    op::TargetPath,
     origin::ssh::{SshOptionName, SshUser, SshValue},
     secret::Credential,
 };
@@ -49,22 +49,28 @@ pub enum SshAuth {
 #[schemars(rename = "SshOptions")]
 struct RawSshOptions {
     /// Remote user; defaults to the username on the SSH origin
+    #[decode(label = "User")]
     user: Option<SshUser>,
     /// SSH port; defaults to 22
+    #[decode(label = "Port")]
     port: Option<NonZeroU16>,
     /// Private-key path on the SSH origin, the only key offered. Without key or password, only keys in the origin's SSH agent are offered
+    #[decode(label = "Private key")]
     key: Option<TargetPath>,
     /// With key, its passphrase; without, password authentication offering no keys. Read on the SSH origin at each connection
     #[serde(default)]
     #[schemars(with = "Option<Credential>")]
+    #[decode(label = "Password")]
     password: Option<Password>,
     /// Forward the SSH agent the connection authenticated with, so remote commands receive SSH_AUTH_SOCK
     #[serde(default)]
     #[schemars(transform = undocumented_default)]
+    #[decode(label = "Forward the SSH agent")]
     forward_agent: bool,
     /// Extra ssh_config options written verbatim, e.g. {"ProxyCommand": "sudo -n -u deploy ssh -W %h:%p gateway.internal"}. User, Port and IdentityFile belong in user, port and key; ProxyJump in the target's via
     #[serde(default)]
     #[schemars(transform = undocumented_default)]
+    #[decode(label = "Options", key_label = "Option")]
     options: BTreeMap<SshOptionName, SshValue>,
 }
 

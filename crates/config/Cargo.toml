@@ -1,6 +1,6 @@
 [package]
 name = "skyhook-config"
-description = "What a Skyhook configuration file's text says of its targets: the YAML reader, the targets a file defines, their own checks, the rules of their routes, and where a user's configuration is kept"
+description = "What a Skyhook configuration file's text says of its targets: the YAML reader, the targets a file defines, their own checks, the rules of their routes, the MCP servers a file defines as it writes them, and where a user's configuration is kept"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

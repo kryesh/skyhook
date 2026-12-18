@@ -1,0 +1,19 @@
+/* ApprovalCard */
+.approval-card-body { display: flex; flex-direction: column; gap: 9px; padding: 9px; }
+.approval-card-asks { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 7px; }
+.approval-card-action, .approval-card-machine { font-weight: 600; }
+.approval-card-path { font-family: var(--sk-font-mono); font-size: var(--sk-text-small); color: var(--sk-accent); }
+.approval-card-scope {
+  display: flex; flex-direction: column; gap: 3px; padding: 7px 8px; border: 1px solid var(--sk-hairline);
+  border-radius: var(--sk-radius-control); font-size: var(--sk-text-small);
+}
+.approval-card-scope .approval-card-path { font-size: var(--sk-text-code); }
+.approval-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.approval-card-gap { flex: 1 1 16px; }
+.approval-card-reason { box-sizing: border-box; flex: 1 1 200px; max-width: 320px; min-width: 0; }
+@container sk-screen (max-width: 600px) {
+  .approval-card-actions { flex-direction: column; align-items: stretch; gap: 5px; }
+  .approval-card-actions > .button { width: 100%; }
+  .approval-card-gap { display: none; }
+  .approval-card-reason { max-width: none; flex: none; }
+}

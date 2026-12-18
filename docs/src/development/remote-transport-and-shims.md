@@ -37,8 +37,8 @@ a session database or run a second agent harness.
   call's.
 - The worker (`skyhook-worker`) performs operations and reports typed facts; it runs no tool,
   renders no text and asks for no permission. A relayed SSH or WinRM stream is one of its
-  operations. The shim binary itself only reads its arguments, checks its own hash, prunes the
-  shims its install replaced and serves one connection.
+  operations. The shim binary itself only reads its arguments, checks its own hash, prunes old
+  shims and uploads and serves one connection.
 
 This division keeps transport-specific code below the tool/job boundary: a tool runs the same
 operation whether its target is the session host or a connection.
@@ -62,6 +62,8 @@ output.
   versions exchange no frame: each fails the connection, naming the other's version and its own.
   To a client of its own version the worker either reports what it is (its platform, time zone,
   and the authorization root it resolved) or refuses, naming the setting it cannot use.
+  Opening the workspace and reading those facts run off the async workers, so a slow file
+  system does not hold up other connections.
 - **Calls.** Every operation is a call. Its ID associates its events, input, cancellation and end,
   so any number of calls share the connection as independent streams, and none waits for another.
 - **Flow control.** A call's events and its input each run at most one window of frames ahead of
@@ -83,11 +85,13 @@ output.
   than 256 MiB, and such a frame is a protocol violation that ends the connection. A stream
   that ends while a frame's pieces are unfinished is a failed stream, as one that ends inside a
   frame is.
-- **Workspaces.** The first call in a workspace has the worker resolve it (the `Workspace`
-  operation), once for the connection: it joins a job's workspace as written to the target's, and
-  refuses one it cannot use as it would the connection's root. The target's configured workspace
-  is separately the authorization root, so a per-call working directory never redefines the
-  target's permission boundary.
+- **Workspaces.** Calls naming the same workspace share one resolution (`Workspace`). The
+  worker joins a job's workspace as written to the target's and refuses one it cannot use as it
+  would the connection's root. A resolution pins the canonical path for the connection:
+  retargeting a symlink in the workspace spelling takes effect on a new connection. A refusal
+  reaches those waiting but a later call can try again. The target's configured workspace is separately the
+  authorization root, so a per-call working directory never redefines the target's permission
+  boundary.
 - **Contained calls.** A call the host approved in advance for paths inside the authorization
   root carries the paths it names. The worker resolves them, and when every one resolves inside
   the root it performs the operation on those resolutions in that same call. Otherwise it holds
@@ -122,12 +126,13 @@ is shared, the last waiter to leave stops it, a failure discards it, and the nex
 needs the root asks the connector for another. No redefinition stops it, and it asks for no
 approval. A failing connector is a connection failure of its own kind, naming the connector.
 
-Output too large for the session stays on the target. A shim keeps a fetched body over 4 MiB, and
-a command's stream past its first 4 MiB, in files under `~/.cache/skyhook/spill/<session id>/`
+A shim spills text snapshots, unsaved fetch bodies and command streams over 4 MiB on the
+target. Each file holds the whole field, not just the excess. The files are under
+`~/.cache/skyhook/spill/<session id>/`
 (`$XDG_CACHE_HOME` when set; `%LOCALAPPDATA%\skyhook\spill\<session id>\` on Windows), beside its
-own `shims` directory. The host chooses the limit and each file's name; the shim creates the
-directory for its user alone, stages the file and publishes it only whole, and reports it as it
-resolved there; a directory whose resolved path is not Unicode keeps nothing. Each write to a
+own `shims` directory. The host chooses the limit and file name. The shim uses a private
+directory on Unix and inherited access on Windows. It stages each file, publishes it only
+when complete and reports the resolved path, which must be Unicode. Each write to a
 staged file is blocking work the connection counts, so none outlives the connection's end. A
 write its file took before a deadline ended the command's reading is in the file published and
 in the counts reported with it; if that write fails, the stream is lost.
@@ -135,11 +140,10 @@ While a command whose stream it is keeping runs,
 the shim reports the stream's latest bytes and the lines counted so far: at most the tail it
 reports at the end, at most as often as the host asks, and only when the report before was
 taken, so a slow connection never holds the command's output up. A stream that ends while its
-command runs on is reported once more, and that report waits to be taken. A read of a text file
-past the host's limit counts the file's bytes and lines before it sends any, stopping at a NUL
-byte, at bytes that are not UTF-8 or once the read is dropped, so the host learns the size of a
-text file it leaves where it is. A later
-page of such a file, or of a stream the shim kept, is a read operation that starts at the page's
+command runs on is reported once more, and that report waits to be taken. For a text file
+past the host's limit the shim counts and validates the bytes as it stages them, sending
+only a preview prefix. It drops the staged copy on invalid UTF-8, a NUL byte or cancellation.
+A later page of the snapshot or a command stream starts at the page's
 first line, which the shim finds, so nothing before that line crosses the connection; the shim
 stops looking for the line once the page is dropped. A read that needs the whole field reads the
 file from its start.
@@ -191,21 +195,20 @@ uploads the platform's shim, which is verified before it is installed, and start
 connection takes one command once its shim is installed and three before.
 
 A shim is installed as a digest-named file: `~/.cache/skyhook/shims/<sha256>` (under `$XDG_CACHE_HOME` when that is set), or on Windows
-`%LOCALAPPDATA%\skyhook\shims\<sha256>.exe`. A shim that starts serving removes the other shims
-there built for its platform that no connection has checked for a day, and the uploads an
-interrupted install left there a day ago or more.
+`%LOCALAPPDATA%\skyhook\shims\<sha256>.exe`. An upload beside it is named `.upload-` followed
+by 16 lowercase hexadecimal digits and, on Windows only, `.exe`. When a shim starts serving,
+it removes other shims last checked more than a day ago and uploads last written more than
+a day ago. It only removes files whose names match these formats for its platform.
 
 ## Authentication
 
-Each credential origin authenticates with the agent it inherited: root's own `SSH_AUTH_SOCK`, or
-the agent forwarded to a remote origin's shim. Only an origin without one lazily owns a private
-`ssh-agent`, which it starts when a route loads a key or forwards an agent; a route offering only
-agent keys uses it only while it already runs. A root in the session's process keeps its private
-agent for the session, and once the session shuts down that agent is never started again. A
-remote origin keeps its own inside its shim, and a root its host connects inside its worker, each
-for as long as its connection lasts. A connection forwards its agent only for a `forward_agent`
-target. A Windows origin starts no private agent; see
-[agents](../guide/execution-targets.md#agents).
+An origin uses the agent it inherited through `SSH_AUTH_SOCK`, including one forwarded to a
+remote shim. Without one, a Unix origin starts a private `ssh-agent` for forwarding or when
+a hop needs agent keys after a file-key hop. A file key alone, even with a passphrase, needs
+no agent. An agent-only route can use a private agent already running but won't start one.
+A local root keeps its private agent for the session. A connected root or remote shim keeps
+it for the connection. Only a target with `forward_agent` receives a forwarded agent.
+A Windows origin starts no private agent; see [agents](../guide/execution-targets.md#agents).
 
 An `exec` on root by a caller holding `targets` is given the agent the root offers the processes
 it runs. The session asks its root for that agent's environment (the root's `Agent` operation)
@@ -259,14 +262,15 @@ connection carries but its version.
 - **Identity.** A peer is an Ed25519 key pair that it generates once and keeps. The server
   knows a peer by its public key alone.
 - **Handshake.** Every connection starts the same way. The server sends a nonce made for that
-  connection. The peer answers with its public key, a signature, the version it speaks, a name
+  connection and says whether the proof must include the URL. The peer answers with its
+  public key, a signature, the version it speaks, a name
   and platform to list it by, and an enrolment token if it has one. The server admits it,
   telling it the name it lists it by, or refuses it with the reason: a signature it cannot verify, an unknown key, an enrolment token
   it does not accept, a name taken, a revoked key, or another version, with the server's own.
-- **What is signed.** A fixed tag, the server's URL as the peer was configured with it, the
-  connection's purpose, the stated version and the nonce. A proof therefore answers one
-  challenge, from the server the peer meant to reach, at one endpoint: it is refused at an
-  endpoint of another purpose, and by a server that knows itself by another URL.
+- **What is signed.** A fixed tag, the URL if required, the connection's purpose, the stated
+  version and the nonce. Every proof answers one challenge for one purpose. A server with a
+  configured public URL requires the peer to sign the URL it dialed, not a URL supplied by
+  the challenge. Otherwise the URL field is empty and peers may use different addresses.
 - **Enrolment.** The link checks the proof and hands the server what the peer presented; the
   server decides whose the key is, and the link stores no key and compares no token. A key the
   server knows is admitted as that peer, token or not. An unknown
@@ -295,12 +299,20 @@ connection carries but its version.
   end of that stream finds it lost. The server's request fails when the peer tells it so, and
   when the control connection is lost before the stream arrives; the control connection serves
   on through the first, and the server asks again on it only once the peer's state changes.
+  The peer also tells the server on it how loaded its host is: its processor's, memory's and
+  home directory's storage's totals, as the connection begins and then, read every 5 seconds,
+  each time a figure has moved by a hundredth of its whole from what it told last. None is
+  read while the connection takes nothing, and the server keeps only the latest, which it
+  follows at most once each 5 seconds however often the peer tells it.
 - **Tethered command lines.** A command line runs in a terminal, and a client may run several
   terminals on one key. Each makes a random id for its run (`Terminal`) and holds two
   connections: its control connection, at `/link/client`, whose first message after the
   handshake is that id, and a display connection, at `/link/display`, whose first message is
-  the same id, the directory the terminal serves as its sessions' root and the product whose
-  sessions it opens (`Offer`). The
+  the same id, the directory the terminal serves as its sessions' root, the product whose
+  sessions it opens, and the targets and MCP servers of the file it was started with and of
+  the directory's own file laid over it, each with
+  its settings but every secret as where it comes from alone, never its value or source
+  (`Offer`). The
   display connection then carries the display protocol's frames, one binary message each,
   pinged as any connection is. `Tether` makes both: the control connection first, through a
   connector whose streams it serves on the directory the server names, then, once that is
@@ -337,8 +349,10 @@ connection carries but its version.
 - **Proxies.** A peer dials through the HTTP proxy its environment names for the server's URL,
   reading `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` as curl does. It asks the
   proxy for a tunnel to the server, with the credentials the proxy's URL carries, and makes the
-  connection through it, TLS included. A proxy of another kind than HTTP fails the dial, as does
-  one that does not open the tunnel, with its answer.
+  connection through it, TLS included. Only `http://` proxy endpoints are supported, even for
+  `HTTPS_PROXY`. The `CONNECT` response must have a 2xx status and its head, from the status
+  line through the terminating empty line, must fit in 8 KiB. These are limits of the link
+  dialer, not of the fetch tool or a reverse proxy serving Skyhook.
 
 The server's end of a link is [`skyhook-server`](architecture.md#the-server)'s:
 
@@ -412,55 +426,57 @@ The server's end of a link is [`skyhook-server`](architecture.md#the-server)'s:
 
 `skyhook-daemon` is a link's peer for a machine: the program a machine runs so that a server can
 open execution streams on it. It links the link, the worker and the root's operations
-(`skyhook-root`), and none of the session code, and is one executable in two roles. `cargo build -p skyhook-daemon` builds it for the machine at
-hand.
+(`skyhook-root`), and none of the session code. `cargo build -p skyhook-daemon` builds it for
+the machine at hand.
 
 - **Connector.** Run without arguments, it reads its
   [configuration](../guide/daemon.md#configuration) from its environment, loads the machine's
   key or creates it, and keeps the link's control connection for as long as it runs. It states
   the version of the root's operation set in its handshake, and reports each change of its
-  connection as a line on standard error.
-- **One process for each stream.** For each stream the server opens, the connector starts the
-  image it is itself running (on Linux through `/proc/self/exe`, so a binary replaced under a
-  running daemon is not mixed into its sessions) with `--serve` and the directory the server
-  named. That process does what a
-  shim does for the same arguments, for the root's operations where a shim serves the
-  worker's: it serves one connection of the [protocol](#protocol) over its standard input and
-  output, with the directory as its authorization root, so a session whose root is the
-  machine runs its MCP servers there. The connector
-  carries bytes between the stream and the process and reads none of them, so the protocol runs
-  between the server and the process. A session's calls, and the commands they start, belong to
-  its stream's process and to no other session's. A process that cannot be started, or that
-  exits, ends its own stream only.
-- **A stream's end.** When a stream ends, its process's input ends, and the process stops as a
-  shim does whose client departed: it stops its calls, kills the process trees they started,
-  and exits. The connector waits for that, then kills whatever is left of the process's own
-  tree, and only then is done with the stream. A process that has not exited ten seconds after
-  its input ended is killed with its tree. On Windows that tree holds every descendant; on unix
-  a call's command leads a session of its own, which only its process ends, so the process is
-  given that time before it is killed.
+  connection as a line on standard error. Before its runtime starts it takes
+  `SKYHOOK_ENROLMENT_TOKEN` out of its environment, which every session's commands inherit,
+  and on Linux raises its soft limit of open files to the hard limit, as every session on the
+  machine draws on that one limit.
+- **Streams.** Each stream the server opens is served as a task of the daemon's own process,
+  as a tethered terminal serves its streams: one connection of the [protocol](#protocol), with
+  the directory the server named as its authorization root, for the root's operations where a
+  shim serves the worker's, so a session whose root is the machine runs its MCP servers there,
+  but for its central ones, which the server calls.
+  Each stream's root is given what the targets of the connector's configuration file are
+  decoded from, as the connector read and checked it when it started
+  (`FileTargets::written_in`). Asked for its file (`RootFile`), the root answers those targets
+  alone: the directory's `.skyhook/config.yaml` is read by the server, through the root, and
+  handed to the session it opens there. A session's calls, and the commands they start, belong to its stream and to no
+  other session's. A panic in a call ends its own stream; a fault that ends the process (an
+  abort, a fault in memory or the kernel's out-of-memory killer) ends every stream on the
+  machine.
+- **A stream's end.** When a stream ends, its serving stops as a shim does whose client
+  departed: it stops its calls and kills the process trees they started, then waits for the
+  file work they left on the blocking pool. A read blocked in the kernel holds its thread, and
+  keeps its stream's serving from finishing, until it returns.
 - **Stopping.** On SIGTERM or SIGINT, or Ctrl-C on Windows, the connector tells the server on its
-  control connection that it is stopping (the link's one message from a peer), and serves its
-  streams until the server, having closed the machine, closes that connection. Without a
-  connection, or once it is lost, it dials again at once and tells the server there, for as
-  long as it still serves a stream; once it serves none, and when the server refuses it, it
-  ends every stream left as above and exits once their processes are gone. A Ctrl-C at the
-  connector's terminal or console reaches the connector alone, so the processes are there for
-  the server to end what they run: each stream's process leads a process group of its own,
-  on Unix one that is not the terminal's foreground group, and on Windows a console process
-  group with Ctrl-C disabled for it and everything it starts, so a program there cannot stop
-  its own children with a Ctrl-C either. A connector that is killed takes its streams with
-  it: each process sees its input end and stops by itself, and on Windows each process's tree
-  ends with the connector.
+  control connection that it is stopping, and serves its streams until the server, having
+  closed the machine, acknowledges the stop. A connection lost before that acknowledgement
+  is dialed again while a stream is still served, as one lost before the stop is. Once the
+  server acknowledges the stop, or refuses the connector, it exits without dialing again,
+  giving work blocked on the pool a short grace even on a stream the server has lost. A
+  second stop request exits at once. A Ctrl-C at the connector's terminal or console reaches the
+  connector alone, so what a session runs is there for the server to end: each command, MCP
+  server and SSH agent leads a process group of its own, on Unix one that is not the terminal's
+  foreground group, and on
+  Windows a console process group with Ctrl-C disabled for it and everything it starts, so a
+  program there cannot stop its own children with a Ctrl-C either. On Windows every command's
+  tree ends with the daemon however it ends; on Unix a daemon that is killed leaves its
+  sessions' commands and SSH agents running, for a service manager to end.
 - **Key.** The machine's key pair is the file `daemon.key` in the state directory, a PKCS#8
   private key. It is read by the rule for a private credential file, and a new one is checked
   by the same rule once written, never over a file already there.
 
 ## Building and packaging artifacts
 
-Debug builds never build shims as a side effect: `just build-shims` builds every shim on this
-machine with Cargo's `dev` profile. `just build-shims-release` builds them with the
-size-optimised, stripped `shim-release` profile in the
+A debug build of the applications never builds shims as a side effect: `just build-shims` builds
+every shim on this machine with Cargo's `dev` profile. `just build-shims-release` builds them
+with the size-optimised, stripped `shim-release` profile in the
 [release image build](setup.md#release-builds), so it needs Docker or Podman rather than Zig. One
 `shim` binary per platform serves every protocol that platform uses. It is cross-compiled with
 `cargo zigbuild` for every target in the justfile's `worker_targets` and staged into
@@ -474,11 +490,11 @@ size-optimised, stripped `shim-release` profile in the
 | `windows` | `x86_64` | `x86_64-pc-windows-gnu` | `target/shims/windows-x86_64` |
 
 The applications discover staged artifacts without checking which build profile produced them.
-Debug builds (`just build`) read the directory live, so rebuilding shims needs no rebuild of the
+Debug builds (`just build-cli`) read the directory live, so rebuilding shims needs no rebuild of the
 applications; a running application keeps one read of each shim. A staged shim that speaks
 another protocol version than the application fails its connection's handshake, which reports
 both versions, so rebuild the shims after changing the protocol. Release builds
-(`just build-release`) include the bytes at compile time and are self-contained: the image build
+(`just build-cli-release`) include the bytes at compile time and are self-contained: the image build
 compiles the release shims from the same source and embeds those, whatever is staged in the
 checkout. Debug shim artifacts are substantially larger than release artifacts.
 

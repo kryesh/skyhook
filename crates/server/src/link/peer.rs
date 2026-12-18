@@ -4,29 +4,26 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
+    sync::Arc,
 };
 
 use skyhook_base::decode::Layer;
 use skyhook_config::target::{Endpoint, Source, TargetDefinition};
-use skyhook_display::wire::Changed;
 
-use chrono::{DateTime, Utc};
 use libsql::Row;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use skyhook::db::{Db, DbResult, bytes, corrupt, enum_column, params};
-use skyhook_base::{
-    enums::{Kinds, NamedEnum},
-    hex::Digest,
-};
-use skyhook_display::{Closure, MachineId};
-use skyhook_link::{PublicKey, Purpose, Version};
-use skyhook_worker::{op::TargetPath, target::Platform};
+use skyhook_base::{enums::Kinds, hex::Digest, host::Platform, path::TargetPath};
+use skyhook_display::{Closure, MachineId, OutOfDate, PeerVersion};
+use skyhook_link::{PublicKey, Purpose};
 
-use super::{Error, Links, VERSION, online::Scope};
-use crate::{
-    account::{self, Account, AccountId, AccountName, Leave},
-    store::time,
-};
+use super::{Error, Links, Notices, Online, VERSION, hosts::Watched, online::Scope};
+use crate::account::{self, Account, AccountId, AccountName, Leave};
+use crate::sessions::{Watching, Which};
+
+/// Whether a peer's key admits it, and whether a machine is a target of the sessions of
+/// the accounts that may use it: as the store keeps them and a listing shows them.
+pub(crate) use skyhook_display::{PeerStatus, Visibility};
 
 /// The name a peer is listed by, a machine's or a client's alike: clients may share one.
 pub(crate) use skyhook_config::target::MachineName;
@@ -37,7 +34,7 @@ pub(crate) use skyhook_link::Role;
 
 /// Whose a peer is, with the account named as `A`: by its id, or as a listing shows it,
 /// by its name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Kinds)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Kinds)]
 #[kinds(name = OwnerKind)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Owner<A = AccountId> {
@@ -81,7 +78,7 @@ impl Class {
         }
     }
 
-    fn stored(kind: Role, account: Option<i64>) -> DbResult<Self> {
+    pub(super) fn stored(kind: Role, account: Option<i64>) -> DbResult<Self> {
         match (kind, Owner::stored(account)) {
             (Role::Machine, owner) => Ok(Self::Machine(owner)),
             (Role::Client, Owner::Account(account)) => Ok(Self::Client(account)),
@@ -90,25 +87,8 @@ impl Class {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, NamedEnum)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Status {
-    Enrolled,
-    /// Refused from now on, whatever enrolment token its key comes with.
-    Revoked,
-}
-
-/// Whether a machine is a target of the sessions of the accounts that may use it. A hidden
-/// one still roots sessions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, NamedEnum)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Visibility {
-    Visible,
-    Hidden,
-}
-
 /// Names one peer, of either kind. An id is never given twice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct PeerId(pub(crate) i64);
 
@@ -139,30 +119,36 @@ pub(crate) struct Admitted {
 
 pub(super) enum Kept {
     Unknown,
-    /// The key is a peer's of a kind that makes no connection of that purpose.
+    /// The key is a peer's of a kind and owner that makes no connection of that purpose.
     Elsewhere(Role),
     Revoked,
     Enrolled(Admitted),
 }
 
 impl Kept {
+    /// What `key` is admitted as at the endpoint for `purpose`. Every peer dials its
+    /// streams; a machine and a client each their own control connection; and a client,
+    /// or a command line attached through the key of one of an account's own machines, a
+    /// display connection. A system machine's key connects to no display: it stands for
+    /// no account.
     pub(super) fn of(db: &Db, key: &PublicKey, purpose: Purpose) -> DbResult<Self> {
         let sql = "SELECT id, account, name, status, kind FROM peer WHERE public_key = ?1";
         let kept = db.query_row(sql, params![&key.as_bytes()[..]], |row| {
             let kind: Role = enum_column(row, 4)?;
+            let class = Class::stored(kind, row.get(1)?)?;
             let connects = match purpose {
                 Purpose::Control(role) => kind == role,
-                Purpose::Display => kind == Role::Client,
+                Purpose::Display => class.owner() != Owner::System,
                 Purpose::Stream => true,
             };
             if !connects {
                 return Ok(Self::Elsewhere(kind));
             }
             Ok(match enum_column(row, 3)? {
-                Status::Revoked => Self::Revoked,
-                Status::Enrolled => Self::Enrolled(Admitted {
+                PeerStatus::Revoked => Self::Revoked,
+                PeerStatus::Enrolled => Self::Enrolled(Admitted {
                     id: PeerId(row.get(0)?),
-                    class: Class::stored(kind, row.get(1)?)?,
+                    class,
                     name: name(row.get(2)?)?,
                 }),
             })
@@ -173,19 +159,9 @@ impl Kept {
 
 /// Whether `peer`'s key admits it, or none once the peer is deleted: no other peer ever
 /// takes its id.
-pub(super) fn status(db: &Db, peer: PeerId) -> DbResult<Option<Status>> {
+pub(super) fn status(db: &Db, peer: PeerId) -> DbResult<Option<PeerStatus>> {
     let sql = "SELECT status FROM peer WHERE id = ?1";
     db.query_row(sql, params![peer.0], |row| enum_column(row, 0))
-}
-
-/// The accounts that may use the machine `machine`: its owner, or those the system's is
-/// granted to. None for a client.
-pub(super) fn users(db: &Db, machine: PeerId) -> DbResult<Vec<AccountId>> {
-    let sql = "SELECT account FROM peer WHERE id = ?1 AND kind = ?2 AND account IS NOT NULL \
-               UNION SELECT account FROM machine_grant WHERE machine = ?1";
-    db.query(sql, params![machine.0, Role::Machine], |row| {
-        Ok(AccountId(row.get(0)?))
-    })
 }
 
 fn name(stored: String) -> DbResult<MachineName> {
@@ -198,11 +174,15 @@ pub(super) fn taken(
     name: &MachineName,
     except: Option<PeerId>,
 ) -> DbResult<bool> {
+    // An account's own machine also cannot take the address of rows the account
+    // already wrote for a system machine. A system enrolment has no such account.
     let sql = "SELECT 1 FROM peer WHERE kind = ?1 AND status = ?2 AND account IS ?3 \
-               AND name = ?4 AND id IS NOT ?5";
+               AND name = ?4 AND id IS NOT ?5 \
+               UNION ALL SELECT 1 FROM configuration_row WHERE ?3 IS NOT NULL \
+               AND account = ?3 AND machine_name = ?4 AND machine IS NOT ?5";
     let values = params![
         Role::Machine,
-        Status::Enrolled,
+        PeerStatus::Enrolled,
         owner.account(),
         name.as_str(),
         except.map(|peer| peer.0)
@@ -210,27 +190,39 @@ pub(super) fn taken(
     Ok(db.query_row(sql, values, |_| Ok(()))?.is_some())
 }
 
+/// A system rename or grant must not put a grantee's rows under the name of
+/// one of its own machines. Check the result in the same write, before publication.
+fn unshadowed(db: &Db, machine: PeerId) -> Result<(), Error> {
+    let sql = "SELECT p.name FROM configuration_row r JOIN peer p \
+               ON p.account = r.account AND p.name = r.machine_name \
+               WHERE r.machine = ?1 AND p.kind = ?2 AND p.status = ?3";
+    let values = params![machine.0, Role::Machine, PeerStatus::Enrolled];
+    if let Some(name) = db.query_row(sql, values, |row| name(row.get(0)?))? {
+        return Err(Error::MachineTaken(name));
+    }
+    Ok(())
+}
+
 fn number(stored: i64) -> DbResult<u32> {
     u32::try_from(stored).map_err(|_| corrupt(format!("{stored} is no version number")))
 }
 
-/// The versions a peer stated when the server last refused it for them, beside the
-/// server's own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct OutOfDate {
-    pub(crate) speaks: Version,
-    pub(crate) server: Version,
-}
+/// The server's own versions, as a peer's listing shows them.
+pub(super) const SERVER: PeerVersion = PeerVersion {
+    link: VERSION.link,
+    protocol: VERSION.protocol,
+};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Peer {
     pub(crate) id: PeerId,
     pub(crate) name: MachineName,
     /// Its public key, as the peer itself writes it.
     pub(crate) key: String,
     pub(crate) platform: Platform,
-    pub(crate) status: Status,
-    pub(crate) enrolled: DateTime<Utc>,
+    pub(crate) status: PeerStatus,
+    /// When it was enrolled, in milliseconds since the Unix epoch.
+    pub(crate) enrolled: i64,
     /// Whether the server holds a control connection of its now.
     pub(crate) online: bool,
     /// Set while the peer has no connection because the server last refused it for the
@@ -238,13 +230,12 @@ pub(crate) struct Peer {
     pub(crate) out_of_date: Option<OutOfDate>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Machine {
     pub(crate) owner: Owner<AccountName>,
     /// Where its calls as a target run; none is its daemon user's home directory.
     pub(crate) workspace: Option<TargetPath>,
     pub(crate) target: Visibility,
-    #[serde(flatten)]
     pub(crate) peer: Peer,
 }
 
@@ -270,14 +261,6 @@ fn workspace<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Client {
-    /// The account it acts as.
-    pub(crate) account: AccountName,
-    #[serde(flatten)]
-    pub(crate) peer: Peer,
-}
-
 /// What follows `SELECT` to read peers: the columns [`Peer::read`] reads, of each
 /// `peer p` and the `outdated o` it may have.
 macro_rules! peer_select {
@@ -286,14 +269,19 @@ macro_rules! peer_select {
          FROM peer p LEFT JOIN outdated o ON o.peer = p.id"
     };
 }
+pub(super) use peer_select;
 
 impl Peer {
-    fn read(row: &Row, first: i32, online: impl FnOnce(PeerId) -> bool) -> DbResult<Self> {
+    pub(super) fn read(
+        row: &Row,
+        first: i32,
+        online: impl FnOnce(PeerId) -> bool,
+    ) -> DbResult<Self> {
         let id = PeerId(row.get(first)?);
         let online = online(id);
         let stated = (row.get::<Option<i64>>(first + 7)?).zip(row.get(first + 8)?);
         let speaks = match stated {
-            Some((link, protocol)) => Some(Version {
+            Some((link, protocol)) => Some(PeerVersion {
                 link: number(link)?,
                 protocol: number(protocol)?,
             }),
@@ -301,7 +289,7 @@ impl Peer {
         };
         // What a peer stated to be refused says nothing once it is connected, or once
         // the server speaks that version itself.
-        let out_of_date = speaks.filter(|speaks| !online && *speaks != VERSION);
+        let out_of_date = speaks.filter(|speaks| !online && *speaks != SERVER);
         Ok(Self {
             id,
             name: name(row.get(first + 1)?)?,
@@ -311,11 +299,11 @@ impl Peer {
                 arch: enum_column(row, first + 4)?,
             },
             status: enum_column(row, first + 5)?,
-            enrolled: time(row.get(first + 6)?)?,
+            enrolled: row.get(first + 6)?,
             online,
             out_of_date: out_of_date.map(|speaks| OutOfDate {
                 speaks,
-                server: VERSION,
+                server: SERVER,
             }),
         })
     }
@@ -324,6 +312,8 @@ impl Peer {
 pub(super) enum Among {
     All,
     System,
+    /// The one of this id, whoever may use it.
+    Peer(PeerId),
     /// Those the account may use: its own, and the system's granted to it.
     Usable(AccountId),
     /// The one of this id, if the account may use it.
@@ -343,7 +333,7 @@ pub(super) fn listed(
                 peer_select!(),
                 " LEFT JOIN account a ON a.id = p.account WHERE p.kind = ?1",
                 $($filter,)*
-                " ORDER BY a.name IS NOT NULL, a.name, p.name, p.id"
+                " ORDER BY p.id"
             )
         };
     }
@@ -353,10 +343,11 @@ pub(super) fn listed(
     let (sql, values) = match among {
         Among::All => (machines!(), params![Role::Machine]),
         Among::System => (machines!(" AND p.account IS NULL"), params![Role::Machine]),
+        Among::Peer(id) => (machines!(" AND p.id = ?2"), params![Role::Machine, id.0]),
         Among::Usable(account) => (
             machines!(
-                " AND (p.account = ?2 OR p.id IN \
-                 (SELECT g.machine FROM machine_grant g WHERE g.account = ?2))"
+                " AND p.id IN (SELECT id FROM peer WHERE account = ?2 AND kind = ?1 \
+                 UNION ALL SELECT machine FROM machine_grant WHERE account = ?2)"
             ),
             params![Role::Machine, account.0],
         ),
@@ -370,7 +361,7 @@ pub(super) fn listed(
     };
     db.query(sql, values, |row| {
         let owner = match row.get::<Option<String>>(0)? {
-            Some(name) => Owner::Account(AccountName::stored(name)?),
+            Some(name) => Owner::Account(crate::account::stored_name(name)?),
             None => Owner::System,
         };
         Ok(Machine {
@@ -389,7 +380,7 @@ pub(crate) fn named(
     kept: impl Fn(&Machine) -> bool,
 ) -> BTreeMap<MachineName, Machine> {
     let mut named = BTreeMap::new();
-    let kept = |machine: &Machine| machine.peer.status == Status::Enrolled && kept(machine);
+    let kept = |machine: &Machine| machine.peer.status == PeerStatus::Enrolled && kept(machine);
     for machine in machines.into_iter().filter(kept) {
         if machine.owner != Owner::System || !named.contains_key(&machine.peer.name) {
             named.insert(machine.peer.name.clone(), machine);
@@ -419,15 +410,88 @@ impl Machine {
     }
 }
 
-pub(crate) fn machine_targets(
+/// The machines `account` owns as the server's record of each says, by name and id, every
+/// enrolled one among them, hidden and out-of-date ones included: what its layer's rows
+/// bound to one of them name.
+pub(crate) fn owned_machines(
     db: &Db,
-    owner: Option<AccountId>,
-    online: &HashSet<PeerId>,
-) -> DbResult<Vec<TargetDefinition>> {
-    let among = owner.map_or(Among::System, Among::Usable);
-    let machines = listed(db, among, |peer| online.contains(&peer))?;
-    let targets = named(machines, Machine::is_target);
-    Ok(targets.into_values().map(Machine::target).collect())
+    account: AccountId,
+) -> DbResult<BTreeMap<MachineName, MachineId>> {
+    let sql = "SELECT name, id FROM peer \
+               WHERE kind = ?1 AND owner = ?2 AND account = ?3 AND status = ?4";
+    let values = params![
+        Role::Machine,
+        OwnerKind::Account,
+        account.0,
+        PeerStatus::Enrolled
+    ];
+    let owned = db.query(sql, values, |row| {
+        Ok((name(row.get(0)?)?, PeerId(row.get(1)?).into()))
+    })?;
+    Ok(owned.into_iter().collect())
+}
+
+/// The machines a layer can route through, which ones belong to the account, and
+/// (when checking machine names in a write) where its sessions may root.
+#[derive(Default)]
+pub(crate) struct Machines {
+    pub(crate) targets: Vec<TargetDefinition>,
+    pub(crate) owned: BTreeMap<MachineName, MachineId>,
+    system: BTreeMap<MachineName, MachineId>,
+}
+
+impl Machines {
+    /// A machine row names the account's own machine first, even if it is hidden
+    /// or out of date and a system machine of that name is the target instead.
+    pub(crate) fn root(&self, name: &MachineName) -> Option<MachineId> {
+        self.owned
+            .get(name)
+            .or_else(|| self.system.get(name))
+            .copied()
+    }
+
+    pub(crate) fn read(
+        db: &Db,
+        owner: Option<AccountId>,
+        online: &HashSet<PeerId>,
+    ) -> DbResult<Self> {
+        Self::for_rows(db, owner, online, true, false)
+    }
+
+    /// Read only ownership when neither targets nor root names are needed.
+    pub(crate) fn for_rows(
+        db: &Db,
+        owner: Option<AccountId>,
+        online: &HashSet<PeerId>,
+        targets: bool,
+        roots: bool,
+    ) -> DbResult<Self> {
+        let mut read = Self::default();
+        if !targets && !roots {
+            if let Some(owner) = owner {
+                read.owned = owned_machines(db, owner)?;
+            }
+            return Ok(read);
+        }
+        let among = owner.map_or(Among::System, Among::Usable);
+        let machines = listed(db, among, |peer| online.contains(&peer))?;
+        for machine in &machines {
+            if machine.peer.status != PeerStatus::Enrolled {
+                continue;
+            }
+            let layer = match machine.owner {
+                Owner::Account(_) => &mut read.owned,
+                Owner::System if roots => &mut read.system,
+                Owner::System => continue,
+            };
+            layer.insert(machine.peer.name.clone(), machine.peer.id.into());
+        }
+        if targets {
+            let targets = named(machines, Machine::is_target);
+            read.targets = targets.into_values().map(Machine::target).collect();
+        }
+        Ok(read)
+    }
 }
 
 /// Whose peers `viewer` sees and acts on: every account's for an admin, with no account
@@ -437,6 +501,23 @@ fn scope(viewer: &Account) -> Option<i64> {
         account::Role::Admin => None,
         account::Role::User => Some(viewer.id.0),
     }
+}
+
+/// The peer `leave` may change, checked in the turn that changes it.
+fn managed(
+    db: &Db,
+    leave: Leave,
+    kind: Role,
+    peer: PeerId,
+) -> Result<(MachineName, PeerStatus, Class), Error> {
+    let scope = scope(&leave.stands(db)??);
+    let sql = "SELECT name, status, account FROM peer \
+               WHERE id = ?1 AND kind = ?2 AND (?3 IS NULL OR account = ?3)";
+    let found = db.query_row(sql, params![peer.0, kind, scope], |row| {
+        let class = Class::stored(kind, row.get(2)?)?;
+        Ok((name(row.get(0)?)?, enum_column(row, 1)?, class))
+    })?;
+    found.ok_or(Error::NoPeer(kind, peer))
 }
 
 /// Fail unless `machine` is one of the system's machines, the only ones granted.
@@ -454,16 +535,6 @@ fn grantee(db: &Db, machine: PeerId, name: AccountName) -> Result<AccountId, Err
 }
 
 impl Links {
-    /// The machines `viewer` may see: every machine for an admin, and for a user those
-    /// it may use.
-    pub(crate) async fn machines(&self, viewer: &Account) -> Result<Vec<Machine>, Error> {
-        let among = match viewer.role {
-            account::Role::Admin => Among::All,
-            account::Role::User => Among::Usable(viewer.id),
-        };
-        Ok(self.listed(among).await?)
-    }
-
     /// The machines `account` may use: the system's machines granted to it, and its own.
     /// Being an admin lets it use no others.
     pub(crate) async fn usable(&self, account: AccountId) -> DbResult<Vec<Machine>> {
@@ -488,39 +559,6 @@ impl Links {
         self.db.read(move |db| listed(db, among, online)).await
     }
 
-    /// The clients `viewer` may see, by account and name: every client for an admin,
-    /// and for a user its own.
-    pub(crate) async fn clients(&self, viewer: &Account) -> Result<Vec<Client>, Error> {
-        macro_rules! clients {
-            ($($filter:literal)?) => {
-                concat!(
-                    "SELECT a.name, ",
-                    peer_select!(),
-                    " JOIN account a ON a.id = p.account WHERE p.kind = ?1",
-                    $($filter,)?
-                    " ORDER BY a.name, p.name, p.id"
-                )
-            };
-        }
-        let (sql, values) = match scope(viewer) {
-            None => (clients!(), params![Role::Client]),
-            Some(account) => (
-                clients!(" AND p.account = ?2"),
-                params![Role::Client, account],
-            ),
-        };
-        let online = self.online.peers();
-        let read = move |db: &Db| {
-            db.query(sql, values, |row| {
-                Ok(Client {
-                    account: AccountName::stored(row.get(0)?)?,
-                    peer: Peer::read(row, 1, |peer| online.contains(&peer))?,
-                })
-            })
-        };
-        Ok(self.db.read(read).await?)
-    }
-
     /// Change the machine `machine` as `settings` say, if the account whose `leave` it is
     /// administers it: an admin any machine, a user its own. No other enrolled machine of
     /// its owner may have the name it is given. A machine hidden from now on is no
@@ -532,27 +570,33 @@ impl Links {
         machine: PeerId,
         settings: MachineSettings,
     ) -> Result<(), Error> {
-        let online = self.online.clone();
+        let (online, notices) = (self.online.clone(), self.notices.clone());
+        let watched = notices.clone();
+        let hide = (settings.target == Some(Visibility::Hidden)).then(|| online.clone());
         let write = move |db: &Db| -> Result<_, Error> {
-            let scope = scope(&leave.stands(db)??);
-            let sql = "SELECT account, name FROM peer WHERE id = ?1 AND kind = ?2 \
-                       AND (?3 IS NULL OR account = ?3)";
-            let values = params![machine.0, Role::Machine, scope];
-            let found = db.query_row(sql, values, |row| {
-                Ok((Owner::stored(row.get(0)?), self::name(row.get(1)?)?))
-            })?;
-            let (owner, was) = found.ok_or(Error::NoPeer(Role::Machine, machine))?;
+            let (was, _, class) = managed(db, leave, Role::Machine, machine)?;
+            let owner = class.owner();
+            let mut hosts = Watched::before(db, &watched, &online, &[(class, machine)])?;
             let MachineSettings {
                 name,
                 workspace,
                 target,
             } = settings;
+            // Its sessions' rows name it where their accounts may use it.
+            let mut renamed = Vec::new();
             if let Some(name) = &name {
                 if taken(db, owner, name, Some(machine))? {
                     return Err(Error::MachineTaken(name.clone()));
                 }
+                hosts.rows_changing(db, machine, None, Some(name))?;
+                let watching = Watching::before(db, &watched, rooted(machine, None))?;
                 let sql = "UPDATE peer SET name = ?2 WHERE id = ?1";
                 db.execute(sql, params![machine.0, name.as_str()])?;
+                if owner == Owner::System {
+                    unshadowed(db, machine)?;
+                }
+                crate::sessions::placed(db, &rooted(machine, None))?;
+                renamed = watching.after(db)?;
             }
             if let Some(workspace) = &workspace {
                 let workspace = workspace.as_ref().map(TargetPath::as_str);
@@ -563,14 +607,18 @@ impl Links {
                 let sql = "UPDATE peer SET target = ?2 WHERE id = ?1";
                 db.execute(sql, params![machine.0, target])?;
             }
-            if target == Some(Visibility::Hidden) {
+            let hosts = hosts.after(db, &online)?;
+            Ok(((owner, was, name, workspace, target), renamed, hosts))
+        };
+        let pushed = move |(changed, renamed, hosts)| {
+            if let Some(online) = hide {
                 online.bar(machine);
             }
-            let users = users(db, machine)?;
-            Ok(((owner, was, name, workspace, target), users))
+            notices.push(renamed);
+            notices.push_hosts(hosts);
+            changed
         };
-        let ((owner, was, name, workspace, target), users) = self.db.write(write).await?;
-        self.notices.tell(users, Changed::Machines);
+        let (owner, was, name, workspace, target) = self.db.write_told(write, pushed).await?;
         let (peer, owner) = (machine.0, owner.kind().as_str());
         let new_name = name.as_ref().map(tracing::field::display);
         let path = workspace.as_ref().and_then(|workspace| workspace.as_ref());
@@ -590,37 +638,35 @@ impl Links {
     }
 
     /// Revoke `peer`, a peer of `kind` that the account whose `leave` it is may revoke:
-    /// any for an admin, and for a user one of its own. Its key admits it no more from the
-    /// commit of the turn that revokes it, in which it is closed: the sessions rooted on
-    /// it are ended and its streams told, and stay so should that commit fail, the peer
-    /// still enrolled. Its streams and connections end once what returns has been
-    /// awaited.
+    /// any for an admin, and for a user one of its own. Once committed its key admits it
+    /// no more, the sessions rooted on it are ended and its streams told. Its streams
+    /// and connections end once what returns has been awaited.
     pub(crate) async fn revoke(
         &self,
         leave: Leave,
         kind: Role,
         peer: PeerId,
     ) -> Result<impl Future<Output = ()> + Send + use<>, Error> {
-        let online = self.online.clone();
-        // Closed in the turn that revokes it, so nothing is admitted past its commit.
-        let write = move |db: &Db| -> Result<_, Error> {
-            let scope = scope(&leave.stands(db)??);
-            let sql = "UPDATE peer SET status = ?3 \
-                       WHERE id = ?1 AND kind = ?2 AND (?4 IS NULL OR account = ?4) \
-                       RETURNING name";
-            let values = params![peer.0, kind, Status::Revoked, scope];
-            let name = db.query_row(sql, values, |row| name(row.get(0)?))?;
-            let name = name.ok_or(Error::NoPeer(kind, peer))?;
+        let write = move |db: &Db, online: &Online, watched: &Arc<Notices>| {
+            let (name, _, class) = managed(db, leave, kind, peer)?;
+            let mut hosts = Watched::before(db, watched, online, &[(class, peer)])?;
+            if kind == Role::Machine {
+                hosts.rows_changing(db, peer, None, None)?;
+            }
+            let sql = "UPDATE peer SET status = ?2 WHERE id = ?1";
+            db.execute(sql, params![peer.0, PeerStatus::Revoked])?;
             let closure = match kind {
                 Role::Machine => Closure::MachineRevoked,
                 Role::Client => Closure::Revoked,
             };
-            let refused = super::root::refusing(db, &online);
-            let closing = online.close(Scope::Peer(peer), closure, &refused);
-            Ok((name, users(db, peer)?, closing))
+            Ok((Scope::Peer(peer), closure, (name, hosts.after(db, online)?)))
         };
-        let (name, users, closing) = self.db.write(write).await?;
-        self.notices.tell(users, Changed::Machines);
+        let (name, closing) = self
+            .ending(write, |notices, (name, hosts)| {
+                notices.push_hosts(hosts);
+                name
+            })
+            .await?;
         tracing::info!(peer = peer.0, kind = kind.as_str(), %name, "revoked a peer");
         Ok(closing)
     }
@@ -636,45 +682,38 @@ impl Links {
         kind: Role,
         peer: PeerId,
     ) -> Result<impl Future<Output = ()> + Send + use<>, Error> {
-        let online = self.online.clone();
-        let write = move |db: &Db| -> Result<_, Error> {
-            let scope = scope(&leave.stands(db)??);
-            let sql = "SELECT name, status FROM peer \
-                       WHERE id = ?1 AND kind = ?2 AND (?3 IS NULL OR account = ?3)";
-            let values = params![peer.0, kind, scope];
-            let found = db.query_row(sql, values, |row| {
-                Ok((name(row.get(0)?)?, enum_column(row, 1)?))
-            })?;
-            match found.ok_or(Error::NoPeer(kind, peer))? {
-                (_, Status::Enrolled) => Err(Error::Enrolled(kind, peer)),
-                (name, Status::Revoked) => {
-                    let uprooted = crate::sessions::uproot(db, kind, peer)?;
-                    db.execute("DELETE FROM peer WHERE id = ?1", params![peer.0])?;
-                    let closure = match kind {
-                        Role::Machine => Closure::MachineDeleted,
-                        Role::Client => Closure::ClientDeleted,
-                    };
-                    let refused = super::root::refusing(db, &online);
-                    let closing = online.close(Scope::Peer(peer), closure, &refused);
-                    Ok((name, (uprooted, closing)))
-                }
+        let write = move |db: &Db, online: &Online, watched: &Arc<Notices>| {
+            let (name, status, _) = managed(db, leave, kind, peer)?;
+            if status == PeerStatus::Enrolled {
+                return Err(Error::Enrolled(kind, peer));
             }
+            let which = Which::Rooted {
+                kind,
+                peer,
+                account: None,
+            };
+            let watching = Watching::before(db, watched, which)?;
+            // A revoked peer is in no route, so its deletion alters nothing of the
+            // configuration.
+            let hosts = Watched::online(db, watched, online, [(kind, peer)])?;
+            crate::sessions::uproot(db, kind, peer)?;
+            db.execute("DELETE FROM peer WHERE id = ?1", params![peer.0])?;
+            let closure = match kind {
+                Role::Machine => Closure::MachineDeleted,
+                Role::Client => Closure::ClientDeleted,
+            };
+            let changes = (name, watching.uprooted(), hosts.after(db, online)?);
+            Ok((Scope::Peer(peer), closure, changes))
         };
-        let (name, (uprooted, closing)) = self.db.write(write).await?;
-        self.notices.tell(uprooted, Changed::Sessions);
+        let (name, closing) = self
+            .ending(write, |notices, (name, uprooted, hosts)| {
+                notices.push(uprooted);
+                notices.push_hosts(hosts);
+                name
+            })
+            .await?;
         tracing::info!(peer = peer.0, kind = kind.as_str(), %name, "deleted a peer");
         Ok(closing)
-    }
-
-    pub(crate) async fn grants(&self, machine: PeerId) -> Result<Vec<AccountName>, Error> {
-        let read = move |db: &Db| {
-            self::machine(db, machine)?;
-            let sql = "SELECT a.name FROM machine_grant g JOIN account a ON a.id = g.account \
-                       WHERE g.machine = ?1 ORDER BY a.name";
-            let granted = |row: &Row| AccountName::stored(row.get(0)?);
-            Ok(db.query(sql, params![machine.0], granted)?)
-        };
-        self.db.read(read).await
     }
 
     /// Grant the system's machine `machine`, all of it, to the account named `account`.
@@ -684,43 +723,66 @@ impl Links {
         machine: PeerId,
         account: AccountName,
     ) -> Result<(), Error> {
-        let write = move |db: &Db| -> Result<AccountId, Error> {
+        let (online, notices) = (self.online.clone(), self.notices.clone());
+        let watched = notices.clone();
+        let write = move |db: &Db| -> Result<_, Error> {
             leave.stands(db)??;
             let account = grantee(db, machine, account)?;
+            let watching = Watching::before(db, &watched, rooted(machine, Some(account)))?;
+            let hosts = Watched::grant(db, &watched, &online, machine, account)?;
             let sql = "INSERT INTO machine_grant (machine, account) VALUES (?1, ?2) \
                        ON CONFLICT (machine, account) DO NOTHING";
             db.execute(sql, params![machine.0, account.0])?;
-            Ok(account)
+            unshadowed(db, machine)?;
+            crate::sessions::placed(db, &rooted(machine, Some(account)))?;
+            Ok((watching.after(db)?, hosts.after(db, &online)?))
         };
-        let account = self.db.write(write).await?;
-        self.notices.tell([account], Changed::Machines);
-        Ok(())
+        let pushed = move |(named, hosts)| {
+            notices.push(named);
+            notices.push_hosts(hosts);
+        };
+        self.db.write_told(write, pushed).await
     }
 
     /// Take the machine `machine` back from the account named `account`, closing the
-    /// account's use of it in the turn that withdraws it: its sessions rooted there are
-    /// ended and its streams to it told, and stay so should that turn's commit fail, the
-    /// grant still standing. The streams end once what returns has been awaited.
+    /// account's use of it once committed. The streams end once what returns has been
+    /// awaited.
     pub(crate) async fn withdraw(
         &self,
         leave: Leave,
         machine: PeerId,
         account: AccountName,
     ) -> Result<impl Future<Output = ()> + Send + use<>, Error> {
-        let online = self.online.clone();
-        // Closed in the turn that withdraws it, so nothing is admitted past its commit.
-        let write = move |db: &Db| {
+        let write = move |db: &Db, online: &Online, watched: &Arc<Notices>| {
             leave.stands(db)??;
             let account = grantee(db, machine, account)?;
+            let watching = Watching::before(db, watched, rooted(machine, Some(account)))?;
+            let hosts = Watched::grant(db, watched, online, machine, account)?;
             let sql = "DELETE FROM machine_grant WHERE machine = ?1 AND account = ?2";
             db.execute(sql, params![machine.0, account.0])?;
-            let closure = Closure::MachineWithdrawn;
-            let refused = super::root::refusing(db, &online);
-            let closing = online.close(Scope::Use(machine, account), closure, &refused);
-            Ok::<_, Error>((account, closing))
+            crate::sessions::placed(db, &rooted(machine, Some(account)))?;
+            let changes = (watching.after(db)?, hosts.after(db, online)?);
+            Ok((
+                Scope::Use(machine, account),
+                Closure::MachineWithdrawn,
+                changes,
+            ))
         };
-        let (account, closing) = self.db.write(write).await?;
-        self.notices.tell([account], Changed::Machines);
+        let ((), closing) = self
+            .ending(write, |notices, (unnamed, hosts)| {
+                notices.push(unnamed);
+                notices.push_hosts(hosts);
+            })
+            .await?;
         Ok(closing)
+    }
+}
+
+/// The sessions rooted on `machine`, of `account` alone where it names one.
+fn rooted(machine: PeerId, account: Option<AccountId>) -> Which {
+    Which::Rooted {
+        kind: Role::Machine,
+        peer: machine,
+        account,
     }
 }

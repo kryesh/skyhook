@@ -4,7 +4,7 @@
 use crate::provider::codec::errors::{ErrorSignals, error_object};
 use serde::Deserialize;
 
-use super::{BaseUrl, Dialect, DialectConfig, DialectError, Scheme, Wire};
+use super::{BaseUrl, Dialect, DialectConfig, Scheme, Wire};
 use crate::provider::{
     codec::{
         CacheTtl, Codec, StateRole, UnsignedReasoning,
@@ -93,29 +93,25 @@ crate::provider::settings::settings! {
     pub struct Config => Patch {
         /// Sent as `anthropic-workspace-id`; required by keys that span workspaces.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub workspace_id: Option<HeaderText> => default,
+        pub workspace_id: Option<HeaderText> => default, label = "Workspace id",
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub cache_ttl: Option<CacheTtl> => default,
+        pub cache_ttl: Option<CacheTtl> => default, label = "Cache lifetime",
         /// The role runtime state takes: `system` (default) needs a model that supports
         /// mid-conversation system messages; `user` sends it as user content.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub state_role: Option<StateRole> => optional(StateRole),
+        pub state_role: Option<StateRole> => optional(StateRole), label = "State role",
     }
 }
 
 impl DialectConfig for Config {
+    const CODECS: &'static [CodecName] = &[CodecName::Messages];
+
     fn base_url() -> BaseUrl {
         BaseUrl::Default("https://api.anthropic.com/v1")
     }
 
     /// The key travels as the codec's own, `x-api-key`.
-    fn admit(&self, codec: CodecName) -> Result<Wire, DialectError> {
-        if codec != CodecName::Messages {
-            return Err(DialectError::UnsupportedCodec {
-                dialect: Dialect::Anthropic,
-                codec,
-            });
-        }
+    fn admit(&self, _codec: CodecName) -> Wire {
         let codec = Codec::Messages(messages::Dialect {
             cache_ttl: self.cache_ttl,
             ..messages()
@@ -129,7 +125,7 @@ impl DialectConfig for Config {
             wire.discriminate("workspace_id", workspace);
             wire.fixed("anthropic-workspace-id", workspace.value());
         }
-        Ok(wire)
+        wire
     }
 }
 
@@ -165,16 +161,19 @@ mod tests {
             AssistantItem::text("t", 1, "said"),
         ];
         request.context.extend(entries([Message::Assistant(turn)]));
-        let sent = |settings: &dyn DialectConfig| {
-            let codec = settings.admit(CodecName::Messages).unwrap().codec;
-            let body = codec
+        let sent = |wire: Wire| {
+            let body = (wire.codec)
                 .encode(&request, Default::default(), &"c".parse().unwrap())
                 .unwrap()
                 .body;
             body["messages"][1]["content"][0].clone()
         };
-        assert_eq!(sent(&Config::default())["type"], "text");
-        assert_eq!(sent(&compatible::Config::default()), unsigned);
+        let messages = CodecName::Messages;
+        assert_eq!(sent(Config::default().admit(messages))["type"], "text");
+        assert_eq!(
+            sent(compatible::Config::default().admit(messages)),
+            unsigned
+        );
     }
 
     #[test]

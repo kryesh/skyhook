@@ -8,33 +8,29 @@ use std::sync::Arc;
 
 use skyhook::db::{Db, DbResult, params};
 use skyhook_link::{
-    Control, Endpoint, PublicKey, Purpose, Refusal, ServerUrl, Socket, Terminal, Tickets,
-    Unadmitted, Version, challenge,
+    Control, PublicKey, Purpose, Refusal, ServerUrl, Socket, Terminal, Tickets, Unadmitted,
+    Version, challenge,
 };
 
 use skyhook_display::Closure;
 
-use crate::{
-    Error,
-    account::{Account, AccountId},
-    notices::Notices,
-    store::Database,
-};
-use skyhook_display::wire::Changed;
+use crate::{Error, account::Account, notices::Notices, store::Database};
 
 mod enrolment;
+mod hosts;
 mod online;
 mod peer;
 mod root;
 
-pub(crate) use enrolment::{Enrols, Whose};
+pub(crate) use enrolment::{Enrols, Whose, issue, kept};
+pub(crate) use hosts::{Concerned, Told, Watched, hosts};
 pub(crate) use online::{Carried, Carries, Cut, Gone, On, Online, Scope};
-use online::{Connection, Contested, Holding};
+use online::{Connection, Contested, Displaying, Holding};
 pub(crate) use peer::{
-    Admitted, Class, Client, Machine, MachineName, MachineSettings, Owner, OwnerKind, PeerId, Role,
-    Status, Visibility, machine_targets, named,
+    Admitted, Class, Machine, MachineName, MachineSettings, Machines, Owner, OwnerKind, PeerId,
+    PeerStatus, Role, Visibility, named, owned_machines,
 };
-pub(crate) use root::{Sought, Unreachable, Which, deleted, refusing};
+pub(crate) use root::{Sought, Unreachable, Which};
 
 /// The version of the protocol a machine's daemon and a client's control connection
 /// speak on a link's streams.
@@ -46,10 +42,13 @@ const VERSION: Version = Version {
     protocol: PROTOCOL,
 };
 
-fn protocol(purpose: Purpose) -> u32 {
+fn version(purpose: Purpose) -> Version {
     match purpose {
-        Purpose::Control(_) | Purpose::Stream => PROTOCOL,
-        Purpose::Display => skyhook_display::wire::VERSION,
+        Purpose::Control(_) | Purpose::Stream => VERSION,
+        Purpose::Display => Version {
+            protocol: skyhook_display::wire::VERSION,
+            ..VERSION
+        },
     }
 }
 
@@ -61,25 +60,62 @@ pub(crate) struct Accepted<S> {
 
 pub(crate) struct Links {
     db: Arc<Database>,
-    /// The URL a peer proves itself to.
-    server: ServerUrl,
+    /// The URL a peer must prove itself to, if the deployment sets one.
+    server: Option<ServerUrl>,
     pub(crate) online: Arc<Online>,
-    /// What each account's display connections are told changed, of its machines here and
-    /// of everything else where it changes.
+    /// What each account's display connections are pushed and told changed, of its
+    /// machines and its sessions' rows here, and of everything else where it changes.
     pub(crate) notices: Arc<Notices>,
     /// The streams asked of peers that have not arrived yet.
     tickets: Tickets,
 }
 
 impl Links {
-    pub(crate) fn new(db: Arc<Database>, server: ServerUrl) -> Self {
+    pub(crate) fn new(
+        db: Arc<Database>,
+        server: Option<ServerUrl>,
+        routing: crate::config::Routing,
+    ) -> Self {
         Self {
             db,
             server,
             online: Arc::default(),
-            notices: Arc::default(),
+            notices: Arc::new(Notices::new(routing)),
             tickets: Tickets::default(),
         }
+    }
+
+    /// Close what `write` ends only once it commits, before pushing its notices or
+    /// letting the next turn admit anything. A stream's refusal is what seeking it
+    /// afresh against that same commit would answer.
+    pub(crate) async fn ending<T, U, W, P>(
+        &self,
+        write: W,
+        push: P,
+    ) -> Result<(U, impl Future<Output = ()> + Send + use<T, U, W, P>), Error>
+    where
+        W: FnOnce(&Db, &Online, &Arc<Notices>) -> Result<(Scope, Closure, T), Error>
+            + Send
+            + 'static,
+        P: FnOnce(&Notices, T) -> U + Send + 'static,
+        U: Send + 'static,
+    {
+        let (online, notices) = (self.online.clone(), self.notices.clone());
+        let change = move |db: &Db| {
+            let ended = write(db, &online, &notices)?;
+            Ok::<_, Error>((ended, online, notices))
+        };
+        self.db
+            .write_told_at(change, move |db, (ended, online, notices)| {
+                let (scope, closure, written) = ended;
+                let refused = |sought: &Sought, account| {
+                    let why = sought.refused(db, account, &online);
+                    skyhook::remote::Closing::Refused(why.into())
+                };
+                let closing = online.close(scope, closure, &refused);
+                (push(&notices, written), closing)
+            })
+            .await
     }
 
     /// The peer `socket`, a connection dialed to the endpoint for `purpose`, was
@@ -91,19 +127,14 @@ impl Links {
         purpose: Purpose,
         socket: S,
     ) -> Option<Accepted<S>> {
-        let endpoint = Endpoint {
-            server: &self.server,
-            purpose,
-            protocol: protocol(purpose),
-        };
-        let (unadmitted, proved) = match challenge(socket, &endpoint).await {
+        let (unadmitted, proved) = match challenge(socket, purpose, self.server.as_ref()).await {
             Err(unadmitted) => (unadmitted, None),
             Ok(proven) => {
                 let presented = &proven.presented;
                 let key = presented.key;
                 let proved = (key, MachineName::reported(&presented.name));
-                match self.decide(purpose, presented, endpoint.version()).await {
-                    Ok(Ok(peer)) => match proven.admit(peer.name.to_string()).await {
+                match self.decide(purpose, presented, version(purpose)).await {
+                    Ok(Ok(peer)) => match proven.admit(peer.name.clone()).await {
                         Ok(socket) => return Some(Accepted { peer, key, socket }),
                         Err(error) => (error.into(), None),
                     },
@@ -162,6 +193,7 @@ impl Links {
         };
         let (mut control, connection) = self.tickets.control(key, socket);
         let stopping = control.stopping();
+        let mut reports = control.reports();
         let mut silent = None;
         let held = loop {
             match self.hold(&peer, terminal, control, silent).await {
@@ -174,11 +206,11 @@ impl Links {
                     held,
                 }))) => match held.1.alive().await {
                     true => {
-                        refused.refuse(Refusal::Connected);
+                        refused.part(skyhook_link::Parting::Refused(Refusal::Connected));
                         connection.await;
                         return tracing::info!(peer = id, %name, "a second daemon was refused");
                     }
-                    false => (control, silent) = (refused, Some(held.0)),
+                    false => (control, silent) = (*refused, Some(held.0)),
                 },
                 // Its next connection is told so.
                 Ok(None) => {
@@ -190,17 +222,25 @@ impl Links {
             }
         };
         tracing::info!(peer = id, kind, %name, "a peer connected");
-        // Told as the connection is served, and before it is told offline.
-        let online = async {
-            let users = self.users(&peer).await;
-            self.notices.tell(users, Changed::Machines);
+        let host = (peer.class.kind(), peer.id);
+        // However often the peer tells its totals, this takes at most one writer turn each
+        // interval, and the latest totals are pushed with it.
+        let reporting = async {
+            while reports.changed().await {
+                if held.shown() {
+                    self.retotalled(host).await;
+                }
+            }
+            // The connection has ended, which the arm beside this one sees.
+            std::future::pending::<()>().await;
         };
         let serving = async {
             let mut connection = std::pin::pin!(connection);
             tokio::select! {
                 () = &mut connection => {}
-                // A machine's daemon stopping in order: the machine is closed, which
-                // closes its connection once that is done, as its daemon awaits to exit.
+                () = reporting => {}
+                // A machine's daemon stopping in order: acknowledge the stop only
+                // once the machine is closed, so its daemon can exit.
                 // Lost meanwhile, the close still ends as what it carried is lost.
                 () = stopping, if peer.class.kind() == Role::Machine => {
                     tracing::info!(peer = id, %name, "a machine's daemon is stopping");
@@ -211,31 +251,15 @@ impl Links {
                 }
             }
         };
-        tokio::join!(online, serving);
-        // Read first, so its users are told as soon as it is offline.
-        let users = self.users(&peer).await;
-        drop(held);
-        self.notices.tell(users, Changed::Machines);
+        serving.await;
+        self.changing((peer.class.kind(), peer.id), move || drop(held))
+            .await;
         tracing::info!(peer = id, kind, %name, "a peer disconnected");
     }
 
-    /// The accounts that may use `peer`, where it is a machine, to be told it came online
-    /// or went offline; none for a client, nor where the store fails.
-    async fn users(&self, peer: &Admitted) -> Vec<AccountId> {
-        if peer.class.kind() != Role::Machine {
-            return Vec::new();
-        }
-        let machine = peer.id;
-        let users = self.db.read(move |db| peer::users(db, machine)).await;
-        users.unwrap_or_else(|error| {
-            tracing::error!(peer = machine.0, %error, "the store failed a machine's users");
-            Vec::new()
-        })
-    }
-
-    /// The account the client `client` acts as, while it is enrolled.
-    pub(crate) async fn display(&self, client: PeerId) -> DbResult<Option<Account>> {
-        self.db.read(move |db| Account::of_client(db, client)).await
+    /// The account `peer`'s display connection stands for, while the peer is enrolled.
+    pub(crate) async fn display(&self, peer: PeerId) -> DbResult<Option<Account>> {
+        self.db.read(move |db| Account::of_peer(db, peer)).await
     }
 
     /// Hold `control`, the control connection `peer` was just admitted on, of
@@ -252,16 +276,106 @@ impl Links {
         silent: Option<Connection>,
     ) -> DbResult<Option<Result<Holding, Contested>>> {
         let (online, peer) = (self.online.clone(), peer.clone());
+        let notices = self.notices.clone();
+        let watched = notices.clone();
         let write = move |db: &Db| {
             // A deleted account's peers are gone with it.
-            if peer::status(db, peer.id)? != Some(Status::Enrolled) {
-                return Ok(None);
+            if peer::status(db, peer.id)? != Some(PeerStatus::Enrolled) {
+                return Ok((None, Told::default()));
             }
-            // It stated the server's versions to be admitted.
+            // It stated the server's versions to be admitted: only one that was out of date
+            // until now changes what may route through it.
+            let outdated = "SELECT 1 FROM outdated WHERE peer = ?1";
+            let hosts = match db.query_row(outdated, params![peer.id.0], |_| Ok(()))? {
+                Some(()) => Watched::before(db, &watched, &online, &[(peer.class, peer.id)])?,
+                None => Watched::online(db, &watched, &online, [(peer.class.kind(), peer.id)])?,
+            };
             db.execute("DELETE FROM outdated WHERE peer = ?1", params![peer.id.0])?;
-            Ok(Some(online.hold(&peer, terminal, control, silent)))
+            let held = online.hold(&peer, terminal, control, silent);
+            let hosts = match held {
+                Ok(_) => hosts.after(db, &online)?,
+                Err(_) => Told::default(),
+            };
+            Ok((Some(held), hosts))
         };
-        self.db.write(write).await
+        let pushed = move |(held, hosts)| {
+            notices.push_hosts(hosts);
+            held
+        };
+        self.db.write_told(write, pushed).await
+    }
+
+    /// Make `change` to what the server holds online of `peer`, which writes nothing,
+    /// between two commits, and push what it changed of the peer's row to the accounts
+    /// that list it. The change is made whatever the store does: where reading the rows
+    /// fails, every subscription to the hosts reads them afresh instead.
+    async fn changing<T: Send + 'static>(
+        &self,
+        peer: (Role, PeerId),
+        change: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (online, notices) = (self.online.clone(), self.notices.clone());
+        self.db
+            .between(move |db| {
+                let watched = Watched::online(db, &notices, &online, [peer]);
+                let changed = change();
+                let pushed = watched.and_then(|watched| watched.after(db, &online));
+                push(&notices, peer, pushed);
+                changed
+            })
+            .await
+    }
+
+    /// Push the rows of `peer` as they are now to the accounts that list it, as what its
+    /// host's totals show changed: between two commits, as [`changing`](Self::changing)
+    /// pushes, so that they come in order with every turn's changes of the peer and reach
+    /// only the accounts that list it then. Nothing is read where nobody follows any
+    /// account's hosts, as rows read later show the totals as they are then.
+    async fn retotalled(&self, peer: (Role, PeerId)) {
+        if !self.notices.hosted() {
+            return;
+        }
+        let (online, notices) = (self.online.clone(), self.notices.clone());
+        let pushed = move |db: &Db| {
+            let rows = Watched::rows(db, &notices, &online, peer);
+            let told = rows.map(|hosts| Told {
+                hosts,
+                ..Told::default()
+            });
+            push(&notices, peer, told)
+        };
+        self.db.between(pushed).await;
+    }
+
+    /// Keep `terminal` of `peer`, which a display connection names, shown on the peer's
+    /// row as `shown` until it is gone: a client's terminal, or a command line attached
+    /// through a machine's key.
+    pub(crate) async fn displaying(
+        &self,
+        peer: (Role, PeerId),
+        terminal: Terminal,
+        shown: skyhook_display::Terminal,
+    ) -> Displaying {
+        let online = self.online.clone();
+        let displaying = move || online.displaying(peer.1, terminal, shown);
+        self.changing(peer, displaying).await
+    }
+
+    /// `displaying`, a display connection of a terminal of `peer`, has ended.
+    pub(crate) async fn undisplayed(&self, peer: (Role, PeerId), displaying: Displaying) {
+        (self.changing(peer, move || drop(displaying))).await;
+    }
+}
+
+/// Push `changes` of `peer`'s rows, or, where they could not be read, have every
+/// subscription to the hosts read them afresh.
+fn push(notices: &Notices, peer: (Role, PeerId), changes: DbResult<Told>) {
+    match changes {
+        Ok(changes) => notices.push_hosts(changes),
+        Err(error) => {
+            tracing::error!(peer = peer.1.0, %error, "the store failed a host's row");
+            notices.rehost_every();
+        }
     }
 }
 
@@ -270,25 +384,27 @@ pub(crate) mod tests {
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use skyhook_link::{Connector, Dial, Identity, Refusal, Role, State, Tungstenite};
+    use skyhook::remote::Caller as Calls;
+    use skyhook_base::{host::Platform, path::TargetPath};
+    use skyhook_display::MachineOwner;
+    use skyhook_link::{Connector, Dial, Endpoint, Identity, Refusal, Role, State, Tungstenite};
     use skyhook_worker::{
-        op::TargetPath,
         origin::transport::Transport,
         protocol::serve::{Ended, serve},
-        target::{Platform, Settings},
+        target::Settings,
     };
     use tokio::{io::DuplexStream, sync::mpsc};
     use tokio_util::task::AbortOnDropHandle;
     use zeroize::Zeroizing;
 
     use super::{
-        peer::{OutOfDate, Owner, Peer},
+        peer::{Owner, SERVER},
         *,
     };
     use crate::{
         Server,
         account::{
-            AccountName, Caller, Denied, Role as Granted,
+            Caller, Denied, Role as Granted,
             tests::{account, caller, name, password},
         },
         http::tests::sockets,
@@ -312,7 +428,7 @@ pub(crate) mod tests {
         async fn dial(&self, _: &ServerUrl, purpose: Purpose) -> io::Result<Self::Socket> {
             let (peer, socket) = sockets().await;
             let server = self.0.clone();
-            tokio::spawn(crate::http::link(server, purpose, socket));
+            tokio::spawn(crate::http::tests::link(server, purpose, socket));
             Ok(peer)
         }
     }
@@ -409,7 +525,7 @@ pub(crate) mod tests {
                         let settings = Settings {
                             authorization_root: root.clone(),
                         };
-                        let machine = |local: skyhook_worker::local::Local| {
+                        let machine = move |local: skyhook_worker::local::Local| {
                             let cache = Some(cache.path().to_owned());
                             skyhook_root::Root::from(local.caching_in(cache))
                         };
@@ -567,6 +683,11 @@ pub(crate) mod tests {
             bounded(self.begun.recv()).await.unwrap()
         }
 
+        /// The directories of the streams it began serving since this was last asked.
+        pub(crate) fn begun_since(&mut self) -> Vec<String> {
+            std::iter::from_fn(|| self.begun.try_recv().ok()).collect()
+        }
+
         /// The directory of the next stream it served to end, and whether its client
         /// ended it in order.
         pub(crate) async fn ended(&mut self) -> (String, Ended) {
@@ -610,39 +731,47 @@ pub(crate) mod tests {
             self.links().rotate(leave, enrols).await.unwrap().reveal()
         }
 
+        /// The token that enrols the peers of `role` now: the one [`rotate`](Self::rotate)
+        /// replaces.
+        async fn token(&self, role: Role) -> String {
+            let owner = match role {
+                Role::Machine => Owner::System,
+                Role::Client => Owner::Account(self.alice.account.id),
+            };
+            self.links().token(owner).await.unwrap().reveal()
+        }
+
         fn peer(&self, role: Role, identity: &Identity, token: Option<&str>) -> Running {
             peer(&self.server, role, identity, token)
         }
 
         /// The server's one machine, once it is online or not as `online` says.
-        async fn machine(&self, online: bool) -> Peer {
+        async fn machine(&self, online: bool) -> skyhook_display::Machine {
             until(async || {
-                let [machine] = <[Machine; 1]>::try_from(self.machines().await).ok()?;
-                (machine.peer.online == online).then_some(machine.peer)
+                let [machine] = <[_; 1]>::try_from(self.machines().await).ok()?;
+                (machine.online() == online).then_some(machine)
             })
             .await
         }
 
         /// Every machine, as an admin is listed them.
-        async fn machines(&self) -> Vec<Machine> {
+        async fn machines(&self) -> Vec<skyhook_display::Machine> {
             self.links().machines(&self.root.account).await.unwrap()
         }
 
         /// Whose each machine is and its name, as an admin is listed them.
-        async fn names(&self) -> Vec<(Owner<AccountName>, String)> {
+        async fn names(&self) -> Vec<(MachineOwner, String)> {
             let machines = self.machines().await.into_iter();
-            let named = machines.map(|machine| (machine.owner, machine.peer.name.to_string()));
-            named.collect()
+            machines
+                .map(|machine| (machine.owner, machine.name))
+                .collect()
         }
 
-        /// The server's one client, likewise.
-        async fn client(&self, online: bool) -> Client {
-            until(async || {
-                let clients = self.links().clients(&self.root.account).await.unwrap();
-                let [client] = <[Client; 1]>::try_from(clients).ok()?;
-                (client.peer.online == online).then_some(client)
-            })
-            .await
+        /// The server's one client, as an admin is listed it.
+        async fn client(&self) -> skyhook_display::Client {
+            let clients = self.links().clients(&self.root.account).await.unwrap();
+            let [client] = <[_; 1]>::try_from(clients).unwrap();
+            client
         }
     }
 
@@ -673,35 +802,36 @@ pub(crate) mod tests {
 
         let machines = linked.machines().await;
         let owners: Vec<_> = machines.iter().map(|machine| &machine.owner).collect();
-        let alice = Owner::Account(linked.alice.account.name.clone());
-        assert_eq!(owners, [&Owner::System, &alice]);
+        let alice = MachineOwner::Account(linked.alice.account.name.clone());
+        assert_eq!(owners, [&MachineOwner::System, &alice]);
         for (machine, identity) in machines.iter().zip(&identities) {
-            let machine = &machine.peer;
-            assert_eq!(machine.name.as_str(), "peer");
+            assert_eq!(machine.name, "peer");
             assert_eq!(machine.key, identity.public_key().to_string());
             assert_eq!(machine.platform, Platform::current());
-            assert_eq!(machine.status, Status::Enrolled);
+            assert_eq!(machine.status, PeerStatus::Enrolled);
         }
-        let client = linked.client(false).await;
+        let client = linked.client().await;
         assert_eq!(client.account, linked.alice.account.name);
-        assert_eq!(client.peer.key, identities[2].public_key().to_string());
+        assert_eq!(client.key, identities[2].public_key().to_string());
     }
 
-    /// A new token, the system's or an account's, takes the place of the one before it,
-    /// which enrols nothing more at either endpoint. The peers that one enrolled are
-    /// admitted as before.
+    /// The system's token and an account's each enrol from the start, the store's and
+    /// the account's, and read the same until a new one takes its place, which they
+    /// then read as. The one before enrols nothing more at either endpoint. The peers
+    /// that one enrolled are admitted as before.
     #[tokio::test]
-    async fn a_rotated_token_enrols_nothing_more_and_its_peers_stay_enrolled() {
+    async fn a_token_enrols_from_the_start_and_reads_the_same_until_a_new_one_replaces_it() {
         let linked = Linked::new().await;
         for (token, role) in [
             (Role::Machine, Role::Machine),
             (Role::Client, Role::Client),
             (Role::Client, Role::Machine),
         ] {
-            let first = linked.rotate(token).await;
+            let first = linked.token(token).await;
             let (enrolled, late) = (Identity::generate(), Identity::generate());
             linked.peer(role, &enrolled, Some(&first)).admitted().await;
             let second = linked.rotate(token).await;
+            assert_eq!(linked.token(token).await, second, "{role:?}");
             let late_peer = |token| named(&linked.server, role, &late, Some(token), "late");
             assert_eq!(
                 late_peer(&first).refused().await,
@@ -729,18 +859,18 @@ pub(crate) mod tests {
         let identity = Identity::generate();
         let mut machine = linked.peer(Role::Machine, &identity, Some(&machines));
         machine.admitted().await;
-        let listed = linked.machine(true).await;
+        let listed = PeerId::from(linked.machine(true).await.id);
         let alice = linked.alice.leave();
-        let users = links.revoke(alice, Role::Machine, listed.id).await;
+        let users = links.revoke(alice, Role::Machine, listed).await;
         assert!(matches!(users, Err(Error::NoPeer(Role::Machine, _))));
         let root = linked.root.admin().unwrap();
         links
-            .revoke(root, Role::Machine, listed.id)
+            .revoke(root, Role::Machine, listed)
             .await
             .unwrap()
             .await;
         machine.told(Refusal::Revoked).await;
-        assert_eq!(linked.machine(false).await.status, Status::Revoked);
+        assert_eq!(linked.machine(false).await.status, PeerStatus::Revoked);
         for token in [None, Some(machines.as_str())] {
             let again = linked.peer(Role::Machine, &identity, token);
             assert_eq!(again.refused().await, Refusal::Revoked);
@@ -751,13 +881,13 @@ pub(crate) mod tests {
         client.admitted().await;
         let mut second = linked.peer(Role::Client, &identity, None);
         second.admitted().await;
-        let listed = linked.client(true).await.peer;
+        let listed = PeerId(linked.client().await.id.0);
         for (by, kind) in [(bob.leave(), Role::Client), (root, Role::Machine)] {
-            let another = links.revoke(by, kind, listed.id).await;
+            let another = links.revoke(by, kind, listed).await;
             assert!(matches!(another, Err(Error::NoPeer(..))), "{kind:?}");
         }
         links
-            .revoke(alice, Role::Client, listed.id)
+            .revoke(alice, Role::Client, listed)
             .await
             .unwrap()
             .await;
@@ -769,16 +899,38 @@ pub(crate) mod tests {
 
     /// A key enrolled as a machine is no client and one enrolled as a client no
     /// machine, whatever token it presents at the other's endpoint, and a machine's
-    /// key that presents another owner's token is the machine it was.
+    /// key that presents another owner's token is the machine it was. A client's key and
+    /// an account's own machine's are admitted at the display endpoint, and a system
+    /// machine's is not known there.
     #[tokio::test]
     async fn a_key_stays_the_kind_and_owner_of_peer_it_enrolled_as() {
         let linked = Linked::new().await;
         let system = linked.rotate(Role::Machine).await;
         let alices = linked.rotate(Role::Client).await;
-        for (role, token, other, others, again) in [
-            (Role::Machine, &system, Role::Client, &alices, Some(&alices)),
-            (Role::Machine, &alices, Role::Client, &alices, Some(&system)),
-            (Role::Client, &alices, Role::Machine, &alices, None),
+        let server = URL.parse().unwrap();
+        let display = Endpoint {
+            server: &server,
+            purpose: Purpose::Display,
+            protocol: skyhook_display::wire::VERSION,
+        };
+        for (role, token, other, others, again, displays) in [
+            (
+                Role::Machine,
+                &system,
+                Role::Client,
+                &alices,
+                Some(&alices),
+                false,
+            ),
+            (
+                Role::Machine,
+                &alices,
+                Role::Client,
+                &alices,
+                Some(&system),
+                true,
+            ),
+            (Role::Client, &alices, Role::Machine, &alices, None, true),
         ] {
             let identity = Identity::generate();
             linked.peer(role, &identity, Some(token)).admitted().await;
@@ -789,10 +941,19 @@ pub(crate) mod tests {
             }
             let again = again.map(String::as_str);
             linked.peer(role, &identity, again).admitted().await;
+            let wired = Wired(linked.server.clone());
+            let admitted = skyhook_link::admit(&wired, &display, &identity, "peer", None);
+            match bounded(admitted).await {
+                Ok(_) => assert!(displays, "{role:?} displays"),
+                Err(refused) => {
+                    let unknown = matches!(refused, Unadmitted::Refused(Refusal::Unknown));
+                    assert!(!displays && unknown, "{role:?}: {refused:?}");
+                }
+            }
         }
-        let alice = Owner::Account(linked.alice.account.name.clone());
+        let alice = MachineOwner::Account(linked.alice.account.name.clone());
         let owners = linked.names().await.into_iter().map(|(owner, _)| owner);
-        assert_eq!(owners.collect::<Vec<_>>(), [Owner::System, alice]);
+        assert_eq!(owners.collect::<Vec<_>>(), [MachineOwner::System, alice]);
         let clients = linked.links().clients(&linked.root.account).await.unwrap();
         assert_eq!(clients.len(), 1);
     }
@@ -813,7 +974,7 @@ pub(crate) mod tests {
         let late = Identity::generate();
         assert_eq!(enrol(&late, &system).refused().await, Refusal::NameTaken);
 
-        let first = linked.machines().await[0].peer.id;
+        let first = PeerId::from(linked.machines().await[0].id);
         let root = linked.root.admin().unwrap();
         linked
             .links()
@@ -822,11 +983,11 @@ pub(crate) mod tests {
             .unwrap()
             .await;
         enrol(&late, &system).admitted().await;
-        let alice = Owner::Account(linked.alice.account.name.clone());
+        let alice = MachineOwner::Account(linked.alice.account.name.clone());
         let names = [
-            (Owner::System, "peer"),
-            (Owner::System, "peer"),
+            (MachineOwner::System, "peer"),
             (alice, "peer"),
+            (MachineOwner::System, "peer"),
         ];
         let names = names.map(|(owner, name)| (owner, name.to_owned()));
         assert_eq!(linked.names().await, names);
@@ -847,7 +1008,7 @@ pub(crate) mod tests {
             enrolling.admitted().await;
         }
         let machines = linked.machines().await;
-        let [old, new] = [0, 1].map(|machine| machines[machine].peer.id);
+        let [old, new] = [0, 1].map(|machine| PeerId::from(machines[machine].id));
         let root = linked.root.admin().unwrap();
         let named = || "peer".parse::<MachineName>().unwrap();
         let renamed = || super::MachineSettings {
@@ -860,10 +1021,9 @@ pub(crate) mod tests {
         links.revoke(root, Role::Machine, old).await.unwrap().await;
         links.set(root, new, renamed()).await.unwrap();
         let listed = linked.machines().await.into_iter();
-        let listed =
-            listed.map(|machine| (machine.peer.id, machine.peer.name, machine.peer.status));
-        let expected = [(old, Status::Revoked), (new, Status::Enrolled)];
-        let expected = expected.map(|(machine, status)| (machine, named(), status));
+        let listed = listed.map(|machine| (PeerId::from(machine.id), machine.name, machine.status));
+        let expected = [(old, PeerStatus::Revoked), (new, PeerStatus::Enrolled)];
+        let expected = expected.map(|(machine, status)| (machine, named().to_string(), status));
         assert_eq!(listed.collect::<Vec<_>>(), expected);
     }
 
@@ -871,14 +1031,14 @@ pub(crate) mod tests {
     /// whose control connection stays up but which never dials a stream it is asked
     /// for: the receiver hears each request. Dropping the handle drops the connection,
     /// which otherwise ends once the server closes it.
-    async fn mute(
+    pub(crate) async fn mute(
         server: &Arc<Server>,
         identity: &Identity,
         token: Option<&str>,
         name: &str,
     ) -> (AbortOnDropHandle<()>, mpsc::UnboundedReceiver<Vec<u8>>) {
         use futures_util::{SinkExt as _, StreamExt as _};
-        let url = URL.parse().unwrap();
+        let url: ServerUrl = server.public_url.server().as_str().parse().unwrap();
         let endpoint = Endpoint {
             server: &url,
             purpose: Purpose::Control(Role::Machine),
@@ -923,7 +1083,7 @@ pub(crate) mod tests {
         let token = linked.rotate(Role::Machine).await;
         let identity = Identity::generate();
         let (held, mut asked) = mute(&linked.server, &identity, Some(&token), "mute").await;
-        let machine = linked.machine(true).await.id;
+        let machine = PeerId::from(linked.machine(true).await.id);
         let (root, alice) = (linked.root.admin().unwrap(), &linked.alice.account);
         links
             .grant(root, machine, alice.name.clone())
@@ -935,7 +1095,11 @@ pub(crate) mod tests {
                 machine,
                 workspace: TargetPath::new("/work"),
             };
-            server.links.reach(account, &sought).await.map(drop)
+            server
+                .links
+                .reach(account, &sought, Calls::Session)
+                .await
+                .map(drop)
         });
         bounded(asked.recv()).await.unwrap();
         drop((held, asked));
@@ -949,6 +1113,36 @@ pub(crate) mod tests {
         let reached = bounded(reaching).await.unwrap();
         assert!(
             matches!(reached, Err(Unreachable::Unusable(unusable)) if unusable == machine),
+            "{reached:?}"
+        );
+    }
+
+    /// A stream asked of a session's root that does not wait for it is refused at once
+    /// while the machine is offline, saying so.
+    #[tokio::test]
+    async fn a_stream_that_does_not_wait_is_refused_while_its_root_is_offline() {
+        let linked = Linked::new().await;
+        let links = linked.links();
+        let token = linked.rotate(Role::Machine).await;
+        let identity = Identity::generate();
+        let mut daemon = linked.peer(Role::Machine, &identity, Some(&token));
+        daemon.admitted().await;
+        let machine = PeerId::from(linked.machine(true).await.id);
+        let (root, alice) = (linked.root.admin().unwrap(), &linked.alice.account);
+        links
+            .grant(root, machine, alice.name.clone())
+            .await
+            .unwrap();
+        drop(daemon);
+        linked.machine(false).await;
+        let sought = Sought::Root {
+            machine,
+            workspace: TargetPath::new("/work"),
+        };
+        let reached = links.reach(alice.id, &sought, Calls::Viewer);
+        let reached = bounded(reached).await.map(drop);
+        assert!(
+            matches!(reached, Err(Unreachable::Away(Role::Machine))),
             "{reached:?}"
         );
     }
@@ -1029,7 +1223,7 @@ pub(crate) mod tests {
         let identity = Identity::generate();
         let mut connected = machine(&linked.server, &identity, "peer", Some(&token), PROTOCOL);
         connected.admitted().await;
-        let machine = linked.machine(true).await.id;
+        let machine = PeerId::from(linked.machine(true).await.id);
         let (root, alice) = (linked.root.admin().unwrap(), &linked.alice.account);
         links
             .grant(root, machine, alice.name.clone())
@@ -1039,7 +1233,7 @@ pub(crate) mod tests {
             machine,
             workspace: TargetPath::new("/work"),
         };
-        let lent = bounded(linked.server.links.reach(alice.id, &sought)).await;
+        let lent = bounded(linked.server.links.reach(alice.id, &sought, Calls::Session)).await;
         let lent = lent.unwrap();
         assert_eq!(connected.begun().await, "/work");
 
@@ -1065,7 +1259,7 @@ pub(crate) mod tests {
         let token = linked.rotate(Role::Machine).await;
         let identity = Identity::generate();
         let (held, mut asked) = mute(&linked.server, &identity, Some(&token), "peer").await;
-        let machine = linked.machine(true).await.id;
+        let machine = PeerId::from(linked.machine(true).await.id);
         let (root, alice) = (linked.root.admin().unwrap(), &linked.alice.account);
         links
             .grant(root, machine, alice.name.clone())
@@ -1077,7 +1271,11 @@ pub(crate) mod tests {
                 machine,
                 workspace: TargetPath::new("/work"),
             };
-            server.links.reach(account, &sought).await.map(drop)
+            server
+                .links
+                .reach(account, &sought, Calls::Session)
+                .await
+                .map(drop)
         });
         let request = bounded(asked.recv()).await.unwrap();
         drop(held);
@@ -1127,14 +1325,17 @@ pub(crate) mod tests {
             other,
             Serves::Nothing,
         );
-        let server = VERSION;
-        assert_eq!(stale.refused().await, Refusal::Version { server });
-        let speaks = Version {
+        assert_eq!(stale.refused().await, Refusal::Version { server: VERSION });
+        let speaks = skyhook_display::PeerVersion {
             protocol: other,
-            ..VERSION
+            ..SERVER
         };
         let listed = linked.machine(false).await;
-        assert_eq!(listed.out_of_date, Some(OutOfDate { speaks, server }));
+        let out_of_date = skyhook_display::OutOfDate {
+            speaks,
+            server: SERVER,
+        };
+        assert_eq!(listed.out_of_date, Some(out_of_date));
 
         let mut current = linked.peer(Role::Machine, &identity, None);
         current.admitted().await;
@@ -1159,30 +1360,37 @@ pub(crate) mod tests {
         enrolling.admitted().await;
     }
 
-    /// A new password, set by the account's holder or by an admin, ends the account's
-    /// enrolment token: it enrols no peer more. The clients it enrolled stay enrolled.
+    /// A new password, set by the account's holder or by an admin, replaces the
+    /// account's enrolment token: the one before enrols no peer more, and the account
+    /// reads the new one, which does. The clients the one before enrolled stay enrolled.
     #[tokio::test]
-    async fn a_password_change_ends_the_accounts_enrolment_token_and_keeps_its_clients() {
+    async fn a_password_change_replaces_the_accounts_enrolment_token_and_keeps_its_clients() {
         let linked = Linked::new().await;
         let accounts = &linked.server.accounts;
         let enrolled = Identity::generate();
-        let token = linked.rotate(Role::Client).await;
+        let token = linked.token(Role::Client).await;
         let mut enrolling = linked.peer(Role::Client, &enrolled, Some(&token));
         enrolling.admitted().await;
-        let ended = async |token: &str| {
-            let late = linked.peer(Role::Client, &Identity::generate(), Some(token));
-            assert_eq!(late.refused().await, Refusal::Token);
+        let replaced = async |token: &str| {
+            let late = Identity::generate();
+            let refused = linked.peer(Role::Client, &late, Some(token)).refused();
+            assert_eq!(refused.await, Refusal::Token);
             linked.peer(Role::Client, &enrolled, None).admitted().await;
+            let new = linked.token(Role::Client).await;
+            linked
+                .peer(Role::Client, &late, Some(&new))
+                .admitted()
+                .await;
+            new
         };
 
         let changed = accounts.change_password(&linked.alice, password("alice"), password("mine"));
         changed.await.unwrap();
-        ended(&token).await;
-        let token = linked.rotate(Role::Client).await;
+        let token = replaced(&token).await;
         let root = linked.root.admin().unwrap();
         let reset = accounts.set_password(root, name("alice"), password("reset"));
         reset.await.unwrap();
-        ended(&token).await;
+        replaced(&token).await;
     }
 
     /// A machine that serves no stream it is asked for, its control connection up, is
@@ -1226,7 +1434,7 @@ pub(crate) mod tests {
                     .unwrap();
             }
         }));
-        let machine = linked.machine(true).await.id;
+        let machine = PeerId::from(linked.machine(true).await.id);
         let (root, alice) = (linked.root.admin().unwrap(), &linked.alice.account);
         links
             .grant(root, machine, alice.name.clone())
@@ -1239,7 +1447,7 @@ pub(crate) mod tests {
             workspace,
             target,
         };
-        let reached = bounded(server.links.reach(account, &sought)).await;
+        let reached = bounded(server.links.reach(account, &sought, Calls::Session)).await;
         assert!(matches!(reached, Err(Unreachable::Offline(_))));
         assert_eq!(*asked.borrow(), 1);
     }

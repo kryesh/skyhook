@@ -2,9 +2,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use skyhook_base::bounded::{Bounded, OutOfRange};
+use skyhook_base::files::{Beginning, Entry, Expected, ReadFrom};
+use skyhook_base::path::TargetPath;
 
-use super::{Extent, Input, TargetPath};
-use crate::diagnostic::{Effects, Failure};
+use super::{Input, SpilledStream};
 use crate::fs::PermissionPolicy;
 
 /// Read a resolved path, naming it relative to `workspace`; a file's bytes from
@@ -17,20 +18,15 @@ pub struct Read {
     pub from: ReadFrom,
 }
 
-/// Where in a file a read starts, found on its target so nothing before it is sent.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub enum ReadFrom {
-    #[default]
-    Start,
-    /// The start of this one-based line, or the file's end when it has fewer.
-    Line(u64),
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ReadMode {
-    /// A directory as its listing, or a file's bytes whole. A file longer than
-    /// `counts` bytes is counted where it is before any of it is sent.
-    Entry { counts: u64 },
+    /// A directory listing, a file's bytes, or just the first bytes of a text
+    /// file past `inline`, kept whole as `spill` on this machine.
+    Capture {
+        inline: u64,
+        spill: crate::fs::spill::SpillName,
+    },
+    Directory,
     /// A regular file's bytes.
     File,
 }
@@ -38,14 +34,8 @@ pub enum ReadMode {
 /// What a read sends as it runs, in order.
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ReadEvent {
-    /// The file opened, `length` bytes long; its bytes from `offset`, where the read
-    /// starts, follow. `counted` is all that a file past its read's limit holds: none
-    /// unless all of it is text, UTF-8 with no NUL byte.
-    Opened {
-        length: u64,
-        offset: u64,
-        counted: Option<Extent>,
-    },
+    /// The file opened, `length` bytes long; its bytes from `offset` follow.
+    Opened { length: u64, offset: u64 },
     /// A file's next bytes.
     Bytes(#[serde(with = "serde_bytes")] Vec<u8>),
     /// A directory's next entries.
@@ -58,25 +48,23 @@ pub enum ReadEnd {
     Directory,
     /// The file's bytes were all sent; `shown` names it relative to the workspace.
     File { shown: String },
+    /// The text file was captured on this target; only its first bytes were sent.
+    Spilled(SpilledStream),
+    /// A file too long to send was neither text nor an image.
+    Binary,
 }
 
-/// A directory entry, classified by its own metadata: a link is never followed.
+/// The directories in the resolved directory `dir` whose names `beginning` matches, as
+/// [`DirectoryNames`](skyhook_base::files::DirectoryNames) answers them: a link to a
+/// directory, wherever it leads, is one.
 #[derive(Debug, Deserialize, Serialize)]
-pub struct Entry {
-    /// For display: a name that is not text is shown lossily.
-    pub name: String,
-    pub kind: EntryKind,
+pub struct Subdirectories {
+    pub dir: TargetPath,
+    pub beginning: Beginning,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub enum EntryKind {
-    File { bytes: u64 },
-    Directory,
-    Symlink,
-    Other,
-}
-
-/// Create or replace a file atomically, creating its missing parents.
+/// Create or replace a file atomically, creating the missing parents its expectation
+/// allows.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Write {
     pub path: TargetPath,
@@ -84,6 +72,9 @@ pub struct Write {
     /// The file's permission bits, whatever the umask and whatever the destination had;
     /// none for ordinary creation, keeping an existing file's permissions.
     pub mode: Option<Mode>,
+    /// What the path must hold for the write to replace it, as [`Expected`] judges it;
+    /// none replaces whatever is there.
+    pub expected: Option<Expected>,
 }
 
 /// A file's nine Unix permission bits, `0o000` through `0o777`: never set-user-id,
@@ -121,38 +112,11 @@ pub struct Written {
     pub bytes: u64,
 }
 
-/// Whether a call created directories to hold what it makes.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub enum Directories {
-    #[default]
-    Existed,
-    Created,
-}
-
-impl Directories {
-    /// What a failure with `effects` changed once these directories remain, when that is
-    /// more: created ones are a partial change unless the destination was replaced anyway.
-    pub fn left(self, effects: Option<Effects>) -> Option<Effects> {
-        let replaced = effects == Some(Effects::DestinationReplaced);
-        (self == Self::Created && !replaced).then_some(Effects::PartialChange)
-    }
-}
-
-impl Failure {
-    /// This failure as it leaves the directories `created` to hold what it makes.
-    #[must_use]
-    pub fn left_by(mut self, created: Directories) -> Self {
-        self.effects = created.left(self.effects).or(self.effects);
-        self
-    }
-}
-
 /// The most match lines a mismatch shows; one more is listed when there are more.
 pub const SHOWN_LINES: usize = 10;
 
-// Replace exact text in a UTF-8 file, matching a uniformly CRLF file's line endings,
-// and commit the result atomically. The replace tool's input: a doc comment would
-// describe its schema.
+// Replace exact text in a UTF-8 file and commit changes atomically. The replace tool's
+// input: a doc comment would describe its schema.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Replace {

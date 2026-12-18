@@ -41,25 +41,25 @@ impl<K: Ord + Copy> List<K> {
         }
     }
 
-    /// Add what `page` read in order, each key kept or passed, `full` when it read as
-    /// many as it asked for, unless it was read for an end that has moved since; a page
+    /// Add what `page` read in order, each key kept or passed, `more` when it may
+    /// continue, unless it was read for an end that has moved since; a page
     /// from an end reads the list afresh.
     pub(in crate::tui::model) fn insert(
         &mut self,
         page: Page<K>,
         read: impl IntoIterator<Item = (K, bool)>,
-        full: bool,
+        more: bool,
     ) -> bool {
         let ends = self.run.as_ref().map(|run| (run.first, run.last));
         let empty = ends.is_none();
         match page {
-            Page::First => (self.run, self.earlier, self.later) = (None, false, full),
-            Page::Last => (self.run, self.earlier, self.later) = (None, full, false),
+            Page::First => (self.run, self.earlier, self.later) = (None, false, more),
+            Page::Last => (self.run, self.earlier, self.later) = (None, more, false),
             Page::Before(key) if ends.is_none_or(|(first, _)| first == key) => {
-                (self.earlier, self.later) = (full, self.later || empty);
+                (self.earlier, self.later) = (more, self.later || empty);
             }
             Page::After(key) if ends.is_none_or(|(_, last)| last == key) => {
-                (self.earlier, self.later) = (self.earlier || empty, full);
+                (self.earlier, self.later) = (self.earlier || empty, more);
             }
             _ => return false,
         }

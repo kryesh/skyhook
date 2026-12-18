@@ -1,0 +1,6 @@
+/* SettingsList */
+.settings-list {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 8px 8px 16px;
+  font-family: var(--sk-font-body); font-size: var(--sk-text-small); line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.settings-list-plus { display: flex; padding: 0 0 4px 0; }

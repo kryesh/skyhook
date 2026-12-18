@@ -52,7 +52,7 @@ impl SshConfig {
             };
             writeln!(
                 file,
-                "  {prompts}\n  StrictHostKeyChecking {}\n  LogLevel ERROR",
+                "  {prompts}\n  StrictHostKeyChecking {}",
                 hop.host_keys
             )?;
             if let Some(updates) = hop.host_key_updates {
@@ -63,6 +63,8 @@ impl SshConfig {
             for (key, value) in &hop.options {
                 writeln!(file, "  {} {}", key.as_str(), value.as_str())?;
             }
+            // Unlike the managed settings, this is only a fallback.
+            writeln!(file, "  LogLevel ERROR")?;
             previous = Some(alias);
         }
         file.flush()?;
@@ -208,7 +210,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn generated_config_comes_only_from_the_route() {
         let jump = hop("jump", json!({"user": "gate", "port": 2222}));
-        let options = [["IdentitiesOnly", "no"], ["ServerAliveInterval", "15"]];
+        let options = [
+            ["IdentitiesOnly", "no"],
+            ["ServerAliveInterval", "15"],
+            ["logLEVEL", "DEBUG3"],
+        ];
         let db = hop(
             "db",
             json!({"key": "/keys/db", "host_keys": "accept-new", "options": options}),
@@ -227,8 +233,14 @@ pub(crate) mod tests {
         ] {
             assert!(text.contains(required), "{required}: {text}");
         }
-        // Generated settings precede options, so an option cannot weaken them.
-        let key = text.split("Host ").last().unwrap();
+        // OpenSSH uses the first setting: authentication is managed, but
+        // diagnostic verbosity defaults to ERROR only where not set.
+        let (jump, key) = text.split_once("Host skyhook-target-1").unwrap();
+        assert!(jump.contains("LogLevel ERROR"));
+        let level = key
+            .lines()
+            .find(|line| line.trim().to_ascii_lowercase().starts_with("loglevel "));
+        assert_eq!(level.map(str::trim), Some("logLEVEL DEBUG3"));
         assert!(key.find("IdentitiesOnly yes") < key.find("IdentitiesOnly no"));
         let args = config.arguments("true");
         assert_eq!(

@@ -2,7 +2,7 @@
 use std::io;
 use thiserror::Error;
 
-use crate::op::OsError;
+use skyhook_base::failure::OsError;
 
 /// Why a transport could not be opened or failed while it ran, here or on the origin
 /// that started it.
@@ -37,7 +37,7 @@ pub enum WinrmStreamError {
     },
     #[error("the command exited with {status}: {stderr}")]
     Exited {
-        status: crate::op::ExitStatus,
+        status: skyhook_base::process::ExitStatus,
         stderr: String,
     },
 }
@@ -61,7 +61,7 @@ pub enum SshError {
     InvalidUser,
     #[error("SSH exited with {status}: {stderr}")]
     Exited {
-        status: crate::op::ExitStatus,
+        status: skyhook_base::process::ExitStatus,
         stderr: String,
     },
     #[error("managed ssh-agent startup timed out")]
@@ -88,7 +88,7 @@ pub enum PromptFailure {
     #[error("SSH prompted again after target `{target}`'s secret answered: {prompt}")]
     Repeated { target: String, prompt: String },
     #[error("SSH terminal failed: {0}")]
-    Terminal(crate::op::OsError),
+    Terminal(skyhook_base::failure::OsError),
 }
 
 /// Why a hop's password could not be had or typed.

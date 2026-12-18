@@ -39,6 +39,15 @@ pub enum HarnessError {
     NoRecordedModel(skyhook_display::identity::AgentId),
     #[error("unknown mode `{0}`")]
     UnknownMode(skyhook_display::config::mode::ModeName),
+    #[error(
+        "The configuration has changed mode `{mode}` to grant additional capabilities: {added}. Select this mode again or choose another before running the root agent."
+    )]
+    WiderMode {
+        mode: skyhook_display::config::mode::ModeName,
+        added: String,
+    },
+    #[error("unknown delegation `{0}`")]
+    UnknownDelegation(skyhook_display::config::delegation::DelegationName),
     #[error(transparent)]
     Prompt(#[from] crate::prompts::TemplateError),
     #[error("invalid model `{model}`: {error}")]
@@ -68,6 +77,8 @@ pub enum HarnessError {
     ChildDepth,
     #[error("image limits were exceeded")]
     ImageLimit,
+    #[error("text attachment exceeds {} MiB", skyhook_media::MAX_BLOB_BYTES >> 20)]
+    TextAttachmentTooLarge,
     #[error("model `{0}` does not support image inputs")]
     ImagesUnsupported(skyhook_display::provider::protocol::WireModel),
 }
@@ -114,10 +125,10 @@ pub enum CompactionError {
     #[error("invalid structured continuation: {0}")]
     Continuation(#[source] serde_json::Error),
     #[error("unknown handover job {0}")]
-    UnknownJob(skyhook_worker::job::JobId),
+    UnknownJob(skyhook_base::job::JobId),
     #[error("handover job {job} output cannot be presented: {source}")]
     HandoverOutput {
-        job: skyhook_worker::job::JobId,
+        job: skyhook_base::job::JobId,
         #[source]
         source: ToolError,
     },

@@ -37,8 +37,8 @@ From a source checkout, you can instead copy the comprehensive example and edit 
 cp config.example.yaml "$config_dir/config.yaml"
 ```
 
-The [full example](../configuration/overview.md#complete-example) configures several providers;
-remove unused providers and models or supply their required credentials.
+The [full example](../configuration/overview.md#complete-example) configures several providers.
+You only need credentials for the ones you use. It starts with OpenAI by default.
 
 Start from the project directory you want to work on:
 

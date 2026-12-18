@@ -1,0 +1,11 @@
+/* Reasoning */
+.reasoning {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; font-family: var(--sk-font-body);
+  font-size: var(--sk-text-small); line-height: var(--sk-leading-body); color: var(--sk-ink-muted);
+}
+.reasoning .disclosure { color: var(--sk-ink-muted); }
+.reasoning-body { padding: 2px 8px 0 23px; }
+/* A part that is one line: its words where a folded part's title stands. */
+.reasoning-inline { flex-direction: row; align-items: baseline; gap: 7px; min-height: var(--sk-h-row); padding: 0 8px 0 23px; }
+.reasoning-line { flex: 1 1 auto; min-width: 0; align-self: center; }
+.reasoning-time { flex: none; align-self: center; font-family: var(--sk-font-mono); font-size: var(--sk-text-code); }

@@ -7,9 +7,9 @@ use tokio::time::Instant;
 
 use super::SessionRuntime;
 use crate::session::{Key, Wait};
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::job::MoveTrigger;
-use skyhook_worker::job::JobId;
 
 /// How long a turn's foreground calls hold their agent. The notices a moved call
 /// returns name these durations.
@@ -33,15 +33,30 @@ impl Default for Limits {
 impl SessionRuntime {
     /// Move `calls`, the movable foreground calls of `agent`'s response that began at
     /// `began`, to the background together once they have run `event_after` and an
-    /// outcome, a question or input is pending for the agent, or at the limit. Ends
-    /// once none blocks the agent; the turn drops it once its calls return.
+    /// outcome, a question or input is pending for the agent, or once they have run the
+    /// limit. Ends once none blocks the agent; the turn drops it once its calls return.
     pub(super) async fn move_blocked(&self, agent: &AgentId, calls: Vec<JobId>, began: Instant) {
         if calls.is_empty() {
             return;
         }
         let Limits { event_after, limit } = self.harness.foreground;
-        tokio::time::sleep_until(began + event_after).await;
-        let mut limit = Some(began + limit);
+        // The limit counts from when every call has started: one that waits to start, as
+        // for its approval, waits for a person, and has not run. When is read as the change
+        // that starts the last one applies, not when this is next polled.
+        let started = {
+            let calls = calls.clone();
+            Wait::on([Key::Agent(agent.clone())], move |state| {
+                (!calls.iter().any(|job| state.jobs.unstarted(*job))).then(Instant::now)
+            })
+        };
+        let limited = async {
+            match self.store.until(started).await {
+                Ok(started) => tokio::time::sleep_until(began.max(started) + limit).await,
+                Err(_) => std::future::pending().await,
+            }
+        };
+        tokio::pin!(limited);
+        let mut limit = true;
         loop {
             let pending = {
                 let (agent, calls) = (agent.clone(), calls.clone());
@@ -53,21 +68,23 @@ impl SessionRuntime {
                     (input || state.jobs.notified(&agent)).then_some(true)
                 })
             };
+            let pending = async {
+                tokio::time::sleep_until(began + event_after).await;
+                self.store.until(pending).await
+            };
             let trigger = tokio::select! {
-                pending = self.store.until(pending) => match pending {
+                pending = pending => match pending {
                     Ok(true) => MoveTrigger::Event,
                     _ => return,
                 },
-                () = tokio::time::sleep_until(limit.unwrap_or(began)), if limit.is_some() => {
-                    MoveTrigger::Limit
-                }
+                () = &mut limited, if limit => MoveTrigger::Limit,
             };
             if self.jobs.move_calls(calls.clone(), trigger).await.is_err()
                 || trigger == MoveTrigger::Event
             {
                 return;
             }
-            limit = None;
+            limit = false;
         }
     }
 }
@@ -81,15 +98,15 @@ mod tests {
     use super::*;
     use crate::agent::{
         Harness, HarnessConfig, SessionHandle,
-        queue::QueuedPrompt,
         tests::{
-            Script, bounded, enqueue_prompts, ephemeral_session, jobs_found, models, spawn_prompt,
+            Script, bounded, delegating, enqueue_prompts, jobs_found, open_session, spawn_prompt,
         },
         wait::tests::{answer, call_at, call_view, tracking_all},
     };
     use skyhook_display::{
+        Queued,
         job::{JobState, Notice},
-        provider::{model::ModelProfile, protocol::ModelRequest},
+        provider::protocol::ModelRequest,
     };
 
     const SLEEP: fn() -> Value = || json!({"command": ["sleep", "30"]});
@@ -97,22 +114,13 @@ mod tests {
     /// A session whose "root" and "child" profiles `tracking` answers, under `limits`.
     async fn start(tracking: &Arc<Script>, limits: Limits) -> (tempfile::TempDir, SessionHandle) {
         let root = tempfile::tempdir().unwrap();
-        let profile = |model: &str| ModelProfile {
-            hint: Some(model.parse().unwrap()),
-            ..crate::tests::profile(model, true)
-        };
-        let sessions = root.path().join("sessions");
-        let workspace = crate::agent::Root::Local(root.path().into());
-        let profiles = [("root", profile("root")), ("child", profile("child"))];
-        let models = models("wait-test", tracking.clone(), profiles);
-        let (host, root_model) = ("test".parse().unwrap(), "wait-test/root".parse().unwrap());
         let config = HarnessConfig {
             coalescing: super::super::inbox::Coalescing::NONE,
             foreground: limits,
-            ..HarnessConfig::new(workspace, sessions, host, models, root_model)
+            ..delegating(root.path(), "wait-test", tracking.clone(), true)
         };
         let harness = Harness::new(config).await.unwrap();
-        let session = ephemeral_session(&harness).await;
+        let session = open_session(&harness).await;
         (root, session)
     }
 
@@ -153,7 +161,7 @@ mod tests {
             (running.count() == 2).then_some(())
         })
         .await;
-        let steer = QueuedPrompt {
+        let steer = Queued {
             text: "steer".into(),
             ..Default::default()
         };
@@ -210,7 +218,7 @@ mod tests {
     async fn the_limit_moves_all_but_a_child_agents_call() {
         let limits = Limits {
             event_after: Duration::ZERO,
-            limit: Duration::from_millis(50),
+            limit: Duration::from_secs(60),
         };
         let child = json!({"prompt": "child task", "model": "wait-test/child"});
         let tracking = tracking_all(vec![
@@ -228,14 +236,20 @@ mod tests {
         let turn = spawn_prompt(&session, "start");
         tracking.pass(0).await;
         let root = session.root.clone();
+        jobs_found(&session, &root, [], |_, jobs| {
+            let running = jobs.iter().filter(|job| job.state == JobState::Running);
+            (running.count() == 2).then_some(())
+        })
+        .await;
+        // The limit passes only once both calls run, never while one still starts.
+        crate::tests::elapse(limits.limit).await;
         let kid = jobs_found(&session, &root, [], |_, jobs| {
             jobs.iter()
                 .find(|job| job.spec.tool == "exec" && job.moved == Some(MoveTrigger::Limit))?;
-            let kid = jobs.iter().find(|job| job.spec.tool == "agent")?;
-            Some((kid.moved, kid.state))
+            Some(jobs.iter().find(|job| job.spec.tool == "agent")?.moved)
         })
         .await;
-        assert_eq!(kid, (None, JobState::Running));
+        assert_eq!(kid, None);
         tracking.pass(1).await;
         let request = tracking.request(2).await;
         let at_limit = json!(Notice::MovedAtLimit.to_string());
@@ -245,6 +259,51 @@ mod tests {
             Value::Null
         );
         tracking.release(2);
+        bounded(turn).await.unwrap().unwrap();
+        session.shutdown().await.unwrap();
+    }
+
+    /// A call waiting for its approval has not run: past the limit it stays in the
+    /// foreground, nothing moves it and the model is asked nothing. Approved, it moves
+    /// once it has run the limit from its start, as a running call.
+    #[tokio::test]
+    async fn the_limit_counts_from_when_an_approved_call_starts() {
+        let limits = Limits {
+            event_after: Duration::ZERO,
+            limit: Duration::from_secs(60),
+        };
+        let tracking = tracking_all(vec![
+            ("root", vec![call_at(0, "a", "exec", SLEEP())]),
+            ("root", vec![answer()]),
+        ]);
+        let (asked, mut asking) = tokio::sync::mpsc::unbounded_channel();
+        let root = tempfile::tempdir().unwrap();
+        let config = HarnessConfig {
+            coalescing: super::super::inbox::Coalescing::NONE,
+            foreground: limits,
+            policy: Arc::new(crate::tests::PromptingPolicy(asked)),
+            ..delegating(root.path(), "wait-test", tracking.clone(), true)
+        };
+        let harness = Harness::new(config).await.unwrap();
+        let session = open_session(&harness).await;
+        let turn = spawn_prompt(&session, "start");
+        tracking.pass(0).await;
+        let (_, approve) = bounded(asking.recv()).await.unwrap();
+        crate::tests::elapse(limits.limit).await;
+        approve.send(()).unwrap();
+        let root = session.root.clone();
+        let started = jobs_found(&session, &root, [], |_, jobs| {
+            let job = jobs.iter().find(|job| job.state == JobState::Running)?;
+            Some(job.moved)
+        })
+        .await;
+        assert_eq!(started, None);
+        assert!(!tracking.requested_from(1));
+        crate::tests::elapse(limits.limit).await;
+        let request = tracking.request(1).await;
+        let at_limit = json!(Notice::MovedAtLimit.to_string());
+        assert_eq!(moved(&request, "a"), (json!("running"), at_limit));
+        tracking.release(1);
         bounded(turn).await.unwrap().unwrap();
         session.shutdown().await.unwrap();
     }

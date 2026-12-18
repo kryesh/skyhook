@@ -1,15 +1,15 @@
 //! Enrolment: the tokens that enrol peers, and whom a link's handshake admits.
 
 use chrono::Utc;
-use skyhook::db::{Db, DbResult, params};
-use skyhook_link::{Presented, Purpose, Refusal, Role, Version};
+use skyhook::db::{Db, DbResult, corrupt, params};
+use skyhook_link::{Presented, PublicKey, Purpose, Refusal, Role, Version};
 
 use super::{
-    Error, Links, Scope,
-    peer::{self, Admitted, Class, Kept, MachineName, Owner, PeerId, Status},
+    Error, Links, Scope, Watched,
+    peer::{self, Admitted, Class, Kept, MachineName, Owner, PeerId, PeerStatus},
 };
 use crate::{
-    account::{Account, AccountId, AccountName, Leave},
+    account::{Account, AccountId, AccountName, Denied, Leave},
     token::Token,
 };
 
@@ -27,25 +27,19 @@ pub(crate) enum Whose {
 
 impl Links {
     /// A new token that enrols `enrols`, in place of the one before it, which enrols
-    /// nothing from now on. Peers enrolled already stay so. The store keeps the token's
-    /// hash alone, so it is shown this once.
+    /// nothing from now on. Peers enrolled already stay so.
     pub(crate) async fn rotate(&self, leave: Leave, enrols: Enrols) -> Result<Token, Error> {
-        let token = Token::generate();
-        let hash = token.hash();
         match enrols {
             Enrols::System => {
-                let sql = "INSERT INTO system_enrolment (singleton, token_hash) VALUES (1, ?1) \
-                           ON CONFLICT (singleton) DO UPDATE SET token_hash = excluded.token_hash";
                 let write = move |db: &Db| -> Result<_, Error> {
                     leave.stands(db)??;
-                    Ok(db.execute(sql, params![hash])?)
+                    Ok(issue(db, Owner::System)?)
                 };
-                self.db.write(write).await?;
+                let token = self.db.write(write).await?;
                 tracing::info!("rotated the system's enrolment token");
+                Ok(token)
             }
             Enrols::Account(whose) => {
-                let sql = "INSERT INTO account_enrolment (account, token_hash) VALUES (?1, ?2) \
-                           ON CONFLICT (account) DO UPDATE SET token_hash = excluded.token_hash";
                 let write = move |db: &Db| -> Result<_, Error> {
                     let asking = leave.stands(db)??;
                     let account = match whose {
@@ -54,14 +48,42 @@ impl Links {
                             Account::find(db, &name)?.ok_or(Error::NoAccount(name))?
                         }
                     };
-                    db.execute(sql, params![account.id.0, hash])?;
-                    Ok(account.name)
+                    Ok((issue(db, Owner::Account(account.id))?, account.name))
                 };
-                let whose = self.db.write(write).await?;
+                let (token, whose) = self.db.write(write).await?;
                 tracing::info!(%whose, "rotated an account's enrolment token");
+                Ok(token)
             }
         }
-        Ok(token)
+    }
+
+    /// The token that enrols `owner`'s peers now. An account's is gone only with the
+    /// account, whose sign-ins went with it.
+    pub(crate) async fn token(&self, owner: Owner) -> Result<Token, Error> {
+        let read = move |db: &Db| -> Result<_, Error> {
+            let read = |row: &libsql::Row| Token::stored(row.get(0)?);
+            match owner {
+                Owner::System => {
+                    let sql = "SELECT token FROM system_enrolment";
+                    let token = db.query_row(sql, Vec::new(), read)?;
+                    Ok(token.ok_or_else(|| corrupt("the system's enrolment token is gone"))?)
+                }
+                Owner::Account(account) => {
+                    let sql = "SELECT enrolment_token FROM account WHERE id = ?1";
+                    let token = db.query_row(sql, params![account.0], read)?;
+                    Ok(token.ok_or(Denied::SignedOut)?)
+                }
+            }
+        };
+        self.db.read(read).await
+    }
+
+    /// A machine may download the server's daemon without connecting or agreeing
+    /// on protocol versions. A client, unknown key or revoked machine may not.
+    pub(crate) async fn enrolled_machine(&self, key: PublicKey) -> DbResult<bool> {
+        let purpose = Purpose::Control(Role::Machine);
+        let kept = self.db.read(move |db| Kept::of(db, &key, purpose)).await?;
+        Ok(matches!(kept, Kept::Enrolled(_)))
     }
 
     /// Whether `token` enrols a machine, which also lets a machine being set up take its
@@ -73,9 +95,36 @@ impl Links {
     }
 }
 
+/// Make a new token that enrols `owner`'s peers, in `db`'s turn, in place of the one
+/// before it, which enrols nothing from then on. Peers enrolled already stay so.
+pub(crate) fn issue(db: &Db, owner: Owner) -> DbResult<Token> {
+    let token = Token::generate();
+    match owner {
+        Owner::System => {
+            let sql = "INSERT INTO system_enrolment (singleton, token, token_hash) \
+                       VALUES (1, ?1, ?2) ON CONFLICT (singleton) DO UPDATE \
+                       SET token = excluded.token, token_hash = excluded.token_hash";
+            db.execute(sql, kept(&token))?;
+        }
+        Owner::Account(account) => {
+            let sql = "UPDATE account SET enrolment_token = ?2, enrolment_token_hash = ?3 \
+                       WHERE id = ?1";
+            let mut values = params![account.0];
+            values.extend(kept(&token));
+            db.execute(sql, values)?;
+        }
+    }
+    Ok(token)
+}
+
+/// What a store keeps of the enrolment token `token`, bound in this order: the token
+/// itself, to be shown again, and its SHA-256, which finds it.
+pub(crate) fn kept(token: &Token) -> Vec<libsql::Value> {
+    params![token.as_bytes(), token.hash()]
+}
+
 fn enrols(db: &Db, role: Role, hash: Vec<u8>) -> DbResult<Option<(Class, Option<AccountName>)>> {
-    let sql = "SELECT a.id, a.name FROM account_enrolment e \
-               JOIN account a ON a.id = e.account WHERE e.token_hash = ?1 \
+    let sql = "SELECT id, name FROM account WHERE enrolment_token_hash = ?1 \
                UNION ALL SELECT NULL, NULL FROM system_enrolment WHERE token_hash = ?1";
     let found = db.query_row(sql, params![hash], |row| {
         Ok(match row.get::<Option<i64>>(0)? {
@@ -91,7 +140,10 @@ fn enrols(db: &Db, role: Role, hash: Vec<u8>) -> DbResult<Option<(Class, Option<
         (Role::Client, Owner::Account(account)) => Class::Client(account),
         (Role::Client, Owner::System) => return Ok(None),
     };
-    Ok(Some((class, name.map(AccountName::stored).transpose()?)))
+    Ok(Some((
+        class,
+        name.map(crate::account::stored_name).transpose()?,
+    )))
 }
 
 impl Links {
@@ -134,14 +186,23 @@ impl Links {
             let server = server.protocol;
             tracing::warn!(peer = id, kind, %name, speaks = %version, server, "a client's display is out of date");
         } else {
+            let (online, notices) = (self.online.clone(), self.notices.clone());
+            let watched = notices.clone();
+            let listed = (peer.class, peer.id);
             let write = move |db: &Db| {
+                let hosts = Watched::before(db, &watched, &online, &[listed])?;
                 let sql = "INSERT INTO outdated (peer, link, protocol) \
                            SELECT id, ?2, ?3 FROM peer WHERE id = ?1 \
                            ON CONFLICT (peer) DO UPDATE \
                            SET link = excluded.link, protocol = excluded.protocol";
-                db.execute(sql, params![id, version.link, version.protocol])
+                // The peer may have been deleted since the handshake read its class.
+                if db.execute(sql, params![id, version.link, version.protocol])? == 0 {
+                    return Ok(super::Told::default());
+                }
+                hosts.after(db, &online)
             };
-            self.db.write(write).await?;
+            let pushed = move |hosts| notices.push_hosts(hosts);
+            self.db.write_told(write, pushed).await?;
             // A session waiting for this machine fails now, for its version.
             self.online.changed(Scope::Peer(peer.id));
             tracing::warn!(peer = id, kind, %name, speaks = %version, %server, "a peer is out of date");
@@ -172,6 +233,8 @@ impl Links {
         {
             return Ok(Err(Refusal::Token));
         }
+        let (online, notices) = (self.online.clone(), self.notices.clone());
+        let watched = notices.clone();
         let write = move |db: &Db| -> DbResult<_> {
             let Some((class, account)) = enrols(db, role, hash)? else {
                 return Ok(Err(Refusal::Token));
@@ -204,14 +267,27 @@ impl Links {
                 name.as_str(),
                 platform.os,
                 platform.arch,
-                Status::Enrolled,
+                PeerStatus::Enrolled,
                 Utc::now().timestamp_millis(),
                 target
             ];
+            let concerned = super::hosts::Concerned::of([class]);
+            let rerouted = super::hosts::rerouting(db, &watched, &online, &concerned)?;
             let id = PeerId(db.insert(sql, peer)?);
-            Ok(Ok((Admitted { id, class, name }, Some(account))))
+            let hosts = Watched::made(&watched, [(class.kind(), id)], (concerned, rerouted));
+            let hosts = hosts.after(db, &online)?;
+            Ok(Ok((Admitted { id, class, name }, Some((account, hosts)))))
         };
-        let (admitted, enrolled) = match self.db.write(write).await? {
+        let pushed = move |enrolled: Result<(Admitted, Option<(_, _)>), _>| {
+            enrolled.map(|(admitted, enrolled)| {
+                let enrolled = enrolled.map(|(account, hosts)| {
+                    notices.push_hosts(hosts);
+                    account
+                });
+                (admitted, enrolled)
+            })
+        };
+        let (admitted, enrolled) = match self.db.write_told(write, pushed).await? {
             Ok(enrolled) => enrolled,
             Err(refusal) => return Ok(Err(refusal)),
         };

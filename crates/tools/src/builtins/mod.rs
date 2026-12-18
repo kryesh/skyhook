@@ -68,17 +68,12 @@ impl<T: schemars::JsonSchema> schemars::JsonSchema for OneOrMany<T> {
     }
 }
 
-fn default_dot() -> skyhook_worker::op::TargetPath {
+fn default_dot() -> skyhook_base::path::TargetPath {
     crate::spec::DEFAULT_PATH.into()
 }
 
-use skyhook_base::bounded::Bounded;
-
-/// Seconds a call may run.
-type TimeoutSecs = Bounded<1, 3600>;
-
-fn duration(timeout: TimeoutSecs) -> std::time::Duration {
-    std::time::Duration::from_secs(timeout.into())
+fn duration(seconds: std::num::NonZeroU64) -> std::time::Duration {
+    std::time::Duration::from_secs(seconds.get())
 }
 
 #[cfg(test)]

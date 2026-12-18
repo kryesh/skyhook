@@ -1,0 +1,4 @@
+/* Input */
+.input { padding: 0 8px; }
+.input-mono { font-family: var(--sk-font-mono); }
+.input:disabled { opacity: 0.5; }

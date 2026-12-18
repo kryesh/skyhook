@@ -3,11 +3,12 @@ use super::SourceSpan;
 use super::tables::{Table, TableLine};
 use crate::tui::theme::theme;
 use crate::tui::tool_view::{self, Document, Section};
-use pulldown_cmark::{CodeBlockKind, Event, OffsetIter, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
+use skyhook_display::markdown::events;
 use std::ops::Range;
 
 #[derive(Default)]
@@ -42,13 +43,6 @@ pub(super) struct Parsed {
     pub(super) lines: Vec<ParsedLine>,
     /// Closed, named fences: the sources the highlight cache may color.
     pub(super) fences: Document,
-}
-
-/// Every Markdown consumer reads source with the same parser configuration.
-pub(super) fn events(text: &str) -> OffsetIter<'_> {
-    let options =
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    Parser::new_ext(text, options).into_offset_iter()
 }
 
 /// Pulldown emits an end event even for an unfinished fence. Its source range
@@ -601,13 +595,19 @@ pub(super) fn parse(
     }
 }
 
+/// A title's styled line: the one line of visible text `source` renders as.
+pub(crate) fn title(source: &str) -> Option<Line<'static>> {
+    let [parsed] = <[_; 1]>::try_from(parse(source, false, usize::MAX, None).lines).ok()?;
+    (!parsed.line.to_string().trim().is_empty()).then_some(parsed.line)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use ratatui::style::Color;
 
     pub(crate) fn render(text: &str, placeholder: bool, width: usize) -> Vec<Line<'static>> {
-        super::super::render_highlighted(text, placeholder, width, None)
+        render_highlighted(text, placeholder, width, None)
     }
 
     pub(crate) fn render_highlighted(

@@ -1,54 +1,428 @@
-//! What an account's display connections are told changed of what the account holds: by
-//! kind alone, lossy and repeatable, so a connection that misses one asks again what it
-//! shows and loses nothing. What owns each event tells the accounts it concerns.
+//! What an account's display connections are told of what the account holds. Each change
+//! of its sessions' rows, of the hosts it lists and of the configuration it runs its
+//! sessions with is pushed, in the order the changes commit, to the subscriptions that
+//! follow them, which keep what they hold from it, and so is each change of an account's
+//! record, to the subscriptions to accounts that hold it: its own account's and every
+//! admin's. A subscription to a draft's catalog is told by kind alone that what new
+//! sessions launch from may have changed, lossy and repeatable, and reads the catalog
+//! again. What owns each event tells the accounts it concerns.
 
 use std::{
     collections::HashMap,
     sync::{Mutex, PoisonError},
 };
 
-use skyhook_display::wire::Changed;
+use skyhook::display::local::{HostsTold, RowChanges};
+use skyhook_display::RowChange;
+use skyhook_display::config::effective::ConfigurationDelta;
+use skyhook_display::config::row::Named;
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
-use crate::account::AccountId;
+use skyhook_display::accounts::AccountDelta;
 
-/// How many notices a connection that takes none holds before it is told everything.
+use crate::account::{AccountChange, AccountId};
+use crate::config::{Pushes, Reader, Routing};
+use crate::link::{Concerned, Told};
+
+/// How many notices a subscription to a draft's catalog that takes none holds before it
+/// lags, which reads the catalog again as one notice does.
 const HELD: usize = 16;
 
-/// The notices of each account some display connection follows.
-#[derive(Default)]
-pub(crate) struct Notices(Mutex<HashMap<AccountId, broadcast::Sender<Changed>>>);
+/// How many changes of an account's rows, or of its hosts, a subscription that takes none
+/// is kept, after which it lags and reads what it holds afresh.
+const ROWS_HELD: usize = 64;
+
+/// How many changes of accounts a subscription to them that takes none is kept, after
+/// which it lags and reads them afresh.
+const ACCOUNTS_HELD: usize = 64;
+
+/// What each account some display connection follows is told, and each change of any
+/// account's record, for the subscriptions that hold every account.
+pub(crate) struct Notices {
+    followed: Mutex<HashMap<AccountId, Followed>>,
+    every_account: broadcast::Sender<AccountChange>,
+    /// What a change of machines is read of the configuration by, for what it pushes.
+    routing: Routing,
+}
 
 impl Notices {
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<AccountId, broadcast::Sender<Changed>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn new(routing: Routing) -> Self {
+        Self {
+            followed: Mutex::default(),
+            every_account: broadcast::channel(ACCOUNTS_HELD).0,
+            routing,
+        }
     }
 
-    /// What a display connection of `account` is told changed, from now on.
-    pub(crate) fn follow(&self, account: AccountId) -> broadcast::Receiver<Changed> {
+    pub(crate) fn routing(&self) -> &Routing {
+        &self.routing
+    }
+}
+
+struct Followed {
+    /// That what the account's new sessions launch from may have changed, by the document
+    /// that changed.
+    reconfigured: broadcast::Sender<Named>,
+    rows: broadcast::Sender<RowChanges>,
+    /// Each change of the account's own record, for the subscriptions that hold it alone.
+    account: broadcast::Sender<AccountChange>,
+    hosts: broadcast::Sender<HostsTold>,
+    /// Each change of each document's configuration as each reader of it reads it, made
+    /// as a subscription first follows it and let go once none does.
+    configuration: HashMap<(Named, Reader), broadcast::Sender<ConfigurationTold>>,
+    /// Each change of every other account's own skills, for the subscriptions of the
+    /// account's admin's sign-ins that show them.
+    their_skills: broadcast::Sender<ConfigurationTold>,
+}
+
+/// What is told of a document's configuration as one reader of it reads it.
+#[derive(Clone, Debug)]
+pub(crate) enum ConfigurationTold {
+    /// What changed, in the order it did.
+    Changed(Arc<[ConfigurationDelta]>),
+    /// What the account may read of it changed as a whole, as its role does: it is read
+    /// afresh.
+    Afresh,
+}
+
+impl Notices {
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<AccountId, Followed>> {
+        self.followed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What `follow` takes of what `account`'s connections are told, kept from now on.
+    fn following<T>(&self, account: AccountId, follow: impl FnOnce(&mut Followed) -> T) -> T {
         let mut held = self.held();
-        let sender = held
-            .entry(account)
-            .or_insert_with(|| broadcast::channel(HELD).0);
-        sender.subscribe()
+        follow(held.entry(account).or_insert_with(|| Followed {
+            reconfigured: broadcast::channel(HELD).0,
+            rows: broadcast::channel(ROWS_HELD).0,
+            account: broadcast::channel(ACCOUNTS_HELD).0,
+            hosts: broadcast::channel(ROWS_HELD).0,
+            configuration: HashMap::new(),
+            their_skills: broadcast::channel(ROWS_HELD).0,
+        }))
     }
 
-    /// Tell the display connections of each of `accounts` that `changed` changed of what
-    /// that account holds.
-    pub(crate) fn tell(&self, accounts: impl IntoIterator<Item = AccountId>, changed: Changed) {
+    /// Told each time what `account`'s new sessions launch from may have changed, from now
+    /// on, by the document that changed.
+    pub(crate) fn reconfigured(&self, account: AccountId) -> broadcast::Receiver<Named> {
+        self.following(account, |followed| followed.reconfigured.subscribe())
+    }
+
+    /// Tell each subscription to a draft's catalog of `account`, or of every account where
+    /// it names none, that `document` changed, which may change what new sessions launch
+    /// from.
+    pub(crate) fn redraft(&self, account: Option<AccountId>, document: &Named) {
         let held = self.held();
-        for account in accounts {
-            if let Some(sender) = held.get(&account) {
-                drop(sender.send(changed));
+        let followed = concerned(&held, account);
+        for (_, followed) in followed {
+            drop(followed.reconfigured.send(document.clone()));
+        }
+    }
+
+    /// Each change of `document`'s configuration as `account` reads it from now on, as an
+    /// admin reads it and as any other reader does, the subscription keeping the one it
+    /// reads by: asked where a read's snapshot is pinned, as [`rows`](Self::rows) is.
+    pub(crate) fn configuration(
+        &self,
+        account: AccountId,
+        document: &Named,
+    ) -> [(Reader, broadcast::Receiver<ConfigurationTold>); 2] {
+        self.following(account, |followed| {
+            // A sender is let go with its last receiver, as the next subscription comes.
+            (followed.configuration).retain(|_, sender| sender.receiver_count() > 0);
+            [Reader::Admin, Reader::Account].map(|reader| {
+                let key = (document.clone(), reader);
+                let sender = (followed.configuration.entry(key))
+                    .or_insert_with(|| broadcast::channel(ROWS_HELD).0);
+                (reader, sender.subscribe())
+            })
+        })
+    }
+
+    /// Each account, and how it reads it, whose configuration of `document` a subscription
+    /// follows: of `account` alone where it names one, else of every account. Asked by a
+    /// turn that changes the document, which reads it for them only then.
+    pub(crate) fn configured(
+        &self,
+        document: &Named,
+        account: Option<AccountId>,
+    ) -> Vec<(AccountId, Reader)> {
+        let held = self.held();
+        let followed = concerned(&held, account);
+        let readers = followed.flat_map(|(id, followed)| {
+            let read = followed
+                .configuration
+                .iter()
+                .filter(|((named, _), sender)| named == document && sender.receiver_count() > 0);
+            read.map(|((_, reader), _)| (*id, *reader))
+        });
+        readers.collect()
+    }
+
+    /// Push each of `changes` to the subscriptions of `document` of the account and reader
+    /// it names: told once the turn that made them has committed, before the next begins.
+    pub(crate) fn push_configuration(&self, document: &Named, changes: Pushes) {
+        let held = self.held();
+        for ((account, reader), deltas) in changes {
+            if deltas.is_empty() {
+                continue;
+            }
+            let key = (document.clone(), reader);
+            let sender = held
+                .get(&account)
+                .and_then(|held| held.configuration.get(&key));
+            if let Some(sender) = sender {
+                drop(sender.send(ConfigurationTold::Changed(deltas.into())));
             }
         }
     }
 
-    /// Tell every account's display connections that `changed` changed of what each
-    /// holds, as a change to what every account shares does.
-    pub(crate) fn tell_every(&self, changed: Changed) {
-        for sender in self.held().values() {
-            drop(sender.send(changed));
+    /// Push `delta` to every subscription of the shared configuration of `account`, or of
+    /// every account where it names none, however it reads it.
+    pub(crate) fn push_shared(&self, account: Option<AccountId>, delta: ConfigurationDelta) {
+        let delta: Arc<[ConfigurationDelta]> = Arc::new([delta]);
+        let held = self.held();
+        let followed = concerned(&held, account);
+        for (_, followed) in followed {
+            let senders = followed.configuration.iter();
+            let shared = senders.filter(|((named, _), _)| *named == Named::Config);
+            for (_, sender) in shared {
+                drop(sender.send(ConfigurationTold::Changed(delta.clone())));
+            }
+        }
+    }
+
+    /// Each change of every other account's own skills than `account`'s from now on, for a
+    /// subscription of an admin's sign-in of it that shows them.
+    pub(crate) fn their_skills(
+        &self,
+        account: AccountId,
+    ) -> broadcast::Receiver<ConfigurationTold> {
+        self.following(account, |followed| followed.their_skills.subscribe())
+    }
+
+    /// Whether a subscription of another account than `of` shows every other account's
+    /// skills, which a change of `of`'s own is read for only then.
+    pub(crate) fn shows_their_skills(&self, of: AccountId) -> bool {
+        let held = self.held();
+        let others = held.iter().filter(|(account, _)| **account != of);
+        others
+            .into_iter()
+            .any(|(_, followed)| followed.their_skills.receiver_count() > 0)
+    }
+
+    /// Push `delta`, of the account `of`'s own skills, to every subscription of another
+    /// account that shows them.
+    pub(crate) fn push_their_skills(&self, of: AccountId, delta: ConfigurationDelta) {
+        let delta: Arc<[ConfigurationDelta]> = Arc::new([delta]);
+        let held = self.held();
+        for (_, followed) in held.iter().filter(|(account, _)| **account != of) {
+            drop(
+                followed
+                    .their_skills
+                    .send(ConfigurationTold::Changed(delta.clone())),
+            );
+        }
+    }
+
+    /// Push `delta`, of the account `of`'s own, to every subscription to the shared
+    /// configuration that another account reads as an admin reads it.
+    pub(crate) fn push_admins(&self, of: AccountId, delta: ConfigurationDelta) {
+        let delta: Arc<[ConfigurationDelta]> = Arc::new([delta]);
+        let held = self.held();
+        let others = held.iter().filter(|(account, _)| **account != of);
+        for (_, followed) in others {
+            let senders = followed.configuration.iter();
+            let admins = senders
+                .filter(|((named, reader), _)| *named == Named::Config && *reader == Reader::Admin);
+            for (_, sender) in admins {
+                drop(sender.send(ConfigurationTold::Changed(delta.clone())));
+            }
+        }
+    }
+
+    /// Tell every subscription to the configuration of `account` that what it may read
+    /// changed as a whole, as its role does: each reads it afresh.
+    fn reconfigure(&self, account: AccountId) {
+        if let Some(followed) = self.held().get(&account) {
+            for sender in followed.configuration.values() {
+                drop(sender.send(ConfigurationTold::Afresh));
+            }
+        }
+    }
+
+    /// Each change of `account`'s sessions' rows from now on. Asked between the commits
+    /// of the turns that push them, where a read's snapshot is pinned
+    /// (`Database::read_pinned`), so that a list read in it holds every change pushed
+    /// before and none pushed after.
+    pub(crate) fn rows(&self, account: AccountId) -> broadcast::Receiver<RowChanges> {
+        self.following(account, |followed| followed.rows.subscribe())
+    }
+
+    /// Whether any subscription follows `account`'s sessions' rows: asked by a turn that
+    /// changes them, which reads them for it only then.
+    pub(crate) fn listing(&self, account: AccountId) -> bool {
+        let held = self.held();
+        held.get(&account)
+            .is_some_and(|followed| followed.rows.receiver_count() > 0)
+    }
+
+    /// Each account whose sessions' rows a subscription follows.
+    pub(crate) fn listened(&self) -> Vec<AccountId> {
+        let held = self.held();
+        let listened = (held.iter()).filter(|(_, followed)| followed.rows.receiver_count() > 0);
+        listened.map(|(account, _)| *account).collect()
+    }
+
+    /// Push each of `changes`, in order, to the subscriptions of the account whose session
+    /// it is of, each account's together: told once the turn that made them has committed,
+    /// before the next begins.
+    pub(crate) fn push(&self, changes: Vec<(AccountId, RowChange)>) {
+        let mut by_account = HashMap::<_, Vec<_>>::new();
+        for (account, change) in changes {
+            by_account.entry(account).or_default().push(change);
+        }
+        let held = self.held();
+        for (account, changes) in by_account {
+            if let Some(followed) = held.get(&account) {
+                drop(followed.rows.send(changes.into()));
+            }
+        }
+    }
+
+    /// Each change of `account`'s own record, and each of every account's, from now on:
+    /// the subscription keeps the one it holds. Asked between the commits of the turns
+    /// that push them, as [`rows`](Self::rows) is.
+    pub(crate) fn accounts(
+        &self,
+        account: AccountId,
+    ) -> (
+        broadcast::Receiver<AccountChange>,
+        broadcast::Receiver<AccountChange>,
+    ) {
+        let own = self.following(account, |followed| followed.account.subscribe());
+        (own, self.every_account.subscribe())
+    }
+
+    /// Whether a subscription holds `account`'s record: asked by a turn that changes it,
+    /// which reads it for them only then.
+    pub(crate) fn following_account(&self, account: AccountId) -> bool {
+        let held = self.held();
+        let own = held.get(&account);
+        self.every_account.receiver_count() > 0
+            || own.is_some_and(|followed| followed.account.receiver_count() > 0)
+    }
+
+    /// Push the change of `account`'s record that `delta` makes to the subscriptions that
+    /// hold it, made only where one does: told once the turn that made it has committed,
+    /// before the next begins.
+    pub(crate) fn push_account(&self, account: AccountId, delta: impl FnOnce() -> AccountDelta) {
+        let held = self.held();
+        let own = (held.get(&account)).map(|followed| &followed.account);
+        let senders = own.into_iter().chain([&self.every_account]);
+        let mut senders = senders
+            .filter(|sender| sender.receiver_count() > 0)
+            .peekable();
+        if senders.peek().is_none() {
+            return;
+        }
+        let change = AccountChange {
+            account,
+            delta: delta(),
+        };
+        for sender in senders {
+            drop(sender.send(change.clone()));
+        }
+    }
+
+    /// Each change of the hosts `account` lists from now on, asked where a read's snapshot
+    /// is pinned, as [`rows`](Self::rows) is.
+    pub(crate) fn hosts(&self, account: AccountId) -> broadcast::Receiver<HostsTold> {
+        self.following(account, |followed| followed.hosts.subscribe())
+    }
+
+    /// Whether any subscription follows the hosts any account lists: asked by a turn that
+    /// changes a host, which reads it for them only then.
+    pub(crate) fn hosted(&self) -> bool {
+        let held = self.held();
+        (held.values()).any(|followed| followed.hosts.receiver_count() > 0)
+    }
+
+    /// Whether any subscription follows the hosts `account` lists.
+    pub(crate) fn hosting(&self, account: AccountId) -> bool {
+        let held = self.held();
+        held.get(&account)
+            .is_some_and(|followed| followed.hosts.receiver_count() > 0)
+    }
+
+    /// Push each change of the hosts `told` names, in order, to the subscriptions of the
+    /// account it names, each account's together, as [`push`](Self::push) does a row's,
+    /// and what it pushes the subscriptions to the shared configuration.
+    pub(crate) fn push_hosts(&self, told: Told) {
+        let Told {
+            hosts,
+            configuration,
+            redrafted,
+        } = told;
+        self.push_configuration(&Named::Config, configuration);
+        match redrafted {
+            Concerned::Nobody => {}
+            Concerned::Every => self.redraft(None, &Named::Config),
+            Concerned::Accounts(accounts) => {
+                for account in accounts {
+                    self.redraft(Some(account), &Named::Config);
+                }
+            }
+        }
+        let mut by_account = HashMap::<_, Vec<_>>::new();
+        for (account, change) in hosts {
+            by_account.entry(account).or_default().push(change);
+        }
+        let held = self.held();
+        for (account, changes) in by_account {
+            if let Some(followed) = held.get(&account) {
+                drop(followed.hosts.send(HostsTold::Changed(changes.into())));
+            }
+        }
+    }
+
+    /// `account`'s role changed. What it lists, reads and drafts follows its role, so each
+    /// of its subscriptions to them reads afresh, and is pushed each later change by its
+    /// role then.
+    pub(crate) fn rerole(&self, account: AccountId) {
+        self.rehost(account);
+        self.reconfigure(account);
+        self.redraft(Some(account), &Named::Config);
+    }
+
+    /// Tell every subscription that reads the configuration as an admin reads it that what
+    /// it holds is to be read afresh, as where an account goes, and its rows and grants
+    /// with it.
+    pub(crate) fn reread_admins(&self) {
+        for followed in self.held().values() {
+            let admins = followed.configuration.iter();
+            let admins = admins.filter(|((_, reader), _)| *reader == Reader::Admin);
+            for (_, sender) in admins {
+                drop(sender.send(ConfigurationTold::Afresh));
+            }
+        }
+    }
+
+    /// Tell the subscriptions to the hosts `account` lists that what it may list changed
+    /// as a whole, as its role does: each reads them afresh.
+    fn rehost(&self, account: AccountId) {
+        if let Some(followed) = self.held().get(&account) {
+            drop(followed.hosts.send(HostsTold::Afresh));
+        }
+    }
+
+    /// Tell every subscription to the hosts that what it holds is to be read afresh, as
+    /// where what changed of a host could not be read.
+    pub(crate) fn rehost_every(&self) {
+        for followed in self.held().values() {
+            drop(followed.hosts.send(HostsTold::Afresh));
         }
     }
 
@@ -58,172 +432,126 @@ impl Notices {
     }
 }
 
+/// What is followed of `account`, or of every account where it names none.
+fn concerned(
+    held: &HashMap<AccountId, Followed>,
+    account: Option<AccountId>,
+) -> impl Iterator<Item = (&AccountId, &Followed)> {
+    let one = account.map(|account| held.get_key_value(&account));
+    let every = account.is_none().then(|| held.iter());
+    one.into_iter().flatten().chain(every.into_iter().flatten())
+}
+
 #[cfg(test)]
-mod tests {
-    use skyhook::display::Sessions;
-    use skyhook_display::Attendance::Attended;
+pub(crate) mod tests {
+    use skyhook::display::{ListSubscription, Sessions};
     use skyhook_display::identity::SessionId;
-    use skyhook_display::{List, Opening, Place, Rename, Shutdown, wire::Changed};
-    use tokio::sync::broadcast;
+    use skyhook_display::{List, ListPush, Place, Rename, RowDelta, SessionList, SessionRow};
 
     use crate::{
-        account::tests::{caller, name},
-        config::{Change, Named, Row},
-        layer::Layer,
-        link::{MachineSettings, Role},
-        sessions::tests::{Hosted, SPEAKS, directory, open, prompt, registered, system, tether},
-        tests::{bounded, until},
+        account::tests::caller,
+        sessions::tests::{Hosted, SPEAKS, directory, open, registered, tether},
+        tests::bounded,
     };
 
-    /// What `sessions`' server tells it changed, from now on.
-    fn follow(sessions: &Sessions) -> broadcast::Receiver<Changed> {
-        let Sessions::Remote(remote) = sessions else {
-            unreachable!("a display connection is remote");
-        };
-        remote.changes()
+    /// The notices of a server hosting the test products.
+    pub(crate) fn notices() -> std::sync::Arc<super::Notices> {
+        let products = crate::config::tests::products();
+        std::sync::Arc::new(super::Notices::new(crate::config::Routing::new(&products)))
     }
 
-    /// What `sessions` was told changed before what it asks now is answered: a reply is
-    /// posted after every notice the connection was told before it was asked.
-    async fn told(sessions: &Sessions, changes: &mut broadcast::Receiver<Changed>) -> Vec<Changed> {
-        bounded(sessions.call(List)).await.unwrap();
-        let mut told = Vec::new();
-        while let Ok(changed) = changes.try_recv() {
-            told.push(changed);
+    /// Every session a connection lists, newest first, kept by its subscription.
+    pub(crate) struct Followed {
+        list: SessionList,
+        subscription: ListSubscription,
+    }
+
+    impl Followed {
+        pub(crate) async fn new(sessions: &Sessions) -> Self {
+            let query = List::newest().query;
+            let (page, subscription) = bounded(sessions.subscribe_list(query.clone()))
+                .await
+                .unwrap();
+            let list = SessionList::of(&query, page);
+            Self { list, subscription }
         }
-        told
-    }
 
-    /// Whether `session`'s row, as `sessions` lists it, says its root works.
-    async fn working(sessions: &Sessions, session: SessionId) -> bool {
-        let rows = bounded(sessions.call(List)).await.unwrap();
-        let row = rows.into_iter().find(|row| row.id == session).unwrap();
-        row.summary.turn == skyhook_display::session::RootTurn::Working
-    }
+        /// What is pushed next, which the list takes.
+        pub(crate) async fn next(&mut self) -> ListPush {
+            let push = bounded(self.subscription.recv()).await.unwrap();
+            self.list.apply(push.clone());
+            push
+        }
 
-    /// An account's connections are each told, by kind, what of the account's changed as
-    /// it changes, and another account's are told nothing of it: its sessions as one is
-    /// opened, closed, reopened, opened to read or deleted, as what a row of one open
-    /// shows changes, or as the command line one was rooted on is deleted; its machines
-    /// as one it may use is granted it, edited, goes offline or online, is withdrawn from
-    /// it or revoked; and its configuration as its own layer changes, as every account's
-    /// is as the system's does.
-    #[tokio::test]
-    async fn an_account_is_told_what_of_its_own_changed() {
-        let mut hosted = Hosted::start().await;
-        let alice = [hosted.connect("alice").await, hosted.connect("alice").await];
-        let root = hosted.connect("root").await;
-        let mut theirs = alice.each_ref().map(follow);
-        let mut others = follow(&root);
-        // `heard` waits for a notice told after the change returned, as what a session
-        // holds is told once its change has settled.
-        let mut changed = async |kind: Changed, everyone: bool, heard: bool| {
-            for (sessions, changes) in alice.iter().zip(&mut theirs) {
-                let first = match heard {
-                    true => Some(bounded(changes.recv()).await.unwrap()),
-                    false => None,
-                };
-                let told: Vec<_> = first
-                    .into_iter()
-                    .chain(told(sessions, changes).await)
-                    .collect();
-                let only = told.iter().all(|told| *told == kind);
-                assert!(!told.is_empty() && only, "{kind:?}: {told:?}");
+        /// What `found` finds of `session`'s row, or of its absence, once the pushes have
+        /// made the list hold it.
+        pub(crate) async fn until<T>(
+            &mut self,
+            session: SessionId,
+            found: impl Fn(Option<&SessionRow>) -> Option<T>,
+        ) -> T {
+            loop {
+                let row = self.list.rows().iter().find(|row| row.id == session);
+                if let Some(found) = found(row) {
+                    return found;
+                }
+                self.next().await;
             }
-            let told = told(&root, &mut others).await;
-            assert_eq!(told.is_empty(), !everyone, "{kind:?}: {told:?}");
-        };
-        let viewer = open(&alice[0], Place::Scratch, None).await.unwrap();
-        let session = viewer.facts().id;
-        changed(Changed::Sessions, false, false).await;
-        // Its root starting work and finishing it, and its title, as its row shows them.
-        let answered = prompt(&viewer, "hi", Vec::new());
-        hosted.model.asked().await;
-        changed(Changed::Sessions, false, true).await;
-        assert!(working(&alice[1], session).await);
-        hosted.model.says("done");
-        bounded(answered).await.unwrap().unwrap();
-        changed(Changed::Sessions, false, true).await;
-        until(async || (!working(&alice[1], session).await).then_some(())).await;
-        let title = Some("named".to_owned());
-        bounded(viewer.call(Rename { title })).await.unwrap();
-        changed(Changed::Sessions, false, true).await;
-        bounded(viewer.call(Shutdown)).await.unwrap();
-        drop(viewer);
-        changed(Changed::Sessions, false, false).await;
-        let resumed = bounded(alice[1].open(Opening::resume(session, Attended))).await;
-        changed(Changed::Sessions, false, false).await;
-        bounded(resumed.unwrap().call(Shutdown)).await.unwrap();
-        changed(Changed::Sessions, false, false).await;
-        let own = caller(&hosted.app.accounts, "alice").await;
-        bounded(hosted.app.delete_session(&own, session))
-            .await
-            .unwrap();
-        changed(Changed::Sessions, false, false).await;
+        }
+    }
 
-        let admin = caller(&hosted.app.accounts, "root").await.admin().unwrap();
-        let links = &hosted.app.links;
-        let mut daemon = system(&hosted, "box", &["alice"]).await;
-        changed(Changed::Machines, false, false).await;
-        let settings = MachineSettings {
-            name: Some("crate".parse().unwrap()),
-            ..MachineSettings::default()
+    /// The session the first row a push holds is of.
+    fn first(push: &ListPush) -> Option<SessionId> {
+        let ListPush::Changed(delta) = push else {
+            return None;
         };
-        bounded(links.set(admin, daemon.id.into(), settings))
-            .await
-            .unwrap();
-        changed(Changed::Machines, false, false).await;
-        daemon.stop(&alice[0]).await;
-        changed(Changed::Machines, false, false).await;
-        daemon.start(&hosted).await;
-        changed(Changed::Machines, false, false).await;
-        let withdrawn = bounded(links.withdraw(admin, daemon.id.into(), name("alice"))).await;
-        bounded(withdrawn.unwrap()).await;
-        changed(Changed::Machines, false, false).await;
-        bounded(links.grant(admin, daemon.id.into(), name("alice")))
-            .await
-            .unwrap();
-        changed(Changed::Machines, false, false).await;
-        // Offline, so its revocation alone tells it.
-        daemon.stop(&alice[0]).await;
-        changed(Changed::Machines, false, false).await;
-        let revoked = bounded(links.revoke(admin, Role::Machine, daemon.id.into())).await;
-        bounded(revoked.unwrap()).await;
-        changed(Changed::Machines, false, false).await;
+        match delta.rows.first()? {
+            RowDelta::Upsert(row) => Some(row.id),
+            RowDelta::Removed(session) => Some(*session),
+        }
+    }
 
+    /// Each change of a session's row is pushed to the subscriptions of its own account,
+    /// so each of its connections lists what another changed without reading it again,
+    /// and to no other account's; a terminal's subscription holds only the sessions its
+    /// client rooted in its directory. A session opened, renamed and deleted, and one a
+    /// terminal opened.
+    #[tokio::test]
+    async fn a_rows_change_is_pushed_to_its_own_accounts_subscriptions_alone() {
+        let hosted = Hosted::start().await;
+        let (web, other) = (hosted.connect("alice").await, hosted.connect("alice").await);
+        let root = hosted.connect("root").await;
         let identity = registered(&hosted, "alice").await;
         let (_directory, directory) = directory();
         let terminal = tether(&hosted, &identity, &directory, SPEAKS)
             .await
             .unwrap();
-        let viewer = open(&terminal.sessions, Place::Own, None).await.unwrap();
-        let rooted = viewer.facts().id;
-        bounded(viewer.call(Shutdown)).await.unwrap();
-        drop(viewer);
-        changed(Changed::Sessions, false, false).await;
-        let clients = links.clients(&own.account).await.unwrap();
-        let client = clients[0].peer.id;
-        let revoked = bounded(links.revoke(own.leave(), Role::Client, client)).await;
-        bounded(revoked.unwrap()).await;
-        let deleted = bounded(links.delete(own.leave(), Role::Client, client)).await;
-        bounded(deleted.unwrap()).await;
-        changed(Changed::Sessions, false, false).await;
-        // A session whose command line was deleted is opened to read.
-        let read = bounded(alice[0].open(Opening::resume(rooted, Attended))).await;
-        changed(Changed::Sessions, false, false).await;
-        bounded(read.unwrap().call(Shutdown)).await.unwrap();
-        changed(Changed::Sessions, false, false).await;
-
-        let depth = || Row::Value {
-            key: "max_child_depth".parse().unwrap(),
+        let mut theirs = Followed::new(&other).await;
+        let mut others = Followed::new(&root).await;
+        let mut terminals = Followed::new(&terminal.sessions).await;
+        let viewer = open(&web, Place::Scratch, None).await.unwrap();
+        let session = viewer.facts().id;
+        theirs.until(session, |row| row.map(drop)).await;
+        let title = Some("named".to_owned());
+        bounded(viewer.call(Rename { title })).await.unwrap();
+        let titled = |row: Option<&SessionRow>| {
+            let title = row?.summary.title.as_ref()?;
+            (title.text == "named").then_some(())
         };
-        let configs = &hosted.app.configs;
-        let put = |body: &str| Change::Put(body.to_owned());
-        let change = configs.change(own.leave(), Layer::User, Named::Config, depth(), put("2"));
-        bounded(change).await.unwrap();
-        changed(Changed::Configuration, false, false).await;
-        let change = configs.change(admin, Layer::System, Named::Config, depth(), put("3"));
-        bounded(change).await.unwrap();
-        changed(Changed::Configuration, true, false).await;
+        theirs.until(session, titled).await;
+        // Nothing of a session in the scratch place came before the terminal's own.
+        let own = terminal.open("skyhook").await.facts().id;
+        assert_eq!(first(&terminals.next().await), Some(own));
+        theirs.until(own, |row| row.map(drop)).await;
+        let alice = caller(&hosted.app.accounts, "alice").await;
+        bounded(hosted.app.delete_session(&alice, session))
+            .await
+            .unwrap();
+        theirs
+            .until(session, |row| row.is_none().then_some(()))
+            .await;
+        // Nothing of another account's came before its own.
+        let mine = open(&root, Place::Scratch, None).await.unwrap();
+        assert_eq!(first(&others.next().await), Some(mine.facts().id));
     }
 }

@@ -10,6 +10,7 @@ use skyhook::product::Product;
 use skyhook::provider::dialect::{
     ConfigHome, LoginCommand, LoginFlow, LoginPresenter, LoginRequired, Loopback,
 };
+use skyhook_base::decode::Layer;
 use skyhook_display::product::Profile;
 use skyhook_display::provider::login::{AccountUsage, LoginReason};
 use skyhook_display::provider::model::ProviderName;
@@ -38,18 +39,19 @@ pub enum AuthError {
 /// Print `text` with its terminal controls escaped: provider names, paths and
 /// what the service reports all reach the terminal.
 fn say(text: impl std::fmt::Display) {
-    println!("{}", skyhook_tools::diagnostic::escape_controls(text));
+    println!("{}", skyhook_base::label::escape_controls(text));
 }
 
-pub async fn run(
-    product: &impl Product,
+pub async fn run<P: Product>(
+    product: &P,
     command: AuthCommand,
     mode: &Mode,
 ) -> Result<(), AuthError> {
     let profile = product.profile();
     match mode {
         Mode::Local => local(command, &profile).await,
-        Mode::Tethered(tethering) => tethered(product, command, &profile, tethering).await,
+        Mode::Tethered(tethering) => tethered(command, &profile, tethering).await,
+        Mode::Attached(_) => Err(TetherError::SignsIn(format!("{} auth", profile.name())).into()),
     }
 }
 
@@ -86,11 +88,10 @@ fn flow(headless: bool) -> LoginFlow {
     }
 }
 
-/// The command on the server it is tethered to, over its display connection: a login
-/// signs in there, the browser flow's return caught here and handed over, and the server
-/// keeps the login, whose tokens never reach the command line.
+/// The command on the server it is tethered to, over its display connection, of its
+/// account's own entry: a login signs in there, the browser flow's return caught here and
+/// handed over, and the server keeps the login, whose tokens never reach the command line.
 async fn tethered(
-    product: &impl Product,
     command: AuthCommand,
     profile: &Profile,
     tethering: &Tethering,
@@ -99,9 +100,8 @@ async fn tethered(
     let provider = target.provider.clone();
     let workspace = &target.source.workspace;
     tether::through(
-        tethering,
+        tether::Served::Tethered(tethering),
         profile,
-        product.schema(),
         workspace,
         async |sessions| match &command {
             AuthCommand::Login { headless, .. } => {
@@ -126,6 +126,7 @@ async fn log_in(
         let settle = Settle::Settled(attempt);
         sessions.call(Account::Login {
             provider: provider.clone(),
+            layer: Layer::User,
             settle,
         })
     };
@@ -133,6 +134,7 @@ async fn log_in(
         LoginFlow::Device => {
             let code = sessions.call(Account::LogIn {
                 provider: provider.clone(),
+                layer: Layer::User,
             });
             let Accounted::Device(code) = code.await? else {
                 return Err(Refusal::Unasked.into());
@@ -175,6 +177,12 @@ async fn log_in(
             "another sign-in of `{provider}` began on the server and replaced this one"
         ))),
         ProviderLogin {
+            attempt: Some(Attempt::Cancelled),
+            ..
+        } => Err(AuthError::Failed(format!(
+            "the sign-in of `{provider}` was cancelled on the server"
+        ))),
+        ProviderLogin {
             kept: Kept::LoggedIn { .. },
             ..
         } => {
@@ -201,6 +209,7 @@ async fn status(
 ) -> Result<(), AuthError> {
     let state = sessions.call(Account::Login {
         provider: provider.clone(),
+        layer: Layer::User,
         settle: Settle::Now,
     });
     let Accounted::Login(state) = state.await? else {
@@ -209,6 +218,7 @@ async fn status(
     let checked = check.then_some(async {
         let checked = sessions.call(Account::Check {
             provider: provider.clone(),
+            layer: Layer::User,
         });
         match checked.await? {
             Accounted::Checked(checked) => Ok(checked),
@@ -229,7 +239,7 @@ async fn status(
         Some(Attempt::Failed(reason)) => say(format_args!(
             "`{provider}`: the last sign-in on the server failed: {reason}"
         )),
-        Some(Attempt::Replaced) | None => {}
+        Some(Attempt::Replaced | Attempt::Cancelled) | None => {}
     }
     Ok(())
 }

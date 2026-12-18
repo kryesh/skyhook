@@ -11,34 +11,23 @@ use crate::{
     session::{CaptureExtent, SessionStore},
     tool::ToolOutput,
 };
+use skyhook_base::job::JobId;
 use skyhook_tools::output::{
-    Abandonment, CaptureEvent, CaptureFile, CaptureId, FieldPointer, OutputContext, OutputEvent,
+    Abandonment, CaptureEvent, CaptureId, FieldPointer, FinishedOutput, OutputContext, OutputEvent,
     OutputSink, ProducedOutput,
 };
-use skyhook_worker::{fs::spill::SpillError, job::JobId};
+use skyhook_worker::fs::spill::SpillError;
 
 /// Only successful consuming finalization constructs this evidence. Finalizing a
 /// writer is not publication: discovery reports completion only after the
 /// terminal document references this capture.
 #[derive(Clone, Debug)]
 pub struct CompletedCapture {
-    capture: i64,
-    field: FieldPointer,
-    kind: CaptureKind,
+    pub(in crate::job::output) capture: i64,
+    pub(in crate::job::output) field: FieldPointer,
+    pub(in crate::job::output) kind: CaptureKind,
     /// The file on the job's target that holds all of what this holds the first of.
-    file: Option<CaptureFile>,
-}
-
-impl CompletedCapture {
-    pub(crate) fn field(&self) -> &FieldPointer {
-        &self.field
-    }
-    pub(crate) fn kind(&self) -> CaptureKind {
-        self.kind
-    }
-    pub(crate) fn file(&self) -> Option<&CaptureFile> {
-        self.file.as_ref()
-    }
+    pub(in crate::job::output) file: Option<skyhook_worker::op::SpilledStream>,
 }
 
 fn database(error: crate::db::DbError) -> io::Error {
@@ -50,7 +39,7 @@ pub(crate) struct StoredCapture {
     completed: CompletedCapture,
     extent: CaptureExtent,
     /// The file that holds it, once it passed the saved-field limit.
-    spilled: Option<(std::fs::File, skyhook_worker::op::TargetPath)>,
+    spilled: Option<std::fs::File>,
 }
 
 impl StoredCapture {
@@ -88,7 +77,7 @@ impl StoredCapture {
             let _ = std::fs::remove_file(path.as_str());
             return Err(error);
         }
-        self.spilled = Some((file, path));
+        self.spilled = Some(file);
         Ok(())
     }
 
@@ -108,13 +97,15 @@ impl StoredCapture {
     }
 
     pub(crate) fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let after = self.extent.after(bytes);
-        if self.spilled.is_none() && after.bytes > self.output.spill.bytes {
+        if self.spilled.is_none()
+            && self.extent.bytes + bytes.len() as u64 > self.output.spill.bytes
+        {
             self.spill()?;
         }
         let (db, capture) = (&self.output.db, self.completed.capture);
         self.extent = match &mut self.spilled {
-            Some((file, _)) => {
+            Some(file) => {
+                let after = self.extent.after(bytes);
                 io::Write::write_all(file, bytes).map_err(SpillError::At)?;
                 db.extend_spill(capture, after).map_err(database)?;
                 after
@@ -126,7 +117,7 @@ impl StoredCapture {
     }
 
     pub(crate) fn finish(&mut self) -> io::Result<CompletedCapture> {
-        if let Some((file, _)) = &self.spilled {
+        if let Some(file) = &self.spilled {
             file.sync_data().map_err(SpillError::At)?;
         }
         Ok(self.completed.clone())
@@ -168,7 +159,6 @@ struct CaptureCollector {
 enum CollectedCapture {
     Writing(StoredCapture),
     Finished(CompletedCapture),
-    Closed,
 }
 
 /// The open capture `id` names.
@@ -184,7 +174,13 @@ fn writing(
 
 impl HostOutput {
     pub(crate) async fn new(jobs: &JobManager, job: JobId) -> Self {
-        let collector = Arc::new(CaptureCollector::new(jobs, job).await);
+        let collector = Arc::new(CaptureCollector {
+            output: jobs.output(job).await,
+            store: jobs.store().clone(),
+            supervisor: jobs.supervisor().clone(),
+            runtime: tokio::runtime::Handle::current(),
+            captures: Mutex::new(HashMap::new()),
+        });
         Self {
             context: OutputContext::new(collector.clone()),
             collector,
@@ -195,8 +191,31 @@ impl HostOutput {
         self.context.clone()
     }
 
-    pub(crate) fn finish(&self, output: ProducedOutput) -> io::Result<ToolOutput> {
-        let captures = self.collector.select(&output.captures)?;
+    /// Resolve the producer's receipts to this run's stored captures.
+    pub(crate) fn selected(
+        &self,
+        finished: impl IntoIterator<Item = FinishedOutput>,
+    ) -> io::Result<Vec<CompletedCapture>> {
+        let mut captures = self
+            .collector
+            .captures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        finished
+            .into_iter()
+            .map(|selected| {
+                let Some(CollectedCapture::Finished(mut capture)) = captures.remove(&selected.id())
+                else {
+                    return Err(io::Error::other("selected capture is not finished"));
+                };
+                capture.file = selected.into_file();
+                Ok(capture)
+            })
+            .collect()
+    }
+
+    fn finish(&self, output: ProducedOutput) -> io::Result<ToolOutput> {
+        let captures = self.selected(output.captures)?;
         let mut imported = ToolOutput::new(output.value)
             .with_captures(captures)
             .with_images(output.images)
@@ -226,36 +245,6 @@ impl HostOutput {
     }
 }
 
-impl CaptureCollector {
-    async fn new(jobs: &JobManager, job: JobId) -> Self {
-        Self {
-            output: jobs.output(job).await,
-            store: jobs.store().clone(),
-            supervisor: jobs.supervisor().clone(),
-            runtime: tokio::runtime::Handle::current(),
-            captures: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// The captures `finished` selects, each with the file its producer says holds
-    /// all of it.
-    pub(crate) fn select(
-        &self,
-        finished: &[skyhook_tools::output::FinishedOutput],
-    ) -> io::Result<Vec<CompletedCapture>> {
-        let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
-        (finished.iter())
-            .map(|selected| match captures.remove(&selected.id()) {
-                Some(CollectedCapture::Finished(mut capture)) => {
-                    capture.file = selected.file().cloned();
-                    Ok(capture)
-                }
-                _ => Err(io::Error::other("selected capture is not finished")),
-            })
-            .collect()
-    }
-}
-
 impl OutputSink for CaptureCollector {
     /// Write what a producer abandoned even when execution is forcibly dropped, on
     /// the blocking pool, as a producer can be dropped on an async worker; the
@@ -266,15 +255,20 @@ impl OutputSink for CaptureCollector {
         Abandonment::Writing(supervisor.spawn_blocking(write, &runtime))
     }
 
+    fn store_image(
+        &self,
+        file: Option<String>,
+        image: skyhook_media::Image,
+    ) -> io::Result<skyhook_media::ImageRef> {
+        self.runtime
+            .block_on(self.store.store_image(file, &image))
+            .map_err(io::Error::other)
+    }
+
     fn send(&self, event: OutputEvent) -> io::Result<()> {
         let event = match event {
             OutputEvent::Capture(event) => event,
-            OutputEvent::Image { file, image } => {
-                self.runtime
-                    .block_on(self.store.store_image(file, &image))
-                    .map_err(io::Error::other)?;
-                return Ok(());
-            }
+            OutputEvent::Image { file, image } => return self.store_image(file, image).map(drop),
         };
         let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
         match event {
@@ -294,7 +288,7 @@ impl OutputSink for CaptureCollector {
             }
             CaptureEvent::Discard { id } => {
                 writing(&mut captures, id)?.discard()?;
-                captures.insert(id, CollectedCapture::Closed);
+                captures.remove(&id);
             }
             CaptureEvent::Finish { id } => {
                 let completed = writing(&mut captures, id)?.finish()?;
@@ -315,12 +309,6 @@ mod tests {
         io::Write,
         task::Poll,
     };
-
-    impl CompletedCapture {
-        pub(crate) fn capture_id(&self) -> i64 {
-            self.capture
-        }
-    }
 
     fn text(output: &Output, field: TextCaptureField) -> StoredCapture {
         StoredCapture::reserve(output, &field.pointer(), CaptureKind::Text).unwrap()
@@ -369,7 +357,7 @@ mod tests {
         drop(retained);
         drop(discarded);
         // Abandoned writes land on the blocking pool, which only the session's drain awaits.
-        let output = manager.output(job).await;
+        let output = manager.test_output(job).await;
         crate::tests::bounded(async {
             while output.test_bytes("/result/partial").as_deref() != Some(b"buffered tail")
                 || output.test_bytes("/result/content").is_some()
@@ -423,10 +411,10 @@ mod tests {
                     .with_images(vec![reference]),
             )
             .unwrap();
-        assert_eq!(output.captures[0].field().as_str(), "/result/matches");
+        assert_eq!(output.captures[0].field.as_str(), "/result/matches");
         assert_eq!(
             manager
-                .output(job)
+                .test_output(job)
                 .await
                 .test_bytes("/result/matches")
                 .unwrap(),
@@ -434,44 +422,11 @@ mod tests {
         );
     }
 
-    /// Observers hear of a run's captured output once until it is read again.
-    #[tokio::test]
-    async fn captured_output_notifies_observers_once_until_it_is_read() {
-        let (_root, manager, job) = fixture(None).await;
-        let mut updates = manager.store().observe().updates;
-        let output = manager.output(job).await;
-        let mut notices = || {
-            std::iter::from_fn(|| updates.try_recv().ok())
-                .filter(|update| match update.event {
-                    skyhook_display::session::RuntimeEvent::OutputChanged {
-                        job: changed,
-                        invocation,
-                    } => {
-                        assert_eq!((changed, invocation), (job, output.invocation));
-                        true
-                    }
-                    _ => false,
-                })
-                .count()
-        };
-        let mut capture = text(&output, TextCaptureField::Stdout);
-        for line in ["one\n", "two\n"] {
-            capture.append(line.as_bytes()).unwrap();
-        }
-        assert_eq!(notices(), 1);
-        capture.append(b"three\n").unwrap();
-        assert_eq!(notices(), 0);
-        Saved::load(&output).unwrap();
-        capture.append(b"four\n").unwrap();
-        capture.append(b"five\n").unwrap();
-        assert_eq!(notices(), 1);
-    }
-
     /// A capture is complete only once its job is terminal and its result references it.
     #[tokio::test]
     async fn captures_complete_with_the_terminal_result_that_references_them() {
         let (_root, manager, job) = fixture(None).await;
-        let output = manager.output(job).await;
+        let output = manager.test_output(job).await;
         let matches = "/result/matches".parse().unwrap();
         let mut capture = StoredCapture::reserve(&output, &matches, CaptureKind::Json).unwrap();
         capture.append(b"[\"a\"]").unwrap();
@@ -504,7 +459,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let (_root, manager, job) = fixture(None).await;
-            let output = manager.output(job).await;
+            let output = manager.test_output(job).await;
             let context = HostOutput::new(&manager, job).await.context();
             let open = async |field| context.text_capture(field).await.unwrap();
             let content = TextCaptureField::Content.pointer();

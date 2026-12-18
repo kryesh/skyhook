@@ -11,6 +11,9 @@ use crate::tool::admission::{
     PathPreflight, admit_paths, assemble_permissions, preflight, scope_capabilities,
 };
 use crate::tool::target_tools::read_file;
+use skyhook_base::failure::{Effects, PathFact};
+use skyhook_base::files::ReadFrom;
+use skyhook_base::path::TargetPath;
 use skyhook_config::target::Revisions;
 use skyhook_tools::{
     diagnostic::RequestEffects,
@@ -18,8 +21,7 @@ use skyhook_tools::{
     path::{JobWorkspace, PathAccess, PathArgument},
     source::Source,
 };
-use skyhook_worker::diagnostic::{Effects, PathFact};
-use skyhook_worker::op::{self, PathKind, TargetPath};
+use skyhook_worker::op::{self, PathKind};
 
 pub(super) enum CallSite {
     /// In this process, on no machine: a host tool's call, whose input names none.
@@ -426,7 +428,7 @@ impl PendingSource {
             path,
             workspace: self.location.workspace.clone(),
             mode: op::ReadMode::File,
-            from: op::ReadFrom::Start,
+            from: ReadFrom::Start,
         };
         let (_, _, bytes) = read_file(&self.target, read, &self.location).await?;
         Ok(Source::stream(op::Input::new(bytes)))
@@ -436,8 +438,7 @@ impl PendingSource {
 /// A call's reach to what a job's target holds of its saved output: the machine is
 /// reached as the call's own would be, its route approved before it connects, and
 /// only along the route the file was kept on. A stream that target wrote is the
-/// session's own saved output, read back as its database is; a file a read named is
-/// resolved and authorized again, as a read of it by the caller is.
+/// session's own saved output, read back as its database is.
 pub(super) struct CallReach {
     pub(super) executor: ToolExecutor,
     pub(super) tool: Arc<crate::tool::RegisteredTool>,
@@ -461,20 +462,9 @@ impl CallReach {
         ran: &ExecutionLocation,
         crate::session::TargetFile { file, route: kept }: crate::session::TargetFile,
     ) -> Result<HeldFile, ToolError> {
-        use crate::tool::authorization::{AuthorizationArguments, SourceArguments};
-        use skyhook_tools::{builtins::Read, output::CaptureFile, spec::TargetTool as _};
+        use crate::tool::authorization::AuthorizationArguments;
         let (executor, subject) = (&self.executor, &self.subject);
-        let (services, held) = (&executor.shared, &executor.capabilities);
         let explicit = (ran.target != executor.caller_location.target).then(|| ran.target.clone());
-        let read = match &file {
-            CaptureFile::Written(_) => None,
-            CaptureFile::Named { .. } => {
-                let reads = services.registry.get(Read::NAME);
-                let selects = explicit.is_none() || held.contains(&Capability::Targets);
-                let unavailable = || ToolError::unavailable(Read::NAME);
-                Some(reads.filter(|_| selects).ok_or_else(unavailable)?)
-            }
-        };
         let planning::SelectedLocation { location, machine } = executor.locate(explicit)?;
         let refused = |error| dispatch::refusal(self.tool.name(), error);
         let reach = match &machine {
@@ -486,52 +476,32 @@ impl CallReach {
         if reach.map_or_else(Vec::new, Reach::identity) != kept {
             return Err(refused(AuthorizationError::TargetRedefined));
         }
-        let mut arguments = AuthorizationArguments {
-            tool: self.arguments.clone(),
-            route: reach.and_then(Reach::authorization_arguments),
-            source: None,
-        };
-        let (target, location, admitted) = match machine {
-            Located::Here(here) => (here, location, Vec::new()),
+        let (target, location) = match machine {
+            Located::Here(here) => (here, location),
             Located::Connection(reach) => {
+                let arguments = AuthorizationArguments {
+                    tool: self.arguments.clone(),
+                    route: reach.authorization_arguments(),
+                    source: None,
+                };
                 let request = (&*self.tool, &arguments);
                 let routes = reach.permissions();
                 let approved = executor.approve(subject, request, routes, Asking::Allowed, &[]);
                 approved.await.map_err(refused)?;
                 let workspace = vec![location.workspace.clone()];
-                let connection = services.router.prepare(reach, workspace, subject).await?;
+                let connection = executor
+                    .shared
+                    .router
+                    .prepare(reach, workspace, subject)
+                    .await?;
                 let workspace = connection.workspace().clone();
-                let (target, admitted) = (location.target, vec![connection.admitted().clone()]);
-                let location = ExecutionLocation { target, workspace };
-                (ExecutionTarget::Remote(connection), location, admitted)
+                let location = ExecutionLocation {
+                    target: location.target,
+                    workspace,
+                };
+                (ExecutionTarget::Remote(connection), location)
             }
         };
-        let mut path = file.path().clone();
-        if let Some(read) = read {
-            let argument = PathArgument::new(&mut path, PathAccess::Read, PathKind::Existing);
-            let preflight = admit_paths(&target, vec![argument], &location).await?;
-            let scope = (&location.target, &location.workspace);
-            let permissions = assemble_permissions(&read, scope, held, Vec::new(), &preflight)?;
-            arguments.source = Some(SourceArguments {
-                path: file.path().clone(),
-                target: location.target.clone(),
-                route: arguments.route.clone(),
-            });
-            let (request, asking) = (
-                (&*self.tool, &arguments),
-                Asking::for_unresolved(&preflight.unresolved),
-            );
-            let approved = executor.approve(subject, request, permissions, asking, &admitted);
-            approved.await.map_err(refused)?;
-            if let Some(unresolved) = preflight.unresolved {
-                return Err(unresolved.into());
-            }
-        }
-        Ok(HeldFile {
-            target,
-            location,
-            path,
-            file,
-        })
+        Ok(HeldFile::on(target, location, file))
     }
 }

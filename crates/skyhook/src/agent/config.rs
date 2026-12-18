@@ -9,6 +9,7 @@ use crate::target::TargetsConfig;
 use crate::tool::ToolRegistry;
 use crate::tool::builtins::HostSkills;
 use crate::tool::policy::{AllowAll, Policy};
+use skyhook_display::config::delegation::{Delegation, DelegationName, ModelChoice};
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::product::RootMode;
 use skyhook_display::provider::model::ModelRef;
@@ -33,8 +34,8 @@ pub enum Root {
     /// On the machine the host's connector reaches, in the directory its worker serves
     /// there.
     Remote(Arc<dyn crate::remote::RootConnector>),
-    /// Where a machine or a command line was, which is gone for the host's reason: the
-    /// session is read and never runs again.
+    /// No machine or command line serves this opening: the session can be read,
+    /// but cannot run on this root.
     Gone(crate::remote::ConnectorError),
 }
 
@@ -58,8 +59,11 @@ pub struct HarnessConfig {
     pub sessions: PathBuf,
     pub host: skyhook_display::identity::HostName,
     pub models: indexmap::IndexMap<ModelRef, ModelEntry>,
-    /// What a new session's root runs on.
-    pub default_model: ModelRef,
+    /// The delegations a session's root may run in, each offering its agents what they
+    /// may choose for their children.
+    pub delegations: indexmap::IndexMap<DelegationName, Delegation>,
+    /// What a new session's root runs on: a delegation, or a model alone.
+    pub starts: ModelChoice,
     pub modes: Modes,
     /// What no agent of a new session is granted, which its start journals. The
     /// configuration the harness is given is defined without it.
@@ -75,8 +79,7 @@ pub struct HarnessConfig {
     pub schema: crate::session::Schema,
     pub tools: ToolRegistry,
     /// The host's templates, which render its persona and its modes' instructions for each
-    /// agent, with its section of that agent's context. Resumed agents retain their
-    /// recorded prompt until a mode change rebuilds it.
+    /// agent, with its section of that agent's context. Reopening renders fresh prompts.
     pub prompts: crate::prompts::Prompts,
     /// The host's own skills, which the `skill` tool offers under those of each session's
     /// workspace.
@@ -84,10 +87,15 @@ pub struct HarnessConfig {
     /// The host's instructions, the system's and the user's, which every agent is given
     /// before the workspace's.
     pub instructions: HostInstructions,
-    /// Root-owned MCP servers, discovered as each session starts.
+    /// The host's MCP servers, each run on the session's root or, a central one, called
+    /// from this process, beside which a session gets those of its root's own file;
+    /// discovered as each session starts.
     pub mcp: BTreeMap<String, McpServerConfig>,
     pub max_child_depth: usize,
     pub targets: TargetsConfig,
+    /// What its sessions' workspace's configuration file gives their roots, laid over the
+    /// root's own file's: its targets and MCP servers.
+    pub workspace: skyhook_config::file::RootFile,
     /// The platform shims SSH-backed tools and agents are bootstrapped with.
     pub shims: EmbeddedShimCatalog,
     /// Where the session host keeps the output its jobs save that is too large for the
@@ -150,14 +158,15 @@ impl HarnessConfig {
         sessions: impl Into<PathBuf>,
         host: skyhook_display::identity::HostName,
         models: indexmap::IndexMap<ModelRef, ModelEntry>,
-        default_model: ModelRef,
+        starts: impl Into<ModelChoice>,
     ) -> Self {
         Self {
             root,
             sessions: sessions.into(),
             host,
             models,
-            default_model,
+            delegations: indexmap::IndexMap::new(),
+            starts: starts.into(),
             modes: Modes::of(
                 crate::config::default_modes(),
                 crate::config::default_mode(),
@@ -175,6 +184,7 @@ impl HarnessConfig {
             mcp: BTreeMap::new(),
             max_child_depth: crate::config::DEFAULT_MAX_CHILD_DEPTH,
             targets: TargetsConfig::default(),
+            workspace: Default::default(),
             shims: EmbeddedShimCatalog::default(),
             spill: skyhook_worker::fs::spill::root(),
             machines: None,
@@ -184,25 +194,47 @@ impl HarnessConfig {
         }
     }
 
-    /// Sessions serving every model `model`'s configuration admits, which start new
-    /// sessions on `model`, in that configuration's modes, MCP servers and targets.
+    /// Sessions serving every model and delegation `choice`'s configuration offers, which
+    /// start new sessions on `choice`, in that configuration's modes, MCP servers and
+    /// targets, warned of what it leaves out of its delegations.
     pub fn configured(
-        model: &crate::config::ConfiguredModel,
+        choice: &crate::config::ConfiguredChoice,
         root: Root,
         sessions: impl Into<PathBuf>,
         host: skyhook_display::identity::HostName,
-    ) -> Result<Self, crate::config::ConfigError> {
-        let runtime = model.config();
+    ) -> Self {
+        let runtime = choice.config();
         let config = runtime.config();
-        let models = runtime.catalog(&host)?;
+        let models = runtime.catalog(&host);
         let default = runtime.default_mode().clone();
-        Ok(Self {
+        let starts = choice.choice().clone();
+        Self {
             modes: Modes::of(config.modes.clone(), default),
+            delegations: runtime.delegations().clone(),
             max_child_depth: config.max_child_depth,
             mcp: config.mcp.clone(),
             targets: config.targets.clone(),
-            ..Self::new(root, sessions, host, models, model.name())
-        })
+            warnings: runtime.left_out().iter().map(ToString::to_string).collect(),
+            ..Self::new(root, sessions, host, models, starts)
+        }
+    }
+
+    /// The model `choice` runs on and the delegation it selects, where these sessions
+    /// serve them.
+    pub(super) fn runs<'a>(
+        &'a self,
+        choice: &'a ModelChoice,
+    ) -> Option<(&'a ModelRef, Option<(&'a DelegationName, &'a Delegation)>)> {
+        let (model, delegation) = match choice {
+            ModelChoice::Model(model) => (model, None),
+            ModelChoice::Delegation(name) => {
+                let (name, delegation) = self.delegations.get_key_value(name)?;
+                (&delegation.model, Some((name, delegation)))
+            }
+        };
+        self.models
+            .contains_key(model)
+            .then_some((model, delegation))
     }
 
     pub(super) fn jobs(&self, store: crate::session::SessionStore) -> crate::job::JobManager {
@@ -222,8 +254,24 @@ impl Harness {
         if let Root::Local(workspace) = &mut config.root {
             *workspace = spelled(workspace).await?;
         }
-        if !config.models.contains_key(&config.default_model) {
-            return Err(HarnessError::UnknownModel(config.default_model));
+        let delegated = config.delegations.values().flat_map(|delegation| {
+            let children = delegation.children.iter().map(|(model, _)| model);
+            [&delegation.model].into_iter().chain(children)
+        });
+        let starts = match &config.starts {
+            ModelChoice::Model(model) => Some(model),
+            ModelChoice::Delegation(name) if config.delegations.contains_key(name) => None,
+            ModelChoice::Delegation(name) => {
+                return Err(HarnessError::UnknownDelegation(name.clone()));
+            }
+        };
+        let served = |model: &&ModelRef| config.models.contains_key(*model);
+        if let Some(model) = starts
+            .into_iter()
+            .chain(delegated)
+            .find(|model| !served(model))
+        {
+            return Err(HarnessError::UnknownModel(model.clone()));
         }
         for (name, entry) in &config.models {
             let model = name.clone();
@@ -318,6 +366,7 @@ mod tests {
             capabilities,
             instructions: None,
             hint: None,
+            description: None,
         };
         let modes = [
             (mode_name("read"), mode(listed(&[Capability::Read]))),
@@ -403,7 +452,7 @@ mod tests {
             (
                 "missing default",
                 HarnessConfig {
-                    default_model: "test/absent".parse().unwrap(),
+                    starts: "test/absent".parse::<ModelRef>().unwrap().into(),
                     ..base()
                 },
             ),
@@ -449,7 +498,7 @@ mod tests {
         let sessions = root.path().join("sessions");
         let workspace = Root::Local(root.path().into());
         let host = "test".parse().unwrap();
-        let first = "test/case-0".parse().unwrap();
+        let first: ModelRef = "test/case-0".parse().unwrap();
         let config = HarnessConfig::new(workspace, sessions, host, models, first);
         let harness = Harness::new(config).await.unwrap();
         for (index, &(context, output, warns)) in cases.iter().enumerate() {

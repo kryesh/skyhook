@@ -3,11 +3,11 @@
 use std::{future::Future, marker::PhantomData};
 
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::oneshot,
     task::{AbortHandle, JoinHandle},
 };
 
-use super::{CancellationToken, JobError, JobId, JobManager, JobOutcome, Run};
+use super::{Attached, CancellationToken, Changes, JobError, JobId, JobManager, JobOutcome, Run};
 use crate::tool::ToolError;
 use skyhook_display::job::JobTransition;
 
@@ -25,7 +25,7 @@ pub mod stage {
 /// progressed. Dropping it cancels the job and leaves finalization to the manager.
 #[must_use = "a job lease must be started or failed"]
 pub struct JobLease<S = stage::Created> {
-    input: mpsc::Receiver<serde_json::Value>,
+    input: super::Mailbox,
     worker: JobWorker,
     stage: PhantomData<S>,
 }
@@ -41,7 +41,7 @@ impl<S> JobLease<S> {
         jobs: JobManager,
         run: Run,
         cancellation: CancellationToken,
-        input: mpsc::Receiver<serde_json::Value>,
+        input: super::Mailbox,
     ) -> Self {
         Self {
             input,
@@ -58,68 +58,62 @@ impl<S> JobLease<S> {
         self.worker.fail(outcome).await;
     }
 
-    /// Journal the next startup transition; a job cancelled meanwhile is terminal.
-    async fn advance<N>(self, transition: JobTransition) -> Result<JobLease<N>, JobError> {
-        self.worker.owned().0.advance(self.id(), transition).await?;
+    /// Journal the next startup transition, with what the invocation it starts may
+    /// change; a job cancelled meanwhile is terminal.
+    async fn advance<N>(
+        self,
+        transition: JobTransition,
+        changes: Option<Changes>,
+    ) -> Result<JobLease<N>, JobError> {
+        let jobs = &self.worker.owned().0;
+        jobs.advance(self.id(), transition, changes).await?;
         Ok(JobLease {
             input: self.input,
             worker: self.worker,
             stage: PhantomData,
         })
     }
-
-    /// Fixtures that only need the job's id hand it an idle owner: cancellation
-    /// finalizes it, and finishing it from outside releases the owner.
-    #[cfg(test)]
-    pub(crate) fn into_test_id(self) -> JobId {
-        let run = self.worker.run;
-        let (jobs, cancellation) = self.worker.into_owned();
-        jobs.clone().inner.supervisor.spawn(async move {
-            let finished = move |state: &crate::session::CoreState| {
-                let entry = state.jobs.get(run.0);
-                (entry.is_none_or(|entry| entry.end().is_some())).then_some(())
-            };
-            let finished = (jobs.inner.store).until(crate::session::Wait::on(
-                [crate::session::Key::Job(run.0)],
-                finished,
-            ));
-            tokio::select! {
-                () = cancellation.cancelled() => {
-                    jobs.settle(run, ToolError::cancelled().into()).await;
-                }
-                _ = finished => {}
-            }
-        });
-        run.0
-    }
 }
 
 impl JobLease<stage::Created> {
     pub async fn pending(self) -> Result<JobLease<stage::Pending>, JobError> {
-        self.advance(JobTransition::Pending).await
-    }
-
-    /// Approve and run, for fixtures that start work without a policy.
-    #[cfg(test)]
-    pub(crate) async fn test_run(self) -> JobLease<stage::Running> {
-        self.pending().await.unwrap().run().await.unwrap()
+        self.advance(JobTransition::Pending, None).await
     }
 }
 
 impl JobLease<stage::Pending> {
-    pub async fn run(self) -> Result<JobLease<stage::Running>, JobError> {
-        self.advance(JobTransition::Running).await
+    /// Running, its invocation launched to change `changes`, journaled together.
+    pub(crate) async fn run(
+        self,
+        changes: Option<Changes>,
+    ) -> Result<JobLease<stage::Running>, JobError> {
+        self.advance(JobTransition::Running, changes).await
     }
 }
 
 impl JobLease<stage::Running> {
     /// Pending again before the work starts.
     pub(crate) async fn reapprove(self) -> Result<JobLease<stage::Pending>, JobError> {
-        self.advance(JobTransition::Pending).await
+        self.advance(JobTransition::Pending, None).await
+    }
+
+    /// Journal that its invocation may change `changes` instead of what it was
+    /// journaled launching to change, where they differ: as its target resolved the
+    /// paths it ran with as it spelled them. None leaves what was journaled.
+    pub(crate) async fn changing(self, changes: Option<Changes>) -> Result<Self, JobError> {
+        let Some(changes) = changes else {
+            return Ok(self);
+        };
+        self.worker
+            .owned()
+            .0
+            .changing(self.worker.run, changes)
+            .await?;
+        Ok(self)
     }
 
     /// The job's input mailbox and the authority to run its worker.
-    pub(crate) fn split(self) -> (mpsc::Receiver<serde_json::Value>, JobWorker) {
+    pub(crate) fn split(self) -> (super::Mailbox, JobWorker) {
         (self.input, self.worker)
     }
 }
@@ -180,7 +174,7 @@ impl JobWorker {
             let attached = state.jobs.modify(id, |entry, _| {
                 let running = entry.invocation == invocation && entry.end().is_none();
                 let handles = entry.live.handles.as_mut().filter(|_| running)?;
-                handles.task_abort = Some((invocation, abort));
+                handles.attached = Some(Attached { invocation, abort });
                 Some(())
             });
             if attached.flatten().is_some() {
@@ -303,6 +297,40 @@ mod tests {
     };
     use skyhook_display::job::JobState;
     use skyhook_display::tool::policy::CapabilitySet;
+
+    impl<S> JobLease<S> {
+        /// Fixtures that only need the job's id hand it an idle owner: cancellation
+        /// finalizes it, and finishing it from outside releases the owner.
+        pub(crate) fn into_test_id(self) -> JobId {
+            let run = self.worker.run;
+            let (jobs, cancellation) = self.worker.into_owned();
+            jobs.clone().inner.supervisor.spawn(async move {
+                let finished = move |state: &crate::session::CoreState| {
+                    let entry = state.jobs.get(run.0);
+                    (entry.is_none_or(|entry| entry.end().is_some())).then_some(())
+                };
+                let finished = (jobs.inner.store).until(crate::session::Wait::on(
+                    [crate::session::Key::Job(run.0)],
+                    finished,
+                ));
+                tokio::select! {
+                    () = cancellation.cancelled() => {
+                        jobs.settle(run, ToolError::cancelled().into()).await;
+                    }
+                    _ = finished => {}
+                }
+            });
+            run.0
+        }
+    }
+
+    impl JobLease<stage::Created> {
+        /// Approve and run, for fixtures that start work without a policy.
+        pub(crate) async fn test_run(self) -> JobLease<stage::Running> {
+            self.pending().await.unwrap().run(None).await.unwrap()
+        }
+    }
+
     async fn leased(tool: &str) -> (tempfile::TempDir, JobManager, JobLease, JobId) {
         let (root, jobs, agent) = crate::job::tests::runtime().await;
         let lease = jobs
@@ -355,7 +383,7 @@ mod tests {
                     let pending = lease.pending().await.unwrap();
                     jobs.test_finish(id, serde_json::json!(42)).await;
                     // A startup step never restarts what finished underneath it.
-                    let running = pending.run().await;
+                    let running = pending.run(None).await;
                     assert!(matches!(running, Err(JobError::AlreadyTerminal(_))));
                 }
                 "terminal-running" => {
@@ -390,7 +418,7 @@ mod tests {
             }
             if tool == "panic" {
                 let diagnostic = result.diagnostic.as_ref().unwrap();
-                let execute = skyhook_worker::diagnostic::Operation::Execute;
+                let execute = skyhook_base::failure::Operation::Execute;
                 assert_eq!(diagnostic.context.operation, execute);
             }
             if tool.starts_with("abandoned") {

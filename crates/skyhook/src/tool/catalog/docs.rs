@@ -40,7 +40,7 @@ pub(crate) fn definitions(surface: &ToolSurface) -> Vec<std::sync::Arc<ToolDefin
             .map(|tool| {
                 std::sync::Arc::new(ToolDefinition {
                     name: tool.name.clone(),
-                    description: describe(&tool.description, tool.result_schema.as_ref()),
+                    description: describe(&tool.description, tool.result_schema.as_deref()),
                     input_schema: tool.input_schema.clone(),
                 })
             })

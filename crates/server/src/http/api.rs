@@ -4,8 +4,8 @@ use axum::{
     Json, Router,
     extract::{FromRequest, FromRequestParts, Path, Request, State},
     http::{
-        HeaderName, HeaderValue, StatusCode,
-        header::{CACHE_CONTROL, SET_COOKIE},
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+        header::{CACHE_CONTROL, IF_MATCH, IF_NONE_MATCH, SET_COOKIE},
         request::Parts,
     },
     middleware::{self, Next},
@@ -14,6 +14,10 @@ use axum::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use skyhook_base::host::Platform;
+use skyhook_display::accounts::AccountRecord;
+use skyhook_display::config::Revision;
+use skyhook_display::wire::Build;
 
 use super::{
     App,
@@ -22,6 +26,7 @@ use super::{
 use crate::{
     Error,
     account::{Account, AccountName, Password, Role, SignIn, SignInId},
+    layer::Expected,
 };
 
 mod config;
@@ -31,6 +36,7 @@ mod skills;
 
 pub(super) fn routes() -> Router<App> {
     Router::new()
+        .route("/server", get(server))
         .route("/sign-in", post(sign_in))
         .route("/sign-out", post(sign_out))
         .route("/account", get(own_account))
@@ -69,7 +75,34 @@ impl<T: DeserializeOwned> FromRequest<App> for Body<T> {
 
 pub(super) struct Named<T>(pub(super) T);
 
-/// A configuration row's new text, YAML, or an instruction text.
+/// A row or skill file change can require a revision, any existing file or row, or
+/// absence. A condition we cannot honour is stale, never an unconditional change.
+fn expected(headers: &HeaderMap, name: impl ToString) -> Result<Option<Expected>, Error> {
+    let stale = || Error::Stale(name.to_string());
+    let field = |header| {
+        let mut values = headers.get_all(header).into_iter();
+        let value = values.next().map(|value| value.to_str().map(str::trim));
+        if values.next().is_some() {
+            return Err(stale());
+        }
+        value.transpose().map_err(|_| stale())
+    };
+    match (field(IF_MATCH)?, field(IF_NONE_MATCH)?) {
+        (None, None) => Ok(None),
+        (None, Some("*")) => Ok(Some(Expected::Absent)),
+        (Some("*"), None) => Ok(Some(Expected::Any)),
+        (Some(tag), None) if !tag.starts_with("W/") && !tag.contains(',') => {
+            let unquoted = tag
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'));
+            let revision = Revision::new(unquoted.unwrap_or(tag).to_owned());
+            Ok(Some(Expected::Revision(revision)))
+        }
+        _ => Err(stale()),
+    }
+}
+
+/// An instruction text.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Text {
@@ -88,6 +121,61 @@ impl<T: DeserializeOwned + Send> FromRequestParts<App> for Named<T> {
 type Done = Result<StatusCode, Error>;
 type SetCookie = [(HeaderName, String); 1];
 
+/// What the server tells of itself: to anyone, how to sign in and the build of the page it
+/// serves; to a holder of a sign-in, what connecting a machine to it takes; to an admin,
+/// also what decides roles.
+#[derive(Serialize)]
+struct About {
+    sign_in: Methods,
+    build: Build,
+    #[serde(flatten)]
+    held: Option<Held>,
+}
+
+#[derive(Serialize)]
+struct Methods {
+    oidc: bool,
+    password: bool,
+}
+
+#[derive(Serialize)]
+struct Held {
+    version: &'static str,
+    /// The configured URL or a concrete listener, if either is known.
+    public_url: Option<String>,
+    /// The platforms it has a daemon for.
+    daemons: Vec<Platform>,
+    #[serde(flatten)]
+    administered: Option<Administered>,
+}
+
+#[derive(Serialize)]
+struct Administered {
+    /// Whether each OIDC sign-in gives its account the role the provider claims, over any
+    /// an admin gave it.
+    roles_follow_oidc: bool,
+}
+
+async fn server(State(app): State<App>, signed_in: Option<SignedIn>) -> Json<About> {
+    let oidc = app.oidc.as_ref();
+    let held = signed_in.map(|SignedIn(caller)| Held {
+        version: env!("CARGO_PKG_VERSION"),
+        public_url: app.public_url.advertised().map(ToString::to_string),
+        daemons: app.daemons.platforms().collect(),
+        administered: caller.admin().ok().map(|_| Administered {
+            roles_follow_oidc: oidc.is_some_and(|oidc| oidc.decides_roles()),
+        }),
+    });
+    Json(About {
+        sign_in: Methods {
+            oidc: oidc.is_some(),
+            password: app.accounts.offers_passwords(),
+        },
+        build: app.web.build(),
+        held,
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Credentials {
@@ -100,7 +188,7 @@ struct Credentials {
 struct SignedInAs {
     /// What a client that keeps no cookies sends as `Authorization: Bearer`.
     token: String,
-    account: Account,
+    account: AccountRecord,
 }
 
 async fn sign_in(
@@ -114,7 +202,7 @@ async fn sign_in(
         SET_COOKIE,
         Cookie::SignIn.set(&app.public_url, Some(&token)),
     )];
-    let token = token.reveal();
+    let (token, account) = (token.reveal(), account.record());
     Ok((cookie, Json(SignedInAs { token, account })))
 }
 
@@ -128,8 +216,8 @@ async fn sign_out(
     Ok((StatusCode::NO_CONTENT, cookie))
 }
 
-async fn own_account(SignedIn(caller): SignedIn) -> Json<Account> {
-    Json(caller.account)
+async fn own_account(SignedIn(caller): SignedIn) -> Json<AccountRecord> {
+    Json(caller.account.record())
 }
 
 #[derive(Deserialize)]
@@ -166,8 +254,12 @@ async fn end_sign_in(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn accounts(State(app): State<App>, Admin(_): Admin) -> Result<Json<Vec<Account>>, Error> {
-    Ok(Json(app.accounts.list().await?))
+async fn accounts(
+    State(app): State<App>,
+    Admin(_): Admin,
+) -> Result<Json<Vec<AccountRecord>>, Error> {
+    let accounts = app.accounts.list().await?;
+    Ok(Json(accounts.iter().map(Account::record).collect()))
 }
 
 #[derive(Deserialize)]
@@ -183,9 +275,9 @@ async fn create_account(
     State(app): State<App>,
     Admin(leave): Admin,
     Body(new): Body<NewAccount>,
-) -> Result<(StatusCode, Json<Account>), Error> {
+) -> Result<(StatusCode, Json<AccountRecord>), Error> {
     let created = app.accounts.create(leave, new.name, new.role, new.password);
-    Ok((StatusCode::CREATED, Json(created.await?)))
+    Ok((StatusCode::CREATED, Json(created.await?.record())))
 }
 
 async fn delete_account(
@@ -208,8 +300,9 @@ async fn set_role(
     Admin(leave): Admin,
     Named(name): Named<AccountName>,
     Body(new): Body<NewRole>,
-) -> Result<Json<Account>, Error> {
-    Ok(Json(app.accounts.set_role(leave, name, new.role).await?))
+) -> Result<Json<AccountRecord>, Error> {
+    let account = app.accounts.set_role(leave, name, new.role).await?;
+    Ok(Json(account.record()))
 }
 
 #[derive(Deserialize)]

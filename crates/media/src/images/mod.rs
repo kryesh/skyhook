@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, Serializer};
 
 use super::MAX_IMAGE_BYTES;
-use skyhook_base::{bounded::Bounded, enums::NamedEnum};
+use skyhook_base::{bounded::Bounded, enums::NamedEnum, files::ImageSignature};
 
 mod decoding;
 
@@ -38,18 +38,16 @@ pub enum ImageFormat {
 }
 
 impl ImageFormat {
-    /// The most leading bytes [`ImageFormat::sniff`] reads: a WebP's RIFF header.
-    pub(crate) const SIGNATURE_BYTES: usize = 12;
+    pub(crate) const SIGNATURE_BYTES: usize = ImageSignature::BYTES;
 
     /// The supported format the bytes' signature names; the rest is not inspected.
     pub fn sniff(bytes: &[u8]) -> Option<Self> {
-        match image::guess_format(bytes).ok()? {
-            image::ImageFormat::Png => Some(Self::Png),
-            image::ImageFormat::Jpeg => Some(Self::Jpeg),
-            image::ImageFormat::Gif => Some(Self::Gif),
-            image::ImageFormat::WebP => Some(Self::WebP),
-            _ => None,
-        }
+        Some(match ImageSignature::sniff(bytes)? {
+            ImageSignature::Png => Self::Png,
+            ImageSignature::Jpeg => Self::Jpeg,
+            ImageSignature::Gif => Self::Gif,
+            ImageSignature::WebP => Self::WebP,
+        })
     }
 
     const fn codec(self) -> image::ImageFormat {

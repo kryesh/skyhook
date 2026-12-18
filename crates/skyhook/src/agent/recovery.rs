@@ -2,10 +2,10 @@
 //! that may end a turn.
 
 use super::{HarnessError, SessionRuntime, TurnContext};
+use crate::session::{CoreState, Key, Wait};
 use skyhook_display::identity::AgentId;
 use skyhook_display::provider::protocol::Usage;
-use skyhook_display::session::AttemptFailure;
-use skyhook_display::session::SessionEvent;
+use skyhook_display::session::{AttemptFailure, AttemptRef, SessionEvent};
 
 /// The fallback delay before a first retry, doubled per failure up to the cap.
 const BACKOFF_BASE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -24,33 +24,44 @@ fn recovery_delay(
     })
 }
 
-/// How an attempt ended without a response.
-pub(super) enum AttemptEnd {
-    Interrupted,
-    Failed(AttemptFailure),
+/// One provider attempt and its last valid cumulative usage. The two stay
+/// together even when the owner drops the turn while its stream is pending.
+pub(super) struct Attempt {
+    pub(super) id: AttemptRef,
+    pub(super) usage: Usage,
 }
 
-/// The journal records of a failure that may end its turn, or a refusal of
-/// what the turn took, which has none: it is the turn's failure itself,
-/// journaled even when an interrupt overtook it. One that ends the turn commits
-/// in `end_turn`'s plan, right ahead of the turn's end; one the turn recovers
-/// from commits on its own.
+impl Attempt {
+    pub(super) fn interrupted(self) -> FailureRecord {
+        let outcome = SessionEvent::ModelAttemptInterrupted(self.id);
+        FailureRecord::Journaled(self.events(outcome).collect())
+    }
+
+    pub(super) fn failed(self, failure: AttemptFailure) -> FailureRecord {
+        let outcome = SessionEvent::ModelFailed {
+            attempt: self.id,
+            failure,
+        };
+        FailureRecord::Journaled(self.events(outcome).collect())
+    }
+
+    /// An attempt's usage commits with its outcome.
+    pub(super) fn events(self, outcome: SessionEvent) -> impl Iterator<Item = SessionEvent> {
+        SessionEvent::usage(self.id.request, self.usage)
+            .into_iter()
+            .chain([outcome])
+    }
+}
+
+/// Records of a failure or interruption, committed on their own or with the
+/// turn's end in `end_turn`. A refusal of what the turn took has none: it is
+/// the turn's failure itself, journaled even when an interrupt overtook it.
 pub(super) enum FailureRecord {
     Journaled(Vec<SessionEvent>),
     Refused,
 }
 
 impl FailureRecord {
-    /// `attempt` failed for good, having reported `usage`.
-    pub(super) fn attempt(
-        attempt: skyhook_display::session::AttemptRef,
-        usage: Usage,
-        failure: skyhook_display::session::Failure,
-    ) -> Self {
-        let failed = AttemptEnd::Failed(AttemptFailure::Final(failure));
-        Self::Journaled(attempt_events(attempt, usage, failed))
-    }
-
     pub(super) fn compaction(
         failure: skyhook_display::session::CompactionFailure,
         error: skyhook_display::session::CompactionFault,
@@ -98,40 +109,56 @@ impl TurnError {
     }
 }
 
-/// An attempt's observed usage and how it ended, which commit together so a
-/// crash never separates them.
-fn attempt_events(
-    attempt: skyhook_display::session::AttemptRef,
-    usage: Usage,
-    end: AttemptEnd,
-) -> Vec<SessionEvent> {
-    let outcome = match end {
-        AttemptEnd::Interrupted => SessionEvent::ModelAttemptInterrupted(attempt),
-        AttemptEnd::Failed(failure) => SessionEvent::ModelFailed { attempt, failure },
+/// Only work the next request boundary can take displaces a retry. A choice
+/// already in force, edited rows and automatic job deliveries do not.
+pub(super) fn steering(state: &CoreState, agent: &AgentId) -> bool {
+    if state.agents.queued(agent) {
+        return true;
+    }
+    let Some(choice) = state.agents.get(agent).and_then(|facts| facts.chosen()) else {
+        return false;
     };
-    (SessionEvent::usage(attempt.request, usage).into_iter())
-        .chain([outcome])
-        .collect()
+    state
+        .contracts
+        .get(agent)
+        .is_some_and(|contract| contract.choice() != *choice)
 }
 
 impl SessionRuntime {
+    /// Wake early for explicit steering. The attempt start checks again in the
+    /// core, including when the deadline won the race or was already past.
+    pub(super) async fn backoff(
+        &self,
+        turn: &TurnContext<'_>,
+        retry: tokio::time::Sleep,
+    ) -> Result<(), HarnessError> {
+        let agent = turn.agent.clone();
+        let input = Wait::on([Key::Agent(agent.clone())], move |state| {
+            steering(state, &agent).then_some(())
+        });
+        tokio::select! {
+            biased;
+            () = turn.cancellation.cancelled() => Err(HarnessError::Interrupted),
+            () = retry => Ok(()),
+            ready = self.store.until(input) => ready.map_err(Into::into),
+        }
+    }
+
     /// Journal a transient failure of an attempt and back off before the caller
     /// retries its frozen request (`None`). A permanent error is handed back with
     /// its record, unjournaled: the caller decides whether it ends the turn.
-    /// Recovery continues until success or cancellation.
     ///
-    /// `attempt` is the audit attempt of the logical response and the count of
-    /// transient failures of the frozen request, which alone drives the backoff.
+    /// Only the count of transient failures of the frozen request drives the backoff.
     pub(super) async fn recover_model_failure(
         &self,
         turn: &TurnContext<'_>,
-        (attempt, transient): (skyhook_display::session::AttemptRef, &mut u64),
-        usage: Usage,
+        attempt: Attempt,
+        transient: &mut u64,
         error: skyhook_display::provider::ProviderError,
     ) -> Result<Option<(skyhook_display::provider::ProviderError, FailureRecord)>, HarnessError>
     {
         if !error.is_retryable() {
-            let record = FailureRecord::attempt(attempt, usage, (&error).into());
+            let record = attempt.failed(AttemptFailure::Final((&error).into()));
             return Ok(Some((error, record)));
         }
         *transient = transient.saturating_add(1);
@@ -143,29 +170,13 @@ impl SessionRuntime {
             kind: error.kind(),
             delay: delay.into(),
         };
-        (self.record_attempt(turn.agent, attempt, usage, AttemptEnd::Failed(retrying))).await?;
-        tokio::select! {
-            biased;
-            () = turn.cancellation.cancelled() => Err(HarnessError::Interrupted),
-            () = retry => Ok(None),
-        }
+        self.record_failure(turn.agent, attempt.failed(retrying))
+            .await?;
+        self.backoff(turn, retry).await?;
+        Ok(None)
     }
 
-    /// Journal how an attempt ended together with its observed usage.
-    pub(super) async fn record_attempt(
-        &self,
-        agent: &AgentId,
-        attempt: skyhook_display::session::AttemptRef,
-        usage: Usage,
-        end: AttemptEnd,
-    ) -> Result<(), HarnessError> {
-        let events = attempt_events(attempt, usage, end).into_iter();
-        let events = events.map(|event| (agent.clone(), event)).collect();
-        self.store.append_all(events).await?;
-        Ok(())
-    }
-
-    /// Journal the record of a failure its turn recovers from.
+    /// Journal a failure or interruption that settles before its turn ends.
     pub(super) async fn record_failure(
         &self,
         agent: &AgentId,
@@ -182,70 +193,31 @@ impl SessionRuntime {
 mod tests {
     //! Exercise provider-neutral recovery through the real agent loop and durable journal.
 
-    use crate::tests::new_id;
     use std::assert_matches;
     use std::sync::{Arc, atomic::Ordering};
 
+    use crate::agent::queue::tests::{enqueue_batch, queued, unsupported, until_held};
     use crate::agent::tests::*;
     use std::time::Duration;
 
     use super::*;
-    use crate::agent::tests::{
-        Requests, Script, Sent, SentPart, Served, Step, bounded, count, delta, enqueue_prompts,
-        ephemeral_session, events, input, journaled_usage, model_ref, next_recovery, recoverable,
-        rendered, response, retrying, send, spawn_prompt, spawned_child, summary_json, test_config,
-        test_harness, tool_call, until_queued, usage,
-    };
     use crate::session::{Schema, tests::host};
-    use skyhook_display::provider::{
-        ProviderError, ProviderErrorKind,
-        protocol::{AssistantItem, ContextId, ResponseEvent},
-    };
-    use skyhook_display::session::{ModelPurpose, RequestSeq};
+    use skyhook_display::provider::ProviderErrorKind;
+    use skyhook_display::session::{ModelPurpose, Page, RequestPhase, RequestSeq};
 
     /// A context overflow at invocation, or after streaming text as a Messages stop does.
     fn overflow(streaming: bool) -> Step {
         let error = ProviderErrorKind::ContextWindowExceeded.error("scripted context overflow");
         if streaming {
-            let mut events = partial(&[AssistantItem::text("cut", 0, "DO NOT COMMIT")]);
-            events.push(Err(error));
-            Step::stream(events)
+            let text = delta("cut", ItemKind::Text, "DO NOT COMMIT");
+            Step::stream(vec![Ok(text), Err(error)])
         } else {
             Step::fail(error)
         }
     }
 
-    fn success(items: Vec<AssistantItem>) -> Step {
-        Step::stream(response(items).into_iter().map(Ok).collect())
-    }
-
     fn answer(text: &str) -> Step {
-        success(vec![AssistantItem::text("answer", 0, text)])
-    }
-
-    fn write_call(id: &str, path: &str) -> AssistantItem {
-        tool_call(0, id, "write", json!({"path":path, "content":id}))
-    }
-
-    fn write_step(id: &str, path: &str) -> Step {
-        success(vec![write_call(id, path)])
-    }
-
-    /// Provisional deltas for `items`, as a stream that fails before its end shows.
-    fn partial(items: &[AssistantItem]) -> Vec<Result<ResponseEvent, ProviderError>> {
-        items
-            .iter()
-            .map(|item| {
-                let text = match item {
-                    AssistantItem::Text { .. } => item.text_content().unwrap(),
-                    AssistantItem::Reasoning { .. } => crate::tests::reasoning_text(item).unwrap(),
-                    AssistantItem::ToolCall { call, .. } => {
-                        serde_json::Value::Object(call.arguments().clone()).to_string()
-                    }
-                };
-                Ok(delta(item.id().as_str(), item.kind(), &text))
-            })
-            .collect()
+        Step::new(crate::agent::tests::answer(text))
     }
 
     struct Fixture {
@@ -259,10 +231,9 @@ mod tests {
             let workspace = tempfile::tempdir().unwrap();
             // One shared script: a retry must not reopen agents or replay tools.
             let script = Script::new(steps, &Requests::default());
-            let provider = script.clone();
             let sessions = workspace.path().join("sessions");
-            let config = test_config(workspace.path(), &sessions, provider, true);
-            let session = ephemeral_session(&Harness::new(config).await.unwrap()).await;
+            let config = test_config(workspace.path(), &sessions, script.clone(), true);
+            let session = open_session(&Harness::new(config).await.unwrap()).await;
             Self {
                 workspace,
                 session,
@@ -298,33 +269,19 @@ mod tests {
 
     /// Every retried failure as (request, next attempt, delay, error).
     fn recoveries(records: &[Arc<EventRecord>]) -> Vec<(RequestSeq, u64, u64, Failure)> {
-        records
-            .iter()
-            .filter_map(|record| match &record.event {
-                SessionEvent::ModelFailed {
-                    attempt,
-                    failure: failure @ AttemptFailure::Retrying { delay, .. },
-                } => Some((
-                    attempt.request,
-                    attempt.attempt + 1,
-                    delay.millis(),
-                    failure.failure(),
-                )),
-                _ => None,
-            })
-            .collect()
+        events!(records, SessionEvent::ModelFailed {
+            attempt,
+            failure: failure @ AttemptFailure::Retrying { delay, .. },
+        } => (attempt.request, attempt.attempt + 1, delay.millis(), failure.failure()))
     }
 
-    fn assert_schedule(records: &[Arc<EventRecord>], expected_attempts: &[u64]) {
+    fn assert_schedule(records: &[Arc<EventRecord>], expected: &[(u64, u64)]) {
         let scheduled = recoveries(records);
-        let attempts = scheduled.iter().map(|entry| entry.1).collect::<Vec<_>>();
-        assert_eq!(attempts, expected_attempts);
-        let mut transient_attempts = std::collections::HashMap::<RequestSeq, u64>::new();
-        for (request, _attempt, delay, error) in scheduled {
-            let transient = transient_attempts.entry(request).or_default();
-            *transient += 1;
-            let expected = recovery_delay(&recoverable(), *transient).as_millis() as u64;
-            assert_eq!(delay, expected);
+        assert_eq!(scheduled.len(), expected.len());
+        for ((request, next, delay, error), &(attempt, seconds)) in
+            scheduled.into_iter().zip(expected)
+        {
+            assert_eq!((next, delay), (attempt, seconds * 1000));
             assert_eq!(error, Failure::from(&recoverable()));
             let requested = crate::session::tests::record_at(records, request.into()).unwrap();
             let purpose = crate::session::tests::request_purpose(records, requested);
@@ -335,11 +292,11 @@ mod tests {
     #[test]
     fn fallback_backoff_caps_without_overflow_and_server_hint_overrides_it() {
         let mut error = recoverable();
-        let attempts = [0, 1, 2, 3, 4, 5, 6, 7, 256, u64::MAX];
-        let seconds = [1, 1, 2, 4, 8, 16, 30, 30, 30, 30];
-        for (attempt, seconds) in attempts.into_iter().zip(seconds) {
-            let expected = Duration::from_secs(seconds);
+        let mut expected = Duration::from_secs(1);
+        assert_eq!(recovery_delay(&error, 0), expected);
+        for attempt in (1..=64).chain([u64::MAX]) {
             assert_eq!(recovery_delay(&error, attempt), expected);
+            expected = (expected * 2).min(Duration::from_secs(30));
         }
         for hint in [0, 1234, 90_000].map(Duration::from_millis) {
             error = ProviderErrorKind::Unavailable
@@ -360,11 +317,11 @@ mod tests {
             file: Some(fixture.workspace.path().join("evidence.png")),
             image: crate::tests::png(b"request image fixture").await,
         };
-        let (images, options) = ([image], Selection::default());
         let started = tokio::time::Instant::now();
-        let prompt = fixture
-            .session
-            .prompt_with_options("continue", &images, options);
+        let prompt =
+            fixture
+                .session
+                .prompt_with_options("continue", vec![image], Selection::default());
         let answer = retrying(&fixture.session, prompt).await;
         assert_eq!(answer.unwrap(), "recovered");
         // A server hint above the fallback cap is honored and journaled.
@@ -393,43 +350,71 @@ mod tests {
         fixture.session.shutdown().await.unwrap();
     }
 
+    /// Fail at startup and after each prefix of a stream, including complete tool
+    /// arguments. Only usage survives a failed attempt. After the accepted write,
+    /// retries must keep its result and restart the attempt counter and backoff.
     #[tokio::test]
-    async fn failed_partial_text_and_complete_tool_block_are_discarded_before_retry() {
-        let observed_usage = usage(71, 13, 5);
-        let mut partial = vec![Ok(ResponseEvent::Usage(observed_usage))];
+    async fn retries_either_side_of_a_tool_preserve_only_committed_work() {
+        let observed = usage(71, 13, 5);
         let discarded = json!({"path":"must-not-exist", "content":"bad"});
-        let items = [
-            AssistantItem::text("partial", 0, "DO NOT COMMIT"),
-            tool_call(1, "discarded", "write", discarded),
+        let stream = [
+            ResponseEvent::Usage(observed),
+            delta("partial", ItemKind::Text, "DO NOT COMMIT"),
+            delta("discarded", ItemKind::ToolCall, &discarded.to_string()),
         ];
-        partial.extend(self::partial(&items));
-        partial.push(Err(recoverable()));
-        let committed = write_step("committed", "successful-tool");
-        let fixture = Fixture::new([Step::stream(partial), committed, answer("done")]).await;
+        let failures = (1..=stream.len()).map(|end| {
+            let mut prefix = stream[..end].iter().cloned().map(Ok).collect::<Vec<_>>();
+            prefix.push(Err(recoverable()));
+            Step::stream(prefix)
+        });
+        let write = json!({"path":"successful-tool", "content":"committed"});
+        let write = Step::new(response(vec![tool_call(0, "write", "write", write)]));
+        let steps = [Step::fail(recoverable())].into_iter().chain(failures);
+        let fixture = Fixture::new(steps.chain([
+            write,
+            Step::fail(recoverable()),
+            Step::fail(recoverable()),
+            answer("done"),
+        ]))
+        .await;
         assert_eq!(fixture.prompt("write once").await, "done");
         let workspace = fixture.workspace.path();
         assert!(!workspace.join("must-not-exist").exists());
         let written = std::fs::read_to_string(workspace.join("successful-tool")).unwrap();
         assert_eq!(written, "committed");
-        let records = fixture.records();
-        let failed_request = recoveries(&records)[0].0;
-        let failed_usage = events!(&records, SessionEvent::Usage { request, usage } if *request == failed_request => *usage);
-        // The failed attempt's usage is recorded once; the retry reported none.
-        assert_eq!(failed_usage, [observed_usage]);
-        assert_eq!(journaled_usage(&fixture.session).await, observed_usage);
-        let jobs = count!(&records, SessionEvent::JobCreated { .. });
-        assert_eq!(jobs, 1, "only the successful attempt may execute tools");
         let (history, _) = fixture.history().await;
-        assert!(!history.contains("DO NOT COMMIT") && !history.contains("discarded"));
-        let requests = fixture.requests();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0], requests[1]);
-        assert!(
-            requests[2]
-                .messages()
-                .any(|message| matches!(message, Sent::Tool(_)))
+        for marker in ["DO NOT COMMIT", "discarded", "must-not-exist"] {
+            assert!(!history.contains(marker), "{history}");
+        }
+        let records = fixture.records();
+        assert_eq!(count!(&records, SessionEvent::JobCreated { .. }), 1);
+        assert_schedule(&records, &[(2, 1), (3, 2), (4, 4), (5, 8), (2, 1), (3, 2)]);
+        let reported =
+            events!(&records, SessionEvent::Usage { request, usage } => (*request, *usage));
+        let started = events!(&records, SessionEvent::ModelAttemptStarted(attempt) => *attempt);
+        assert_eq!(reported, [(started[0].request, observed); 3]);
+        assert_eq!(
+            journaled_usage(&fixture.session).await,
+            usage(3 * 71, 3 * 13, 3 * 5)
         );
-        assert_schedule(&records, &[2]);
+
+        assert_eq!(count!(&records, SessionEvent::ModelRequested { .. }), 2);
+        let requests = fixture.requests();
+        assert_eq!(requests.len(), 8);
+        assert_eq!(started.len(), requests.len());
+        let store = fixture.session.store();
+        for (range, tools) in [(0..5, 0), (5..8, 1)] {
+            let first = range.start;
+            let request = started[first].request;
+            let (_, replayed) = store.reconstruct_model_request(request).await.unwrap();
+            let results = replayed.messages().filter(|m| matches!(m, Sent::Tool(_)));
+            assert_eq!(results.count(), tools);
+            for (attempt, i) in (1..).zip(range) {
+                assert_eq!(started[i], AttemptRef { request, attempt });
+                assert_eq!(requests[i].request, replayed);
+                assert_eq!(requests[i].context_id, requests[first].context_id);
+            }
+        }
         fixture.session.shutdown().await.unwrap();
     }
 
@@ -475,58 +460,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn successful_tool_results_survive_recovery_and_connection_budget_resets() {
-        let fixture = Fixture::new([
-            Step::fail(recoverable()),
-            Step::fail(recoverable()),
-            write_step("prior-tool", "prior-tool"),
-            Step::fail(recoverable()),
-            Step::fail(recoverable()),
-            answer("done"),
-        ])
-        .await;
-        assert_eq!(fixture.prompt("write and finish").await, "done");
-        let requests = fixture.requests();
-        assert_eq!(requests.len(), 6);
-        assert!(requests[..3].array_windows().all(|[a, b]| a == b));
-        assert!(requests[3..].array_windows().all(|[a, b]| a == b));
-        assert_ne!(requests[2], requests[3]);
-        for request in &requests[3..] {
-            let tool = |message: &&Sent| matches!(message, Sent::Tool(_));
-            assert_eq!(request.messages().filter(tool).count(), 1);
-        }
-        let records = fixture.records();
-        assert_eq!(count!(&records, SessionEvent::JobCreated { .. }), 1);
-        let written = std::fs::read_to_string(fixture.workspace.path().join("prior-tool"));
-        assert_eq!(written.unwrap(), "prior-tool");
-        // One frozen request per response, whose attempts are numbered from one.
-        let requested = events!(&records, SessionEvent::ModelRequested { .. } => ());
-        assert_eq!(requested.len(), 2);
-        let started = events!(&records, SessionEvent::ModelAttemptStarted(attempt) => *attempt);
-        let numbered = started.iter().map(|attempt| attempt.attempt);
-        assert_eq!(numbered.collect::<Vec<_>>(), [1, 2, 3, 1, 2, 3]);
-        assert!(
-            started[..3]
-                .iter()
-                .all(|attempt| attempt.request == started[0].request)
-        );
-        assert!(
-            started[3..]
-                .iter()
-                .all(|attempt| attempt.request == started[3].request)
-        );
-        assert_schedule(&records, &[2, 3, 2, 3]);
-        fixture.session.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn interrupt_during_backoff_prevents_the_next_invocation() {
         // The failure backs off for longer than any test runs.
-        let hour = Some(Duration::from_secs(3600));
-        let failure = ProviderErrorKind::Unavailable
-            .error("down")
-            .with_retry_after(hour);
-        let fixture = Fixture::new([Step::fail(failure), answer("must not run")]).await;
+        let fixture = Fixture::new([Step::fail(unavailable()), answer("must not run")]).await;
         let mut events = fixture.session.runtime.store.observe().updates;
         let prompt = spawn_prompt(&fixture.session, "recover then cancel");
         let retrying = next_recovery(&mut events).await;
@@ -585,53 +521,157 @@ mod tests {
         fixture.session.shutdown().await.unwrap();
     }
 
+    fn unavailable() -> skyhook_display::provider::ProviderError {
+        ProviderErrorKind::Unavailable
+            .error("down")
+            .with_retry_after(Some(Duration::from_secs(3600)))
+    }
+
     #[tokio::test]
-    async fn queued_input_is_deferred_until_the_frozen_request_recovers() {
-        let backoff = Duration::from_secs(3600);
-        let failure = ProviderErrorKind::Unavailable.error("down");
-        let failure = Step::fail(failure.with_retry_after(Some(backoff)));
-        let fixture = Fixture::new([failure, answer("first"), answer("queued")]).await;
+    async fn queued_correction_interrupts_backoff_without_replaying_committed_work() {
+        let write = json!({"path":"successful-tool", "content":"committed"});
+        let write = Step::new(response(vec![tool_call(0, "write", "write", write)]));
+        let observed = usage(17, 3, 1);
+        let failure = Step::stream(vec![
+            Ok(ResponseEvent::Usage(observed)),
+            Ok(delta("discarded", ItemKind::Text, "stale answer")),
+            Err(unavailable()),
+        ]);
+        let fixture = Fixture::new([write, failure, answer("corrected")]).await;
         let mut events = fixture.session.runtime.store.observe().updates;
-        let turn = spawn_prompt(&fixture.session, "initial input");
+        let turn = spawn_prompt(&fixture.session, "write once");
         next_recovery(&mut events).await;
-        let prompt = QueuedPrompt {
-            text: "queued input".into(),
-            ..Default::default()
-        };
-        // The queued input reaches the inbox during backoff.
-        bounded(enqueue_prompts(&fixture.session, vec![prompt]))
+        enqueue_batch(&fixture.session, vec![queued("correction", vec![], None)]).await;
+        assert_eq!(bounded(turn).await.unwrap().unwrap(), "corrected");
+        let records = fixture.records();
+        assert_eq!(count!(&records, SessionEvent::JobCreated { .. }), 1);
+        assert_eq!(journaled_usage(&fixture.session).await, observed);
+        let started = events!(&records, SessionEvent::ModelAttemptStarted(attempt) => *attempt);
+        assert_eq!(started.len(), 3);
+        assert_ne!(started[1].request, started[2].request);
+        assert_eq!(started[2].attempt, 1);
+        let store = fixture.session.store();
+        let (rows, _) = store
+            .requests(&fixture.session.root, Page::First.into(), 3)
             .await
             .unwrap();
-        until_queued(&fixture.session, &fixture.session.root).await;
-        assert_eq!(fixture.requests().len(), 1);
-        let (history, _) = fixture.history().await;
-        assert!(!history.contains("queued input"));
-        crate::tests::elapse(backoff).await;
-        bounded(turn).await.unwrap().unwrap();
+        let (_, old) = rows
+            .iter()
+            .find(|(seq, _)| *seq == started[1].request)
+            .unwrap();
+        assert_matches!(
+            old.phase,
+            RequestPhase::Interrupted {
+                attempt: Some(1),
+                ..
+            }
+        );
+        assert_eq!(old.usage, observed);
         let requests = fixture.requests();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0], requests[1]);
-        let queued = |index: usize| serde_json::to_string(&requests[index].request).unwrap();
-        assert!(queued(2).contains("queued input") && !queued(1).contains("queued input"));
+        for i in [1, 2] {
+            let replayed = store.reconstruct_model_request(started[i].request);
+            let (_, replayed) = replayed.await.unwrap();
+            assert_eq!(requests[i].request, replayed);
+            let results = replayed.messages().filter(|m| matches!(m, Sent::Tool(_)));
+            assert_eq!(results.count(), 1);
+            let history = rendered(&replayed);
+            assert_eq!(history.matches("correction").count(), i - 1);
+            assert!(!history.contains("stale answer"));
+        }
+        fixture.session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_correction_holds_input_and_settles_the_retry() {
+        let (_workspace, _, session) = stepped_session([Step::fail(unavailable())]).await;
+        let mut events = session.store().observe().updates;
+        let turn = spawn_prompt(&session, "initial");
+        next_recovery(&mut events).await;
+        let image = queued("correction", vec![unsupported().await], None);
+        enqueue_batch(&session, vec![image]).await;
+        assert_matches!(
+            bounded(turn).await.unwrap(),
+            Err(HarnessError::ImagesUnsupported(_))
+        );
+        until_held(&session, &["correction"]).await;
+        let (rows, _) = session
+            .store()
+            .requests(&session.root, Page::First.into(), 1)
+            .await
+            .unwrap();
+        assert_matches!(
+            rows[0].1.phase,
+            RequestPhase::Interrupted {
+                attempt: Some(1),
+                ..
+            }
+        );
+        shutdown_session(session).await;
+    }
+
+    #[tokio::test]
+    async fn model_switch_steers_an_empty_response_retry() {
+        let workspace = tempfile::tempdir().unwrap();
+        let empty = Step::new(response(Vec::new())).gated();
+        let steps = [empty, answer("done")];
+        let script = Script::new(steps, &Requests::default());
+        let other = ("other", crate::tests::profile("other", false));
+        let config = serving(workspace.path(), script.clone(), [other]);
+        let session = open_session(&Harness::new(config).await.unwrap()).await;
+        let mut events = session.runtime.store.observe().updates;
+        let turn = spawn_prompt(&session, "initial");
+        script.request(0).await;
+        // Already waiting as the stream ends. The attempt still settles normally.
+        bounded(session.activate_on(&model_choice("other")))
+            .await
+            .unwrap();
+        script.release(0);
+        next_recovery(&mut events).await;
+        assert_eq!(script.request(1).await.model.as_str(), "other");
+        assert_eq!(bounded(turn).await.unwrap().unwrap(), "done");
+        let records = session.store().records();
+        assert_eq!(count!(&records, SessionEvent::ModelChanged { .. }), 1);
+        assert_eq!(assistant_commits(&records), 1);
+        shutdown_session(session).await;
+    }
+
+    #[tokio::test]
+    async fn correction_during_summary_backoff_keeps_the_overflow() {
+        let fixture = Fixture::new([
+            overflow(false),
+            Step::fail(unavailable()),
+            answer(&summary_json().to_string()),
+            answer("done"),
+        ])
+        .await;
+        let mut events = fixture.session.runtime.store.observe().updates;
+        let turn = spawn_prompt(&fixture.session, "initial");
+        next_recovery(&mut events).await;
+        enqueue_batch(
+            &fixture.session,
+            vec![queued("new direction", vec![], None)],
+        )
+        .await;
+        let next = fixture.script.request(2).await;
+        assert!(next.response_schema.is_some());
+        assert!(rendered(&next).contains("new direction"));
+        assert_eq!(bounded(turn).await.unwrap().unwrap(), "done");
+        assert_eq!(
+            count!(&fixture.records(), SessionEvent::Compaction { .. }),
+            1
+        );
         fixture.session.shutdown().await.unwrap();
     }
 
     #[tokio::test]
     async fn transient_retries_do_not_exhaust_context_compaction_budget() {
-        let mut summary = summary_json();
-        summary["objective"] = json!("preserve context ".repeat(100));
         let fixture = Fixture::new((0..4).map(|_| Step::fail(recoverable())).chain([
             overflow(false),
-            answer(&summary.to_string()),
+            answer(&summary_json().to_string()),
             Step::fail(recoverable()),
             answer("recovered after compaction"),
         ]))
         .await;
-        // Exceed the 8,000-token verbatim tail so old work is summarized, not retained.
-        let history = "original context ".repeat(5000);
-        let history = Message::Assistant(vec![AssistantItem::text("history", 0, history)]);
-        let root = &fixture.session.root;
-        fixture.session.runtime.commit(root, history).await.unwrap();
         let answer = fixture.prompt("continue").await;
         assert_eq!(answer, "recovered after compaction");
         // Summarization and retries keep the agent's context.
@@ -651,10 +691,56 @@ mod tests {
         assert_eq!(requests[6], requests[7]);
         assert_eq!(fixture.script.remaining(), 0);
         let records = fixture.records();
-        assert_schedule(&records, &[2, 3, 4, 5, 7]);
+        assert_schedule(&records, &[(2, 1), (3, 2), (4, 4), (5, 8), (7, 1)]);
         assert_eq!(count!(&records, SessionEvent::Compaction { .. }), 1);
         assert_eq!(count!(&records, SessionEvent::JobCreated { .. }), 0);
         fixture.session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_switch_at_the_boundary_clears_an_overflow() {
+        for (model, selected_mode, compact) in [
+            (None, None, true),
+            (Some("test"), None, true),
+            (Some("other"), None, false),
+            (None, Some("review"), false),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let summary = compact.then(|| answer(&summary_json().to_string()));
+            let steps = [overflow(false).gated()]
+                .into_iter()
+                .chain(summary)
+                .chain([answer("done")]);
+            let script = Script::new(steps, &Requests::default());
+            let other = ("other", crate::tests::profile("other", false));
+            let mut config = serving(workspace.path(), script.clone(), [other]);
+            config
+                .modes
+                .modes
+                .insert(mode_name("review"), mode(&[Capability::Read], None));
+            let session = open_session(&Harness::new(config).await.unwrap()).await;
+            let turn = spawn_prompt(&session, "initial");
+            script.request(0).await;
+            let queued = Queued {
+                text: "joined at overflow".into(),
+                choice: model.map(model_choice),
+                mode: selected_mode.map(mode_name),
+                ..Default::default()
+            };
+            enqueue_batch(&session, vec![queued]).await;
+            until_queued(&session, &session.root).await;
+            script.release(0);
+            let next = script.request(1).await;
+            assert_eq!(next.model.as_str(), model.unwrap_or("test"));
+            assert_eq!(
+                next.response_schema.is_some(),
+                compact,
+                "{model:?} {selected_mode:?}"
+            );
+            assert!(rendered(&next).contains("joined at overflow"));
+            assert_eq!(bounded(turn).await.unwrap().unwrap(), "done");
+            shutdown_session(session).await;
+        }
     }
 
     #[tokio::test]
@@ -703,18 +789,15 @@ mod tests {
     #[tokio::test]
     async fn failed_provider_call_is_journaled_before_invocation() {
         let steps = [Step::fail(ProviderErrorKind::Protocol.error("refused")).gated()];
-        let requests = Requests::default();
-        let provider = Script::new(steps, &requests);
-        let workspace = tempfile::tempdir().unwrap();
-        let sessions = workspace.path().join("sessions");
-        let harness = test_harness(workspace.path(), &sessions, provider.clone()).await;
-        let session = harness.new_session(new_id()).await.unwrap();
-        let prompt = spawn_prompt(&session, "test failure");
-        let request = provider.request(0).await;
+        let fixture = Fixture::new(steps).await;
+        let sessions = fixture.workspace.path().join("sessions");
+        let session = &fixture.session;
+        let prompt = spawn_prompt(session, "test failure");
+        let request = fixture.script.request(0).await;
         let records =
             SessionStore::read_records(&sessions, session.id(), &host(), Schema::JOURNAL).await;
         let records = records.unwrap();
-        let SessionEvent::ModelAttemptStarted(skyhook_display::session::AttemptRef {
+        let SessionEvent::ModelAttemptStarted(AttemptRef {
             request: sequence,
             attempt: 1,
         }) = records.last().unwrap().event
@@ -723,12 +806,9 @@ mod tests {
         };
         let reconstructed = session.runtime.store.reconstruct_model_request(sequence);
         assert_eq!(reconstructed.await.unwrap(), (model_ref("test"), request));
-        provider.release(0);
-        let protocol = |result: Result<String, HarnessError>| {
-            matches!(result, Err(HarnessError::Provider(error))
-                if error.kind() == ProviderErrorKind::Protocol)
-        };
-        assert!(protocol(bounded(prompt).await.unwrap()));
+        fixture.script.release(0);
+        assert_matches!(bounded(prompt).await.unwrap(), Err(HarnessError::Provider(error))
+            if error.kind() == ProviderErrorKind::Protocol);
         session.shutdown().await.unwrap();
     }
 }

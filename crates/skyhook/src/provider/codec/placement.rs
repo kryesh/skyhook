@@ -7,7 +7,7 @@ use reqwest::header::HeaderName;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use skyhook_base::{
-    decode::{Context, Decode, Node},
+    decode::{Choice, Context, Decode, Node, Reach, Shape},
     enums::NamedEnum,
 };
 
@@ -34,6 +34,10 @@ impl Decode for BodyPath {
     fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
         let path = String::decode(node, cx)?;
         Self::new(path).map_err(|error| cx.error(node, error)).ok()
+    }
+
+    fn describe(_: Reach) -> Shape {
+        Shape::Text
     }
 }
 
@@ -148,6 +152,13 @@ impl Decode for CacheKey {
         };
         skyhook_base::decode::variant(node, cx, &["header", "body"], decode)
     }
+
+    fn describe(reach: Reach) -> Shape {
+        Shape::OneOf(vec![
+            Choice::new("header", "Header", Shape::Text),
+            Choice::new("body", "Body path", BodyPath::describe(reach)),
+        ])
+    }
 }
 
 /// Where the context identity travels: cache affinity, and user isolation on
@@ -236,13 +247,20 @@ pub(crate) fn push_history<T, L: PartialEq>(
     mut mark: impl FnMut(&mut T, L),
 ) -> Result<(), ProviderError> {
     let (prefix, rest) = sent(&request.context);
-    let marked = marked && request.history_lifetime == HistoryLifetime::Extends;
-    let mut seams = Vec::new();
+    let slots = BREAKPOINTS.saturating_sub(system);
+    if !marked || request.history_lifetime == HistoryLifetime::Detached || slots == 0 {
+        return prefix.chain(rest).try_for_each(|entry| push(target, entry));
+    }
+    let mut seams = std::collections::VecDeque::with_capacity(slots);
     let mut seam = |target: &T| {
-        if let Some(block) = locate(target).filter(|_| marked)
-            && !seams.contains(&block)
+        // Pushing can only move the last cacheable block forward.
+        if let Some(block) = locate(target)
+            && seams.back() != Some(&block)
         {
-            seams.push(block);
+            if seams.len() == slots {
+                seams.pop_front();
+            }
+            seams.push_back(block);
         }
     };
     for entry in prefix {
@@ -252,8 +270,7 @@ pub(crate) fn push_history<T, L: PartialEq>(
         push(target, entry)?;
     }
     seam(target);
-    let slots = BREAKPOINTS.saturating_sub(system);
-    for block in seams.into_iter().rev().take(slots) {
+    for block in seams.into_iter().rev() {
         mark(target, block);
     }
     rest.into_iter().try_for_each(|entry| push(target, entry))
@@ -291,6 +308,19 @@ pub(crate) fn breakpoint(ttl: Option<CacheTtl>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cache key is described as a header or a body path by its kind, and each decodes.
+    #[test]
+    fn a_cache_key_is_described_as_each_place_it_decodes() {
+        let described = Shape::OneOf(vec![
+            Choice::new("header", "Header", Shape::Text),
+            Choice::new("body", "Body path", Shape::Text),
+        ]);
+        assert_eq!(CacheKey::describe(Reach::Process), described);
+        let read = |text: &str| skyhook_config::yaml::parse::<CacheKey>(text).unwrap();
+        assert_eq!(read("{header: x-session}"), header("x-session"));
+        assert_eq!(read("{body: a.b}"), CacheKey::Body(path("a.b")));
+    }
 
     #[test]
     fn paths_reject_empty_or_spaced_segments_overlap_by_prefix_and_create_intermediate_objects() {

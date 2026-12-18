@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tokio::sync::oneshot::Sender;
 
 use super::CoreState;
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
-use skyhook_worker::job::JobId;
 
 /// What a wait reads: it is decided again once a change touches one of these.
 /// A session-wide change (phase, flow or activation) decides every wait again,
@@ -83,21 +83,20 @@ impl<T: Send + 'static> Wait<T> {
     }
 
     /// Resolve with what `take` makes of `decide`'s decision, in the change that
-    /// decides it: `take` consumes what was decided on, so the waiter loses
-    /// nothing by abandoning the reply.
+    /// decides it. A waiter may abandon even a decided reply; what must then
+    /// be returned stays held by the reply until it is received.
     pub(crate) fn taking<D: 'static>(
         keys: impl IntoIterator<Item = Key>,
         decide: impl Fn(&CoreState) -> Option<D> + Send + Sync + 'static,
-        take: impl FnMut(&mut CoreState, D) -> T + Send + Sync + 'static,
+        take: impl FnOnce(&mut CoreState, D) -> T + Send + Sync + 'static,
     ) -> Self {
         Self {
             keys: keys.into_iter().collect(),
             waiter: Box::new(move |reply| {
-                let reply = Some(reply);
                 Box::new(Decision {
                     decide,
-                    take,
-                    reply,
+                    take: Some(take),
+                    reply: Some(reply),
                 })
             }),
         }
@@ -113,10 +112,15 @@ impl Wait<()> {
         decide: impl Fn(&CoreState) -> Option<D> + Send + Sync + 'static,
         take: impl FnOnce(&mut CoreState, D) + Send + Sync + 'static,
     ) -> Self {
-        let take = Some(take);
         Self {
             keys: keys.into_iter().collect(),
-            waiter: Box::new(move |_| Box::new(Standing { decide, take })),
+            waiter: Box::new(move |_| {
+                Box::new(Decision {
+                    decide,
+                    take: Some(take),
+                    reply: None,
+                })
+            }),
         }
     }
 }
@@ -127,32 +131,11 @@ pub(super) trait Waiter: Send + Sync {
     fn resolve(&mut self, state: &mut CoreState) -> bool;
 }
 
-/// A decision no one awaits, and what it consumes once decided.
-struct Standing<F, G> {
-    decide: F,
-    take: Option<G>,
-}
-
-impl<D, F, G> Waiter for Standing<F, G>
-where
-    F: Fn(&CoreState) -> Option<D> + Send + Sync,
-    G: FnOnce(&mut CoreState, D) + Send + Sync,
-{
-    fn resolve(&mut self, state: &mut CoreState) -> bool {
-        let Some(decided) = (self.decide)(state) else {
-            return false;
-        };
-        if let Some(take) = self.take.take() {
-            take(state, decided);
-        }
-        true
-    }
-}
-
 /// A decision and what it consumes once decided.
 struct Decision<F, G, T> {
     decide: F,
-    take: G,
+    take: Option<G>,
+    /// No reply for a standing wait: only its effect matters.
     reply: Option<Sender<T>>,
 }
 
@@ -160,16 +143,17 @@ impl<D, T, F, G> Waiter for Decision<F, G, T>
 where
     T: Send + 'static,
     F: Fn(&CoreState) -> Option<D> + Send + Sync,
-    G: FnMut(&mut CoreState, D) -> T + Send + Sync,
+    G: FnOnce(&mut CoreState, D) -> T + Send + Sync,
 {
     fn resolve(&mut self, state: &mut CoreState) -> bool {
-        if self.reply.as_ref().is_none_or(|reply| reply.is_closed()) {
+        if self.reply.as_ref().is_some_and(Sender::is_closed) {
             return true;
         }
         let Some(decided) = (self.decide)(state) else {
             return false;
         };
-        let outcome = (self.take)(state, decided);
+        let take = self.take.take().expect("resolved waits are removed");
+        let outcome = take(state, decided);
         // Replied once what decided it is durable.
         if let Some(reply) = self.reply.take() {
             state.reply(move || drop(reply.send(outcome)));
@@ -251,16 +235,22 @@ impl Waits {
         other.waits.into_values().for_each(|wait| self.insert(wait));
     }
 
-    /// How many registered waits read `key`.
-    #[cfg(test)]
-    pub(super) fn reading(&self, key: &Key) -> usize {
-        self.keyed.get(key).map_or(0, BTreeSet::len)
-    }
-
     pub(super) fn clear(&mut self) {
         *self = Self {
             next: self.next,
             ..Self::default()
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Waits {
+        /// How many registered waits read `key`.
+        pub(in crate::session::core) fn reading(&self, key: &Key) -> usize {
+            self.keyed.get(key).map_or(0, BTreeSet::len)
+        }
     }
 }

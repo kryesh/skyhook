@@ -2,9 +2,12 @@
 //! latest native statement of it: its `output_item.done`, then its entry in the
 //! terminal output.
 use super::events::Event;
-use super::native::{self, ItemStatus, NativeItem, PartType, is_foreign};
+use super::native::{Function, ItemStatus, PartType};
 use super::*;
-use crate::provider::codec::{common::tagged, errors};
+use crate::provider::codec::{
+    common::{parse_tool_arguments, tagged},
+    errors,
+};
 use crate::provider::http::transport::SseEvent;
 use skyhook_base::enums::NamedEnum;
 use skyhook_display::provider::ProviderErrorKind;
@@ -17,7 +20,7 @@ pub(super) struct Item {
     /// Text by part position before the latest statement: streamed, replaced by a
     /// part's done event or by what an earlier statement said.
     pub(super) parts: BTreeMap<usize, String>,
-    pub(super) arguments: String,
+    pub(super) function: Function,
     pub(super) statement: Option<Value>,
     /// The last status a statement named.
     pub(super) status: Option<ItemStatus>,
@@ -32,6 +35,8 @@ pub(crate) struct Decoder {
     /// Each item's position, by native ID and by the first output index it came with.
     ids: HashMap<ItemId, usize>,
     wires: HashMap<usize, usize>,
+    /// A server may regenerate an item ID while keeping the call ID.
+    calls: HashMap<String, usize>,
     pub(super) completed: bool,
 }
 
@@ -54,6 +59,7 @@ impl Decoder {
             items: BTreeMap::new(),
             ids: HashMap::new(),
             wires: HashMap::new(),
+            calls: HashMap::new(),
             completed: false,
         }
     }
@@ -83,13 +89,13 @@ impl Decoder {
     }
 
     /// Feed a native Responses event. Only consumed fields are interpreted;
-    /// statements stay whole, including unknown vendor extensions used by replay.
-    pub(crate) fn feed(&mut self, event: Value) -> Result<Vec<ResponseEvent>, ProviderError> {
+    /// reasoning statements stay whole, including vendor extensions used by replay.
+    pub(crate) fn feed(&mut self, mut event: Value) -> Result<Vec<ResponseEvent>, ProviderError> {
         if self.completed {
             return Err(NATIVE.error("event after terminal response"));
         }
         let mut events = Vec::new();
-        let event = &event;
+        let event = &mut event;
         let wire = optional_index(event, "output_index")?;
         let name = NATIVE.string(event, "type")?;
         // New event types (hosted tools, progress, ...) carry nothing we use.
@@ -103,48 +109,36 @@ impl Decoder {
         match kind {
             Event::ItemAdded | Event::ItemDone => {
                 let raw = event
-                    .get("item")
-                    .ok_or_else(|| NATIVE.error("missing item"))?;
-                if is_foreign(raw) {
-                    return Ok(events);
-                }
-                let native = NativeItem::parse(raw)?;
-                let at = self.item(Some(native.id), wire, native.kind)?;
-                if kind == Event::ItemDone {
-                    let item = self.items.get_mut(&at).expect("resolved item");
-                    item.state(raw, native.status);
-                }
+                    .get_mut("item")
+                    .ok_or_else(|| NATIVE.error("missing item"))?
+                    .take();
+                self.output_item(raw, wire, kind == Event::ItemDone)?;
             }
             Event::TextDelta
             | Event::RefusalDelta
             | Event::ReasoningDelta
             | Event::SummaryDelta
             | Event::ArgumentsDelta => {
-                let (at, part) = self.part(event, kind, wire)?;
+                let (item, part) = self.part(event, kind, wire)?;
                 let text = NATIVE.string(event, "delta")?;
-                let item = &mut self.items.get_mut(&at).expect("resolved item");
                 match kind {
-                    Event::ArgumentsDelta => item.arguments.push_str(text),
+                    Event::ArgumentsDelta => item.function.delta(text),
                     _ => item.parts.entry(part).or_default().push_str(text),
                 }
                 events.push(item.delta(part, text));
             }
             Event::ArgumentsDone => {
-                let (at, _) = self.part(event, kind, wire)?;
+                let (item, _) = self.part(event, kind, wire)?;
                 let text = NATIVE.string(event, "arguments")?;
-                // A placeholder `done` carries no input.
-                if !arguments(text).is_ok_and(|arguments| arguments.is_empty()) {
-                    self.items.get_mut(&at).expect("resolved item").arguments = text.into();
-                }
+                item.function.state(parse_tool_arguments(text));
             }
             Event::TextDone | Event::RefusalDone | Event::ReasoningDone | Event::SummaryDone => {
-                let (at, part) = self.part(event, kind, wire)?;
+                let (item, part) = self.part(event, kind, wire)?;
                 let text = match kind {
                     Event::ReasoningDone => reasoning_text(event)?,
                     Event::RefusalDone => NATIVE.string(event, "refusal")?,
                     _ => NATIVE.string(event, "text")?,
                 };
-                let item = self.items.get_mut(&at).expect("resolved item");
                 item.parts.insert(part, text.into());
             }
             Event::PartAdded
@@ -153,11 +147,10 @@ impl Decoder {
             | Event::ReasoningPartDone
             | Event::SummaryPartAdded
             | Event::SummaryPartDone => {
-                let (at, part) = self.part(event, kind, wire)?;
+                let (item, part) = self.part(event, kind, wire)?;
                 let content = event
                     .get("part")
                     .ok_or_else(|| NATIVE.error("missing content part"))?;
-                let item = self.items.get_mut(&at).expect("resolved item");
                 let text = match (item.kind, tagged(content)) {
                     (ItemKind::ToolCall, _) => {
                         return Err(NATIVE.error("content part on function item"));
@@ -215,45 +208,57 @@ impl Decoder {
         id: Option<&str>,
         wire: Option<usize>,
         kind: ItemKind,
-    ) -> Result<usize, ProviderError> {
+        call: Option<&str>,
+    ) -> Result<(usize, &mut Item), ProviderError> {
+        let previous = call.and_then(|call| self.calls.get(call).copied());
         let at = match (self.find(id, wire), id) {
             (Some(at), _) => at,
             (None, Some(id)) => {
                 let id = ItemId::try_from(id.to_owned())
                     .map_err(|_| NATIVE.error("empty output item ID"))?;
-                let at = match wire {
-                    Some(wire) if !self.items.contains_key(&wire) => wire,
-                    _ => self.items.last_key_value().map_or(Ok(0), |(at, _)| {
-                        at.checked_add(1)
-                            .ok_or_else(|| NATIVE.error("output index overflow"))
-                    })?,
-                };
-                self.ids.insert(id.clone(), at);
-                let item = Item {
-                    id,
-                    kind,
-                    wire: None,
-                    parts: BTreeMap::new(),
-                    arguments: String::new(),
-                    statement: None,
-                    status: None,
-                };
-                self.items.insert(at, item);
-                at
+                if let Some(at) = previous {
+                    self.items.get_mut(&at).expect("resolved call").id = id.clone();
+                    self.ids.insert(id, at);
+                    at
+                } else {
+                    let at = match wire {
+                        Some(wire) if !self.items.contains_key(&wire) => wire,
+                        _ => self.items.last_key_value().map_or(Ok(0), |(at, _)| {
+                            at.checked_add(1)
+                                .ok_or_else(|| NATIVE.error("output index overflow"))
+                        })?,
+                    };
+                    self.ids.insert(id.clone(), at);
+                    let item = Item {
+                        id,
+                        kind,
+                        wire: None,
+                        parts: BTreeMap::new(),
+                        function: Function::default(),
+                        statement: None,
+                        status: None,
+                    };
+                    self.items.insert(at, item);
+                    at
+                }
             }
             (None, None) => {
-                let open: Vec<_> = self
+                let mut open = self
                     .items
                     .iter()
-                    .filter(|(_, item)| item.kind == kind && item.statement.is_none())
-                    .map(|(at, _)| *at)
-                    .collect();
-                let [at] = open[..] else {
+                    .filter(|(_, item)| item.kind == kind && item.statement.is_none());
+                let (Some((&at, _)), None) = (open.next(), open.next()) else {
                     return Err(NATIVE.error("ambiguous or missing output item reference"));
                 };
                 at
             }
         };
+        if previous.is_some_and(|other| other != at) {
+            return Err(NATIVE.error("conflicting function call IDs"));
+        }
+        if let (Some(call), None) = (call, previous) {
+            self.calls.insert(call.to_owned(), at);
+        }
         let item = self.items.get_mut(&at).expect("resolved item");
         if item.kind != kind {
             return Err(NATIVE.error("event does not match output item kind"));
@@ -262,7 +267,7 @@ impl Decoder {
             item.wire = Some(wire);
             self.wires.entry(wire).or_insert(at);
         }
-        Ok(at)
+        Ok((at, item))
     }
 
     fn part(
@@ -270,7 +275,7 @@ impl Decoder {
         event: &Value,
         kind: Event,
         wire: Option<usize>,
-    ) -> Result<(usize, usize), ProviderError> {
+    ) -> Result<(&mut Item, usize), ProviderError> {
         let id = event
             .get("item_id")
             .map(|_| NATIVE.string(event, "item_id"))
@@ -286,9 +291,9 @@ impl Decoder {
                 |at| self.items[&at].kind,
             )
         });
-        let at = self.item(id, wire, expected)?;
+        let (_, item) = self.item(id, wire, expected, None)?;
         if expected == ItemKind::ToolCall {
-            return Ok((at, 0));
+            return Ok((item, 0));
         }
         let summary = kind.is_summary();
         let key = if summary {
@@ -300,17 +305,13 @@ impl Decoder {
             Some(index) => index,
             // An omitted index names the one part of its namespace already begun.
             None => {
-                let begun: Vec<_> = self.items[&at]
-                    .parts
-                    .keys()
-                    .filter_map(|&part| match expected {
-                        ItemKind::Reasoning => (in_content(part) != summary).then_some(part / 2),
-                        _ => Some(part),
-                    })
-                    .collect();
-                match begun[..] {
-                    [] => 0,
-                    [only] => only,
+                let mut begun = item.parts.keys().filter_map(|&part| match expected {
+                    ItemKind::Reasoning => (in_content(part) != summary).then_some(part / 2),
+                    _ => Some(part),
+                });
+                match (begun.next(), begun.next()) {
+                    (None, _) => 0,
+                    (Some(only), None) => only,
                     _ => return Err(NATIVE.error("ambiguous missing content index")),
                 }
             }
@@ -319,7 +320,7 @@ impl Decoder {
             ItemKind::Reasoning => reasoning_position(index, !summary)?,
             _ => index,
         };
-        Ok((at, part))
+        Ok((item, part))
     }
 
     pub(crate) fn finish(&mut self) -> Result<Vec<ResponseEvent>, ProviderError> {
@@ -334,42 +335,23 @@ impl Item {
     /// The latest statement stands only in what it says: what it is silent on (a
     /// part it leaves out, arguments it leaves blank, its status) keeps what was
     /// said before.
-    pub(super) fn state(&mut self, raw: &Value, status: Option<ItemStatus>) {
+    pub(super) fn state(&mut self, raw: Value, status: Option<ItemStatus>) {
         self.status = status.or(self.status);
-        let Some(earlier) = self.statement.replace(raw.clone()) else {
-            return;
-        };
-        match self.kind {
-            ItemKind::ToolCall => {
-                if let Ok(arguments) = native::item_arguments(&earlier)
-                    && !arguments.is_empty()
-                {
-                    self.arguments = Value::Object(arguments).to_string();
-                }
-            }
-            kind => {
-                let said = final_parts(raw, kind).unwrap_or_default();
-                if let Ok(parts) = final_parts(&earlier, kind) {
-                    let unsaid = parts
-                        .into_iter()
-                        .filter(|(part, _)| !said.contains_key(part));
-                    self.parts.extend(unsaid);
-                }
-            }
-        }
-    }
-
-    pub(super) fn block_ref(&self, part: usize) -> BlockRef {
-        BlockRef {
-            item: self.id.clone(),
-            block: BlockId::try_from(super::native::part_id(self.kind, part))
-                .expect("part ids are nonblank"),
+        if let Some(earlier) = self.statement.replace(raw)
+            && self.kind != ItemKind::ToolCall
+            && let Ok(parts) = final_parts(&earlier, self.kind)
+        {
+            self.parts
+                .extend(parts.into_iter().filter(|(_, text)| !text.is_empty()));
         }
     }
 
     fn delta(&self, part: usize, text: &str) -> ResponseEvent {
         ResponseEvent::Delta {
-            block: self.block_ref(part),
+            block: BlockRef {
+                item: self.id.clone(),
+                block: native::part_id(self.kind, part),
+            },
             kind: self.kind,
             text: text.into(),
         }
@@ -382,108 +364,18 @@ mod tests {
     use super::*;
     use crate::provider::http::transport::tests::sse;
     use skyhook_display::provider::ProviderErrorKind;
-    use skyhook_display::provider::protocol::Position;
-
-    fn feed_into(
-        decoder: &mut Decoder,
-        events: &mut Vec<ResponseEvent>,
-        frames: impl IntoIterator<Item = Value>,
-    ) {
-        for frame in frames {
-            events.extend(decoder.feed(frame).unwrap());
-        }
-    }
-
-    #[test]
-    fn malformed_calls_are_discarded_only_on_abnormal_stop() {
-        let call = |arguments: Option<&str>| {
-            let mut call =
-                json!({"type":"function_call", "id":"f", "call_id":"call", "name":"run"});
-            if let Some(arguments) = arguments {
-                call["arguments"] = json!(arguments);
-            }
-            call
-        };
-        for (reason, cut) in [
-            ("max_output_tokens", CutReason::MaxTokens),
-            ("content_filter", CutReason::Refusal),
-        ] {
-            let mut decoder = decoder();
-            let mut events = Vec::new();
-            feed_into(
-                &mut decoder,
-                &mut events,
-                [
-                    added(0, call(None)),
-                    json!({"type":"response.function_call_arguments.delta", "item_id":"f", "delta":"{"}),
-                    json!({"type":"response.function_call_arguments.done", "item_id":"f", "arguments":"{"}),
-                    done(0, call(Some("{"))),
-                ],
-            );
-            events.extend(
-                decoder
-                    .feed(json!({"type":"response.incomplete", "response":{
-                    "status":"incomplete", "output":[], "incomplete_details":{"reason":reason}}}))
-                    .unwrap(),
-            );
-            let reduced = reduce(events);
-            // The call streamed but never became executable.
-            assert_eq!(reduced.streamed(ItemKind::ToolCall), ["{"]);
-            assert_eq!(reduced.completion.outcome(), Outcome::Cut(cut));
-            assert!(reduced.items().is_empty());
-        }
-        // A normal terminal fails them, restated or omitted.
-        for output in [vec![call(Some("{"))], vec![]] {
-            let mut decoder = decoder();
-            decoder.feed(added(0, call(Some("{")))).unwrap();
-            assert!(decoder.feed(done(0, call(Some("{")))).unwrap().is_empty());
-            assert!(decoder.feed(completed(output)).is_err());
-        }
-        // Truncated arguments under a final item that omits them are discarded by
-        // an abnormal stop, and fail a normal one.
-        let mut final_item = function("fc_1", "call_1", "");
-        final_item.as_object_mut().unwrap().remove("arguments");
-        let prefix = || {
-            vec![
-                added(0, function("fc_1", "call_1", "")),
-                json!({"type":"response.function_call_arguments.delta", "output_index":0,
-                    "item_id":"fc_1", "delta":"{\"path\":"}),
-                done(0, final_item.clone()),
-            ]
-        };
-        let mut events = prefix();
-        events.push(
-            json!({"type":"response.incomplete", "response":{"status":"incomplete",
-            "incomplete_details":{"reason":"max_output_tokens"}, "output":[final_item.clone()]}}),
-        );
-        let reduced = assemble(events).unwrap();
-        assert_eq!(
-            (reduced.completion.outcome(), reduced.items().len()),
-            (Outcome::Cut(CutReason::MaxTokens), 0)
-        );
-        let mut events = prefix();
-        events.push(completed(vec![final_item.clone()]));
-        assert!(assemble(events).is_err());
-    }
 
     #[test]
     fn out_of_order_items_keep_provider_indices_and_authoritative_blocks() {
-        let mut decoder = decoder();
-        let mut events = Vec::new();
         let reasoning = reasoning_item();
         let text = message("msg_1", "authoritative");
-        feed_into(
-            &mut decoder,
-            &mut events,
-            [
-                added(1, message("msg_1", "")),
-                added(0, reasoning.clone()),
-                json!({"type":"response.output_text.delta", "output_index":1, "item_id":"msg_1", "content_index":0, "delta":"authoritative"}),
-                done(1, text.clone()),
-                completed(vec![reasoning, text]),
-            ],
-        );
-        let reduced = reduce(events);
+        let reduced = assemble(vec![
+            added(1, message("msg_1", "")),
+            added(0, reasoning.clone()),
+            json!({"type":"response.output_text.delta", "output_index":1, "item_id":"msg_1", "content_index":0, "delta":"authoritative"}),
+            done(1, text.clone()),
+            completed(vec![reasoning, text]),
+        ]).unwrap();
         let items = reduced.items();
         assert_eq!(items[0].id().as_str(), "rs_1");
         assert_eq!(items[1].text_content().as_deref(), Some("authoritative"));
@@ -497,7 +389,6 @@ mod tests {
             (tokens, reduced.completion.outcome()),
             ((8, 12, 7), Outcome::Answer)
         );
-        assert!(decoder.finish().unwrap().is_empty());
     }
 
     #[test]
@@ -613,45 +504,49 @@ mod tests {
     }
 
     #[test]
-    fn a_final_item_without_arguments_keeps_the_streamed_ones() {
-        let streamed = |final_arguments: Option<Value>, done_event: bool| {
-            let mut final_item = function("fc_1", "call_1", "");
-            match final_arguments {
-                Some(arguments) => final_item["arguments"] = arguments,
-                None => {
-                    final_item.as_object_mut().unwrap().remove("arguments");
+    fn only_nonempty_argument_statements_replace_streamed_input() {
+        let delta = json!({"type":"response.function_call_arguments.delta", "item_id":"f", "delta":r#"{"n":1}"#});
+        let stated = |args: &str| json!({"type":"response.function_call_arguments.done", "item_id":"f", "arguments":args});
+        for (stream, expected) in [
+            (vec![], json!({})),
+            (vec![delta.clone()], json!({"n":1})),
+            (vec![stated("{}"), delta.clone()], json!({"n":1})),
+            (
+                vec![stated(r#"{"n":1}"#), stated("{"), stated(r#"{"n":1}"#)],
+                json!({"n":1}),
+            ),
+            (
+                vec![delta, stated(r#"{"n":1}"#), stated("{}")],
+                json!({"n":1}),
+            ),
+        ] {
+            for field in [
+                None,
+                Some(Value::Null),
+                Some(json!("")),
+                Some(json!("{}")),
+                Some(json!({})),
+            ] {
+                let mut item = function("f", "call", "");
+                match field {
+                    Some(value) => item["arguments"] = value,
+                    None => {
+                        item.as_object_mut().unwrap().remove("arguments");
+                    }
                 }
-            }
-            let mut events = vec![
-                added(0, function("fc_1", "call_1", "")),
-                json!({"type":"response.function_call_arguments.delta", "output_index":0,
-                    "item_id":"fc_1", "delta":"{\"path\":\"/etc\"}"}),
-            ];
-            if done_event {
-                events.push(json!({"type":"response.function_call_arguments.done",
-                    "output_index":0, "item_id":"fc_1", "arguments":"{\"path\":\"/etc\"}"}));
-            }
-            events.extend([done(0, final_item.clone()), completed(vec![final_item])]);
-            let reduced = assemble(events).unwrap();
-            assert_eq!(reduced.completion.outcome(), Outcome::ToolUse);
-            let call = reduced.items()[0].call().expect("expected a tool call");
-            Value::Object(call.arguments().clone())
-        };
-        // Missing, blank, and placeholder values that decode to `{}`.
-        for final_arguments in [None, Some(json!("")), Some(json!("{}"))] {
-            for done_event in [false, true] {
+                let mut frames = vec![added(0, function("f", "call", ""))];
+                frames.extend(stream.iter().cloned());
+                frames.extend([done(0, item.clone()), completed(vec![item.clone()])]);
+                let reduced = assemble(frames).unwrap();
+                assert_eq!(reduced.completion.outcome(), Outcome::ToolUse);
+                let call = ToolCall::new("call", "lookup", expected.clone()).unwrap();
                 assert_eq!(
-                    streamed(final_arguments.clone(), done_event),
-                    json!({"path":"/etc"}),
-                    "{final_arguments:?}"
+                    reduced.items(),
+                    [AssistantItem::tool_call("f", 0, call)],
+                    "{stream:?} {item}"
                 );
             }
         }
-        // Arguments sent as a decoded object are the call's input.
-        assert_eq!(
-            streamed(Some(json!({"path":"/etc"})), false),
-            json!({"path":"/etc"})
-        );
     }
 
     /// A terminal entry that is silent on what the item's `done` said, with or without
@@ -697,53 +592,6 @@ mod tests {
                 Some("plan")
             );
             assert_eq!(items[2].replay().unwrap().payload, said[2]);
-        }
-    }
-
-    #[test]
-    fn arguments_must_be_an_object_or_its_text() {
-        let item = |arguments: Value| {
-            json!({"type":"function_call", "id":"fc_1", "call_id":"call_1",
-                "name":"lookup", "arguments":arguments, "status":"completed"})
-        };
-        // Terminal-only output with object arguments.
-        let reduced = assemble(vec![completed(vec![item(json!({"path":"/etc"}))])]).unwrap();
-        let call = reduced.items()[0].call().expect("expected a tool call");
-        assert_eq!(
-            Value::Object(call.arguments().clone()),
-            json!({"path":"/etc"})
-        );
-        // Other non-string types are not arguments.
-        for arguments in [json!([1]), json!(5), json!(true)] {
-            assert!(
-                assemble(vec![completed(vec![item(arguments.clone())])]).is_err(),
-                "{arguments}"
-            );
-        }
-    }
-
-    #[test]
-    fn placeholder_arguments_done_is_ignored_before_or_after_real_arguments() {
-        let delta = |text: &str| {
-            json!({"type":"response.function_call_arguments.delta", "output_index":0,
-                "item_id":"fc_1", "delta":text})
-        };
-        let args_done = |text: &str| {
-            json!({"type":"response.function_call_arguments.done", "output_index":0,
-                "item_id":"fc_1", "arguments":text})
-        };
-        let real = function("fc_1", "call_1", "{\"p\":1}");
-        for events in [
-            vec![delta("{\"p\":1}"), args_done("{\"p\":1}"), args_done("{}")],
-            vec![args_done("{}"), delta("{\"p\":1}")],
-            vec![args_done("{}")],
-        ] {
-            let mut all = vec![added(0, function("fc_1", "call_1", ""))];
-            all.extend(events);
-            all.extend([done(0, real.clone()), completed(vec![real.clone()])]);
-            let reduced = assemble(all).unwrap();
-            let call = reduced.items()[0].call().expect("expected a tool call");
-            assert_eq!(Value::Object(call.arguments().clone()), json!({"p":1}));
         }
     }
 
@@ -814,50 +662,42 @@ mod tests {
     }
 
     #[test]
-    fn tool_argument_events_resolve_by_native_item_id() {
-        let call = function("function", "call-stable", r#"{"key":"value"}"#);
-        let arguments = |kind: &str, field: &str, value: Value| json!({"type":format!("response.function_call_arguments.{kind}"), "item_id":"function", field:value});
-        let reduced = assemble(vec![
-            added(0, function("function", "call-stable", "")),
-            arguments("delta", "delta", json!("{\"key\":")),
-            arguments("delta", "delta", json!("\"value\"}")),
-            arguments("done", "arguments", call["arguments"].clone()),
-            unindexed_done(call.clone()),
-            completed(vec![call]),
-        ])
-        .unwrap();
-        assert_eq!(reduced.completion.outcome(), Outcome::ToolUse);
-        assert_eq!(
-            reduced.streamed(ItemKind::ToolCall),
-            ["{\"key\":\"value\"}"]
-        );
-        let call = reduced.items()[0].call().unwrap();
-        assert_eq!(call.id(), "call-stable");
-        assert_eq!(
-            Value::Object(call.arguments().clone()),
-            json!({"key":"value"})
-        );
-        // By output index, with the call's identity arriving only at item end.
-        let arguments = json!("{\"query\":\"rust\"}");
-        let reduced = assemble(vec![
-            added(
-                0,
-                json!({"id":"fc_1","type":"function_call","arguments":""}),
-            ),
-            json!({"type":"response.function_call_arguments.delta", "output_index":0,
-                "item_id":"fc_1", "delta":arguments}),
-            json!({"type":"response.function_call_arguments.done", "output_index":0,
-                "item_id":"fc_1", "arguments":arguments}),
-            done(0, call_item()),
-            completed(vec![call_item()]),
-        ])
-        .unwrap();
-        assert_eq!(reduced.completion.outcome(), Outcome::ToolUse);
-        assert_eq!(
-            reduced.streamed(ItemKind::ToolCall),
-            [arguments.as_str().unwrap()]
-        );
-        assert_eq!(reduced.items()[0].call().unwrap().name(), "search");
+    fn tool_argument_events_resolve_by_native_item_id_or_index() {
+        let raw = r#"{"key":"value"}"#;
+        let expected = ToolCall::new("call", "lookup", json!({"key":"value"})).unwrap();
+        for reference in [
+            json!({"item_id":"f"}),
+            json!({"output_index":0}),
+            json!({"item_id":"f", "output_index":0}),
+        ] {
+            let part = |kind: &str, field: &str, value: &str| {
+                let mut part = reference.clone();
+                part["type"] = json!(format!("response.function_call_arguments.{kind}"));
+                part[field] = json!(value);
+                part
+            };
+            for header in [
+                function("f", "call", ""),
+                json!({"id":"f","type":"function_call","arguments":""}),
+            ] {
+                for split in 0..=raw.len() {
+                    let (left, right) = raw.split_at(split);
+                    let call = function("f", "call", raw);
+                    let reduced = assemble(vec![
+                        added(0, header.clone()),
+                        part("delta", "delta", left),
+                        part("delta", "delta", right),
+                        part("done", "arguments", raw),
+                        unindexed_done(call.clone()),
+                        completed(vec![call]),
+                    ])
+                    .unwrap();
+                    assert_eq!(reduced.streamed(ItemKind::ToolCall), [raw]);
+                    assert_eq!(reduced.completion.outcome(), Outcome::ToolUse);
+                    assert_eq!(reduced.items()[0].call(), Some(&expected));
+                }
+            }
+        }
     }
 
     /// Feeds events without calling finish: an unrelated missing-terminal error could
@@ -875,31 +715,20 @@ mod tests {
 
     #[test]
     fn unresolvable_references_are_a_protocol_error() {
-        let streamed = |items: &[Value]| -> Vec<Value> {
-            items
-                .iter()
-                .enumerate()
-                .flat_map(|(position, item)| {
-                    [added(position, item.clone()), done(position, item.clone())]
-                })
-                .collect()
-        };
-        let with = |mut events: Vec<Value>, terminal: Vec<Value>| {
-            events.push(completed(terminal));
-            events
-        };
+        let text = message("text", "checking");
+        let call = function("function", "call-stable", "{}");
         let mut cases = vec![
             // A terminal entry cannot take an ID owned by another item kind.
-            with(
-                streamed(&[
-                    message("text", "checking"),
-                    function("function", "call-stable", "{}"),
-                ]),
-                vec![
+            vec![
+                added(0, text.clone()),
+                done(0, text),
+                added(1, call.clone()),
+                done(1, call),
+                completed(vec![
                     message("function", "checking"),
                     function("text", "call-stable", "{}"),
-                ],
-            ),
+                ]),
+            ],
             // Omitted item references, or invented positions, cannot pick among items.
             vec![
                 added(0, message("first", "")),
@@ -992,133 +821,83 @@ mod tests {
 
     #[test]
     fn compatible_references_assemble_distinct_items_in_order() {
-        let same = |id| message(id, "same");
-        let pair = |a, b| vec![same(a), same(b)];
-        let (first, second) = (
-            message("message-a", "first"),
-            message("message-b", "second"),
-        );
-        let (retained, fresh) = (same("retained"), same("fresh"));
-        // Expected (id, position when asserted, text).
-        let cases = vec![
-            // Missing output indices preserve distinct identity and order.
-            (
-                vec![
-                    unindexed_added(message("message-a", "")),
-                    unindexed_added(message("message-b", "")),
-                    delta("message-b", "second"),
-                    delta("message-a", "first"),
-                    unindexed_done(second.clone()),
-                    unindexed_done(first.clone()),
-                    completed(vec![first, second]),
-                ],
-                vec![
-                    ("message-a", Some(0), "first"),
-                    ("message-b", Some(1), "second"),
-                ],
-            ),
-            // A lazy text start from a delta needs no added event.
-            (
-                vec![
-                    json!({"type":"response.output_text.delta", "output_index":0,
-                        "item_id":"lazy-message", "delta":"hello "}),
-                    delta("lazy-message", "world"),
-                    completed(vec![message("lazy-message", "hello world")]),
-                ],
-                vec![("lazy-message", None, "hello world")],
-            ),
-            // An omitted output index can be established later by identity.
-            (
-                vec![
-                    unindexed_added(message("msg", "")),
-                    json!({"type":"response.output_text.delta","item_id":"msg","output_index":7,"delta":"hello"}),
-                    done(7, message("msg", "hello")),
-                    completed(vec![message("msg", "hello")]),
-                ],
-                vec![("msg", Some(0), "hello")],
-            ),
-            // An explicit wire owner precedes unbound items.
-            (
-                vec![
-                    added(0, message("first", "")),
-                    unindexed_added(message("second", "")),
-                    json!({"type":"response.output_text.delta","output_index":0,"delta":"hello"}),
-                    done(0, message("first", "hello")),
-                    unindexed_done(message("second", "world")),
-                    completed(vec![message("first", "hello"), message("second", "world")]),
-                ],
-                vec![("first", None, "hello"), ("second", None, "world")],
-            ),
-            // An unbound item takes local position 0; a later wire index 0 names
-            // a different item, which takes the next local position.
-            (
-                vec![
-                    unindexed_added(message("first", "")),
-                    added(0, message("second", "")),
-                    json!({"type":"response.output_text.delta","output_index":0,"item_id":"second","delta":"world"}),
-                    delta("first", "hello"),
-                    unindexed_done(message("first", "hello")),
-                    done(0, message("second", "world")),
-                    completed(vec![message("first", "hello"), message("second", "world")]),
-                ],
-                vec![("first", Some(0), "hello"), ("second", Some(1), "world")],
-            ),
-            // Equal terminal-only, done-only (with or without indices) and
-            // unchanged streamed items remain distinct.
-            (
-                vec![completed(pair("first", "second"))],
-                vec![("first", None, "same"), ("second", None, "same")],
-            ),
-            (
-                vec![
-                    done(0, same("first")),
-                    done(1, same("second")),
-                    completed(pair("first", "second")),
-                ],
-                vec![("first", None, "same"), ("second", None, "same")],
-            ),
-            (
-                vec![
-                    unindexed_done(same("first")),
-                    unindexed_done(same("second")),
-                    completed(pair("first", "second")),
-                ],
-                vec![("first", None, "same"), ("second", None, "same")],
-            ),
-            (
-                vec![
-                    added(0, same("first")),
-                    done(0, same("first")),
-                    added(1, same("second")),
-                    done(1, same("second")),
-                    completed(pair("first", "second")),
-                ],
-                vec![("first", None, "same"), ("second", None, "same")],
-            ),
-            // A stable terminal id keeps its item and a new one is another item,
-            // in the terminal's order.
-            (
-                vec![
-                    added(0, retained.clone()),
-                    done(0, retained.clone()),
-                    completed(vec![fresh, retained]),
-                ],
-                vec![("fresh", None, "same"), ("retained", None, "same")],
-            ),
-        ];
-        for (index, (events, expected)) in cases.into_iter().enumerate() {
-            let reduced = assemble(events).unwrap();
+        let check = |mut frames: Vec<Value>, start: u32, expected: &[(&str, &str)]| {
+            let output = expected
+                .iter()
+                .map(|&(id, text)| message(id, text))
+                .collect();
+            frames.push(completed(output));
+            let reduced = assemble(frames).unwrap();
             assert_eq!(reduced.completion.outcome(), Outcome::Answer);
-            let items = reduced.items();
-            assert_eq!(items.len(), expected.len(), "case {index}");
-            for (item, (id, position, text)) in items.iter().zip(expected) {
-                assert_eq!(item.id().as_str(), id, "case {index}");
-                assert_eq!(item.text_content().as_deref(), Some(text), "case {index}");
-                if let Some(position) = position {
-                    assert_eq!(item.position(), Position::from(position), "case {index}");
-                }
+            assert_eq!(reduced.items().len(), expected.len());
+            for live in &reduced.blocks {
+                assert!(expected.contains(&(live.block.item.as_str(), live.text.as_str())));
             }
+            for ((item, &(id, text)), at) in reduced.items().iter().zip(expected).zip(start..) {
+                assert_eq!(item.id().as_str(), id);
+                assert_eq!(item.position().get(), at);
+                assert_eq!(item.text_content().as_deref(), Some(text));
+            }
+        };
+        // The owner of wire index 0 can arrive before or after an unindexed
+        // item. Without indices, even reversed fragments resolve by ID.
+        let pair = [("a", "first"), ("b", "second")];
+        for (owner, by_index) in [(None, false), (Some("a"), true), (Some("b"), false)] {
+            let bind = |id, mut frame: Value| {
+                if owner == Some(id) {
+                    frame["output_index"] = json!(0);
+                    if by_index {
+                        frame.as_object_mut().unwrap().remove("item_id");
+                    }
+                }
+                frame
+            };
+            let starts = pair.map(|(id, _)| bind(id, unindexed_added(message(id, ""))));
+            let fragments = pair.map(|(id, text)| bind(id, delta(id, text)));
+            let ends = pair.map(|(id, text)| bind(id, unindexed_done(message(id, text))));
+            let frames = starts
+                .into_iter()
+                .chain(fragments.into_iter().rev())
+                .chain(ends.into_iter().rev())
+                .collect();
+            check(frames, 0, &pair);
         }
+        // No added event is necessary. A late wire index binds the identity
+        // without moving the local position assigned when it opened.
+        let mut first = delta("a", "hello ");
+        first["output_index"] = json!(0);
+        check(vec![first, delta("a", "world")], 0, &[("a", "hello world")]);
+        let mut late = delta("a", "hello");
+        late["output_index"] = json!(7);
+        let frames = vec![
+            unindexed_added(message("a", "")),
+            late,
+            done(7, message("a", "hello")),
+        ];
+        check(frames, 0, &[("a", "hello")]);
+
+        // Equal content never joins different identities, even if one or
+        // both appear only at the terminal, or only in done events before it.
+        let a = message("a", "same");
+        let b = message("b", "same");
+        for frames in [
+            vec![],
+            vec![done(0, a.clone()), done(1, b.clone())],
+            vec![unindexed_done(a.clone()), unindexed_done(b.clone())],
+            vec![
+                added(0, a.clone()),
+                done(0, a.clone()),
+                added(1, b.clone()),
+                done(1, b),
+            ],
+        ] {
+            check(frames, 0, &[("a", "same"), ("b", "same")]);
+        }
+        check(
+            vec![added(0, a.clone()), done(0, a)],
+            1,
+            &[("fresh", "same"), ("a", "same")],
+        );
     }
 
     #[test]

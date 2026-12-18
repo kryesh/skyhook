@@ -1,8 +1,8 @@
-//! A product's saved UI state for a workspace: the remembered model and mode, and the
-//! terminal's preferences.
-use serde::{Deserialize, Deserializer, Serialize};
+//! A product's saved UI state for a workspace: the remembered delegation or model and the
+//! mode, and the terminal's preferences.
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
-use skyhook_display::provider::model::ModelRef;
 use skyhook_worker::fs::{CommitMode, PermissionPolicy, StagedFile};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 #[serde(default)]
 pub struct SavedState {
     #[serde(deserialize_with = "lenient")]
-    pub model: Option<ModelRef>,
+    pub choice: Option<ModelChoice>,
     #[serde(deserialize_with = "lenient")]
     pub mode: Option<ModeName>,
     pub sidebar: bool,
@@ -20,18 +20,19 @@ pub struct SavedState {
 impl Default for SavedState {
     fn default() -> Self {
         Self {
-            model: None,
+            choice: None,
             mode: None,
             sidebar: true,
         }
     }
 }
-/// A saved name that no longer parses is dropped, for the default to apply,
+/// A saved value that no longer parses is dropped, for the default to apply,
 /// without discarding the other settings.
-fn lenient<'de, D: Deserializer<'de>, T: std::str::FromStr>(
+fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
-    Ok(Option::<String>::deserialize(deserializer)?.and_then(|name| name.parse().ok()))
+    let saved = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(saved.and_then(|saved| serde_json::from_value(saved).ok()))
 }
 
 /// The process's one copy of the saved UI state and the file that keeps it, written by
@@ -160,10 +161,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state.json");
         assert!(load(&path).0.sidebar);
-        let saved = br#"{"model":"m","mode":" ","sidebar":false}"#;
+        let saved = br#"{"choice":{"model":"m"},"mode":" ","sidebar":false}"#;
         std::fs::write(&path, saved).unwrap();
         let (state, warning) = load(&path);
-        assert!(state.model.is_none() && !state.sidebar && state.mode.is_none());
+        assert!(state.choice.is_none() && !state.sidebar && state.mode.is_none());
         assert!(warning.is_none());
     }
 }

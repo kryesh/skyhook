@@ -1,0 +1,31 @@
+# The web client, built into target/web, which the server embeds. The server writes the base
+# and the build into index.html and serves every other file under assets/<build>/, so Trunk
+# injects nothing and names files as they are.
+[build]
+target = "index.html"
+dist = "../../target/web"
+filehash = false
+inject_scripts = false
+
+# The editor and the highlighter beside the client: a module each, the code they share in
+# modules of its own, and each language's grammar in another, loaded as code in it is shown.
+[[hooks]]
+stage = "build"
+command = "npm"
+command_arguments = ["run", "--silent", "--prefix", "editor", "build"]
+
+# Each component's stylesheet beside it, and each screen's layout beside its page, as one
+# stylesheet.
+[[hooks]]
+stage = "post_build"
+command = "sh"
+command_arguments = [
+    "-c",
+    "mkdir -p \"$TRUNK_STAGING_DIR/style\" && cat src/components/*.css src/pages/*/*.css > \"$TRUNK_STAGING_DIR/style/components.css\"",
+]
+
+# Trunk leaves the link it built the client from in the page; nothing in the page reads it.
+[[hooks]]
+stage = "post_build"
+command = "sh"
+command_arguments = ["-c", "sed -i '/data-trunk/d' \"$TRUNK_STAGING_DIR/\"*.html"]

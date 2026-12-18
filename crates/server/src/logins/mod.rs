@@ -4,7 +4,8 @@
 //! over; the server then keeps the login with that layer's entry, where sessions read and
 //! refresh it. The tokens never leave the server; what crosses is where to enter the code
 //! and the code, or where a browser grants the sign-in and what it returned, and which
-//! sign-in it is.
+//! sign-in it is. Each change of a login, or of its sign-in under way, is pushed to the
+//! subscriptions to the shared configuration that read the entry, as its readers read it.
 
 use std::{
     collections::HashMap,
@@ -20,10 +21,13 @@ use skyhook::{
     provider::dialect::{ConfigHome, Login, LoginFlow, LoginPresenter},
 };
 use skyhook_display::{
-    Attempt as Shown, AttemptId, Authorizing, Checked, DeviceCode, ProviderLogin, Settle,
+    Attempt as Shown, AttemptId, Authorizing, Checked, DeviceCode, Kept, ProviderLogin, Settle,
+    config::effective::{ConfigurationDelta, EntryLogin, LoginShown, Signed},
+    config::row::Named,
     provider::{
         ProviderError, ProviderErrorKind::Authentication, login::Returned, model::ProviderName,
     },
+    tool::policy::HostCapabilityDeclaration,
 };
 use tokio::sync::{oneshot, watch};
 use tokio_util::{
@@ -33,8 +37,10 @@ use tokio_util::{
 
 use crate::{
     Error,
-    account::{Account, AccountId, Asker, Leave},
+    account::{Account, AccountId, Asker},
+    config::{Defines, Pushes, Reader, Signing, defines},
     layer::{Layer, Layers},
+    notices::Notices,
 };
 
 mod store;
@@ -49,14 +55,22 @@ pub(crate) struct Logins {
     turns: Turns,
     current: Mutex<HashMap<Entry, Attempt>>,
     next: AtomicU64,
-    /// The server's tasks, which its stop ends and awaits: each sign-in's flow is one.
+    /// The server's tasks, which its stop ends and awaits: each sign-in's flow is one, and
+    /// each telling of a change.
     tasks: TaskTracker,
     stopping: CancellationToken,
+    notices: Arc<Notices>,
+    /// What the modes of an entry read by itself may grant.
+    declared: Arc<[HostCapabilityDeclaration]>,
+    /// Each provider name's turn to be read and pushed, so that what is pushed of its
+    /// entries is pushed in the order it was read; names apart are told side by side.
+    telling: crate::turns::Turns<ProviderName>,
 }
 
 /// A provider entry as one read of the layers found it, for an account: the layer that
 /// defines it, its text there, which a sign-in of it is bound to, and the shared
 /// configuration it was read in.
+#[derive(Clone)]
 pub(crate) struct Defined {
     pub(crate) account: AccountId,
     pub(crate) layer: Layer,
@@ -72,11 +86,11 @@ impl Defined {
 }
 
 /// A sign-in of an entry: which it is, where it stands, and for one in a browser, where
-/// its return goes. Dropping it, as it is forgotten, ends it.
+/// its return goes until it is handed over. Dropping it, as it is forgotten, ends it.
 struct Attempt {
     id: AttemptId,
     phase: Arc<watch::Sender<Phase>>,
-    returns: Option<Returns>,
+    returns: Option<oneshot::Sender<Returned>>,
     _flow: AbortOnDropHandle<()>,
 }
 
@@ -84,13 +98,6 @@ impl Drop for Attempt {
     fn drop(&mut self) {
         end(&self.phase, Ended::Withdrawn);
     }
-}
-
-/// Where a browser sign-in's return goes: only the account that began it hands it over,
-/// once.
-struct Returns {
-    began: AccountId,
-    to: Option<oneshot::Sender<Returned>>,
 }
 
 /// Where a sign-in stands: what its first answer, its status and its outcome are all
@@ -110,6 +117,8 @@ enum Ended {
     Failed(String),
     /// As another sign-in of the entry began.
     Replaced,
+    /// As it was cancelled.
+    Cancelled,
     /// As its entry changed or was signed out, or its account was deleted.
     Withdrawn,
 }
@@ -119,6 +128,7 @@ impl Phase {
         matches!(self, Self::Ended(_))
     }
 
+    /// The sign-in standing here as it reads.
     fn shown(&self) -> Option<Shown> {
         match self {
             Self::Starting | Self::Ended(Ended::Kept) => None,
@@ -126,6 +136,7 @@ impl Phase {
             Self::Browser => Some(Shown::Browser),
             Self::Ended(Ended::Failed(reason)) => Some(Shown::Failed(reason.clone())),
             Self::Ended(Ended::Replaced) => Some(Shown::Replaced),
+            Self::Ended(Ended::Cancelled) => Some(Shown::Cancelled),
             Self::Ended(Ended::Withdrawn) => Some(Shown::Failed(Error::Replaced.to_string())),
         }
     }
@@ -145,6 +156,28 @@ fn end(phase: &watch::Sender<Phase>, ended: Ended) {
 struct Presenter {
     id: AttemptId,
     phase: Arc<watch::Sender<Phase>>,
+    told: Told,
+}
+
+/// What tells of the changes of one entry's sign-in.
+#[derive(Clone)]
+struct Told {
+    logins: Arc<Logins>,
+    owner: Option<AccountId>,
+    provider: ProviderName,
+}
+
+impl Told {
+    /// Tell of a change of the entry's login or sign-in, as soon as may be.
+    fn tell(&self) {
+        let Self {
+            logins,
+            owner,
+            provider,
+        } = self.clone();
+        let tasks = logins.tasks.clone();
+        tasks.spawn(async move { logins.tell(owner, &provider).await });
+    }
 }
 
 impl LoginPresenter for Presenter {
@@ -156,13 +189,16 @@ impl LoginPresenter for Presenter {
             code: code.to_owned(),
             attempt: self.id,
         };
-        self.phase.send_if_modified(|phase| match phase {
+        let shown = self.phase.send_if_modified(|phase| match phase {
             Phase::Starting => {
                 *phase = Phase::Pending(code);
                 true
             }
             _ => false,
         });
+        if shown {
+            self.told.tell();
+        }
     }
 }
 
@@ -175,9 +211,11 @@ struct Begun {
 
 impl Logins {
     /// The logins the layers keep, whose sign-ins run among the server's `tasks` and end
-    /// once `stopping` is cancelled.
+    /// once `stopping` is cancelled, whose changes are pushed through `notices`, and whose
+    /// entries' modes may grant what `declared` declares.
     pub(crate) fn new(
         layers: Arc<Layers>,
+        (notices, declared): (Arc<Notices>, Vec<HostCapabilityDeclaration>),
         tasks: TaskTracker,
         stopping: CancellationToken,
     ) -> Arc<Self> {
@@ -188,21 +226,29 @@ impl Logins {
             next: AtomicU64::default(),
             tasks,
             stopping,
+            notices,
+            declared: declared.into(),
+            telling: crate::turns::Turns::default(),
         })
     }
 
     /// Where a session of `account` finds the login of a provider `layer` defines, which
     /// the server refreshes.
     pub(crate) fn home(self: &Arc<Self>, account: AccountId, layer: Layer) -> ConfigHome {
-        self.kept(account, layer, Keeper::Server)
+        self.kept(account.owning(layer), layer, Keeper::Server)
     }
 
-    fn kept(self: &Arc<Self>, account: AccountId, layer: Layer, keeper: Keeper) -> ConfigHome {
+    fn kept(
+        self: &Arc<Self>,
+        owner: Option<AccountId>,
+        layer: Layer,
+        keeper: Keeper,
+    ) -> ConfigHome {
         let logins = self.clone();
         ConfigHome::Store(Arc::new(Store {
             logins,
             layer,
-            account,
+            owner,
             keeper,
         }))
     }
@@ -213,15 +259,27 @@ impl Logins {
             account,
             layer,
             provider,
-            mut config,
+            config,
             ..
         } = defined;
-        let entry = config.providers.get_mut(&provider);
+        self.login_of((account.owning(layer), layer), &provider, config, keeper)
+    }
+
+    /// The login of `provider` as `config` defines it in `owner`'s `layer`, kept as
+    /// `keeper` keeps it, unless its dialect signs nothing in.
+    fn login_of(
+        self: &Arc<Self>,
+        (owner, layer): (Option<AccountId>, Layer),
+        provider: &ProviderName,
+        mut config: Config,
+        keeper: Keeper,
+    ) -> Result<Login, Error> {
+        let entry = config.providers.get_mut(provider);
         let entry = entry.ok_or_else(|| Error::NoProvider(provider.clone()))?;
-        entry.home = self.kept(account, layer, keeper);
+        entry.home = self.kept(owner, layer, keeper);
         // A login kept in a store says what to do about it itself: no command names it.
         let program = skyhook::product::Product::profile(&skyhook::product::Skyhook).host;
-        Ok(config.login(&provider, &program)?)
+        Ok(config.login(provider, &program)?)
     }
 
     /// A new sign-in of `defined`, as `asker` asks, starting at `starting`, and the login
@@ -256,9 +314,9 @@ impl Logins {
     /// Run `flow`, `begun`'s sign-in, in place of the sign-in of its entry under way,
     /// until it ends, it is replaced or forgotten, or the server stops.
     fn run(
-        &self,
+        self: &Arc<Self>,
         begun: Begun,
-        returns: Option<Returns>,
+        returns: Option<oneshot::Sender<Returned>>,
         flow: impl Future<Output = Result<(), ProviderError>> + Send + 'static,
     ) {
         let Begun {
@@ -268,6 +326,8 @@ impl Logins {
             asked: (account, layer, provider),
         } = begun;
         let (stopping, ending, name) = (self.stopping.clone(), phase.clone(), provider.clone());
+        let told = self.told(account.owning(layer), &provider);
+        let ended_told = told.clone();
         let flow = self.tasks.spawn(async move {
             let outcome = tokio::select! {
                 biased;
@@ -290,7 +350,12 @@ impl Logins {
                     Ended::Failed(error.to_string())
                 }
             };
+            let kept = matches!(ended, Ended::Kept);
             end(&ending, ended);
+            ended_told.tell();
+            if kept {
+                (ended_told.logins.notices).redraft(ended_told.owner, &Named::Config);
+            }
         });
         let attempt = Attempt {
             id,
@@ -302,7 +367,16 @@ impl Logins {
         if let Some(replaced) = replaced {
             end(&replaced.phase, Ended::Replaced);
         }
+        told.tell();
         tracing::info!(account = account.0, %layer, %provider, "began signing a provider in");
+    }
+
+    fn told(self: &Arc<Self>, owner: Option<AccountId>, provider: &ProviderName) -> Told {
+        Told {
+            logins: self.clone(),
+            owner,
+            provider: provider.clone(),
+        }
     }
 
     /// Held while `entry`'s sign-in `id` is the one under way, so that none replaces it
@@ -322,10 +396,13 @@ impl Logins {
         defined: Defined,
         asker: Asker,
     ) -> Result<DeviceCode, Error> {
+        let owner = defined.account.owning(defined.layer);
+        let told = self.told(owner, &defined.provider);
         let (begun, login) = self.begin(defined, asker, Phase::Starting)?;
         let presenter = Presenter {
             id: begun.id,
             phase: begun.phase.clone(),
+            told,
         };
         let mut phase = begun.phase.subscribe();
         let flow = async move { login.login(LoginFlow::Device, &presenter).await };
@@ -340,15 +417,13 @@ impl Logins {
 
     /// Begin signing `defined` in, as `asker` asks, with the browser flow, replacing a
     /// sign-in of it under way: where a browser grants it, and which sign-in it is. The
-    /// server holds the authorization's state and verifier; the login is kept once the
-    /// account that began it hands over a return they accept and the service grants it,
-    /// if the asker still may.
+    /// server holds the authorization's state and verifier; the login is kept once a
+    /// return it accepts is handed over and the service grants it, if the asker still may.
     pub(crate) async fn authorize(
         self: &Arc<Self>,
         defined: Defined,
         asker: Asker,
     ) -> Result<Authorizing, Error> {
-        let began = defined.account;
         let (begun, login) = self.begin(defined, asker, Phase::Browser)?;
         let authorization = login.authorize()?;
         let authorizing = Authorizing {
@@ -362,58 +437,76 @@ impl Logins {
             returning.await.map_err(|_| ended())
         };
         let flow = async move { login.redeem(authorization, returned).await };
-        let returns = Returns {
-            began,
-            to: Some(to),
-        };
-        self.run(begun, Some(returns), flow);
+        self.run(begun, Some(to), flow);
         Ok(authorizing)
     }
 
-    /// Hand `returned`, what a browser brought back, to the browser sign-in of `defined`
-    /// that its account began, and read the login once that sign-in has ended. The
-    /// sign-in checks it against the authorization it made.
+    /// Hand `returned`, what a browser brought back, to the browser sign-in of `defined`,
+    /// and read the login once that sign-in has ended. The sign-in checks it against the
+    /// authorization it made.
     pub(crate) async fn returned(
         self: &Arc<Self>,
         defined: Defined,
         returned: Returned,
     ) -> Result<ProviderLogin, Error> {
-        let (entry, account) = (defined.entry(), defined.account);
+        let entry = defined.entry();
         let handed = match self.current.lock().unwrap().get_mut(&entry) {
-            Some(Attempt {
-                id,
-                returns: Some(Returns { began, to }),
-                ..
-            }) if *began == account => {
-                (to.take()).and_then(|to| to.send(returned).ok().map(|()| *id))
+            Some(Attempt { id, returns, .. }) => {
+                (returns.take()).and_then(|to| to.send(returned).ok().map(|()| *id))
             }
-            _ => None,
+            None => None,
         };
         let id = handed.ok_or_else(|| Error::Unawaited(defined.provider.clone()))?;
         self.state(defined, Settle::Settled(id)).await
     }
 
-    /// Sign `defined` out, in a write `leave` is checked in: forget the login it keeps,
+    /// Sign `defined` out, in a write `asker` is checked in: forget the login it keeps,
     /// under the login's turn so that no refresh writes it back, and end its sign-in
     /// under way. Its sessions find no login at their next request.
     pub(crate) async fn log_out(
         self: &Arc<Self>,
-        leave: Leave,
+        asker: impl Into<Asker>,
         defined: Defined,
     ) -> Result<(), Error> {
         let (entry, account) = (defined.entry(), defined.account.0);
         let (layer, provider) = (defined.layer, defined.provider.clone());
         self.login(defined, Keeper::Server)?;
-        let _turn = self.turns.turn(&entry).await;
+        let turn = self.turns.turn(&entry).await;
         let (logins, name) = (self.clone(), provider.clone());
         let forget = move |account: &Account, db: &Db| {
             store::forget(db, account.id.owning(layer), name.as_str())?;
             logins.forget_entry(layer, account.id, &name);
             Ok::<_, Error>(())
         };
-        self.layers.turn(leave, forget).await?;
+        self.layers.turn(asker, forget).await?;
+        drop(turn);
         tracing::info!(account, %layer, %provider, "signed a provider out");
+        let owner = entry.owner();
+        self.changed(owner, &provider);
+        self.notices.redraft(owner, &Named::Config);
         Ok(())
+    }
+
+    /// End `defined`'s sign-in under way, keeping the login it keeps: the login as it is
+    /// then.
+    pub(crate) async fn cancel(self: &Arc<Self>, defined: Defined) -> Result<ProviderLogin, Error> {
+        let entry = defined.entry();
+        let ended = self.current.lock().unwrap().remove(&entry);
+        if let Some(ended) = &ended {
+            end(&ended.phase, Ended::Cancelled);
+            let (account, layer) = (defined.account.0, defined.layer);
+            let provider = &defined.provider;
+            tracing::info!(account, %layer, %provider, "cancelled a provider's sign-in");
+        }
+        drop(ended);
+        self.changed(entry.owner(), &defined.provider);
+        self.state(defined, Settle::Now).await
+    }
+
+    /// Tell of a change of the login of `owner`'s entry `provider`, the system's where it
+    /// names none, or of its sign-in, as soon as may be.
+    pub(crate) fn changed(self: &Arc<Self>, owner: Option<AccountId>, provider: &ProviderName) {
+        self.told(owner, provider).tell();
     }
 
     /// `defined`'s login, read when `settle` says, and the sign-in of it under way or the
@@ -426,12 +519,23 @@ impl Logins {
         let entry = defined.entry();
         let login = self.login(defined, Keeper::Server)?;
         let attempt = match settle {
-            Settle::Now => (self.current.lock().unwrap().get(&entry))
-                .and_then(|attempt| attempt.phase.borrow().shown()),
-            Settle::Settled(id) => self.settled(&entry, id).await,
+            Settle::Now => self.attempt(&entry),
+            Settle::Settled(id) => {
+                let settled = self.settled(&entry, id).await;
+                // A sign-in is told it kept its login inside the turn that keeps it, which
+                // has committed once its login's turn is let go.
+                drop(self.turns.turn(&entry).await);
+                settled
+            }
         };
         let kept = login.status().await?;
         Ok(ProviderLogin { kept, attempt })
+    }
+
+    /// `entry`'s sign-in under way or the last one's failure.
+    fn attempt(&self, entry: &Entry) -> Option<Shown> {
+        let current = self.current.lock().unwrap();
+        current.get(entry)?.phase.borrow().shown()
     }
 
     /// How `entry`'s sign-in `id` ended, once it has: replaced where another is the
@@ -467,6 +571,185 @@ impl Logins {
         let mut current = self.current.lock().unwrap();
         current.retain(|entry, _| !entry.owned_by(account));
     }
+
+    /// What `reader` reads of the login of each of `signing`, the entries that sign in of
+    /// those it reads, in their place.
+    pub(crate) async fn read(
+        self: &Arc<Self>,
+        reader: Reader,
+        signing: Vec<Signing>,
+    ) -> Vec<EntryLogin> {
+        let mut read = Vec::with_capacity(signing.len());
+        for signing in signing {
+            let (layer, provider) = (signing.layer, signing.provider.clone());
+            let login = self.standing(signing).await;
+            read.push(EntryLogin {
+                layer,
+                provider,
+                login: login.shown(reader),
+            });
+        }
+        read.sort_by(|one, other| one.place().cmp(&other.place()));
+        read
+    }
+
+    /// `signing`'s login as it is kept now, and its sign-in under way or the last one's
+    /// failure.
+    async fn standing(self: &Arc<Self>, signing: Signing) -> Standing {
+        let Signing {
+            layer,
+            owner,
+            provider,
+            config,
+        } = signing;
+        let entry = Entry::new(owner, &provider);
+        let login = self.login_of((owner, layer), &provider, *config, Keeper::Server);
+        let kept = match login {
+            Ok(login) => login.status().await.ok(),
+            Err(_) => None,
+        };
+        // A login its store cannot read, which the store logs, is none its sessions use.
+        let signed = match kept {
+            Some(Kept::LoggedIn { .. }) => Signed::In,
+            Some(Kept::Required(reason)) => Signed::Out(reason),
+            None => Signed::Out(skyhook_display::provider::login::LoginReason::LoggedOut),
+        };
+        let current = self.current.lock().unwrap();
+        let attempt = current
+            .get(&entry)
+            .and_then(|attempt| attempt.phase.borrow().shown());
+        Standing {
+            layer,
+            signed,
+            attempt,
+        }
+    }
+
+    /// Push the login of `provider`'s entries, as it is now, to each subscription to the
+    /// shared configuration that reads one of them: of `owner`'s layer where it names an
+    /// account, whose subscriptions alone read that entry, and of the system's, which the
+    /// entry of `owner`'s layer takes the place of but on a signed-in admin's connection;
+    /// of the system's alone where it names none, for every subscription. Nothing is read
+    /// where nobody follows, and nothing waits on another name's telling or on a login's
+    /// turn.
+    pub(crate) async fn tell(self: &Arc<Self>, owner: Option<AccountId>, provider: &ProviderName) {
+        let _telling = self.telling.turn(provider).await;
+        let followed = self.notices.configured(&Named::Config, owner);
+        if followed.is_empty() {
+            return;
+        }
+        let (declared, name) = (self.declared.clone(), provider.clone());
+        // Whose own entry of the name takes the system's place, of the followers that
+        // read an account's way.
+        let readers = followed
+            .iter()
+            .filter(|(_, reader)| *reader == Reader::Account);
+        let accounts = Vec::from_iter(
+            readers
+                .map(|(account, _)| *account)
+                .filter(|_| owner.is_none()),
+        );
+        let read = move |db: &Db| {
+            let own = owner.map(|owner| defines(db, &declared, Some(owner), &name));
+            let system = defines(db, &declared, None, &name)?;
+            let replacing = defining(db, &accounts, &name)?;
+            Ok::<_, Error>((own.transpose()?, system, replacing))
+        };
+        let (own, system, mut replacing) = match self.layers.system.read(read).await {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::error!(%error, "a provider's login could not be read to push it");
+                return;
+            }
+        };
+        if let Some(owner) = owner
+            && !matches!(own, Some(Defines::Nothing))
+        {
+            replacing.insert(owner);
+        }
+        let own = match own {
+            Some(Defines::Signing(signing)) => Some(self.standing(signing).await),
+            _ => None,
+        };
+        let system = match system {
+            Defines::Signing(signing) => Some(self.standing(signing).await),
+            Defines::Nothing | Defines::Unsigned => None,
+        };
+        let mut pushes: Pushes = Vec::with_capacity(followed.len());
+        for (account, reader) in followed {
+            let mut deltas = Vec::with_capacity(2);
+            if owner.is_some() {
+                let login = (own.as_ref()).map(|own| own.shown(reader));
+                deltas.push(ConfigurationDelta::Login {
+                    layer: Layer::User,
+                    provider: provider.clone(),
+                    login,
+                });
+            }
+            let replaced = reader == Reader::Account && replacing.contains(&account);
+            let shown = (system.as_ref()).filter(|_| !replaced);
+            deltas.push(ConfigurationDelta::Login {
+                layer: Layer::System,
+                provider: provider.clone(),
+                login: shown.map(|system| system.shown(reader)),
+            });
+            pushes.push(((account, reader), deltas));
+        }
+        self.notices.push_configuration(&Named::Config, pushes);
+    }
+}
+
+/// Which of `accounts` have an entry `provider` of their own layer of the shared
+/// configuration: one read.
+fn defining(
+    db: &Db,
+    accounts: &[AccountId],
+    provider: &ProviderName,
+) -> skyhook::db::DbResult<std::collections::HashSet<AccountId>> {
+    if accounts.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let held = Vec::from_iter((0..accounts.len()).map(|at| format!("?{}", at + 2)));
+    let sql = format!(
+        "SELECT d.account FROM document d JOIN named_entry e ON e.document = d.id \
+         WHERE d.account IN ({}) AND d.product IS NULL \
+         AND e.section = 'providers' AND e.name = ?1 AND e.machine IS NULL",
+        held.join(", ")
+    );
+    let mut values = vec![libsql::Value::from(provider.as_str().to_owned())];
+    values.extend(
+        accounts
+            .iter()
+            .map(|account| libsql::Value::from(account.0)),
+    );
+    let found = db.query(skyhook::db::SqlText::Built(sql), values, |row| {
+        Ok(AccountId(row.get(0)?))
+    })?;
+    Ok(found.into_iter().collect())
+}
+
+/// A provider entry's login as it is kept, and its sign-in under way or the last one's
+/// failure.
+struct Standing {
+    layer: Layer,
+    signed: Signed,
+    attempt: Option<Shown>,
+}
+
+impl Standing {
+    /// The login as `reader` reads it: of the system's entry, whether it can be used, but
+    /// on a signed-in admin's connection.
+    fn shown(&self, reader: Reader) -> LoginShown {
+        if self.layer == Layer::System && reader == Reader::Account {
+            return LoginShown::Shared {
+                usable: self.signed == Signed::In,
+            };
+        }
+        LoginShown::Kept {
+            signed: self.signed.clone(),
+            attempt: self.attempt.clone(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -481,6 +764,7 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use serde_json::{Value, json};
     use skyhook::provider::dialect::LoginStore;
+    use skyhook_display::config::skill::TheirSkills;
     use skyhook_display::{Account as Chore, Accounted, provider::login::LoginReason};
     use tokio::net::TcpListener;
 
@@ -493,6 +777,7 @@ mod tests {
             Hosted, Model, Reply, SPEAKS, chat, directory, prompt, provider, registered, tether,
         },
         tests::{bounded, until},
+        turns::tests::holders,
     };
     use skyhook_display::Kept;
 
@@ -502,6 +787,8 @@ mod tests {
     struct Issuer {
         root: String,
         decided: watch::Sender<HashMap<String, StatusCode>>,
+        /// Whether a code asked for is given now; one asked while not waits.
+        giving: watch::Sender<bool>,
         issued: Arc<Mutex<Vec<String>>>,
         usage: Arc<Mutex<StatusCode>>,
         _serving: AbortOnDropHandle<()>,
@@ -510,6 +797,7 @@ mod tests {
     #[derive(Clone)]
     struct Granting {
         codes: Arc<AtomicU64>,
+        giving: watch::Receiver<bool>,
         decided: watch::Receiver<HashMap<String, StatusCode>>,
         issued: Arc<Mutex<Vec<String>>>,
         usage: Arc<Mutex<StatusCode>>,
@@ -523,6 +811,8 @@ mod tests {
     }
 
     async fn user_code(State(granting): State<Granting>) -> Json<Value> {
+        let mut giving = granting.giving.clone();
+        giving.wait_for(|giving| *giving).await.unwrap();
         let n = granting.codes.fetch_add(1, Ordering::Relaxed) + 1;
         Json(
             json!({"device_auth_id": format!("device-{n}"), "user_code": format!("CODE-{n}"),
@@ -563,9 +853,11 @@ mod tests {
             let listener = listener.unwrap();
             let root = format!("http://{}", listener.local_addr().unwrap());
             let (decided, deciding) = watch::channel(HashMap::new());
+            let (giving, gives) = watch::channel(true);
             let (issued, usage) = (Arc::default(), Arc::new(Mutex::new(StatusCode::OK)));
             let granting = Granting {
                 codes: Arc::default(),
+                giving: gives,
                 decided: deciding,
                 issued: Arc::clone(&issued),
                 usage: Arc::clone(&usage),
@@ -580,6 +872,7 @@ mod tests {
             Self {
                 root,
                 decided,
+                giving,
                 issued,
                 usage,
                 _serving: AbortOnDropHandle::new(serving),
@@ -795,7 +1088,7 @@ mod tests {
 
     /// A tethered command line signs its account's entry in through its display
     /// connection, reading the sign-in under way and then the login it left; the
-    /// system's entry it may not sign in.
+    /// system's entry only an admin's signs in.
     #[tokio::test]
     async fn a_tethered_command_line_signs_in_and_reads_the_login_on_its_connection() {
         let hosted = Hosted::start().await;
@@ -814,11 +1107,13 @@ mod tests {
         let provider: ProviderName = "work".parse().unwrap();
         let code = bounded(sessions.call(Chore::LogIn {
             provider: provider.clone(),
+            layer: Layer::User,
         }))
         .await;
         let code = code_of(code.unwrap());
         let read = bounded(sessions.call(Chore::Login {
             provider: provider.clone(),
+            layer: Layer::User,
             settle: Settle::Now,
         }))
         .await;
@@ -827,7 +1122,13 @@ mod tests {
         let settling = {
             let (sessions, provider) = (sessions.clone(), provider.clone());
             let settle = Settle::Settled(code.attempt);
-            tokio::spawn(async move { sessions.call(Chore::Login { provider, settle }).await })
+            let layer = Layer::User;
+            let login = Chore::Login {
+                provider,
+                layer,
+                settle,
+            };
+            tokio::spawn(async move { sessions.call(login).await })
         };
         issuer.decide(&code, StatusCode::OK);
         let settled = login_of(bounded(settling).await.unwrap().unwrap());
@@ -836,6 +1137,7 @@ mod tests {
 
         let shared = Chore::LogIn {
             provider: "shared".parse().unwrap(),
+            layer: Layer::User,
         };
         let refused = bounded(sessions.call(shared))
             .await
@@ -845,6 +1147,31 @@ mod tests {
             refused.contains("`shared` is the system's provider"),
             "{refused}"
         );
+        // An admin's terminal signs in the system's entry where its own layer has none of
+        // the name.
+        let identity = registered(&hosted, "root").await;
+        let admin = tether(&hosted, &identity, &root, SPEAKS)
+            .await
+            .unwrap()
+            .sessions;
+        let shared = || "shared".parse::<ProviderName>().unwrap();
+        let (provider, layer) = (shared(), Layer::User);
+        let code = code_of(
+            bounded(admin.call(Chore::LogIn { provider, layer }))
+                .await
+                .unwrap(),
+        );
+        issuer.decide(&code, StatusCode::OK);
+        let settle = Settle::Settled(code.attempt);
+        let (provider, layer) = (shared(), Layer::User);
+        let settled = bounded(admin.call(Chore::Login {
+            provider,
+            layer,
+            settle,
+        }))
+        .await;
+        let settled = login_of(settled.unwrap());
+        assert!(matches!(settled.kept, Kept::LoggedIn { .. }), "{settled:?}");
     }
 
     /// A command that began a sign-in learns how its own ended: replaced, when another
@@ -862,11 +1189,18 @@ mod tests {
         let provider: ProviderName = "work".parse().unwrap();
         let log_in = || Chore::LogIn {
             provider: provider.clone(),
+            layer: Layer::User,
         };
         let settled = |sessions: &skyhook::display::Sessions, code: &DeviceCode| {
             let (sessions, provider) = (sessions.clone(), provider.clone());
             let settle = Settle::Settled(code.attempt);
-            tokio::spawn(async move { sessions.call(Chore::Login { provider, settle }).await })
+            let layer = Layer::User;
+            let login = Chore::Login {
+                provider,
+                layer,
+                settle,
+            };
+            tokio::spawn(async move { sessions.call(login).await })
         };
         let mine = code_of(bounded(first.call(log_in())).await.unwrap());
         let theirs = code_of(bounded(second.call(log_in())).await.unwrap());
@@ -966,8 +1300,13 @@ mod tests {
             settled(&hosted, "alice", Layer::User, &name, code.attempt).await;
             assert_eq!(held(), 1);
             let (leave, row) = (alice.leave(), entry("providers", &name));
-            let deleted =
-                (hosted.app.configs).change(leave, Layer::User, Named::Config, row, Change::Delete);
+            let deleted = (hosted.app.configs).change(
+                leave,
+                Layer::User,
+                Named::Config,
+                vec![(row, Change::Delete)],
+                Vec::new(),
+            );
             bounded(deleted).await.unwrap();
             assert_eq!(held(), 0);
         }
@@ -976,13 +1315,46 @@ mod tests {
             .await;
         let code = begun(&hosted, "alice", "user", "work").await;
         let settling = settling(&hosted, "alice", Layer::User, "work", code.attempt).await;
-        let changed = format!("{work}# changed\n");
+        let changed = format!("{work}startup_timeout_secs: 599\n");
         hosted
             .put("alice", Layer::User, "providers", "work", &changed)
             .await;
         assert_eq!(held(), 0);
         let settled = bounded(settling).await.unwrap().unwrap();
         assert_eq!(settled.attempt, withdrawn());
+    }
+
+    /// A renamed entry keeps its login, which its new name reads and its old one no
+    /// longer does.
+    #[tokio::test]
+    async fn a_renamed_provider_keeps_its_login() {
+        let hosted = Hosted::start().await;
+        let (issuer, model) = (Issuer::start().await, Model::start().await);
+        let work = codex(&model, &issuer);
+        hosted
+            .put("alice", Layer::User, "providers", "work", &work)
+            .await;
+        let code = begun(&hosted, "alice", "user", "work").await;
+        issuer.decide(&code, StatusCode::OK);
+        settled(&hosted, "alice", Layer::User, "work", code.attempt).await;
+        let alice = caller(&hosted.app.accounts, "alice").await;
+        let renamed = (
+            entry("providers", "work"),
+            Change::Rename("job".parse().unwrap()),
+        );
+        let changes = vec![renamed];
+        let renamed = (hosted.app.configs).change(
+            alice.leave(),
+            Layer::User,
+            Named::Config,
+            changes,
+            Vec::new(),
+        );
+        bounded(renamed).await.unwrap();
+        let kept = api(&hosted, "alice", Method::GET, &login("user", "job")).await;
+        assert!(kept.body["kept"]["logged_in"].is_object(), "{}", kept.body);
+        let gone = api(&hosted, "alice", Method::GET, &login("user", "work")).await;
+        assert_eq!(gone.refusal(), (StatusCode::NOT_FOUND, "no_entry"));
     }
 
     /// A sign-in is bound to its entry as it read it: one whose entry changed after that
@@ -996,7 +1368,7 @@ mod tests {
             .put("alice", Layer::User, "providers", "work", &work)
             .await;
         let read = defined(&hosted, "alice", Layer::User, "work").await;
-        let changed = format!("{work}# changed\n");
+        let changed = format!("{work}startup_timeout_secs: 599\n");
         hosted
             .put("alice", Layer::User, "providers", "work", &changed)
             .await;
@@ -1050,7 +1422,12 @@ mod tests {
         account(&hosted.app.accounts, "other", crate::account::Role::Admin).await;
         let root = hosted.connect("root").await;
         let provider = "work".parse().unwrap();
-        let code = code_of(bounded(root.call(Chore::LogIn { provider })).await.unwrap());
+        let layer = Layer::System;
+        let code = code_of(
+            bounded(root.call(Chore::LogIn { provider, layer }))
+                .await
+                .unwrap(),
+        );
         let settling = settling(&hosted, "root", Layer::System, "work", code.attempt).await;
         let other = caller(&hosted.app.accounts, "other").await.admin().unwrap();
         let root = crate::account::tests::name("root");
@@ -1166,7 +1543,7 @@ mod tests {
         let store = Store {
             logins: hosted.app.logins.clone(),
             layer: Layer::User,
-            account: alice.account.id,
+            owner: Some(alice.account.id),
             keeper: Keeper::Server,
         };
         let provider = "work".parse().unwrap();
@@ -1174,8 +1551,13 @@ mod tests {
         bounded(turn.save(read)).await.unwrap();
         let (turn, read) = bounded(store.saved(&provider)).await.unwrap().unwrap();
         let (leave, row) = (alice.leave(), entry("providers", "work"));
-        let deleted =
-            (hosted.app.configs).change(leave, Layer::User, Named::Config, row, Change::Delete);
+        let deleted = (hosted.app.configs).change(
+            leave,
+            Layer::User,
+            Named::Config,
+            vec![(row, Change::Delete)],
+            Vec::new(),
+        );
         bounded(deleted).await.unwrap();
         hosted
             .put("alice", Layer::User, "providers", "work", &work)
@@ -1242,9 +1624,8 @@ mod tests {
     }
 
     /// A browser sign-in is granted where the server says, and keeps the login once the
-    /// account that began it hands over the browser's return: another account's hand-over
-    /// is refused and leaves it waiting, and a return of another state ends it, keeping
-    /// nothing.
+    /// browser's return is handed over, by any admin for a system entry: a return of
+    /// another state ends it, keeping nothing.
     #[tokio::test]
     async fn a_browser_sign_in_keeps_a_login_only_from_its_own_return() {
         let hosted = Hosted::start().await;
@@ -1292,10 +1673,7 @@ mod tests {
             },
         };
 
-        let state = authorized().await;
-        let refused = bounded(carol.call(returned(&state))).await.err().unwrap();
-        let reason = "no browser sign-in of `work` that you began";
-        assert!(refused.to_string().contains(reason), "{refused}");
+        authorized().await;
         let ended = login_of(bounded(root.call(returned("another"))).await.unwrap());
         assert_eq!(ended.kept, Kept::Required(LoginReason::LoggedOut));
         let Some(Shown::Failed(reason)) = ended.attempt else {
@@ -1306,12 +1684,369 @@ mod tests {
         let state = authorized().await;
         let status = Chore::Login {
             provider: provider.clone(),
+            layer: Layer::User,
             settle: Settle::Now,
         };
         let pending = login_of(bounded(root.call(status)).await.unwrap());
         assert_eq!(pending.attempt, Some(Shown::Browser));
-        let kept = login_of(bounded(root.call(returned(&state))).await.unwrap());
+        let kept = login_of(bounded(carol.call(returned(&state))).await.unwrap());
         assert!(matches!(kept.kept, Kept::LoggedIn { .. }), "{kept:?}");
         assert_eq!(kept.attempt, None);
+    }
+
+    /// Cancelling a sign-in ends the one under way, as whoever waits for it is told it was
+    /// cancelled, and keeps the login the entry keeps.
+    #[tokio::test]
+    async fn a_cancelled_sign_in_keeps_the_kept_login() {
+        let hosted = Hosted::start().await;
+        let (issuer, model) = (Issuer::start().await, Model::start().await);
+        let work = codex(&model, &issuer);
+        hosted
+            .put("alice", Layer::User, "providers", "work", &work)
+            .await;
+        let code = begun(&hosted, "alice", "user", "work").await;
+        issuer.decide(&code, StatusCode::OK);
+        settled(&hosted, "alice", Layer::User, "work", code.attempt).await;
+        let code = begun(&hosted, "alice", "user", "work").await;
+        let settling = settling(&hosted, "alice", Layer::User, "work", code.attempt).await;
+        let attempt = format!("{}/attempt", login("user", "work"));
+        let cancelled = api(&hosted, "alice", Method::DELETE, &attempt).await;
+        assert_eq!(
+            cancelled.status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            cancelled.body
+        );
+        let cancelled = bounded(settling).await.unwrap().unwrap().attempt;
+        assert_eq!(cancelled, Some(Shown::Cancelled));
+        let state = api(&hosted, "alice", Method::GET, &login("user", "work")).await;
+        assert!(
+            state.body["kept"]["logged_in"].is_object(),
+            "{}",
+            state.body
+        );
+        assert!(state.body["attempt"].is_null(), "{}", state.body);
+    }
+
+    /// The login `held` holds of `layer`'s entry `provider`, if any.
+    fn held_login<'a>(
+        held: &'a skyhook_display::config::effective::Configuration,
+        layer: Layer,
+        provider: &str,
+    ) -> Option<&'a LoginShown> {
+        let found = held.logins.iter();
+        let mut found = found.filter(|login| login.layer == layer);
+        let found = found.find(|login| login.provider.as_str() == provider);
+        found.map(|login| &login.login)
+    }
+
+    /// What a subscription to the shared configuration holds of logins is what a fresh
+    /// read gives after each kind of change, read by an account, admins' signed-in
+    /// connections and a tethered terminal alike: of an account's own entry, its login and
+    /// its sign-in under way, what that asks for included; of the system's, whether its
+    /// sessions can use it, but on an admin's signed-in connection, which reads the sign-in
+    /// under way as whichever admin began it.
+    #[tokio::test]
+    async fn a_subscriber_holds_each_change_of_the_logins_it_reads() {
+        let hosted = Hosted::start().await;
+        let (issuer, model) = (Issuer::start().await, Model::start().await);
+        let work = codex(&model, &issuer);
+        account(&hosted.app.accounts, "carol", crate::account::Role::Admin).await;
+        hosted
+            .put("alice", Layer::User, "providers", "work", &work)
+            .await;
+        hosted
+            .put("root", Layer::System, "providers", "shared", &work)
+            .await;
+        let identity = registered(&hosted, "alice").await;
+        let (_directory, directory) = directory();
+        let terminal = tether(&hosted, &identity, &directory, SPEAKS)
+            .await
+            .unwrap();
+        let (alice, root) = (hosted.connect("alice").await, hosted.connect("root").await);
+        let carol = hosted.connect("carol").await;
+        let mut followers = Vec::new();
+        for sessions in [&alice, &root, &carol, &terminal.sessions] {
+            let skyhook::display::Sessions::Remote(remote) = sessions else {
+                unreachable!("a display connection is remote");
+            };
+            let following = remote.subscribe_configuration(Named::Config, TheirSkills::Hidden);
+            followers.push((remote, bounded(following).await.unwrap()));
+        }
+        macro_rules! caught {
+            () => {
+                for (remote, following) in &mut followers {
+                    crate::config::tests::caught_up((remote, TheirSkills::Hidden), following).await;
+                }
+            };
+        }
+        let read = |followers: &[(_, (_, _))], layer, provider| {
+            let held = followers
+                .iter()
+                .map(|(_, (held, _))| held_login(held, layer, provider));
+            Vec::from_iter(held.map(Option::<&LoginShown>::cloned))
+        };
+        let kept = |signed, attempt| Some(LoginShown::Kept { signed, attempt });
+        let out = || Signed::Out(LoginReason::LoggedOut);
+        let usable = |usable| Some(LoginShown::Shared { usable });
+
+        // The code arrives after the sign-in has begun and that is pushed: its arrival is
+        // pushed of itself.
+        issuer.giving.send_replace(false);
+        let beginning = {
+            let (app, bearer) = (hosted.app.clone(), [hosted.bearer("alice").await]);
+            let path = login("user", "work");
+            tokio::spawn(async move { answered(&app, Method::POST, &path, &bearer, None).await })
+        };
+        let (_, (held, follows)) = &mut followers[0];
+        held.apply(bounded(follows.recv()).await.unwrap());
+        issuer.giving.send_replace(true);
+        let begun = bounded(beginning).await.unwrap();
+        let code: DeviceCode = serde_json::from_value(begun.body).unwrap();
+        caught!();
+        let pending = kept(out(), Some(Shown::Pending(code.clone())));
+        assert_eq!(read(&followers, Layer::User, "work")[0], pending);
+        issuer.decide(&code, StatusCode::OK);
+        settled(&hosted, "alice", Layer::User, "work", code.attempt).await;
+        caught!();
+        assert_eq!(
+            read(&followers, Layer::User, "work")[0],
+            kept(Signed::In, None)
+        );
+
+        let shared = || "shared".parse::<ProviderName>().unwrap();
+        let log_in = Chore::LogIn {
+            provider: shared(),
+            layer: Layer::System,
+        };
+        let code = code_of(bounded(root.call(log_in)).await.unwrap());
+        caught!();
+        let under_way = [
+            usable(false),
+            kept(out(), Some(Shown::Pending(code.clone()))),
+            kept(out(), Some(Shown::Pending(code.clone()))),
+            usable(false),
+        ];
+        assert_eq!(read(&followers, Layer::System, "shared"), under_way);
+        let cancel = Chore::Cancel {
+            provider: shared(),
+            layer: Layer::System,
+        };
+        bounded(root.call(cancel)).await.unwrap();
+        caught!();
+        let log_in = Chore::LogIn {
+            provider: shared(),
+            layer: Layer::System,
+        };
+        let code = code_of(bounded(root.call(log_in)).await.unwrap());
+        issuer.decide(&code, StatusCode::OK);
+        settled(&hosted, "root", Layer::System, "shared", code.attempt).await;
+        caught!();
+        assert_eq!(read(&followers, Layer::System, "shared")[0], usable(true));
+
+        // An account's own entry of the name takes the system's place.
+        hosted
+            .put(
+                "alice",
+                Layer::User,
+                "providers",
+                "shared",
+                crate::config::tests::PROVIDER,
+            )
+            .await;
+        caught!();
+        assert_eq!(read(&followers, Layer::System, "shared")[0], None);
+        // An admin's own entry of the name leaves it the system's to read and sign in.
+        hosted
+            .put("root", Layer::User, "providers", "shared", &work)
+            .await;
+        caught!();
+        let admins = read(&followers, Layer::System, "shared");
+        assert_eq!(admins[1], kept(Signed::In, None));
+        let leave = caller(&hosted.app.accounts, "root").await.leave();
+        let deleted = vec![(entry("providers", "shared"), Change::Delete)];
+        let deleted =
+            (hosted.app.configs).change(leave, Layer::User, Named::Config, deleted, Vec::new());
+        bounded(deleted).await.unwrap();
+        caught!();
+        let leave = caller(&hosted.app.accounts, "alice").await.leave();
+        let deleted = vec![(entry("providers", "shared"), Change::Delete)];
+        let deleted =
+            (hosted.app.configs).change(leave, Layer::User, Named::Config, deleted, Vec::new());
+        bounded(deleted).await.unwrap();
+        caught!();
+        let log_out = Chore::LogOut {
+            provider: shared(),
+            layer: Layer::System,
+        };
+        bounded(root.call(log_out)).await.unwrap();
+        caught!();
+        assert_eq!(read(&followers, Layer::System, "shared")[0], usable(false));
+        let renamed = vec![(
+            entry("providers", "work"),
+            Change::Rename("job".parse().unwrap()),
+        )];
+        let renamed =
+            (hosted.app.configs).change(leave, Layer::User, Named::Config, renamed, Vec::new());
+        bounded(renamed).await.unwrap();
+        caught!();
+        assert_eq!(
+            read(&followers, Layer::User, "job")[0],
+            kept(Signed::In, None)
+        );
+        let signed_out = api(&hosted, "alice", Method::DELETE, &login("user", "job")).await;
+        assert_eq!(signed_out.status, StatusCode::NO_CONTENT);
+        caught!();
+
+        // Many changes of one entry at once: each subscriber ends holding what the last of
+        // them left.
+        let (hosted, path) = (&hosted, login("system", "shared"));
+        let churn = (0..8).map(|task| {
+            let (method, path) = match task % 2 {
+                0 => (Method::POST, path.clone()),
+                _ => (Method::DELETE, format!("{path}/attempt")),
+            };
+            async move { drop(api(hosted, "root", method, &path).await) }
+        });
+        futures_util::future::join_all(churn).await;
+        caught!();
+        // A tell of a name waits for the one before it, and one of another name is pushed
+        // meanwhile.
+        let logins = &hosted.app.logins;
+        let turn = logins.telling.turn(&shared()).await;
+        logins.changed(None, &shared());
+        until(async || (holders(&logins.telling, &shared()) > 1).then_some(())).await;
+        let alice = caller(&hosted.app.accounts, "alice").await.account.id;
+        logins.changed(Some(alice), &"job".parse().unwrap());
+        let (_, (held, follows)) = &mut followers[0];
+        held.apply(bounded(follows.recv()).await.unwrap());
+        drop(turn);
+        caught!();
+    }
+
+    /// While a login's turn is held, as a refresh holds it, its changes are pushed, its
+    /// status read, and drafts and first answers answered; only a waiter told its sign-in
+    /// kept the login waits, and reads it once the turn is let go.
+    #[tokio::test]
+    async fn a_held_login_turn_keeps_only_a_settled_sign_in_waiting() {
+        let hosted = Hosted::start().await;
+        let (issuer, model) = (Issuer::start().await, Model::start().await);
+        let work = codex(&model, &issuer);
+        hosted
+            .put("alice", Layer::User, "providers", "work", &work)
+            .await;
+        let alice = hosted.connect("alice").await;
+        let skyhook::display::Sessions::Remote(remote) = &alice else {
+            unreachable!("a display connection is remote");
+        };
+        let mut following =
+            bounded(remote.subscribe_configuration(Named::Config, TheirSkills::Hidden))
+                .await
+                .unwrap();
+        let code = begun(&hosted, "alice", "user", "work").await;
+        issuer.decide(&code, StatusCode::OK);
+        settled(&hosted, "alice", Layer::User, "work", code.attempt).await;
+        crate::config::tests::caught_up((remote, TheirSkills::Hidden), &mut following).await;
+
+        let defined = defined(&hosted, "alice", Layer::User, "work").await;
+        let (logins, entry) = (&hosted.app.logins, defined.entry());
+        let turn = logins.turns.turn(&entry).await;
+        logins.changed(entry.owner(), &defined.provider);
+        following
+            .0
+            .apply(bounded(following.1.recv()).await.unwrap());
+        let status = api(&hosted, "alice", Method::GET, &login("user", "work")).await;
+        assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+        let draft = skyhook_display::Draft {
+            product: "skyhook-chat".parse().unwrap(),
+            place: skyhook_display::DraftPlace::Scratch,
+            attendance: skyhook_display::Attendance::Attended,
+            blocked: skyhook_display::tool::policy::ModeCapabilities::empty(),
+        };
+        bounded(alice.catalog(draft)).await.unwrap();
+        bounded(remote.subscribe_configuration(Named::Config, TheirSkills::Hidden))
+            .await
+            .unwrap();
+        let waiting = logins.state(defined, Settle::Settled(code.attempt));
+        let letting = async {
+            until(async || (holders(&logins.turns, &entry) > 1).then_some(())).await;
+            drop(turn);
+        };
+        let (waited, ()) = bounded(async { tokio::join!(waiting, letting) }).await;
+        assert!(matches!(waited.unwrap().kept, Kept::LoggedIn { .. }));
+    }
+
+    /// A draft lists a signed-out provider's models once it is signed in, and no more once
+    /// it is signed out, as its subscription is told; an opening names one it does not list
+    /// all the same.
+    #[tokio::test]
+    async fn a_draft_follows_its_providers_sign_in_and_out() {
+        let hosted = Hosted::start().await;
+        let (issuer, model) = (Issuer::start().await, Model::start().await);
+        let work = codex(&model, &issuer);
+        hosted
+            .put("alice", Layer::User, "providers", "work", &work)
+            .await;
+        let skyhook::display::Sessions::Remote(remote) = hosted.connect("alice").await else {
+            unreachable!("a display connection is remote");
+        };
+        let draft = skyhook_display::Draft {
+            product: "skyhook-chat".parse().unwrap(),
+            place: skyhook_display::DraftPlace::Scratch,
+            attendance: skyhook_display::Attendance::Attended,
+            blocked: skyhook_display::tool::policy::ModeCapabilities::empty(),
+        };
+        let (catalog, mut drafts) = bounded(remote.subscribe_draft(draft)).await.unwrap();
+        let work =
+            || skyhook_display::config::delegation::ModelChoice::Model("work/m".parse().unwrap());
+        let offers = |catalog: &skyhook_display::DraftCatalog| catalog.catalog.lists(&work());
+        assert!(!offers(&catalog));
+        // What the draft lists no more an opening still names, as a terminal starts on it:
+        // the session opens, and its first request is told the provider is signed out.
+        let connection = skyhook::display::Sessions::Remote(remote.clone());
+        let viewer = chat(&connection, Some("work/m")).await;
+        let refused = bounded(prompt(&viewer, "hello", Vec::new())).await.unwrap();
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("`work` is not logged in"), "{refused}");
+        let code = begun(&hosted, "alice", "user", "work").await;
+        issuer.decide(&code, StatusCode::OK);
+        let pushed = bounded(drafts.recv()).await.unwrap().unwrap();
+        assert!(offers(&pushed));
+        let signed_out = api(&hosted, "alice", Method::DELETE, &login("user", "work")).await;
+        assert_eq!(signed_out.status, StatusCode::NO_CONTENT);
+        let pushed = bounded(drafts.recv()).await.unwrap().unwrap();
+        assert!(!offers(&pushed));
+    }
+
+    /// A signed-in connection asks of the system's entry by its account's role as it is
+    /// when it asks: an account made an admin since it connected asks it, and one an admin
+    /// no more since is refused at once.
+    #[tokio::test]
+    async fn a_connection_asks_by_its_accounts_role_as_it_is_now() {
+        let hosted = Hosted::start().await;
+        let (issuer, model) = (Issuer::start().await, Model::start().await);
+        let work = codex(&model, &issuer);
+        hosted
+            .put("root", Layer::System, "providers", "shared", &work)
+            .await;
+        let alice = hosted.connect("alice").await;
+        let read = || Chore::Login {
+            provider: "shared".parse().unwrap(),
+            layer: Layer::System,
+            settle: Settle::Now,
+        };
+        let role = async |role| {
+            let root = caller(&hosted.app.accounts, "root").await.admin().unwrap();
+            let alice = crate::account::tests::name("alice");
+            bounded(hosted.app.accounts.set_role(root, alice, role))
+                .await
+                .unwrap();
+        };
+        role(crate::account::Role::Admin).await;
+        let read_as_admin = bounded(alice.call(read())).await;
+        assert!(read_as_admin.is_ok(), "{:?}", read_as_admin.err());
+        role(crate::account::Role::User).await;
+        let refused = bounded(alice.call(read())).await.err().unwrap().to_string();
+        assert!(refused.contains("only an admin"), "{refused}");
     }
 }

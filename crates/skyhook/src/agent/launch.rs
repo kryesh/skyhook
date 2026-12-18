@@ -1,18 +1,19 @@
 //! Launching agents: preparing an agent's contract and context, installing its loop,
 //! and restarting the child a job runs again.
 
+use super::queue::Input;
 use super::{
-    AgentLaunch, AgentLoop, AgentSettings, HarnessError, Invocation, Resumed, SessionRuntime, Turn,
-    agents, child,
+    AgentLaunch, AgentLoop, HarnessError, Invocation, Resumed, Runs, SessionRuntime, Turn, agents,
+    child,
 };
-use crate::session::{AppliedMode, Command, Contract, CoreState, Journaled, Plan};
+use crate::session::{
+    Applied, AppliedDelegation, AppliedMode, Command, Contract, CoreState, Journaled, Plan,
+};
 use crate::target::TargetDefinition;
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
-use skyhook_display::session::{
-    EventRecord, Message, SessionEvent, TodoItem, TurnFailure, UserPart,
-};
+use skyhook_display::session::{SessionEvent, TodoItem, TurnFailure};
 use skyhook_display::tool::policy::CapabilitySet;
-use skyhook_worker::job::JobId;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
@@ -36,7 +37,11 @@ fn resumed_grants(
 pub(super) struct PreparedAgentLaunch {
     runtime: Arc<SessionRuntime>,
     pub(super) agent_loop: AgentLoop,
+    images: bool,
+    mode: Option<AppliedMode>,
     available_depth: usize,
+    /// What it is offered for its children.
+    delegation: Option<AppliedDelegation>,
     start: Start,
 }
 
@@ -55,13 +60,21 @@ impl Start {
     fn moves_to(&self, profile: &skyhook_display::session::ProfileSnapshot) -> bool {
         matches!(self, Self::Resume(_, read, _) if read.contract.profile.name != profile.name)
     }
+
+    /// Whether it resumes offered `delegation` in place of its journaled one, which its
+    /// start journals and its tools are offered for.
+    fn offers(&self, delegation: Option<&AppliedDelegation>) -> bool {
+        matches!(self, Self::Resume(_, read, _) if read.contract.delegation.as_ref() != delegation)
+    }
 }
 
-/// The agent call a new child answers: its job, and the prompt that begins the
-/// child's first invocation.
-pub(super) struct Call {
-    pub(super) job: JobId,
-    pub(super) prompt: String,
+/// How an agent begins on the message committed with its start.
+#[derive(Clone, Copy)]
+pub(super) enum Prompted {
+    /// A child answers its owner's call at once.
+    Call(JobId),
+    /// The root holds the message stopped short of an answer until its first turn.
+    Opening,
 }
 
 impl PreparedAgentLaunch {
@@ -77,6 +90,7 @@ impl PreparedAgentLaunch {
         let (contract, (available_depth, capabilities), start, facts) = match launch {
             AgentLaunch::New {
                 model,
+                delegation,
                 todos,
                 available_depth,
                 location,
@@ -85,11 +99,9 @@ impl PreparedAgentLaunch {
                 facts,
             } => {
                 let contract = Contract {
-                    profile: skyhook_display::session::ProfileSnapshot {
-                        profile: runtime.model_entry(&model)?.profile,
-                        name: model,
-                    },
+                    profile: runtime.profile(model)?,
                     mode,
+                    delegation,
                     location,
                     context: None,
                 };
@@ -112,15 +124,23 @@ impl PreparedAgentLaunch {
                 let (journaled, grants, stopped) = runtime.journaled(&id).await?;
                 let resumed = stopped.map_or(Resumed::Idle, Resumed::Parked);
                 let mut contract = journaled.contract.clone();
-                // One whose own model is gone moves to the root's, which a root on a
-                // gone model keeps until a selection replaces it.
-                let on = on.or_else(|| {
-                    let gone = !runtime.harness.models.contains_key(&contract.profile.name);
-                    gone.then(|| runtime.root_model())
-                });
-                if let Some(name) = on.filter(|name| *name != contract.profile.name) {
-                    let profile = runtime.model_entry(&name)?.profile;
-                    contract.profile = skyhook_display::session::ProfileSnapshot { name, profile };
+                // A child keeps its own delegation across parent switches, but
+                // offers only its current models. A missing model falls back to
+                // the root's; only the root can wait for a selection to replace it.
+                if id.parent().is_some() {
+                    contract.delegation = contract
+                        .delegation
+                        .as_ref()
+                        .and_then(|held| runtime.offered_now(held));
+                    if !runtime.harness.models.contains_key(&contract.profile.name) {
+                        contract.profile = runtime.profile(runtime.root_model())?;
+                    }
+                }
+                if let Some(Runs { model, delegation }) = on {
+                    if model != contract.profile.name {
+                        contract.profile = runtime.profile(model)?;
+                    }
+                    contract.delegation = delegation;
                 }
                 let start = Start::Resume(resumed, journaled.into(), ended);
                 (contract, grants, start, None)
@@ -129,21 +149,19 @@ impl PreparedAgentLaunch {
         let Contract {
             profile,
             mode,
+            delegation,
             location,
-            context,
+            ..
         } = contract;
-        let (system, tools) = context
-            .map(|(_, context)| (context.system, context.tools))
-            .unzip();
-        // A journaled profile is applied as recorded; the live catalog supplies only
-        // the provider that serves it.
-        let system = match system {
-            Some(system) => system,
-            None => {
-                // One resumed without a context has no call that approved a connection,
-                // so a named target's facts are known only from the launch that brought
-                // it; the root's are the session's own to read.
-                let facts = match (facts, &location.target) {
+        let conversation = runtime.open_conversation(&id, profile)?;
+        let surface = match (facts, &location.target) {
+            // Even a rename activates the root. Only its first work reaches the
+            // workspace, rendering the prompt under the selection that work makes.
+            (None, _) if id.parent().is_none() => None,
+            (facts, target) => {
+                // A restarted child has no call approving a new connection to a
+                // named target. The root's facts are the session's own to read.
+                let facts = match (facts, target) {
                     (Some(facts), _) => facts,
                     (None, skyhook_config::target::TargetRef::Root) => {
                         let unstopped = crate::job::CancellationToken::new();
@@ -151,28 +169,42 @@ impl PreparedAgentLaunch {
                     }
                     (None, skyhook_config::target::TargetRef::Named(_)) => None,
                 };
-                let (mode, held) = (mode.as_ref(), &capabilities);
-                let system =
-                    runtime.system_prompt(&id, &location, available_depth, mode, held, facts);
-                system.await?
+                let system = runtime
+                    .system_prompt(
+                        &id,
+                        &location,
+                        available_depth,
+                        mode.as_ref(),
+                        &capabilities,
+                        facts,
+                    )
+                    .await?;
+                Some(
+                    runtime
+                        .surface(&id, system, &capabilities, delegation.as_ref())
+                        .await?,
+                )
             }
         };
-        let context =
-            (runtime.open_agent_context(&id, profile, system, &capabilities, tools)).await?;
+        let (context, images) =
+            super::AgentContext::open(&id, conversation, surface, &runtime.store).await?;
         // A journaled profile ran the history it resumes; another must suit it.
-        if start.moves_to(&context.model.profile) {
-            runtime.profile_for(&context.model.profile, None, context.holds_images())?;
+        if start.moves_to(&context.profile) {
+            SessionRuntime::check_images(&context.profile, images)?;
         }
         Ok(Self {
             runtime,
+            images,
+            mode,
             agent_loop: AgentLoop {
                 id,
                 owner_job,
                 context,
                 location,
-                settings: AgentSettings { mode, capabilities },
+                capabilities,
             },
             available_depth,
+            delegation,
             start,
         })
     }
@@ -190,49 +222,67 @@ impl PreparedAgentLaunch {
         self
     }
 
-    /// Journal the agent's start, if new, and run its loop from the same commit.
-    /// For `call`, that commit accepts the call: unless its job ended or its name
-    /// belongs to another installed child of its owner, it installs the child
-    /// with its prompt, so the start record alone marks a call that can run
+    /// Journal the agent's start, if new, with its first `input`, and run its loop
+    /// from the same commit. For a call, that commit accepts the call: unless its job
+    /// ended or its name belongs to another installed child of its owner, it installs
+    /// the child with its prompt, so the start record alone marks a call that can run
     /// again. Returns where the child's answer arrives.
-    async fn install(self, call: Option<Call>) -> Result<Option<ChildAnswer>, HarnessError> {
-        let started = self.started(call.as_ref());
-        let targets = match &self.start {
-            Start::New(_, Some(targets)) => targets.clone(),
+    pub(super) async fn install(
+        mut self,
+        input: Option<Input>,
+    ) -> Result<Option<ChildAnswer>, HarnessError> {
+        let started = self.started();
+        let targets = match &mut self.start {
+            Start::New(_, Some(targets)) => std::mem::take(targets),
             _ => Vec::new(),
         };
         let store = self.runtime.store.clone();
+        let agent = self.agent_loop.id.clone();
+        let owner = self.agent_loop.owner_job;
+        self.images |= input.as_ref().is_some_and(Input::images);
+        let prompted = input
+            .as_ref()
+            .map(|_| owner.map_or(Prompted::Opening, Prompted::Call));
+        let mut plan =
+            Plan::new(started, move |state, _| self.run(state, prompted)).defining(targets);
+        if let Some(input) = input {
+            plan.user(agent, input.content, input.attachments);
+        }
         let launch = move |state: &CoreState| {
-            if let Some(call) = &call {
-                state.jobs.accepts(call.job)?;
+            if let Some(Prompted::Call(job)) = prompted {
+                state.jobs.accepts(job)?;
             }
-            let run = move |state: &mut CoreState, _: &[Arc<EventRecord>]| self.run(state, call);
-            Ok::<_, HarnessError>(Plan::new(started, run).defining(targets))
+            Ok::<_, HarnessError>(plan)
         };
         store.commit(Command::Start, launch).await
     }
 
-    /// What journals a new agent's start, with its seeded todos and the prompt
-    /// of its `call`; for one that resumes, the model it moves to, if any.
-    pub(super) fn started(&self, call: Option<&Call>) -> Vec<(AgentId, SessionEvent)> {
+    /// What journals a new agent's start with its seeded todos, or for one that
+    /// resumes, the model it moves to, if any.
+    pub(super) fn started(&self) -> Vec<(AgentId, SessionEvent)> {
         let (runtime, agent_loop) = (&self.runtime, &self.agent_loop);
+        let delegation = self.delegation.as_ref();
         let Start::New(todos, session) = &self.start else {
-            let profile = &agent_loop.context.model.profile;
-            let moved = (self.start.moves_to(profile)).then(|| {
+            let profile = &agent_loop.context.profile;
+            let moves = self.start.moves_to(profile) || self.start.offers(delegation);
+            let moved = moves.then(|| {
                 let profile = profile.clone();
-                (
-                    agent_loop.id.clone(),
-                    SessionEvent::ModelChanged { profile },
-                )
+                let delegation = delegation.map(Applied::selection);
+                let changed = SessionEvent::ModelChanged {
+                    profile,
+                    delegation,
+                };
+                (agent_loop.id.clone(), changed)
             });
             return moved.into_iter().collect();
         };
         let started = SessionEvent::AgentStarted {
             owner_job: agent_loop.owner_job,
-            profile: agent_loop.context.model.profile.clone(),
+            profile: agent_loop.context.profile.clone(),
             available_depth: u32::try_from(self.available_depth).unwrap_or(u32::MAX),
-            mode: (agent_loop.settings.mode.as_ref()).map(AppliedMode::selection),
-            capabilities: agent_loop.settings.capabilities.clone(),
+            mode: self.mode.as_ref().map(AppliedMode::selection),
+            delegation: delegation.map(Applied::selection),
+            capabilities: agent_loop.capabilities.clone(),
             location: agent_loop.location.clone(),
         };
         let id = &agent_loop.id;
@@ -245,27 +295,36 @@ impl PreparedAgentLaunch {
             });
         // The seed lands with the start, so the child never shows an empty list.
         let seeded = (todos.clone()).map(|items| SessionEvent::TodosReplaced { items });
-        let prompted = call.map(|call| {
-            let text = call.prompt.clone();
-            let message = Message::User(vec![UserPart::Text { text }]);
-            SessionEvent::MessageCommitted { message }
-        });
-        let events = (session.into_iter().chain([started]).chain(seeded)).chain(prompted);
+        let events = session.into_iter().chain([started]).chain(seeded);
         events.map(|event| (id.clone(), event)).collect()
     }
 
-    /// Install the agent in `state`, begun on `call` if it answers one, and run
-    /// its loop once the change applies.
-    pub(super) fn run(self, state: &mut CoreState, call: Option<Call>) -> Option<ChildAnswer> {
+    /// Install the agent in `state`, begun on what it was `prompted` where that is a
+    /// call, and run its loop once the change applies.
+    pub(super) fn run(
+        self,
+        state: &mut CoreState,
+        prompted: Option<Prompted>,
+    ) -> Option<ChildAnswer> {
         let Self {
             runtime,
             agent_loop,
+            images,
+            mode: _,
             available_depth: _,
+            delegation,
             start,
         } = self;
         // A resumed agent's last invocation resolved: only input opens the next.
         let (turn, invocation, read) = match start {
-            Start::New(..) => (Turn::Idle, Invocation::Open, None),
+            Start::New(..) => match prompted {
+                Some(Prompted::Opening) => (
+                    Turn::Parked(TurnFailure::Interrupted),
+                    Invocation::Open,
+                    None,
+                ),
+                _ => (Turn::Idle, Invocation::Open, None),
+            },
             Start::Resume(Resumed::Idle, read, ..) => {
                 (Turn::Idle, Invocation::Resolved, Some(read))
             }
@@ -273,9 +332,10 @@ impl PreparedAgentLaunch {
                 (Turn::Parked(failure), Invocation::Resolved, Some(read))
             }
         };
-        // As of its start, which journals the model it moves to.
+        // As of its start, which journals the model it moves to and what it is offered.
         let read = read.map(|mut read| {
-            read.contract.profile = agent_loop.context.model.profile.clone();
+            read.contract.profile = agent_loop.context.profile.clone();
+            read.contract.delegation = delegation;
             *read
         });
         let id = agent_loop.id.clone();
@@ -286,17 +346,22 @@ impl PreparedAgentLaunch {
             window: Default::default(),
             invocation,
             turn_token: runtime.jobs.supervisor().token(),
+            last_image: images.then_some(agent_loop.context.through()),
             queue: Vec::new(),
             stopped: false,
             chosen: Default::default(),
         };
         state.contracts.hold(&id, read);
         state.agents.insert(id.clone(), facts);
-        let answer = call.map(|_| {
-            let (done, answer) = oneshot::channel();
-            state.agents.begin(&id, done);
-            answer
-        });
+        let answer = match prompted {
+            Some(Prompted::Call(job)) => {
+                child::queue_launch_input(state, job, &id);
+                let (done, answer) = oneshot::channel();
+                state.agents.begin(&id, Some(done));
+                Some(answer)
+            }
+            _ => None,
+        };
         if let Some(job) = agent_loop.owner_job {
             runtime.jobs.hold_handles(state, job);
         }
@@ -312,25 +377,17 @@ impl PreparedAgentLaunch {
 pub(super) type ChildAnswer = oneshot::Receiver<Result<String, TurnFailure>>;
 
 impl SessionRuntime {
-    pub(super) async fn spawn_agent(
-        self: &Arc<Self>,
-        id: AgentId,
-        owner_job: Option<JobId>,
-        launch: AgentLaunch,
-    ) -> Result<(), HarnessError> {
-        let prepared = PreparedAgentLaunch::prepare(self.clone(), id, owner_job, launch);
-        prepared.await?.install(None).await.map(drop)
-    }
-
-    /// Start child `id` for `call`, accepting the call as its child is installed.
+    /// Start child `id` for `job`, accepting the call as its child is installed.
     pub(super) async fn launch_child(
         self: &Arc<Self>,
         id: AgentId,
         launch: AgentLaunch,
-        call: Call,
+        job: JobId,
+        prompt: String,
     ) -> Result<ChildAnswer, HarnessError> {
-        let prepared = PreparedAgentLaunch::prepare(self.clone(), id, Some(call.job), launch);
-        let answer = prepared.await?.install(Some(call)).await?;
+        let prepared = PreparedAgentLaunch::prepare(self.clone(), id, Some(job), launch);
+        let input = Input::prompt(prompt, Vec::new(), Default::default())?;
+        let answer = prepared.await?.install(Some(input)).await?;
         Ok(answer.expect("a call's child answers it"))
     }
 }
@@ -434,7 +491,7 @@ impl SessionRuntime {
                     }
                     let moved = starts
                         .iter()
-                        .flat_map(|start| start.started(None))
+                        .flat_map(PreparedAgentLaunch::started)
                         .collect();
                     let start = move |state: &mut CoreState| {
                         starts
@@ -521,11 +578,10 @@ mod tests {
     use crate::agent::tests::*;
 
     /// A call's launch is one commit: a fault refusing it leaves no child, seed or
-    /// prompt, never part of them; one failing to acknowledge it leaves what it
-    /// committed, as reopening shows it, and starts no agent.
+    /// prompt, never part of them; a sync failing after it committed starts no agent.
     #[tokio::test]
     async fn launch_faults_never_install_a_live_agent() {
-        for committed in [false, true] {
+        for sync_fails in [false, true] {
             let (_root, _, session) = scripted_session([]).await;
             let runtime = &session.runtime;
             let todos = Some(vec![todo(
@@ -539,25 +595,22 @@ mod tests {
                 .await
                 .unwrap();
             let agent = launch.agent_loop.id.clone();
-            let call = Call {
-                job,
-                prompt: "child task".into(),
-            };
+            let input = Input::prompt("child task".into(), Vec::new(), Default::default()).unwrap();
             let refuse = |store| crate::session::tests::refuse(store, "BEFORE INSERT ON entry");
-            let refused = (!committed).then(|| refuse(&runtime.store));
-            if committed {
-                runtime.store.fail_committed().await;
+            let refused = (!sync_fails).then(|| refuse(&runtime.store));
+            if sync_fails {
+                runtime.store.fail_syncs();
             }
-            assert!(bounded(launch.install(Some(call))).await.is_err());
+            assert!(bounded(launch.install(Some(input))).await.is_err());
             drop(refused);
             assert!(runtime.agents(|agents| agents.get(&agent).is_none()));
-            if !committed {
+            if !sync_fails {
                 assert!(runtime.jobs.child_agent(job).await.is_none());
                 let seeded = runtime.store.inspect_todos(&agent);
                 assert!(seeded.is_empty());
+                let visible = runtime.store.observe().snapshot;
+                assert!(!visible.views.entries.contains_key(&agent));
             }
-            let visible = runtime.store.observe().snapshot;
-            assert_eq!(visible.views.entries.contains_key(&agent), committed);
             let _ = bounded(session.shutdown()).await;
         }
     }

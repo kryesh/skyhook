@@ -1,0 +1,31 @@
+/* PageHeader */
+.page-header {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px;
+  font-family: var(--sk-font-body); line-height: var(--sk-leading-body); color: var(--sk-ink);
+  --page-header-font: var(--sk-font-display); --page-header-size: var(--sk-text-title); --page-header-leading: var(--sk-leading-title);
+}
+.page-header-page { align-items: baseline; }
+.page-header-detail { flex-wrap: nowrap; --page-header-size: var(--sk-text-heading); }
+.page-header-detail .page-header-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.page-header-section { --page-header-font: var(--sk-font-body); --page-header-size: var(--sk-text-lead); --page-header-leading: var(--sk-leading-body); }
+.page-header-badge, .page-header-health { flex: none; align-self: center; display: flex; }
+.page-header-title { margin: 0; font-family: var(--page-header-font); font-size: var(--page-header-size); font-weight: 600; line-height: var(--page-header-leading); }
+.page-header-actions { flex: none; margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.page-header-tab {
+  box-sizing: border-box; width: 100%; display: flex; flex-direction: column; padding: 0 0 8px;
+  font-family: var(--sk-font-body); font-size: var(--sk-text-lead); line-height: var(--sk-leading-body); color: var(--sk-ink); background: var(--sk-base);
+}
+.page-header-bar { display: flex; align-items: center; gap: 2px; height: var(--sk-h-touch); padding: 0 4px 0 12px; }
+.page-header-wordmark { flex: 1; min-width: 0; display: flex; }
+.page-header-large { display: flex; align-items: baseline; gap: 8px; padding: 2px 12px 8px; }
+.page-header-large-title { margin: 0; font-family: var(--sk-font-display); font-size: var(--sk-text-display); font-weight: 600; line-height: var(--sk-leading-title); color: var(--sk-ink-strong); }
+.page-header-search { display: grid; padding: 0 12px; }
+.page-header-pushed {
+  box-sizing: border-box; width: 100%; display: flex; align-items: center; gap: 2px; min-height: 56px; padding: 0 4px;
+  border-bottom: 1px solid var(--sk-hairline); font-family: var(--sk-font-body); font-size: var(--sk-text-lead);
+  line-height: var(--sk-leading-body); color: var(--sk-ink); background: var(--sk-base);
+}
+.page-header-pushed-title {
+  margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px;
+  font-size: var(--sk-text-lead); font-weight: 600; line-height: var(--sk-leading-body); color: var(--sk-ink-strong);
+}

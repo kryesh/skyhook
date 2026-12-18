@@ -1,28 +1,48 @@
 //! The code that runs wherever Skyhook's tools execute: the operations tools run, the
 //! protocol a host drives them over, and the SSH and WinRM origin that reaches further hops.
-//! What runs is native-only; the facts it reports build for a browser too.
 
-pub mod diagnostic;
-#[cfg(not(target_family = "wasm"))]
 pub mod fs;
-pub mod job;
-#[cfg(not(target_family = "wasm"))]
 pub mod local;
 pub mod op;
-#[cfg(not(target_family = "wasm"))]
 pub mod origin;
-#[cfg(not(target_family = "wasm"))]
 pub mod process;
-#[cfg(not(target_family = "wasm"))]
 pub mod protocol;
-#[cfg(not(target_family = "wasm"))]
 pub mod secret;
 pub mod target;
-#[cfg(not(target_family = "wasm"))]
 pub mod tls;
 
 #[cfg(test)]
 mod tests {
+    use skyhook_base::decode::{Context, Decode, Entry, Map, Node, Source, Value};
+
+    /// Whether `value`, written by a user, decodes as `T` in a walk `cx`. It writes
+    /// strings, lists and mappings alone.
+    pub(crate) fn decodes<T: Decode>(value: serde_json::Value, mut cx: Context) -> bool {
+        fn node(value: serde_json::Value) -> Node {
+            let value = match value {
+                serde_json::Value::String(text) => Value::Str(text),
+                serde_json::Value::Array(items) => {
+                    Value::Seq(items.into_iter().map(node).collect())
+                }
+                serde_json::Value::Object(entries) => {
+                    let mut map = Map::default();
+                    for (key, value) in entries {
+                        let (at, value) = (Source::START, node(value));
+                        map.insert(key, Entry { at, value });
+                    }
+                    Value::Map(map)
+                }
+                other => panic!("{other} is not written here"),
+            };
+            Node {
+                value,
+                at: Source::START,
+            }
+        }
+        let decoded = T::decode(&node(value), &mut cx);
+        cx.finish(decoded).is_ok()
+    }
+
     /// Await `future`, failing the test at the caller if it stalls.
     #[track_caller]
     pub(crate) fn bounded<T>(future: impl Future<Output = T>) -> impl Future<Output = T> {

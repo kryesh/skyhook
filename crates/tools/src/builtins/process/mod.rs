@@ -1,4 +1,6 @@
-use super::{TimeoutSecs, duration};
+use std::num::NonZeroU64;
+
+use super::duration;
 use crate::diagnostic::PartialContext;
 use crate::output::ProducedOutput;
 use crate::schema::Absence;
@@ -7,12 +9,13 @@ use crate::{
     error::{AdmissionError, CallError},
     spec::{Call, ended},
 };
-use skyhook_worker::diagnostic::{Effects, Failure, Fault, Operation, Subject};
+use skyhook_base::failure::{Effects, Operation, Subject};
+use skyhook_base::failure::{Failure, Fault};
+use skyhook_base::path::TargetPath;
+use skyhook_base::process::ExitStatus;
+use skyhook_base::process::Pipe;
+use skyhook_worker::op::{self, PathKind};
 use skyhook_worker::process::CommandLine;
-use skyhook_worker::{
-    op,
-    op::{PathKind, Pipe},
-};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -158,8 +161,8 @@ impl TargetTool for RunCommand {
 /// A command admitted to run: its program, working directory and deadline.
 pub struct Exec {
     program: op::Program,
-    cwd: op::TargetPath,
-    timeout: Option<TimeoutSecs>,
+    cwd: TargetPath,
+    timeout: Option<NonZeroU64>,
 }
 
 /// After spawn the command may already have had effects.
@@ -174,9 +177,9 @@ pub struct ExecArgs {
     command: CommandLine,
     /// Working directory
     #[serde(default = "super::default_dot")]
-    cwd: op::TargetPath,
+    cwd: TargetPath,
     /// Seconds before the command is terminated; omitted/null means no deadline
-    timeout: Option<TimeoutSecs>,
+    timeout: Option<NonZeroU64>,
 }
 
 /// The program `command` runs, or why it names none.
@@ -188,7 +191,7 @@ fn program(command: &CommandLine) -> Result<op::Program, AdmissionError> {
     })
 }
 
-fn produced(exit: op::ExitStatus, captures: Vec<FinishedOutput>) -> ProducedOutput {
+fn produced(exit: ExitStatus, captures: Vec<FinishedOutput>) -> ProducedOutput {
     let output = ProcessOutput {
         exit,
         // Completed captures install these fields when bytes were observed. An
@@ -204,7 +207,7 @@ fn produced(exit: op::ExitStatus, captures: Vec<FinishedOutput>) -> ProducedOutp
 #[serde_with::skip_serializing_none]
 #[derive(JsonSchema, Serialize)]
 struct ProcessOutput {
-    exit: op::ExitStatus,
+    exit: ExitStatus,
     #[schemars(with = "crate::output::JsonText", transform = ends, transform = Absence::Text)]
     stdout: Option<String>,
     #[schemars(transform = ends, transform = Absence::Text)]
@@ -216,36 +219,38 @@ mod tests {
     use std::{assert_matches, sync::Arc, time::Duration};
 
     use serde_json::json;
-    use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::diagnostic::{Cause, Diagnostic};
     use crate::spec::tests::{CapturedOutput, Workspace};
     use crate::tests::bounded;
-    use skyhook_worker::op::IoKind;
+    use skyhook_base::failure::{IoKind, OsError};
 
-    /// A workspace whose `exec` timeouts elapse when `sleep` does.
-    fn workspace<F: Future<Output = ()> + Send + 'static>(
-        sleep: impl Fn(Duration) -> F + Clone + Send + Sync + 'static,
-    ) -> Workspace {
-        let sleep: skyhook_worker::local::Sleep =
-            Arc::new(move |duration| Box::pin(sleep(duration)));
-        Workspace::new().with_clock(sleep)
-    }
+    const TIMEOUT: u64 = 7200;
 
-    /// A sleep that elapses once `deadline` is cancelled, whatever its duration.
-    fn elapses(
-        deadline: &CancellationToken,
-    ) -> impl Fn(Duration) -> WaitForCancellationFutureOwned + Clone + Send + Sync + use<> {
-        let deadline = deadline.clone();
-        move |_| deadline.clone().cancelled_owned()
+    /// Only advance time once the command's output has arrived. Real I/O and
+    /// its test bounds must run with time flowing normally.
+    async fn expire<T>(run: impl Future<Output = T>, ready: impl Future) -> T {
+        let mut run = std::pin::pin!(run);
+        tokio::select! {
+            _ = &mut run => panic!("command ended before its deadline"),
+            _ = ready => {}
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(TIMEOUT)).await;
+        tokio::time::resume();
+        bounded(run).await
     }
 
     #[tokio::test]
     async fn exit_codes_streams_and_timeout_partial_output() {
-        let deadline = CancellationToken::new();
-        let workspace = workspace(elapses(&deadline));
-        let shell = async |command: &str| workspace.run("exec", json!({"command":command})).await;
+        let workspace = Workspace::new();
+        let shell = async |command: &str| {
+            workspace
+                .run::<RunCommand>(json!({"command":command}))
+                .await
+        };
         // A signal death reports the signal instead of an exit code; observed
         // empty streams are absent.
         let signal = shell("kill -TERM $$").await.unwrap();
@@ -263,19 +268,15 @@ mod tests {
         let output = shell("printf '\\377'; exit 3").await.unwrap();
         assert_eq!(output, json!({"exit": {"code": 3}, "stdout": "\u{fffd}"}));
 
-        // The deadline elapses once the tool has captured the partial output.
         let sink = Arc::<CapturedOutput>::default();
-        let command = json!({"command":"printf partial; exec sleep 3600", "timeout":3600});
-        let run = workspace.run_with("exec", command, &sink, CancellationToken::new());
-        let (result, ()) = tokio::join!(bounded(run), async {
-            sink.written(|bytes| !bytes.is_empty()).await;
-            deadline.cancel();
-        });
+        let command = json!({"command":"printf partial; exec sleep 3600", "timeout":TIMEOUT});
+        let run = workspace.run_with::<RunCommand>(command, &sink, CancellationToken::new());
+        let result = expire(run, sink.written(|bytes| bytes == b"partial")).await;
         let (diagnostic, output) = result.unwrap_err().into_parts();
         assert_eq!(diagnostic.context.operation, Operation::Wait);
         assert_eq!(diagnostic.context.subject, Subject::Process);
         assert_eq!(diagnostic.context.effects, Effects::Unknown);
-        assert_matches!(&diagnostic.cause, Cause::Message(text) if text.contains("3600"));
+        assert_matches!(&diagnostic.cause, Cause::Message(text) if text.contains(&TIMEOUT.to_string()));
         const SIGKILL: i32 = 9;
         let partial = json!({"exit": {"signal": SIGKILL}, "stdout": "partial"});
         assert_eq!(output, Some(partial));
@@ -283,82 +284,51 @@ mod tests {
 
     #[tokio::test]
     async fn failures_before_spawn_report_their_stage_and_that_nothing_started() {
-        let workspace = workspace(tokio::time::sleep);
+        let workspace = Workspace::new();
         std::fs::write(workspace.path().join("file-cwd"), "not a directory").unwrap();
-        let (started, unclaimed) = (Effects::NotStarted, Effects::Unknown);
-        for (arguments, operation, effects, argument) in [
-            // A missing cwd fails path preflight; a file passes it and fails the handler.
-            (
-                json!({"command":"touch started", "cwd":"missing-cwd"}),
-                Operation::Resolve,
-                started,
-                "cwd",
-            ),
-            (
-                json!({"command":"touch started", "cwd":"file-cwd"}),
-                Operation::Validate,
-                started,
-                "cwd",
-            ),
-            // The schema's bounds refuse these before the handler sees them, claiming
-            // no effects.
-            (
-                json!({"command":""}),
-                Operation::Validate,
-                unclaimed,
-                "command",
-            ),
-            (
-                json!({"command":[]}),
-                Operation::Validate,
-                unclaimed,
-                "command",
-            ),
-            (
-                json!({"command":r#" ["touch", "started"] "#}),
-                Operation::Validate,
-                started,
-                "command",
-            ),
-            (
-                json!({"command":"true", "timeout":0}),
-                Operation::Validate,
-                unclaimed,
-                "timeout",
-            ),
-            (
-                json!({"command":"true", "timeout":3601}),
-                Operation::Validate,
-                unclaimed,
-                "timeout",
-            ),
+        // The schema refuses out-of-bounds commands and timeouts before the call.
+        let schema = crate::schema::input_schema_for::<ExecArgs>();
+        let validator = crate::arguments::argument_validator(&schema).unwrap();
+        for (arguments, field) in [
+            (json!({"command":""}), "command"),
+            (json!({"command":[]}), "command"),
+            (json!({"command":"true", "timeout":0}), "timeout"),
         ] {
-            let error = workspace.run("exec", arguments.clone()).await.unwrap_err();
+            let error = crate::arguments::admit_arguments(
+                &schema,
+                &validator,
+                crate::arguments::Author::Program,
+                arguments,
+            )
+            .unwrap_err();
             let Diagnostic { cause, context } = error.diagnostic();
-            if argument != "cwd" {
-                let Cause::InvalidArguments(message) = cause else {
-                    panic!("{cause:?}")
-                };
-                let encoded = arguments["command"]
-                    .as_str()
-                    .is_some_and(|text| text.contains('['));
-                assert_eq!(message.contains("as an array"), encoded, "{message}");
-            }
-            assert_eq!(context.operation, operation);
-            assert_eq!(context.effects, effects, "{arguments}");
-            match arguments["cwd"].as_str() {
-                Some(cwd) => {
-                    assert_matches!(&context.subject, Subject::WorkingDirectory(path) if path.as_str().ends_with(cwd),
-                        "{context:?}"
-                    )
-                }
-                None => assert_eq!(context.subject, Subject::argument([argument])),
-            }
+            assert_matches!(cause, Cause::InvalidArguments(_));
+            assert_eq!(context.subject, Subject::argument([field]));
+            assert_eq!(context.effects, Effects::Unknown);
         }
+        // A missing cwd fails path preflight; a file passes it and fails the handler.
+        for (cwd, operation) in [
+            ("missing-cwd", Operation::Resolve),
+            ("file-cwd", Operation::Validate),
+        ] {
+            let arguments = json!({"command":"touch started", "cwd":cwd});
+            let error = workspace.run::<RunCommand>(arguments).await.unwrap_err();
+            let context = error.diagnostic().context;
+            assert_eq!(context.operation, operation);
+            assert_eq!(context.effects, Effects::NotStarted);
+            assert_matches!(&context.subject, Subject::WorkingDirectory(path) if path.as_str().ends_with(cwd), "{context:?}");
+        }
+        let encoded = json!({"command":r#" ["touch", "started"] "#});
+        let error = workspace.run::<RunCommand>(encoded).await.unwrap_err();
+        let Diagnostic { cause, context } = error.diagnostic();
+        assert_matches!(cause, Cause::InvalidArguments(message) if message.contains("as an array"));
+        assert_eq!(context.operation, Operation::Validate);
+        assert_eq!(context.effects, Effects::NotStarted);
+        assert_eq!(context.subject, Subject::argument(["command"]));
         // Spawn ENOENT can also mean a missing interpreter, so no path is the subject.
         let arguments = json!({"command":["/skyhook-test-missing-executable"]});
         let diagnostic = workspace
-            .run("exec", arguments)
+            .run::<RunCommand>(arguments)
             .await
             .unwrap_err()
             .diagnostic();
@@ -367,7 +337,7 @@ mod tests {
         assert_eq!(diagnostic.context.effects, Effects::NotStarted);
         assert_matches!(
             diagnostic.cause,
-            Cause::Io(skyhook_worker::op::OsError {
+            Cause::Io(skyhook_base::failure::OsError {
                 kind: IoKind::NotFound,
                 ..
             })
@@ -375,45 +345,38 @@ mod tests {
         assert!(!workspace.path().join("started").exists());
     }
 
+    /// A running command reports the latest of a stream it is keeping. Cancelling
+    /// the call stops the command and removes what it staged.
     #[tokio::test]
-    async fn cancellation_fails_the_call_as_cancelled() {
-        let workspace = Workspace::new();
-        let arguments = json!({"command":"printf started; exec sleep 3600"});
+    async fn cancellation_fails_the_call_as_cancelled_and_discards_its_spill() {
+        let workspace = Workspace::new().spilling_past(8);
+        let arguments = json!({"command":"printf 123456789; exec sleep 3600"});
         let (sink, cancellation) = (Arc::<CapturedOutput>::default(), CancellationToken::new());
-        let run = workspace.run_with("exec", arguments, &sink, cancellation.clone());
+        let run = workspace.run_with::<RunCommand>(arguments, &sink, cancellation.clone());
         let (finished, ()) = tokio::join!(bounded(run), async {
-            sink.written(|bytes| !bytes.is_empty()).await;
+            let (extent, latest) = sink.latest(|(extent, _)| extent.bytes == 9).await;
+            assert_eq!((extent.lines(), latest.as_str()), (1, "123456789"));
             cancellation.cancel();
         });
         assert_eq!(finished.unwrap_err().diagnostic().cause, Cause::Cancelled);
+        assert_eq!(sink.bytes(), b"12345678");
+        bounded(async {
+            while !workspace.spilled().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
     }
 
     /// Run `command` in `spilling`, with the sink its captures went to.
     async fn produce(
         spilling: &Workspace,
         command: &str,
-        cancellation: &CancellationToken,
     ) -> (Result<ProducedOutput, CallError>, Arc<CapturedOutput>) {
         let sink = Arc::<CapturedOutput>::default();
-        let arguments = json!({"command":command, "timeout":3600});
-        let produced = spilling.produce("exec", arguments, &sink, cancellation.clone());
+        let arguments = json!({"command":command});
+        let produced = spilling.produce::<RunCommand>(arguments, &sink, CancellationToken::new());
         (bounded(produced).await, sink)
-    }
-
-    /// Once a stream's spill file in `spilling`, staged or whole, holds `bytes`.
-    async fn spilled(spilling: &Workspace, bytes: u64) {
-        let directory = spilling.path().join("spills/session");
-        let holds = || {
-            (std::fs::read_dir(&directory).into_iter().flatten())
-                .flatten()
-                .any(|entry| entry.metadata().is_ok_and(|file| file.len() == bytes))
-        };
-        bounded(async {
-            while !holds() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
     }
 
     /// A stream within the limit is sent whole. Past it the target keeps the whole
@@ -421,25 +384,24 @@ mod tests {
     /// are all that was sent, and the file's counts and last bytes come with its end.
     #[tokio::test]
     async fn a_stream_over_the_limit_is_kept_in_a_file_on_its_target() {
-        use crate::output::CaptureFile;
-        let spilling = workspace(tokio::time::sleep).spilling_past(8);
-        let never = CancellationToken::new();
-        let (within, sink) = produce(&spilling, "printf 12345678", &never).await;
+        let spilling = Workspace::new().spilling_past(8);
+        let (within, sink) = produce(&spilling, "printf 12345678").await;
         assert!(within.unwrap().captures[0].file().is_none());
         assert_eq!(sink.bytes(), b"12345678");
         assert!(spilling.spilled().is_empty());
 
         // The head's last character would pass the limit, so it is not sent.
-        let command = "printf 'one\\ntwo\\303\\251\\nthree\\n'; printf e >&2";
-        let (over, sink) = produce(&spilling, command, &never).await;
+        // The spill holds decoded text too: the invalid byte becomes U+FFFD.
+        let command = "printf 'one\\ntwo\\303\\251\\nthree\\377\\n'; printf e >&2";
+        let (over, sink) = produce(&spilling, command).await;
         let over = over.unwrap();
         let [file] = &spilling.spilled()[..] else {
             panic!("one spill file")
         };
-        let text = "one\ntwo\u{e9}\nthree\n";
+        let text = "one\ntwo\u{e9}\nthree\u{fffd}\n";
         assert_eq!(std::fs::read_to_string(file).unwrap(), text);
         assert_eq!(sink.bytes(), b"one\ntwoe");
-        let Some(CaptureFile::Written(stream)) = over.captures[0].file() else {
+        let Some(stream) = over.captures[0].file() else {
             panic!("stdout is in a file")
         };
         assert_eq!(stream.path, crate::tests::text(file));
@@ -452,59 +414,12 @@ mod tests {
         assert_eq!(counted, (text.len() as u64, 3, true));
         assert_eq!(stream.tail, text.as_bytes());
         assert!(over.captures[1].file().is_none());
-    }
 
-    /// A deadline keeps the file with what was written. While a command runs, its
-    /// target tells of the latest of a stream it is keeping, at intervals and as the
-    /// stream ends; a cancelled run leaves no file. A file that cannot be kept fails
-    /// the call for the stream it held, with the output that was sent.
-    #[tokio::test]
-    async fn a_stream_spill_survives_a_deadline_and_not_a_cancellation_or_a_lost_directory() {
-        let deadline = CancellationToken::new();
-        let timed = workspace(elapses(&deadline)).spilling_past(8);
-        let command = "printf 123456789; exec sleep 3600";
-        let never = CancellationToken::new();
-        let ((timed_out, _), ()) = tokio::join!(produce(&timed, command, &never), async {
-            spilled(&timed, 9).await;
-            deadline.cancel();
-        });
-        let (_, output) = timed_out.unwrap_err().into_parts();
-        let [file] = &timed.spilled()[..] else {
-            panic!("one spill file")
-        };
-        assert_eq!(std::fs::read(file).unwrap(), b"123456789");
-        assert!(output.unwrap().captures[0].file().is_some());
-
-        // No interval elapses for the stream that ends while its command runs on.
-        let ending = "printf 123456789; exec >&-; exec sleep 3600";
-        for (cancelling, command) in [
-            (workspace(tokio::time::sleep), command),
-            (workspace(elapses(&never)), ending),
-        ] {
-            let cancelling = cancelling.spilling_past(8);
-            let (cancellation, sink) = (CancellationToken::new(), Arc::<CapturedOutput>::default());
-            let arguments = json!({"command": command, "timeout": 3600});
-            let run = cancelling.produce("exec", arguments, &sink, cancellation.clone());
-            let (cancelled, ()) = tokio::join!(bounded(run), async {
-                let (extent, latest) = sink.latest(|(extent, _)| extent.bytes == 9).await;
-                assert_eq!((extent.lines(), latest.as_str()), (1, "123456789"));
-                cancellation.cancel();
-            });
-            assert_eq!(cancelled.unwrap_err().diagnostic().cause, Cause::Cancelled);
-            assert_eq!(sink.bytes(), b"12345678");
-            let directory = cancelling.path().join("spills/session");
-            // The stopped command's target removes what it staged as it drops it.
-            bounded(async {
-                while std::fs::read_dir(&directory).unwrap().count() > 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await;
-        }
-
-        let unwritable = workspace(tokio::time::sleep).spilling_past(8);
+        // A file that cannot be kept fails the call for the stream it held,
+        // with the output that was sent.
+        let unwritable = Workspace::new().spilling_past(8);
         std::fs::write(unwritable.path().join("spills"), b"").unwrap();
-        let (lost, sink) = produce(&unwritable, "printf 123456789", &never).await;
+        let (lost, sink) = produce(&unwritable, "printf 123456789").await;
         let (diagnostic, output) = lost.unwrap_err().into_parts();
         assert_eq!(
             diagnostic.context.subject,
@@ -512,6 +427,22 @@ mod tests {
         );
         assert_eq!(sink.bytes(), b"12345678");
         assert_eq!(output.unwrap().streams, StreamEnd::Cut);
+    }
+
+    /// A deadline keeps the file with the command's output so far.
+    #[tokio::test]
+    async fn a_stream_spill_survives_a_deadline() {
+        let timed = Workspace::new().spilling_past(8);
+        let sink = Arc::<CapturedOutput>::default();
+        let arguments = json!({"command":"printf 123456789; exec sleep 3600", "timeout":TIMEOUT});
+        let run = timed.produce::<RunCommand>(arguments, &sink, CancellationToken::new());
+        let result = expire(run, sink.latest(|(extent, _)| extent.bytes == 9)).await;
+        let (_, output) = result.unwrap_err().into_parts();
+        let [file] = &timed.spilled()[..] else {
+            panic!("one spill file")
+        };
+        assert_eq!(std::fs::read(file).unwrap(), b"123456789");
+        assert!(output.unwrap().captures[0].file().is_some());
     }
 
     #[tokio::test]
@@ -528,7 +459,7 @@ mod tests {
         fn broken() -> io::Error {
             io::Error::new(io::ErrorKind::BrokenPipe, "private details")
         }
-        let opaque = Cause::Io(skyhook_worker::op::OsError {
+        let opaque = Cause::Io(skyhook_base::failure::OsError {
             kind: IoKind::BrokenPipe,
             code: None,
             detail: None,
@@ -563,7 +494,7 @@ mod tests {
             bounded(producer.settle()).await.unwrap();
         }
 
-        let error = Some(op::OsError::from(broken()));
+        let error = Some(OsError::from(broken()));
         let read = Fault::Pipe {
             pipe: Pipe::Stderr,
             error,

@@ -5,10 +5,8 @@ use std::fmt;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::serve::Call;
-use crate::{
-    local::Local,
-    op::{Operation, TargetPath},
-};
+use crate::{local::Local, op::Operation};
+use skyhook_base::path::TargetPath;
 
 /// What a set's requests, events and ends are in a frame.
 pub trait Payload: fmt::Debug + Serialize + DeserializeOwned + Send + Sync + 'static {}
@@ -99,7 +97,10 @@ impl<S: Set, O: Wire> Carried<S> for O {
 macro_rules! __operations {
     ($declare:ident! $($rest:tt)*) => {
         $crate::$declare! {
-            [Resolve, Read, Write, Replace, Remove, CreateDirs, Search, Glob, Exec, Fetch, Open, Workspace]
+            [
+                Resolve, Read, Write, Replace, Remove, CreateDirs, Search, Glob, Exec, Fetch, Open,
+                Workspace, Subdirectories
+            ]
             $($rest)*
         }
     };
@@ -136,7 +137,7 @@ macro_rules! __frames {
         }
 
         impl Op {
-            fn paths(&mut self) -> Vec<&mut $crate::op::TargetPath> {
+            fn paths(&mut self) -> Vec<&mut ::skyhook_base::path::TargetPath> {
                 use $crate::op::Operation as _;
                 match self {
                     $(Self::$worker(operation) => operation.paths(),)+
@@ -250,7 +251,7 @@ macro_rules! __extended {
                 }
             }
 
-            fn paths(op: &mut Op) -> Vec<&mut $crate::op::TargetPath> {
+            fn paths(op: &mut Op) -> Vec<&mut ::skyhook_base::path::TargetPath> {
                 op.paths()
             }
 

@@ -9,7 +9,7 @@ use std::{
 };
 
 use indexmap::IndexMap;
-use skyhook_base::decode::{Diagnostics, Layer, Reach, named_keys, one_of};
+use skyhook_base::decode::{Decode, Diagnostics, Layer, Reach, Shape, named_keys, one_of};
 
 use super::{HookFuture, Product, Settings};
 use crate::{
@@ -17,6 +17,8 @@ use crate::{
     launch::{ConfiguredHost, LaunchError, request::ExecutionRequest},
     session::Schema,
 };
+use skyhook_display::config::effective::{Delegated, Shared};
+use skyhook_display::config::row::Row;
 use skyhook_display::identity::{HostName, SessionId};
 use skyhook_display::product::Profile;
 use skyhook_display::product::page::{Disclosed, Page};
@@ -44,10 +46,22 @@ pub trait Hosted: Send + Sync + 'static {
 
     fn writer(&self) -> Layer;
 
+    /// What a document of the product's settings may write, its user's values consulting
+    /// what `reach` allows.
+    fn describe(&self, reach: Reach) -> Shape;
+
     /// Whether `settings` decode as the product's settings, consulting nothing beyond
     /// what they write, with nothing their parts refuse of each other; else every
     /// refusal, where it is written.
     fn admit(&self, settings: &Merged) -> Result<(), Diagnostics>;
+
+    /// What an account reads of `row`, the system's entry `settings` hold alone, as
+    /// [`Settings::shared`] says; by its name alone where it does not decode by itself.
+    fn shared(&self, settings: &Merged, row: &Row) -> Shared;
+
+    /// The delegation `settings` make for sessions launched from `config`, as
+    /// [`Settings::delegation`] says; none where they do not decode.
+    fn delegation(&self, settings: &Merged, config: &Config) -> Option<Delegated>;
 
     /// Configure the product for one launch, as [`configure`](crate::launch::configure)
     /// does a product of a known type, with what a launch chooses left at its default.
@@ -80,7 +94,7 @@ where
     }
 
     fn schema(&self) -> Schema {
-        Product::schema(self)
+        super::schema(self)
     }
 
     fn named(&self) -> Vec<&'static str> {
@@ -91,10 +105,24 @@ where
         P::Settings::WRITER
     }
 
+    fn describe(&self, reach: Reach) -> Shape {
+        P::Settings::describe(reach)
+    }
+
     fn admit(&self, settings: &Merged) -> Result<(), Diagnostics> {
         settings
             .decode(Reach::Document, P::Settings::check)
             .map(drop)
+    }
+
+    fn shared(&self, settings: &Merged, row: &Row) -> Shared {
+        let decoded = settings.decode(Reach::Document, |_: &P::Settings| Vec::new());
+        decoded.map_or(Shared::Named, |settings| settings.shared(row))
+    }
+
+    fn delegation(&self, settings: &Merged, config: &Config) -> Option<Delegated> {
+        let decoded = settings.decode(Reach::Document, |_: &P::Settings| Vec::new());
+        decoded.ok()?.delegation(config)
     }
 
     fn configure<'a>(&'a self, launching: Launching<'a>) -> Configuring<'a> {
@@ -185,6 +213,24 @@ impl Products {
             }
         }
         declared
+    }
+
+    /// Every host capability a hosted product declares, once by name, as a description
+    /// offers it: by its title, beside the name of the first product declaring it.
+    pub fn offered(&self) -> Vec<skyhook_base::decode::Named> {
+        let mut offered: Vec<skyhook_base::decode::Named> = Vec::new();
+        for product in self.0.values() {
+            let profile = product.profile();
+            for declared in &profile.capabilities {
+                if !offered
+                    .iter()
+                    .any(|held| held.name == declared.name.as_str())
+                {
+                    offered.push(declared.offered(&profile.display_name));
+                }
+            }
+        }
+        offered
     }
 }
 

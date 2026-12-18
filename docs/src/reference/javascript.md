@@ -10,12 +10,12 @@ still applies. The runtime adds:
 
 - `performance.now()` for measuring elapsed milliseconds;
 - `queueMicrotask(callback)`, which ignores the callback's return value;
-- `await sleep(ms)` for asynchronous waits, resolving to `undefined`. The delay must be a number
-  of milliseconds from 0 to 1800000 (30 minutes); fractional values are accepted, and any other
-  value throws a `TypeError` at the call.
+- `await sleep(ms)` for asynchronous waits, resolving to `undefined`. The delay must be a
+  nonnegative number of milliseconds, including fractions. An invalid delay or one beyond the
+  host clock's range throws a `TypeError` at the call.
   Sleeps stop when the script is cancelled, and unawaited sleeps do not keep it alive;
 - `setTimeout`, `setInterval`, `clearTimeout` and `clearInterval`, passing extra arguments to the
-  callback. A missing, negative or `NaN` delay is 0; a delay above 30 minutes throws the same
+  callback. A missing, negative or `NaN` delay is 0; a delay beyond the clock's range throws the same
   `TypeError` as `sleep` rather than firing early. Timers due at the same time run in the order
   they were set. Pending timers do not keep the script alive. An exception a timer or
   `queueMicrotask` callback throws, or a rejection of the promise an async one returns, is

@@ -11,9 +11,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use skyhook::db::{Db, enum_column, params};
 use skyhook_base::enums::Kinds;
+use skyhook_base::job::JobId;
+use skyhook_display::Direction;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::job::JobState;
-use skyhook_worker::job::JobId;
 
 use crate::store::*;
 
@@ -463,13 +464,29 @@ impl Store {
         })
     }
 
-    /// The newest `limit` tasks of `liveness`, each with the brief its job was launched with.
-    pub(crate) fn tasks(&self, liveness: Liveness, limit: usize) -> Result<Vec<ListedTask>> {
+    /// The first `limit` tasks of `liveness` in `order`, the newest first where it names
+    /// none, each with the brief its job was launched with.
+    pub(crate) fn tasks(
+        &self,
+        liveness: Liveness,
+        order: Option<(TaskOrder, Direction)>,
+        limit: usize,
+    ) -> Result<Vec<ListedTask>> {
         let listed = self.read(|db| {
-            let sql = match liveness {
-                Liveness::Live => concat!(task_select!(), "NOT j.terminal ORDER BY t.id DESC"),
-                Liveness::Ended => concat!(task_select!(), "j.terminal ORDER BY t.id DESC"),
+            let filter = match liveness {
+                Liveness::Live => "NOT j.terminal",
+                Liveness::Ended => "j.terminal",
             };
+            let (column, direction) = match order.unwrap_or((TaskOrder::Id, Direction::Descending))
+            {
+                (TaskOrder::Id, direction) => ("t.id", direction),
+                (TaskOrder::Began, direction) => ("t.began", direction),
+            };
+            let direction = match direction {
+                Direction::Ascending => "",
+                Direction::Descending => " DESC",
+            };
+            let sql = format!("{}{filter} ORDER BY {column}{direction}", task_select!());
             let row = |row: &Row| Ok((task_row(row)?, row.get::<i64>(5)?));
             let (tasks, jobs): (Vec<_>, Vec<_>) = first_rows(db, sql, Vec::new(), limit, row)?
                 .into_iter()
@@ -567,6 +584,13 @@ impl Store {
     }
 }
 
+/// What a section's tasks are ordered by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaskOrder {
+    Id,
+    Began,
+}
+
 /// Where the tasks' jobs stand, which moves only as a task's job ends or its live state changes,
 /// whatever other jobs do. A terminal job holds the state its latest finish recorded, so the
 /// newest finish of any task's job moves at every end, a restarted job's included; a live job's
@@ -636,7 +660,7 @@ mod tests {
         assert_eq!(bases, [(second.candidate.into(), merged)]);
         assert!(created < merged);
 
-        let tasks = store.tasks(Liveness::Live, 10).unwrap();
+        let tasks = store.tasks(Liveness::Live, None, 10).unwrap();
         assert_eq!(tasks[0].brief.as_deref(), Some("brief"));
         let task0 = &tasks[0].task;
         assert_eq!(
@@ -805,7 +829,7 @@ mod tests {
                 status: PremiseStatus::Holds,
             };
             store.set_status(settler, holds, &text("traced")).unwrap();
-            store.tasks(Liveness::Live, 1).unwrap()[0].task.id
+            store.tasks(Liveness::Live, None, 1).unwrap()[0].task.id
         });
         let support = NewEvidence {
             location: None,

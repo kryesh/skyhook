@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize, de, ser, ser::SerializeMap};
-use skyhook_base::decode::{Context, Decode, Diagnostics, Node, Segment, Value};
+use skyhook_base::decode::{Context, Decode, Diagnostics, Node, Reach, Segment};
 
 use super::{RouteError, Source, TargetConfig, TargetDefinition, TargetName, route};
+use crate::file::section;
 
 /// The `targets` of a configuration file: the rest of the file is no concern of its
 /// targets', neither decoded nor refused. Each target holds by itself, and its route is
@@ -23,9 +24,9 @@ impl FileTargets {
     /// writes it.
     pub fn of(document: &Node) -> Result<Self, Diagnostics> {
         let mut cx = Context::default();
-        let written = Written::decode(document, &mut cx);
+        let written = section::<BTreeMap<String, TargetConfig>>(document, TARGETS, &mut cx);
         let mut targets = Self::default();
-        for (name, config) in written.into_iter().flat_map(|written| written.0) {
+        for (name, config) in written.into_iter().flatten() {
             match config.check(name.clone(), Source::RootFile) {
                 Ok(target) => targets.insert(target, config),
                 Err(error) => cx.error_within(document, at(name, error.field()), error),
@@ -37,6 +38,22 @@ impl FileTargets {
         cx.finish(Some(targets))
     }
 
+    pub fn names(&self) -> impl Iterator<Item = &TargetName> {
+        self.targets.keys()
+    }
+
+    /// Each target's settings as the file writes them, every secret as where it comes
+    /// from alone ([`Shape::conceal_sources`](skyhook_base::decode::Shape::conceal_sources)).
+    pub fn shown(&self) -> BTreeMap<TargetName, serde_json::Value> {
+        let shape = TargetConfig::describe(Reach::Process);
+        let shown = self.written.iter().map(|(name, config)| {
+            let mut written = serde_json::to_value(config).expect("a target serializes");
+            shape.conceal_sources(&mut written);
+            (name.clone(), written)
+        });
+        shown.collect()
+    }
+
     fn insert(&mut self, target: TargetDefinition, written: TargetConfig) {
         self.written.insert(target.name.clone(), written);
         self.targets.insert(target.name.clone(), target);
@@ -44,7 +61,7 @@ impl FileTargets {
 
     /// Each fault of a route through these targets, by the target at fault.
     fn faults(&self) -> impl Iterator<Item = (&TargetName, RouteError)> {
-        let fault = |(name, target)| match route(&self.targets, name, target) {
+        let fault = |(name, target)| match route(&self.targets, target) {
             Ok(_) | Err(RouteError::UnknownReference { .. }) => None,
             Err(error) => (error.target() == name).then_some((name, error)),
         };
@@ -95,27 +112,6 @@ pub fn at(name: String, field: impl IntoIterator<Item = &'static str>) -> Vec<Se
         .into_iter()
         .chain(field)
         .collect()
-}
-
-struct Written(BTreeMap<String, TargetConfig>);
-
-impl Decode for Written {
-    fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
-        let map = match &node.value {
-            Value::Null => return Some(Self(BTreeMap::new())),
-            Value::Map(map) => map,
-            _ => {
-                cx.expected(node, "a mapping");
-                return None;
-            }
-        };
-        let Some(entry) = map.get(TARGETS) else {
-            return Some(Self(BTreeMap::new()));
-        };
-        let targets = Segment::Key(TARGETS.into());
-        cx.within(targets, |cx| BTreeMap::decode(entry, cx))
-            .map(Self)
-    }
 }
 
 const TARGETS: &str = "targets";

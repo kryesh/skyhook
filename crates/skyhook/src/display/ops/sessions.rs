@@ -1,16 +1,24 @@
 //! What a front end asks of the sessions a launch keeps.
-use crate::display::local::{Kept, Sessions};
+use crate::display::local::{Aside, Kept, Sessions};
+use crate::remote::Sessionless;
 use crate::session::SessionStore;
-use skyhook_display::{Draft, List, Machines, Stats, StatsList};
+use skyhook_base::files::{Beginning, DirectoryNames};
+use skyhook_display::{Directories, Draft, List, Place, Stats, StatsList, Workspaces};
 use skyhook_display::{Perform, Refusal};
+use skyhook_worker::op::Subdirectories;
 
-/// Every session the host keeps, as the product that created it sees it: one whose
-/// summary cannot be read, or that its product could not open as its own, is left out.
+/// A page of the sessions the host keeps, from its index where it keeps one; else of
+/// every one as the product that created it sees it, one whose summary cannot be read, or
+/// that its product could not open as its own, left out.
 impl Perform<Sessions> for List {
     async fn perform(self, on: &Sessions) -> Result<Self::Reply, Refusal> {
+        if let Some(page) = on.host().page(&self.query) {
+            return page.await;
+        }
         let kept = on.host().kept(None).await?;
-        let rows = SessionStore::read_each(kept, |kept| on.row(kept)).await;
-        Ok(rows.into_iter().flatten().collect())
+        let prompts = self.query.search.is_some();
+        let rows = SessionStore::read_each(kept, |kept| on.row(kept, prompts)).await;
+        Ok(self.query.page(rows.into_iter().flatten()))
     }
 }
 
@@ -38,10 +46,50 @@ impl Perform<Sessions> for StatsList {
     }
 }
 
-impl Perform<Sessions> for Machines {
+impl Perform<Sessions> for Workspaces {
     async fn perform(self, on: &Sessions) -> Result<Self::Reply, Refusal> {
-        on.host().machines().await
+        on.host().workspaces(self.machine, self.after).await
     }
+}
+
+/// Read on a [sessionless](Sessions::sessionless) connection to the directory, given up
+/// past [`SESSIONLESS`](crate::display::local::SESSIONLESS), answering none of the names
+/// and that more may match: what was not read is not told as nothing.
+impl Perform<Sessions> for Directories {
+    async fn perform(self, on: &Sessions) -> Result<Self::Reply, Refusal> {
+        let Self {
+            product,
+            machine,
+            dir,
+            beginning,
+        } = self;
+        let listed = tokio::time::timeout(crate::display::local::SESSIONLESS, async {
+            let place = Place::Machine {
+                machine,
+                workspace: dir,
+            };
+            let connection = on.sessionless(&product, &place).await?;
+            let listed = match connection {
+                Ok(connection) => directories(&connection, beginning).await,
+                Err(_) => None,
+            };
+            Ok(listed.unwrap_or_default())
+        });
+        listed.await.unwrap_or_else(|_| {
+            Ok(DirectoryNames {
+                names: Vec::new(),
+                more: true,
+            })
+        })
+    }
+}
+
+/// The directories of the one `connection` serves that `beginning` matches, as the
+/// machine answers them: none where the directory cannot be listed.
+async fn directories(connection: &Sessionless, beginning: Beginning) -> Option<DirectoryNames> {
+    let dir = connection.facts().authorization_root.clone();
+    let running = connection.run(Subdirectories { dir, beginning }).ok()?;
+    running.end().await.ok()?.ok()
 }
 
 /// The catalog of the launch the draft's opening would be prepared, from what its host
@@ -54,9 +102,35 @@ impl Perform<Sessions> for Draft {
             attendance,
             blocked,
         } = self;
-        on.offers(&product, place)?;
-        let startup = on.host().startup(&product, place).await?;
+        on.offers(&product, place.kind())?;
+        let startup = on.host().startup(&product, &place, Aside(on)).await?;
         let launch = startup.new_session(attendance, &blocked)?;
-        Ok(crate::display::draft(&launch, place))
+        Ok(crate::display::draft(&launch, place.kind()).await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::tests::ServingConnector;
+    use crate::tests::bounded;
+
+    /// A completion is one call on the machine, which answers it.
+    #[tokio::test]
+    async fn a_completion_is_answered_by_the_machine_in_one_call() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["alpha", "beta"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let connector = ServingConnector::serving(dir.path());
+        let connection = bounded(Sessionless::open(&*connector)).await.unwrap();
+        let beginning = Beginning("a".to_owned());
+        let names = bounded(directories(&connection, beginning)).await;
+        let alpha = DirectoryNames {
+            names: vec!["alpha".to_owned()],
+            more: false,
+        };
+        assert_eq!(names, Some(alpha));
+        assert_eq!(connector.served(), ["Subdirectories"]);
     }
 }

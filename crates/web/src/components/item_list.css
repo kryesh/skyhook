@@ -1,0 +1,7 @@
+/* ItemList: its items and its field flow in the row that holds them. */
+.item-list-item { display: inline-flex; align-items: center; gap: 1px; }
+.item-list-kind { flex: none; display: flex; }
+.item-list-kind > .select { width: auto; padding: 0 5px; }
+.item-list-add { flex: 1 1 160px; min-width: 120px; display: flex; }
+/* A name people read is typed in a field as wide as one, not the row's rest. */
+.item-list-add-words { flex: 0 1 390px; }

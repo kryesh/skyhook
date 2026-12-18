@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use skyhook::db::Db;
 
-use crate::store::work::synthesis::{OwedWork, counts, offered, summary, unreached};
+use crate::store::work::synthesis::{counts, summary, unreached};
 use crate::store::*;
 
 /// The run's work, read without the details the synthesis gives: what the orchestrator steers
@@ -14,30 +14,58 @@ use crate::store::*;
 pub(crate) struct Summary {
     /// Per phase, every subject owing it with no task of it live: one read serves the counts and
     /// what each of the Research page's rows owes.
-    pub(in crate::store) owed: OwedWork,
+    pub(in crate::store) owed: BTreeMap<Phase, Vec<(NodeId, bool)>>,
     /// Per phase, the subjects of live tasks.
-    pub(crate) running: BTreeMap<Phase, u64>,
+    pub(in crate::store) running: BTreeMap<Phase, Vec<NodeId>>,
     /// Deployment premises for the user to answer.
-    pub(crate) asked: u64,
+    pub(crate) asked: Vec<Asked>,
     /// Interfaces unswept paths wait on.
     pub(crate) uncovered: u64,
 }
 
 impl Summary {
+    pub(in crate::store) fn running_subjects(db: &Db) -> Result<BTreeMap<Phase, Vec<NodeId>>> {
+        let mut running = BTreeMap::<Phase, Vec<NodeId>>::new();
+        for (phase, node) in queues::live_subjects(db)? {
+            running.entry(phase).or_default().push(node);
+        }
+        Ok(running)
+    }
+
+    /// Only the live subjects can change between research writes. A phase excludes its own;
+    /// test also checks whether a blocking premise's settle is exhausted. Readiness of other
+    /// work matters to starting tasks, not to what the summary says is owed.
+    fn refresh(&self, db: &Db) -> Result<Self> {
+        let running = Self::running_subjects(db)?;
+        let changed = |phase| self.running.get(&phase) != running.get(&phase);
+        let mut next = self.clone();
+        for phase in Phase::ALL {
+            if changed(phase) || (phase == Phase::Test && changed(Phase::Settle)) {
+                next.owed.insert(phase, queues::summary(db, phase)?);
+            }
+        }
+        next.running = running;
+        Ok(next)
+    }
+
     /// The subjects owing `phase` that may still start.
     pub(crate) fn owed(&self, phase: Phase) -> u64 {
-        self.owed.get(&phase).map_or(0, |owed| offered(owed))
+        self.owed.get(&phase).map_or(0, |owed| {
+            owed.iter().filter(|(_, exhausted)| !exhausted).count() as u64
+        })
     }
 
     pub(crate) fn running(&self, phase: Phase) -> u64 {
-        self.running.get(&phase).copied().unwrap_or_default()
+        self.running
+            .get(&phase)
+            .map_or(0, |nodes| nodes.len() as u64)
     }
 
     /// The subjects exhausted while they owe `phase`.
     pub(crate) fn exhausted(&self, phase: Phase) -> u64 {
         self.owed
             .get(&phase)
-            .map_or(0, |owed| owed.len() as u64 - offered(owed))
+            .map_or(0, |owed| owed.len() as u64 - self.owed(phase))
     }
 
     /// Each subject of `kind` owing work, with what it owes.
@@ -48,10 +76,10 @@ impl Summary {
             .iter()
             .filter(|(phase, _)| phase.subject() == kind)
         {
-            for owed in owed {
-                owing.entry(owed.node).or_default().push(Owing {
+            for &(node, exhausted) in owed {
+                owing.entry(node).or_default().push(Owing {
                     phase: *phase,
-                    exhausted: owed.exhausted,
+                    exhausted,
                 });
             }
         }
@@ -61,14 +89,18 @@ impl Summary {
     /// Whether the run's work is done: nothing owed, running, exhausted, asked or uncovered.
     pub(crate) fn complete(&self) -> bool {
         self.owed.values().all(Vec::is_empty)
-            && self.running.values().all(|count| *count == 0)
-            && self.asked == 0
+            && self.running.is_empty()
+            && self.asked.is_empty()
             && self.uncovered == 0
     }
 
     /// The summary in one line, e.g. `owed: 3 sweep, 2 settle; 4 running; exhausted: 1 chain;
     /// asked: 2; uncovered: 1`.
     pub(crate) fn line(&self) -> String {
+        self.line_with_empty_queue("nothing owed")
+    }
+
+    pub(crate) fn line_with_empty_queue(&self, empty: &str) -> String {
         let counts = |count: fn(&Self, Phase) -> u64| -> Vec<String> {
             (self.owed.keys())
                 .map(|phase| (phase, count(self, *phase)))
@@ -77,10 +109,10 @@ impl Summary {
                 .collect()
         };
         let owed = counts(Self::owed);
-        let running: u64 = self.running.values().sum();
+        let running: usize = self.running.values().map(Vec::len).sum();
         let exhausted = counts(Self::exhausted);
         let mut parts = vec![match owed.is_empty() {
-            true => "nothing owed".to_owned(),
+            true => empty.to_owned(),
             false => format!("owed: {}", owed.join(", ")),
         }];
         if running > 0 {
@@ -89,8 +121,8 @@ impl Summary {
         if !exhausted.is_empty() {
             parts.push(format!("exhausted: {}", exhausted.join(", ")));
         }
-        if self.asked > 0 {
-            parts.push(format!("asked: {}", self.asked));
+        if !self.asked.is_empty() {
+            parts.push(format!("asked: {}", self.asked.len()));
         }
         if self.uncovered > 0 {
             parts.push(format!("uncovered: {}", self.uncovered));
@@ -116,22 +148,15 @@ pub(crate) struct Coverage {
     pub(crate) flaws: BTreeMap<FlawStatus, u64>,
     /// Live candidates by status.
     pub(crate) candidates: BTreeMap<Status, u64>,
-    /// Current findings: those `generate` publishes.
+    /// Current findings stating a scenario that does not stand unproven: the reports `generate`
+    /// publishes as findings.
     pub(crate) findings: u64,
+    /// Current findings whose scenarios all stand unproven.
+    pub(crate) unproven: u64,
     /// Tasks begun, by phase.
     pub(crate) tasks: BTreeMap<Phase, u64>,
     pub(crate) outside: Outside,
 }
-
-/// The live candidates by status, their root groups' facts read once.
-const CANDIDATE_STATES: &str = concat!(
-    "WITH ",
-    crate::store::ledger::facts::demonstrations!(),
-    " SELECT ",
-    crate::store::ledger::facts::state!("ifnull(d.rank>=s.rank,0)"),
-    ",count(*) FROM candidate_core s LEFT JOIN demonstration d ON d.root=s.root WHERE \
-     s.merged_into IS NULL GROUP BY 1"
-);
 
 fn coverage(db: &Db) -> Result<Coverage> {
     let (states, paths, swept, components) = stored(
@@ -144,6 +169,35 @@ fn coverage(db: &Db) -> Result<Coverage> {
          n.merged_into IS NULL AND c.status='recorded')",
         Vec::new(),
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    // Both totals need the state of the same candidates. Shadow the two views so that
+    // the grouping and every current-finding check share one evaluation of each state.
+    let mut candidates = BTreeMap::new();
+    let (mut findings, mut unproven) = (0, 0);
+    rows(
+        db,
+        concat!(
+            "WITH candidate_state AS MATERIALIZED (SELECT candidate,state FROM \
+             main.candidate_state WHERE merged_into IS NULL), \
+             finding_scenario AS MATERIALIZED (SELECT r.root,s.candidate,s.state ",
+            crate::store::ledger::views::scenarios!(),
+            ") SELECT state,count(*),0 FROM candidate_state GROUP BY state UNION ALL \
+             SELECT NULL,coalesce(sum(e),0),coalesce(sum(NOT e),0) FROM (SELECT EXISTS (SELECT 1 FROM \
+             finding_scenario s WHERE s.root=f.root AND s.state!='unproven') AS e FROM finding f \
+             WHERE ",
+            queues::current_finding!("f.node"),
+            ")"
+        ),
+        Vec::new(),
+        |row| {
+            match skyhook::db::optional_enum_column(row, 0)? {
+                Some(status) => {
+                    candidates.insert(status, row.get(1)?);
+                }
+                None => (findings, unproven) = (row.get(1)?, row.get(2)?),
+            }
+            Ok(())
+        },
     )?;
     Ok(Coverage {
         states,
@@ -174,15 +228,9 @@ fn coverage(db: &Db) -> Result<Coverage> {
             "SELECT f.status,count(*) FROM flaw_standing f JOIN node n ON n.id=f.node WHERE \
              n.merged_into IS NULL GROUP BY f.status",
         )?,
-        candidates: counts(db, CANDIDATE_STATES)?,
-        findings: count(
-            db,
-            concat!(
-                "SELECT count(*) FROM finding f WHERE ",
-                queues::current_finding!("f.node")
-            ),
-            Vec::new(),
-        )?,
+        candidates,
+        findings,
+        unproven,
         tasks: counts(db, "SELECT phase,count(*) FROM task GROUP BY phase")?,
         outside: scope::outside(db)?,
     })
@@ -197,9 +245,16 @@ pub(crate) struct RunFacts {
 }
 
 impl RunFacts {
+    fn read(db: &Db) -> Result<Self> {
+        Ok(Self {
+            run: runs::run(db)?,
+            summary: summary(db)?,
+        })
+    }
+
     /// The orchestrator's section of its runtime state, for a run whose root keeps its
     /// test artifacts in `artifacts`.
-    pub(crate) fn state(&self, artifacts: &skyhook_worker::op::TargetPath) -> String {
+    pub(crate) fn state(&self, artifacts: &skyhook_base::path::TargetPath) -> String {
         format!(
             "run: {}\nworkers: {}\nplan: {}\nartifacts: {artifacts}\n",
             self.run.id,
@@ -248,29 +303,60 @@ pub(crate) struct RunState {
     pub(crate) open_tests: Vec<OpenTest>,
 }
 
+impl RunState {
+    fn read(db: &Db, facts: Arc<RunFacts>, cached: Option<Arc<Coverage>>) -> Result<Self> {
+        Ok(Self {
+            facts,
+            coverage: match cached {
+                Some(coverage) => coverage,
+                None => Arc::new(coverage(db)?),
+            },
+            open_tests: open_tests(db)?,
+        })
+    }
+}
+
 impl Store {
+    /// The last research event visible in this snapshot, even if the writer has
+    /// not yet announced the commit.
+    pub(crate) fn through(&self) -> Result<Option<EventId>> {
+        self.read(|db| {
+            stored(db, "SELECT max(id) FROM event", Vec::new(), |row| {
+                Ok(row.get::<Option<i64>>(0)?.map(EventId))
+            })
+        })
+    }
+
     pub(crate) fn coverage(&self) -> Result<Coverage> {
         self.read(coverage)
     }
 
     pub(crate) fn run_facts(&self) -> Result<RunFacts> {
-        let (run, summary) = self.read(|db| Ok((runs::run(db)?, summary(db)?)))?;
-        Ok(RunFacts { run, summary })
+        self.read(RunFacts::read)
     }
 
-    pub(crate) fn open_tests(&self) -> Result<Vec<OpenTest>> {
-        self.read(open_tests)
+    /// The run's facts after only its tasks' jobs moved on.
+    pub(crate) fn refresh_facts(&self, previous: &RunFacts) -> Result<RunFacts> {
+        self.read(|db| {
+            Ok(RunFacts {
+                run: previous.run.clone(),
+                summary: previous.summary.refresh(db)?,
+            })
+        })
+    }
+
+    /// Only coverage survives a change to a task's job; open tests follow its state.
+    pub(crate) fn page_state(
+        &self,
+        facts: Arc<RunFacts>,
+        cached: Option<Arc<Coverage>>,
+    ) -> Result<RunState> {
+        self.read(|db| RunState::read(db, facts, cached))
     }
 
     /// The run as the Research page shows it, read at once.
     pub(crate) fn run_state(&self) -> Result<RunState> {
-        let (run, summary, coverage, open_tests) =
-            self.read(|db| Ok((runs::run(db)?, summary(db)?, coverage(db)?, open_tests(db)?)))?;
-        Ok(RunState {
-            facts: Arc::new(RunFacts { run, summary }),
-            coverage: Arc::new(coverage),
-            open_tests,
-        })
+        self.read(|db| RunState::read(db, Arc::new(RunFacts::read(db)?), None))
     }
 }
 

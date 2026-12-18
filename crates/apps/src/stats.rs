@@ -2,17 +2,18 @@
 
 use crate::args::StatsFormat;
 use crate::tether::{self, Mode};
-use crate::text::{brief, duration, grouped};
+use crate::text::brief;
 use chrono::{DateTime, Utc};
 use skyhook::product::{Product, text::Table};
 use skyhook::session::{Schema, SessionError, SessionStore};
+use skyhook_base::label::escape_controls;
 use skyhook_display::identity::{HostName, SessionId};
+use skyhook_display::words::{duration, grouped};
 use skyhook_display::{Stats, StatsList};
 use skyhook_display::{
     provider::protocol::UsageTotals,
     session::stats::{AgentStats, RequestStats, SessionStats},
 };
-use skyhook_tools::diagnostic::escape_controls;
 use std::{
     fmt::Write as _,
     io::Write,
@@ -38,36 +39,35 @@ pub struct StatsRequest {
 
 /// Report on the sessions kept in the request's workspace; tethered, on those the server
 /// keeps of a terminal serving it, as its session list shows them.
-pub async fn run(
-    product: &impl Product,
+pub async fn run<P: Product>(
+    product: &P,
     request: StatsRequest,
     mode: &Mode,
     output: &mut impl Write,
 ) -> Result<(), Error> {
-    let (profile, schema) = (product.profile(), product.schema());
+    let profile = product.profile();
     let StatsRequest { target, workspace } = request;
-    if let Mode::Tethered(tethering) = mode {
-        let tethered =
-            tether::through(
-                tethering,
-                &profile,
-                schema,
-                &workspace,
-                async |sessions| match target {
-                    StatsTarget::List => {
-                        let listed = sessions.call(StatsList).await?;
-                        Ok(output.write_all(listing(listed).as_bytes())?)
-                    }
-                    StatsTarget::Session(session, format) => {
-                        let stats = sessions.call(Stats { session }).await?;
-                        report(&stats, format, output)
-                    }
-                },
-            );
+    if let Some(served) = mode.served() {
+        let tethered = tether::through(
+            served,
+            &profile,
+            &workspace,
+            async |sessions| match target {
+                StatsTarget::List => {
+                    let listed = sessions.call(StatsList).await?;
+                    Ok(output.write_all(listing(listed).as_bytes())?)
+                }
+                StatsTarget::Session(session, format) => {
+                    let stats = sessions.call(Stats { session }).await?;
+                    report(&stats, format, output)
+                }
+            },
+        );
         return tethered.await;
     }
     let workspace = crate::workspace::resolve(&workspace).await?;
     let sessions = crate::workspace::sessions(&workspace);
+    let schema = skyhook::product::schema(product);
     let (session, format) = match target {
         StatsTarget::List => {
             let listed = list(&sessions, &profile.host, schema).await?;
@@ -160,10 +160,10 @@ fn ratio(requests: &RequestStats) -> String {
 
 /// Time from the agent's start to its final completion; unfinished agents show none.
 fn elapsed(agent: &AgentStats) -> String {
-    agent
-        .outcome
-        .finished_at()
-        .map_or_else(|| "—".into(), |finished| duration(finished - agent.started))
+    agent.outcome.finished_at().map_or_else(
+        || "—".into(),
+        |finished| duration((finished - agent.started).num_milliseconds()),
+    )
 }
 
 fn tool_calls(agent: &AgentStats) -> u64 {
@@ -195,7 +195,7 @@ fn tables(stats: &SessionStats, markdown: bool) -> String {
         output,
         "{bullet}Started: {} · Duration: {}",
         timestamp(stats.started),
-        duration(stats.finished - stats.started)
+        duration((stats.finished - stats.started).num_milliseconds())
     );
     let _ = writeln!(
         output,
@@ -251,7 +251,9 @@ fn tables(stats: &SessionStats, markdown: bool) -> String {
         grouped(totals.tool_calls.calls),
     ];
     total.extend(usage_cells(&totals.usage));
-    total.push(duration(stats.finished - stats.started));
+    total.push(duration(
+        (stats.finished - stats.started).num_milliseconds(),
+    ));
     agents.rows.push(total);
     let models = Table {
         header: &["Model", "Calls", "Input", "Cached", "Written", "Output"],
@@ -334,7 +336,9 @@ fn listing(mut sessions: Vec<SessionStats>) -> String {
                     grouped(stats.totals.tool_calls.calls),
                 ];
                 row.extend(usage_cells(&stats.totals.usage));
-                row.push(duration(stats.finished - stats.started));
+                row.push(duration(
+                    (stats.finished - stats.started).num_milliseconds(),
+                ));
                 row
             })
             .collect(),
@@ -383,7 +387,7 @@ fn tree(stats: &SessionStats) -> String {
         totals.agents,
         ratio(&totals.requests),
         grouped(totals.tool_calls.calls),
-        duration(stats.finished - stats.started),
+        duration((stats.finished - stats.started).num_milliseconds()),
     );
     output
 }
@@ -457,14 +461,12 @@ mod tests {
         let config = skyhook::config::Config::from_yaml(crate::tests::CONFIG).unwrap();
         let config = config.into_runtime().unwrap();
         let harness = skyhook::agent::HarnessConfig::configured(
-            &config.default_model(),
+            &config.default_choice(),
             skyhook::agent::Root::Local(workspace.into()),
             crate::workspace::sessions(workspace),
             "skyhook".parse().unwrap(),
         );
-        let harness = skyhook::agent::Harness::new(harness.unwrap())
-            .await
-            .unwrap();
+        let harness = skyhook::agent::Harness::new(harness).await.unwrap();
         let session = harness
             .new_session(SessionId::generate().unwrap())
             .await

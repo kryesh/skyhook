@@ -9,7 +9,8 @@ use http::{
 
 use std::num::NonZeroU64;
 
-use super::{Auth, FetchArgs, Output, SaveTo, request::encode};
+use super::{Auth, FetchArgs, ResponseFormat, request::encode};
+use crate::builtins::duration;
 use skyhook_worker::op::{self, HttpRequestUrl};
 
 fn request_headers(args: &FetchArgs) -> Result<HeaderMap, AdmissionError> {
@@ -52,7 +53,7 @@ fn request_headers(args: &FetchArgs) -> Result<HeaderMap, AdmissionError> {
 
 /// A fetch as admitted: the exchange its target runs, its response body going where
 /// its caller chose.
-pub type FetchPlan = op::Fetch<Output>;
+pub type FetchPlan = op::Fetch<ResponseFormat>;
 
 impl TryFrom<FetchArgs> for FetchPlan {
     type Error = AdmissionError;
@@ -65,46 +66,42 @@ impl TryFrom<FetchArgs> for FetchPlan {
         let mut headers = request_headers(&args)?;
         url.append_query(&args.query);
         let body = args.body.map(encode).transpose()?;
-        let output = match args.save_to {
-            Some(SaveTo { path, overwrite }) => Output::Saved { path, overwrite },
-            None => Output::Inline(args.response_format),
-        };
-        if let Output::Inline(format) = output
-            && let Some(accept) = format.accept()
+        if args.save_to.is_none()
+            && let Some(accept) = args.response_format.accept()
         {
             headers
                 .entry(ACCEPT)
                 .or_insert(HeaderValue::from_static(accept));
         }
-        let seconds = |seconds: NonZeroU64| std::time::Duration::from_secs(seconds.get());
         Ok(Self {
             url,
             method: op::HttpMethod(method),
             headers: op::Headers(headers),
             body,
             client: op::ClientIdentity {
-                connect_timeout: crate::builtins::duration(args.connect_timeout),
+                connect_timeout: duration(args.connect_timeout),
                 proxy: args.proxy,
                 insecure: args.insecure,
             },
-            timeout: args.timeout.map(seconds),
+            timeout: args.timeout.map(duration),
             max_bytes: args.max_bytes.map(NonZeroU64::get),
             max_redirects: args.max_redirects.into(),
             redirects: args.redirects,
             include_headers: args.include_headers,
-            output,
+            save_to: args.save_to,
+            output: args.response_format,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ResponseFormat, tests::args};
+    use super::super::tests::args;
     use super::*;
     use crate::arguments::deserialize_arguments;
     use schemars::schema_for;
     use serde_json::json;
-    use skyhook_worker::diagnostic::Subject;
+    use skyhook_base::failure::Subject;
 
     fn plan(value: serde_json::Value) -> Result<FetchPlan, AdmissionError> {
         FetchPlan::try_from(args(value))
@@ -181,20 +178,23 @@ mod tests {
         let unlimited =
             args(json!({"url":"https://example.org", "timeout":null, "max_bytes":null}));
         assert_eq!((unlimited.timeout, unlimited.max_bytes), (None, None));
-        for (key, max) in [("connect_timeout", 3600u64), ("max_redirects", 20)] {
-            for n in [0, 1, max, max + 1] {
-                let input = json!({"url":"https://example.org", key: n});
-                let expected = n <= max && (n > 0 || key == "max_redirects");
-                assert_eq!(validator.is_valid(&input), expected, "schema {input}");
-                let admitted =
-                    deserialize_arguments::<FetchArgs>(&schema, input.as_object().unwrap());
-                match admitted {
-                    Ok(_) => assert!(expected, "{input}"),
-                    Err(error) => assert_eq!(
-                        (expected, error.diagnostic().context.subject),
-                        (false, Subject::argument([key]))
-                    ),
-                }
+        for (key, n, expected) in [
+            ("connect_timeout", 0, false),
+            ("connect_timeout", 1, true),
+            ("connect_timeout", 7200, true),
+            ("max_redirects", 0, true),
+            ("max_redirects", 20, true),
+            ("max_redirects", 21, false),
+        ] {
+            let input = json!({"url":"https://example.org", key: n});
+            assert_eq!(validator.is_valid(&input), expected, "schema {input}");
+            let admitted = deserialize_arguments::<FetchArgs>(&schema, input.as_object().unwrap());
+            match admitted {
+                Ok(_) => assert!(expected, "{input}"),
+                Err(error) => assert_eq!(
+                    (expected, error.diagnostic().context.subject),
+                    (false, Subject::argument([key]))
+                ),
             }
         }
     }

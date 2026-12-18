@@ -20,7 +20,7 @@ use crate::provider::codec::errors::{ErrorSignals, error_object};
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 
-use super::{Dialect, DialectConfig, DialectError, Wire};
+use super::{Dialect, DialectConfig, Wire};
 use crate::provider::{
     codec::{
         BodyPath, CacheControl, CacheKey, Codec, Locations, NonEmpty, StateRole, ToolNames,
@@ -144,21 +144,23 @@ pub type Options = crate::provider::settings::Empty;
 
 crate::provider::settings::settings! {
     pub struct Config => Patch {
-        pub upstream: Upstream => required,
+        pub upstream: Upstream => required, label = "Upstream",
         /// Sent as `x-litellm-tags`, for tag-based routing and spend logs.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub tags: Vec<Tag> => default,
+        pub tags: Vec<Tag> => default, label = "Tags",
         /// The role runtime state takes: `user` sends it as user content; `system`
         /// needs a server that accepts system messages mid-conversation. Anthropic
         /// behind Messages defaults to `system`, turn-scoped; every other upstream
         /// and codec to `user`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub state_role: Option<StateRole> => optional(StateRole),
+        pub state_role: Option<StateRole> => optional(StateRole), label = "State role",
     }
 }
 
 impl DialectConfig for Config {
-    fn admit(&self, codec: CodecName) -> Result<Wire, DialectError> {
+    const CODECS: &'static [CodecName] = &CodecName::ALL;
+
+    fn admit(&self, codec: CodecName) -> Wire {
         let anthropic = self.upstream.is_anthropic();
         let anthropic_messages = codec == CodecName::Messages && anthropic;
         let mut conventions = match codec {
@@ -205,7 +207,7 @@ impl DialectConfig for Config {
             let value = HeaderValue::from_str(&tags.join(",")).expect("tags join into header text");
             wire.fixed("x-litellm-tags", value);
         }
-        Ok(wire)
+        wire
     }
 }
 
@@ -273,7 +275,7 @@ mod tests {
                 tags: Vec::new(),
                 state_role: None,
             };
-            config.admit(codec).unwrap().codec
+            config.admit(codec).codec
         };
         use CodecName::{ChatCompletions, Messages, Responses};
         for (upstream, name, expected) in [
@@ -344,10 +346,7 @@ mod tests {
             ..super::super::anthropic::messages()
         });
         expected.identity_mut().cache_key = Locations::one(header("x-litellm-session-id"));
-        assert_eq!(
-            anthropic.admit(CodecName::Messages).unwrap().codec,
-            expected
-        );
+        assert_eq!(anthropic.admit(CodecName::Messages).codec, expected);
         assert_eq!(
             betas(&anthropic, CodecName::Messages).await,
             "thinking-binding-controls-2026-08-01, mid-conversation-system-clear-at-2026-08-21"
@@ -357,7 +356,7 @@ mod tests {
             (config("upstream: openai"), CodecName::Messages),
             (anthropic, CodecName::ChatCompletions),
         ] {
-            let mut admitted = config.admit(codec).unwrap().codec;
+            let mut admitted = config.admit(codec).codec;
             assert_eq!(*admitted.state_role_mut(), StateRole::User, "{codec}");
             assert_eq!(betas(&config, codec).await, "", "{codec}");
         }

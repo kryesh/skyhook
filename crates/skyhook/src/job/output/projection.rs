@@ -12,66 +12,29 @@ use skyhook_tools::schema::{
 /// Preview the saved result within the budget, showing its complete fields and
 /// presented diagnostics whole; none when the run saved no result.
 pub(super) fn project(
-    saved: &Saved,
+    saved: &mut Saved,
     cancellation: &super::super::CancellationToken,
 ) -> Result<Option<preview::Preview>, ToolError> {
-    let product = saved
-        .product
-        .as_ref()
-        .ok_or_else(|| ToolError::failed("saved output is missing"))?;
-    let document = product.document();
     let root = FieldPointer::result();
-    let presented = &saved.presented;
-    Ok(match &product.result {
-        None => None,
-        Some(_) if presented.complete().contains(&root) => Some(preview::Preview {
-            value: hydrate(saved, document)?["result"].take(),
+    if saved.presented.complete().contains(&root) {
+        return Ok(saved.result()?.map(|value| preview::Preview {
+            value,
             shape: None,
             truncated: Vec::new(),
-        }),
-        Some(_) => {
-            let reading = stream::Reading::Sampled { presented };
-            let mut input = stream::json_text(saved, &root, &document["result"], reading)?;
-            let clipped = input.take_clipped();
-            Some(preview::preview(
-                input,
-                &root,
-                presented,
-                &clipped,
-                cancellation,
-            )?)
-        }
-    })
-}
-
-/// Fields of `value` at `field` whose presentation the schema declares, those
-/// inside a complete field included, since scripts can extract them.
-pub(crate) fn presented_fields(
-    value: &Value,
-    field: &FieldPointer,
-    schema: &Value,
-) -> BTreeMap<FieldPointer, FieldPresentation> {
-    schema_fields(value, field, schema, |applicable, value| {
-        applicable
-            .presentation()
-            .filter(|presentation| match presentation {
-                FieldPresentation::Complete => true,
-                FieldPresentation::Ends => value.is_string(),
-            })
-    })
-}
-
-/// String fields whose schema declares JSON content, which finalization classifies.
-pub(crate) fn json_text_fields(
-    value: &Value,
-    field: &FieldPointer,
-    schema: &Value,
-) -> BTreeSet<FieldPointer> {
-    schema_fields(value, field, schema, |applicable, value| {
-        (value.is_string() && applicable.declares_json()).then_some(())
-    })
-    .into_keys()
-    .collect()
+        }));
+    }
+    let Some(result) = saved
+        .product
+        .as_ref()
+        .and_then(|product| product.result.as_ref())
+    else {
+        return Ok(None);
+    };
+    let presented = &saved.presented;
+    let reading = stream::Reading::Sampled { presented };
+    let mut input = stream::json_text(saved, &root, result, reading)?;
+    let clipped = input.take_clipped();
+    preview::preview(input, &root, presented, &clipped, cancellation).map(Some)
 }
 
 /// Insert `null` for each member the schema declares but `value` at `field` lacks, where
@@ -90,6 +53,9 @@ pub(crate) fn fill_absent(
         root: &'a Value,
         standing: &mut BTreeMap<FieldPointer, Value>,
     ) {
+        if schemas.is_empty() {
+            return;
+        }
         let applicable = ApplicableSchemas::new(schemas, root, value, Branches::Unique);
         match value {
             Value::Object(map) => {
@@ -121,50 +87,77 @@ pub(crate) fn fill_absent(
     standing
 }
 
-fn schema_fields<T>(
+/// Apply the schema annotations in one walk, including those inside a complete
+/// field (a script can extract them). Only finalization needs JSON candidates.
+pub(crate) fn annotate(
     value: &Value,
     field: &FieldPointer,
     schema: &Value,
-    selects: impl Fn(&ApplicableSchemas<'_>, &Value) -> Option<T> + Copy,
-) -> BTreeMap<FieldPointer, T> {
-    fn visit<T>(
+    presented: &mut Presented,
+    mut candidates: Option<&mut BTreeSet<FieldPointer>>,
+) {
+    fn visit(
         value: &Value,
         field: &FieldPointer,
         schemas: &[Node<'_>],
         root: &Value,
-        selects: impl Fn(&ApplicableSchemas<'_>, &Value) -> Option<T> + Copy,
-        fields: &mut BTreeMap<FieldPointer, T>,
+        presented: &mut Presented,
+        candidates: &mut Option<&mut BTreeSet<FieldPointer>>,
     ) {
+        if schemas.is_empty() {
+            return;
+        }
         let applicable = ApplicableSchemas::new(schemas, root, value, Branches::Matching);
-        if let Some(selected) = selects(&applicable, value) {
-            fields.insert(field.clone(), selected);
+        if let Some(shown) = applicable.presentation()
+            && (shown == FieldPresentation::Complete || value.is_string())
+        {
+            presented.extend([(field.clone(), shown)]);
         }
         match value {
+            Value::String(_) => {
+                if let Some(candidates) = candidates
+                    && applicable.declares_json()
+                {
+                    candidates.insert(field.clone());
+                }
+            }
             Value::Object(map) => {
                 for (key, child) in map {
                     let schemas = applicable.property(key);
-                    visit(child, &field.property(key), &schemas, root, selects, fields);
+                    visit(
+                        child,
+                        &field.property(key),
+                        &schemas,
+                        root,
+                        presented,
+                        candidates,
+                    );
                 }
             }
             Value::Array(items) => {
                 for (index, child) in items.iter().enumerate() {
                     let schemas = applicable.item(index);
-                    visit(child, &field.index(index), &schemas, root, selects, fields);
+                    visit(
+                        child,
+                        &field.index(index),
+                        &schemas,
+                        root,
+                        presented,
+                        candidates,
+                    );
                 }
             }
             _ => {}
         }
     }
-    let mut fields = BTreeMap::new();
     visit(
         value,
         field,
         &[Node::root(schema)],
         schema,
-        selects,
-        &mut fields,
+        presented,
+        &mut candidates,
     );
-    fields
 }
 
 /// Which `anyOf`/`oneOf` branches apply to a value.
@@ -232,15 +225,7 @@ impl<'a> ApplicableSchemas<'a> {
     }
 
     fn item(&self, index: usize) -> Vec<Node<'a>> {
-        self.0
-            .iter()
-            .filter_map(|node| {
-                let schema = node.schema;
-                let item = (schema.get("prefixItems").and_then(|items| items.get(index)))
-                    .or_else(|| schema.get("items"))?;
-                Some(node.child(item))
-            })
-            .collect()
+        self.0.iter().filter_map(|node| node.item(index)).collect()
     }
 }
 
@@ -443,7 +428,7 @@ mod tests {
             jobs: manager,
             agent,
             ..
-        } = crate::tests::TestRuntime::on_disk().await;
+        } = crate::tests::TestRuntime::new().await;
         let id = fixture(&manager, &agent, value.clone(), schema, Some(error.clone())).await;
         let view = manager
             .present_output(OutputArgs::new(id), &Default::default())

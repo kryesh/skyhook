@@ -2,44 +2,29 @@
 //! one call, with its guards inside, and answers with typed facts, never text.
 
 mod error;
-#[cfg(not(target_family = "wasm"))]
 mod exec;
-#[cfg(not(target_family = "wasm"))]
 mod fetch;
-#[cfg(not(target_family = "wasm"))]
 mod files;
 mod path;
-#[cfg(not(target_family = "wasm"))]
 mod relay;
-#[cfg(not(target_family = "wasm"))]
 mod search;
 
-#[cfg(not(target_family = "wasm"))]
 pub use error::FsError;
-pub use error::{IoKind, OsError};
-#[cfg(not(target_family = "wasm"))]
 pub use exec::{
-    Exec, ExecEnd, ExecEvent, ExecStatus, ExitStatus, Extent, Program, SpilledStream, StreamRest,
-    StreamSpill,
+    Exec, ExecEnd, ExecEvent, ExecStatus, Extent, Program, SpilledStream, StreamRest, StreamSpill,
 };
-#[cfg(not(target_family = "wasm"))]
 pub use fetch::{
     ClientIdentity, ContentType, DownloadStep, Fetch, FetchBody, FetchEvent, FetchOutput,
-    FetchStep, Fetched, Headers, HttpMethod, HttpRequestUrl, Redirect, RedirectPolicy, UrlError,
+    FetchStep, Fetched, FetchedBody, Headers, HttpMethod, HttpRequestUrl, Redirect, RedirectPolicy,
+    SaveTo, UrlError,
 };
-#[cfg(not(target_family = "wasm"))]
 pub use files::{
-    Content, CreateDirs, Directories, Entry, EntryKind, Mode, Read, ReadEnd, ReadEvent, ReadFrom,
-    ReadMode, Remove, RemoveKind, Replace, SHOWN_LINES, Write, Written,
+    Content, CreateDirs, Mode, Read, ReadEnd, ReadEvent, ReadMode, Remove, RemoveKind, Replace,
+    SHOWN_LINES, Subdirectories, Write, Written,
 };
-pub use path::{
-    PathKind, Protected, Resolution, Resolve, Resolved, ResolvedPath, TargetPath, Workspace,
-};
-#[cfg(not(target_family = "wasm"))]
+pub use path::{PathKind, Resolve, Workspace};
 pub use relay::{Open, StreamOutput};
-#[cfg(not(target_family = "wasm"))]
 pub(crate) use search::MATCH_CONTEXT_BYTES;
-#[cfg(not(target_family = "wasm"))]
 pub use search::{
     Case, Excerpt, Glob, MatchLine, REGEX_SIZE_LIMIT, Search, SearchEvent, SkipReason, Skipped,
     excerpt, line_matcher,
@@ -47,7 +32,8 @@ pub use search::{
 
 use std::{future::Future, io, pin::Pin};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
+use skyhook_base::path::TargetPath;
 use tokio::io::AsyncRead;
 
 /// The most bytes one input chunk of a stream carries, each sent as one frame; an
@@ -57,12 +43,6 @@ pub const CHUNK_BYTES: usize = 32 * 1024;
 /// What a target answers: the operation's own result, inside whether the
 /// target could be reached and answer at all.
 pub type Answer<T, E, U> = Result<Result<T, E>, U>;
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub enum Pipe {
-    Stdout,
-    Stderr,
-}
 
 /// What an operation that emits no events, or cannot fail, has none of.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -119,7 +99,6 @@ impl<E: Send> Events<E> {
 
     /// Send `event` unless those before it still wait to be taken: whether it was
     /// sent. Nothing waits for its reader.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn offer(&self, event: E) -> bool {
         self.0.try_send(event).is_ok()
     }
@@ -130,7 +109,6 @@ impl<E: Send> Events<E> {
     }
 
     /// [`send`](Self::send) from a blocking thread.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn send_blocking(&self, event: E) -> io::Result<()> {
         (self.0.blocking_send(event)).map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
@@ -233,6 +211,23 @@ impl<O: Operation, U> Running<O, U> {
             events: self.events,
             end: Box::pin(async move { end.await.map_err(V::from) }),
             _cancel: self._cancel,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::StreamSpill;
+    use crate::fs::spill::SpillName;
+
+    /// Streams sent whole, however long.
+    pub(crate) fn never_spilled() -> StreamSpill {
+        StreamSpill {
+            inline: u64::MAX,
+            tail: 0,
+            live: std::time::Duration::ZERO,
+            stdout: SpillName::unique(&"test", "stdout"),
+            stderr: SpillName::unique(&"test", "stderr"),
         }
     }
 }

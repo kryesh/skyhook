@@ -5,10 +5,13 @@
 //! and misses none.
 
 use super::{SessionError, SessionStore, db};
+use skyhook_base::job::JobId;
+use skyhook_base::path::TargetPath;
+use skyhook_display::Edit;
 use skyhook_display::identity::AgentId;
-use skyhook_display::session::{AgentsPage, Page, TranscriptPage};
-use skyhook_display::session::{RequestRecord, RequestSeq};
-use skyhook_worker::job::JobId;
+use skyhook_display::session::RequestRow;
+use skyhook_display::session::{AgentsPage, Page, RecordSeq, SortedPage, TranscriptPage};
+use skyhook_display::{JobAt, JobColumn, RequestAt, RequestColumn};
 
 impl SessionStore {
     /// Up to `limit` consecutive entries of `agent`'s transcript at `page`, by ordinal.
@@ -23,6 +26,20 @@ impl SessionStore {
         self.snapshot(move |db| Ok(read(db)?)).await
     }
 
+    /// Up to `limit` consecutive entries of `agent`'s transcript from the entry `record`
+    /// is, and the page they are: from its first where `record` is no entry of the
+    /// agent's.
+    pub async fn transcript_at(
+        &self,
+        agent: &AgentId,
+        record: skyhook_display::session::RecordSeq,
+        limit: usize,
+    ) -> Result<(Page<u64>, TranscriptPage), SessionError> {
+        let (session, agent) = (self.id(), agent.clone());
+        let read = move |db: &crate::db::Db| db::transcript_at(db, session, &agent, record, limit);
+        self.snapshot(move |db| Ok(read(db)?)).await
+    }
+
     /// Every agent the session started.
     pub async fn agents(&self) -> Result<AgentsPage, SessionError> {
         let session = self.id();
@@ -30,31 +47,66 @@ impl SessionStore {
             .await
     }
 
-    /// Up to `limit` of `agent`'s requests at `page`, in order, each as the journal
-    /// leaves it.
+    /// Up to `limit` of the session's changes of files at `page`, in order.
+    pub async fn edits(
+        &self,
+        page: Page<RecordSeq>,
+        limit: usize,
+    ) -> Result<Vec<Edit>, SessionError> {
+        let session = self.id();
+        self.snapshot(move |db| Ok(db::edits(db, session, page, limit)?))
+            .await
+    }
+
+    /// Each path a person saved in `untold`, once, in order.
+    pub(crate) async fn saved(
+        &self,
+        untold: crate::session::agent_state::Untold,
+    ) -> Result<Vec<TargetPath>, SessionError> {
+        self.snapshot(move |db| Ok(db::saved(db, untold)?)).await
+    }
+
+    /// Each path the session's journal records changed on its root, once, in order.
+    pub(crate) async fn root_changes(&self) -> Result<Vec<TargetPath>, SessionError> {
+        self.snapshot(|db| Ok(db::root_changes(db)?)).await
+    }
+
+    /// What child job `job` told its owner, in order, each with when it was said.
+    pub async fn replies(
+        &self,
+        job: JobId,
+    ) -> Result<Vec<(i64, skyhook_display::job::AgentMessage)>, SessionError> {
+        let session = self.id();
+        self.snapshot(move |db| Ok(db::replies(db, session, job)?))
+            .await
+    }
+
+    /// Up to `limit` of `agent`'s requests at `sorted`'s page, in its order, each as
+    /// the journal leaves it, and the boundary to continue from if more follow.
     pub async fn requests(
         &self,
         agent: &AgentId,
-        page: Page<RequestSeq>,
+        sorted: SortedPage<RequestColumn, RequestAt>,
         limit: usize,
-    ) -> Result<Vec<(RequestSeq, RequestRecord)>, SessionError> {
+    ) -> Result<(Vec<RequestRow>, Option<RequestAt>), SessionError> {
         let agent = agent.clone();
-        self.snapshot(move |db| Ok(db::requests(db, &agent, page, limit)?))
+        self.snapshot(move |db| Ok(db::requests(db, &agent, sorted, limit)?))
             .await
     }
 }
 
 impl super::Journal {
-    /// Up to `limit` of the jobs `owner` created that do not nest under a parent.
+    /// Up to `limit` of the jobs `owner` created that do not nest under a parent, at
+    /// `sorted`'s page, in its order.
     pub(crate) fn root_jobs(
         &self,
         owner: &AgentId,
-        page: Page<JobId>,
+        sorted: SortedPage<JobColumn, JobAt>,
         limit: usize,
-    ) -> Result<Vec<JobId>, SessionError> {
+    ) -> Result<(Vec<JobId>, Option<JobAt>), SessionError> {
         Ok(self
             .reads
-            .read(|db| db::root_jobs(db, owner, page, limit))?)
+            .read(|db| db::root_jobs(db, owner, sorted, limit))?)
     }
 
     /// Up to `limit` of `parent`'s children.

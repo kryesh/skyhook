@@ -10,9 +10,9 @@ use crate::target::{Machine, Reach};
 use crate::tool::admission::{PathPreflight, admit_paths};
 use crate::tool::authorization::{AuthorizationArguments, SourceArguments};
 use crate::tool::catalog::{Admitted, JobLocation, TARGET, split_envelope};
+use skyhook_base::path::TargetPath;
 use skyhook_tools::target::TargetedPath;
 use skyhook_tools::{diagnostic::Cause, spec::SOURCE_ARGUMENT};
-use skyhook_worker::op::TargetPath;
 
 enum Site {
     /// In this process, on no machine: a host tool's call.
@@ -38,7 +38,7 @@ impl ToolExecutor {
     ) -> Result<(ExecutionLocation, Site), ToolError> {
         match tool.placement() {
             ToolPlacement::Host => Ok((self.shared.root_location.clone(), Site::Host)),
-            ToolPlacement::InheritWorkspace | ToolPlacement::TargetedWorkspace => {
+            ToolPlacement::Workspace(_) => {
                 let SelectedLocation { location, machine } = self.select_location(explicit)?;
                 Ok((location, Site::On(machine)))
             }
@@ -156,8 +156,11 @@ impl ToolExecutor {
         let tool = (self.shared.registry.get(name)).ok_or_else(|| ToolError::unknown_tool(name))?;
         let mut arguments = spec.admit(kind, arguments)?;
         validate_invocation(spec, kind)?;
-        let original_arguments = arguments.clone();
-        let ExecutionEnvelope { launch, target } = split_envelope(spec, &tool, &mut arguments)?;
+        let ExecutionEnvelope {
+            launch,
+            target,
+            fields,
+        } = split_envelope(spec, &tool, &mut arguments)?;
         let (location, site) = self.site(&tool, target).map_err(|error| {
             error.or(
                 PartialContext::new(Operation::Lookup, Subject::argument([TARGET]))
@@ -173,6 +176,9 @@ impl ToolExecutor {
             source,
             result_schema,
         } = tool.admit(&arguments, &location).map_err(&invalid)?;
+        for (index, key, value) in fields.into_iter().rev() {
+            arguments.shift_insert(index, key, value);
+        }
         let mut connections = Vec::new();
         // What resolves in this process resolves now, even for a call that also
         // connects: a bad path there fails before the job exists.
@@ -213,11 +219,13 @@ impl ToolExecutor {
             }
         };
         let authorization_arguments = AuthorizationArguments {
-            tool: original_arguments,
+            tool: arguments,
             route,
             source: source_arguments,
         };
-        let output_schema = result_schema.or_else(|| tool.output_schema(&self.capabilities));
+        let output_schema = result_schema
+            .map(Arc::new)
+            .or_else(|| spec.result_schema.clone());
         let mut call = PlannedCall {
             origin: match kind {
                 InvocationKind::Model => self.model_origin.clone(),
@@ -334,14 +342,10 @@ fn validate_invocation(
 pub(super) mod tests {
     use std::assert_matches;
 
-    use schemars::JsonSchema;
-    use serde::Deserialize;
-
     use super::super::resolution::{Admission, Resolution};
     use super::*;
     use crate::target::TargetDefinition;
     use crate::tool::catalog::ToolOptions;
-    use crate::tool::target_tools::register_target;
     use crate::{
         tests::RecordingPolicy,
         tool::{
@@ -353,10 +357,7 @@ pub(super) mod tests {
     use skyhook_display::tool::policy::AuthorizationRequest;
     use skyhook_display::tool::policy::ResourceId;
     use skyhook_tools::arguments::Arguments;
-    use skyhook_tools::error::{AdmissionError, CallError};
-    use skyhook_tools::path::{JobWorkspace, PathAccess, PathArgument};
-    use skyhook_tools::{output::ProducedOutput, spec::Call};
-    use skyhook_worker::op::PathKind;
+    use skyhook_tools::path::JobWorkspace;
 
     impl InvocationPlan {
         /// What a call on the session host alone resolved as it was planned.
@@ -411,79 +412,9 @@ pub(super) mod tests {
         [crate::target::tests::definition("build", "/build", None)]
     }
 
-    /// `network_test`'s input: a URL, and a file to upload or a path to save to.
-    #[serde_with::skip_serializing_none]
-    #[derive(Deserialize, serde::Serialize, JsonSchema)]
-    struct NetworkArgs {
-        url: String,
-        body: Option<FileBody>,
-        save_to: Option<TargetPath>,
-    }
-
-    #[derive(Deserialize, serde::Serialize, JsonSchema)]
-    struct FileBody {
-        kind: String,
-        path: TargetPath,
-    }
-
-    /// A target tool exercising invocation-derived authorization: its result is its
-    /// input, its paths as they resolved.
-    struct NetworkTest;
-
-    impl skyhook_tools::spec::TargetTool for NetworkTest {
-        const NAME: &'static str = "network_test";
-        const DESCRIPTION: &'static str = "Exercise invocation-derived authorization";
-        type Input = NetworkArgs;
-        type Admitted = NetworkArgs;
-        type Op = skyhook_worker::op::Workspace;
-
-        fn result_schema() -> Option<Value> {
-            Some(skyhook_tools::schema::result_schema::<Value>())
-        }
-
-        fn admit(arguments: NetworkArgs) -> Result<NetworkArgs, AdmissionError> {
-            match arguments.url == "https://initial.test" {
-                true => Ok(arguments),
-                false => Err(AdmissionError::invalid_arguments("invalid test URL")),
-            }
-        }
-
-        fn paths(arguments: &mut NetworkArgs) -> Vec<PathArgument<'_>> {
-            let exact = |path, access, kind| PathArgument::new(path, access, kind).exact();
-            let upload = (arguments.body.iter_mut())
-                .map(|body| exact(&mut body.path, PathAccess::Read, PathKind::Existing));
-            let download = (arguments.save_to.iter_mut())
-                .map(|path| exact(path, PathAccess::Write, PathKind::Writable));
-            upload.chain(download).collect()
-        }
-
-        fn op(_: &mut NetworkArgs, _: &Call) -> Result<Self::Op, CallError> {
-            Ok(skyhook_worker::op::Workspace {
-                segments: Vec::new(),
-            })
-        }
-
-        async fn render<U: Into<CallError> + Send + 'static>(
-            arguments: NetworkArgs,
-            _: skyhook_worker::op::Running<Self::Op, U>,
-            _: &Call,
-        ) -> Result<ProducedOutput, CallError> {
-            Ok(ProducedOutput::serialized(arguments)?)
-        }
-    }
-
-    fn network_builder() -> ToolRegistryBuilder {
+    fn fetch_builder() -> ToolRegistryBuilder {
         let mut builder = ToolRegistryBuilder::default();
-        let options = ToolOptions::new(vec![Capability::Network])
-            .placement(ToolPlacement::TargetedWorkspace)
-            .background()
-            .named();
-        let origin = |location: &ExecutionLocation, _: &NetworkArgs| {
-            let origin = ResourceId::network(&location.target, "https://initial.test");
-            vec![PermissionUse::new(Capability::Network, origin)]
-        };
-        let registered = register_target::<NetworkTest>(&mut builder, options, Some(origin), None);
-        registered.unwrap();
+        crate::tool::target_tools::fetch(&mut builder).unwrap();
         builder
     }
 
@@ -526,101 +457,19 @@ pub(super) mod tests {
             .unwrap()
     }
 
-    fn network_use(origin: &str) -> PermissionUse {
-        PermissionUse::new(
-            Capability::Network,
-            ResourceId::network(&skyhook_config::target::TargetRef::Root, origin),
-        )
-    }
-
+    /// A malformed URL fails before approval, path resolution or a job.
     #[tokio::test]
-    async fn network_paths_and_invalid_arguments_fail_before_approval() {
+    async fn invalid_arguments_fail_before_approval() {
         let runtime = crate::tests::TestRuntime::new().await;
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(runtime.root.path().join("upload"), "data").unwrap();
-        std::fs::write(outside.path().join("upload"), "data").unwrap();
-        for directory in [std::path::Path::new(""), outside.path()] {
-            let upload = directory.join("upload");
-            for (removed, extra) in [
-                (
-                    Capability::Read,
-                    serde_json::json!({"body":{"kind":"file","path":upload}}),
-                ),
-                (
-                    Capability::Write,
-                    serde_json::json!({"save_to":directory.join("download")}),
-                ),
-            ] {
-                let policy = RecordingPolicy::allowing();
-                let mut capabilities = CapabilitySet::default();
-                capabilities.remove(&removed);
-                let executor = runtime
-                    .executor_with_policy(network_builder(), policy.clone())
-                    .with_capabilities(capabilities);
-                let mut arguments = serde_json::json!({"url":"https://initial.test"});
-                arguments
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(extra.as_object().unwrap().clone());
-                let error = executor
-                    .run_host(&runtime.agent, "network_test", arguments)
-                    .await
-                    .unwrap_err();
-                assert_eq!(
-                    error.diagnostic().cause,
-                    Cause::Unavailable {
-                        tool: "network_test".into()
-                    }
-                );
-                assert!(policy.requests.lock().unwrap().is_empty());
-            }
-        }
-        // Invalid arguments, and schema-valid ones the typed handler rejects,
-        // fail before approval, path resolution or a job.
-        #[derive(Deserialize, JsonSchema)]
-        #[serde(try_from = "i64")]
-        #[schemars(with = "i64")]
-        struct Even;
-        impl TryFrom<i64> for Even {
-            type Error = &'static str;
-            fn try_from(value: i64) -> Result<Self, &'static str> {
-                (value % 2 == 0).then_some(Self).ok_or("count must be even")
-            }
-        }
-        #[derive(Deserialize, JsonSchema)]
-        struct Count {
-            #[serde(rename = "count")]
-            _count: Even,
-        }
-        let mut builder = network_builder();
-        builder
-            .register::<Count>(
-                "count",
-                "typed count",
-                ToolOptions::new(vec![Capability::Read]),
-                crate::tests::completing(|_, _| async {
-                    panic!("inadmissible input must not reach the handler")
-                }),
-            )
-            .unwrap();
         let policy = RecordingPolicy::allowing();
-        let executor = runtime.executor_with_policy(builder, policy.clone());
+        let executor = runtime.executor_with_policy(fetch_builder(), policy.clone());
         let arguments =
             serde_json::json!({"url":"invalid", "body":{"kind":"file", "path":"missing"}});
         let error = executor
-            .run_host(&runtime.agent, "network_test", arguments)
+            .run_host(&runtime.agent, "fetch", arguments)
             .await
             .unwrap_err();
         assert_matches!(error.diagnostic().cause, Cause::InvalidArguments(_));
-        let error = executor
-            .run_host(&runtime.agent, "count", serde_json::json!({"count": 3}))
-            .await
-            .unwrap_err();
-        let diagnostic = error.diagnostic();
-        assert_eq!(diagnostic.context.subject, Subject::argument(["count"]));
-        assert_matches!(diagnostic.cause, Cause::InvalidArguments(message) if message == "count must be even",
-            "{error:?}"
-        );
         assert!(policy.requests.lock().unwrap().is_empty());
         assert!(runtime.jobs.list(&runtime.agent).await.unwrap().is_empty());
     }
@@ -678,7 +527,7 @@ pub(super) mod tests {
         let planned = plan(&executor, &runtime.agent, "read", arguments).await;
         let input = child.join("input.txt");
         assert!(planned.resolved().path_facts.iter().any(|fact| {
-            let resolved = skyhook_worker::diagnostic::PathRole::Resolved;
+            let resolved = skyhook_base::failure::PathRole::Resolved;
             fact.role == resolved && fact.path == crate::tests::text(&input)
         }));
         // The root is authorized whole, so a path inside it needs no grant of its own.
@@ -723,7 +572,7 @@ pub(super) mod tests {
         let runtime = crate::tests::TestRuntime::new().await;
         let directory = tempfile::tempdir().unwrap();
         let served = std::fs::canonicalize(directory.path()).unwrap();
-        let connector = crate::remote::ServingConnector::serving(&served);
+        let connector = crate::remote::tests::ServingConnector::serving(&served);
         let policy = Arc::new(crate::tool::policy::AllowAll);
         let router = TargetRouter::connected(&runtime.jobs, connector, policy);
         let root = skyhook_worker::local::Local::new(served.clone()).facts();
@@ -738,85 +587,73 @@ pub(super) mod tests {
         router.shutdown().await;
     }
 
+    /// A fetch needs the origin and each file it names, even inside the workspace.
     #[tokio::test]
-    async fn network_nested_paths_are_rewritten_and_authorized_including_in_root() {
+    async fn fetch_permissions_follow_the_origin_and_files() {
         let runtime = crate::tests::TestRuntime::new().await;
-        std::fs::write(runtime.root.path().join("upload"), "data").unwrap();
-        let policy = RecordingPolicy::allowing();
-        let executor = runtime.executor_with_policy(network_builder(), policy);
-        let arguments = serde_json::json!({
-            "url":"https://initial.test", "body":{"kind":"file","path":"upload"}, "save_to":"download"
-        });
-        let plan = plan(&executor, &runtime.agent, "network_test", arguments.clone()).await;
-        let (upload, download) = (
-            runtime.root.path().join("upload"),
-            runtime.root.path().join("download"),
+        let upload = runtime.root.path().join("upload");
+        let download = runtime.root.path().join("download");
+        std::fs::write(&upload, "data").unwrap();
+        let executor = runtime.executor(fetch_builder());
+        let network = PermissionUse::new(
+            Capability::Network,
+            ResourceId::network(&TargetRef::Root, "https://initial.test"),
         );
+        let arguments = serde_json::json!({
+            "url":"https://initial.test/path", "name":"copy", "body":{"kind":"file","path":"upload"},
+            "bg":false, "save_to":{"path":"download"}
+        });
+        let planned = plan(&executor, &runtime.agent, "fetch", arguments.clone()).await;
+        let permissions = &planned.resolved().permissions;
+        assert_eq!(permissions.len(), 3);
+        assert!(permissions.contains(&network));
         for (capability, path) in [(Capability::Read, &upload), (Capability::Write, &download)] {
-            let resource =
-                crate::tests::path_resource(&skyhook_config::target::TargetRef::Root, path);
+            let resource = crate::tests::path_resource(&TargetRef::Root, path);
             assert!(
-                (plan.resolved().permissions.iter())
+                permissions
+                    .iter()
                     .any(|p| p.capability == capability && p.resource == resource)
             );
         }
-        assert_eq!(plan.resolved().permissions.len(), 3);
-        // The echoing handler receives rewritten nested and save_to paths.
-        let echoed = executor
-            .run_host(&runtime.agent, "network_test", arguments)
-            .await
-            .unwrap()
-            .output
-            .value;
+        // Approval sees what the caller wrote, including the execution envelope.
         assert_eq!(
-            echoed.pointer("/body/path"),
-            Some(&serde_json::json!(upload))
+            planned.call.authorization_arguments.document(),
+            serde_json::json!({"tool": arguments})
         );
-        assert_eq!(echoed["save_to"], serde_json::json!(download));
+
+        let mut capabilities = CapabilitySet::default();
+        capabilities.remove(&Capability::Read);
+        capabilities.remove(&Capability::Write);
+        let executor = executor.with_capabilities(capabilities);
+        let arguments = serde_json::json!({"url":"https://initial.test"});
+        let plain = plan(&executor, &runtime.agent, "fetch", arguments).await;
+        assert_eq!(plain.resolved().permissions, [network]);
     }
 
+    /// The route is approved on its own, before the network permission scoped
+    /// to the target where the fetch will run.
     #[tokio::test]
-    /// A remote call's permissions, network and dynamic ones alike, are assembled
-    /// once it is connected.
     async fn remote_permissions_are_assembled_once_connected() {
         let runtime = crate::tests::TestRuntime::new().await;
-        let policy = RecordingPolicy::allowing();
-        let mut builder = network_builder();
-        let exec = PermissionUse::new(Capability::Exec, ResourceId::session("dynamic-command"));
-        let permission = exec.clone();
-        let dynamic = crate::tests::producing(|_, _| async { Ok(ToolOutput::new(Value::Null)) });
-        let admit = move |arguments: Arguments| {
-            let permissions = vec![permission.clone()];
-            Ok(Admitted {
-                permissions,
-                ..dynamic(arguments)?
-            })
-        };
-        let options = (ToolOptions::new(vec![Capability::Exec]))
-            .placement(ToolPlacement::TargetedWorkspace)
-            .result::<Value>();
-        let description = "test generic dynamic permissions";
-        builder
-            .register("dynamic_exec", description, options, admit)
-            .unwrap();
         let mut capabilities = CapabilitySet::default();
         capabilities.insert(Capability::Targets);
-        let router = TargetRouter::test(&runtime, build(), policy).await;
-        let executor = (runtime.routed_executor(builder, router)).with_capabilities(capabilities);
+        let router = TargetRouter::test(&runtime, build(), RecordingPolicy::allowing()).await;
+        let executor = runtime
+            .routed_executor(fetch_builder(), router)
+            .with_capabilities(capabilities);
         let arguments = serde_json::json!({"url":"https://initial.test", "target":"build"});
-        let network = plan(&executor, &runtime.agent, "network_test", arguments).await;
+        let network = plan(&executor, &runtime.agent, "fetch", arguments).await;
         let (connections, pending) = network.routed();
-        let is_network = |p: &PermissionUse| p.capability == Capability::Network;
-        assert!(pending.derived.iter().any(is_network));
-        // The route is approved on its own, before anything connects.
+        let target = "build".parse().unwrap();
+        let resource = ResourceId::network(&target, "https://initial.test");
+        assert_eq!(
+            pending.derived,
+            [PermissionUse::new(Capability::Network, resource)]
+        );
         let routes: Vec<_> = (connections.iter())
             .flat_map(|connection| connection.reach.permissions())
             .collect();
-        let is_route = |p: &PermissionUse| p.capability == Capability::Targets;
-        assert!(!routes.is_empty() && routes.iter().all(is_route));
-        let arguments = serde_json::json!({"target":"build"});
-        let command = plan(&executor, &runtime.agent, "dynamic_exec", arguments).await;
-        assert!(command.routed().1.derived.contains(&exec));
+        assert!(!routes.is_empty() && routes.iter().all(|p| p.capability == Capability::Targets));
     }
 
     #[tokio::test]
@@ -849,29 +686,8 @@ pub(super) mod tests {
 
         std::fs::write(runtime.root.path().join("local.bin"), b"bytes").unwrap();
         let local = serde_json::json!({"path":"copy.bin", "source":{"path":"local.bin"}});
-        let plan_local = plan(&executor, agent, "write", local.clone()).await;
+        let plan_local = plan(&executor, agent, "write", local).await;
         assert!(plan_local.resolved().source.is_some());
-        // Reading the source needs Read even though the tool itself needs only Write.
-        let mut capabilities = CapabilitySet::default();
-        capabilities.remove(&Capability::Read);
-        let error = (executor.clone().with_capabilities(capabilities))
-            .plan_registered(
-                InvocationKind::Host,
-                agent.clone(),
-                "write",
-                local.clone(),
-                None,
-            )
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.diagnostic().cause,
-            Cause::Unavailable {
-                tool: "write".into()
-            }
-        );
-
         // Selecting a source target needs the targets capability, and a write
         // takes exactly one of content or source.
         for (executor, arguments) in [
@@ -914,7 +730,7 @@ pub(super) mod tests {
         capabilities.insert(Capability::Targets);
         let executor = (runtime.routed_executor(builder, router)).with_capabilities(capabilities);
         let remote = serde_json::json!({"path": "/build/out.bin", "target": "build"});
-        // A write runs where its caller works: here, or on `build`.
+        // Without a destination a write runs where its caller works.
         let on_build = ExecutionLocation::named("build".parse().unwrap(), "/build".into());
         let local = serde_json::json!({"path": "alias", "target": "root"});
         for (executor, arguments) in [
@@ -939,33 +755,13 @@ pub(super) mod tests {
         assert!(runtime.jobs.list(&runtime.agent).await.unwrap().is_empty());
     }
 
-    /// Network-only calls plan without Read or Write.
-    #[tokio::test]
-    async fn network_calls_need_no_file_capabilities() {
-        let runtime = crate::tests::TestRuntime::new().await;
-        let policy = RecordingPolicy::allowing();
-        let mut capabilities = CapabilitySet::default();
-        capabilities.remove(&Capability::Read);
-        capabilities.remove(&Capability::Write);
-        let executor = runtime
-            .executor_with_policy(network_builder(), policy.clone())
-            .with_capabilities(capabilities);
-        let arguments = serde_json::json!({"url":"https://initial.test"});
-        (executor.run_host(&runtime.agent, "network_test", arguments.clone()))
-            .await
-            .unwrap();
-        let all = policy.requests.lock().unwrap();
-        assert_eq!(all[0].permissions, [network_use("https://initial.test")]);
-        assert_eq!(all[0].arguments, serde_json::json!({"tool": arguments}));
-    }
-
     /// Whether a path outside the root exists is disclosed only with approval:
-    /// a missing one is refused as a person refuses, without asking anyone,
+    /// a missing one gets the same neutral denial as a reasonless refusal,
     /// unless the policy settles the call by itself. Inside the root, a missing
     /// path fails before approval as before.
     #[tokio::test]
     async fn outside_paths_disclose_existence_only_with_approval() {
-        use skyhook_worker::op::IoKind;
+        use skyhook_base::failure::IoKind;
         use std::sync::atomic::{AtomicUsize, Ordering};
         /// Settles workspace permissions; decides outside paths as `outside`
         /// does, or else asks a person, who refuses.
@@ -985,7 +781,7 @@ pub(super) mod tests {
                     Some(decision) => Approval::Decided(decision.clone()),
                     None => Approval::Ask(Box::pin(async {
                         self.asked.fetch_add(1, Ordering::SeqCst);
-                        PolicyDecision::refused()
+                        PolicyDecision::refused(None)
                     })),
                 }
             }
@@ -1115,7 +911,7 @@ pub(super) mod tests {
                     result,
                     Err((
                         _,
-                        Cause::Io(skyhook_worker::op::OsError {
+                        Cause::Io(skyhook_base::failure::OsError {
                             kind: IoKind::NotFound,
                             ..
                         })
@@ -1170,12 +966,12 @@ pub(super) mod tests {
         std::fs::write(&native, "secret").unwrap();
         symlink(&native, runtime.root.path().join("unicode-alias")).unwrap();
         let policy = RecordingPolicy::allowing();
-        let executor = runtime.executor_with_policy(network_builder(), policy.clone());
+        let executor = runtime.executor_with_policy(fetch_builder(), policy.clone());
         let arguments = serde_json::json!({
             "url": "https://initial.test", "body": {"kind": "file", "path": "unicode-alias"}
         });
         let error = executor
-            .run_host(&runtime.agent, "network_test", arguments)
+            .run_host(&runtime.agent, "fetch", arguments)
             .await
             .unwrap_err();
         let native = native.into_os_string().into_vec();
@@ -1189,7 +985,7 @@ pub(super) mod tests {
     /// out of a missing entry fails without asking.
     #[tokio::test]
     async fn write_creates_nothing_before_authorization() {
-        use skyhook_worker::op::IoKind;
+        use skyhook_base::failure::IoKind;
         use std::os::unix::fs::symlink;
         let runtime = crate::tests::TestRuntime::new().await;
         let workspace = runtime.root.path().join("workspace");
@@ -1244,7 +1040,7 @@ pub(super) mod tests {
                 let error = write(path).await.unwrap_err();
                 assert_matches!(
                     error.diagnostic().cause,
-                    Cause::Io(skyhook_worker::op::OsError {
+                    Cause::Io(skyhook_base::failure::OsError {
                         kind: IoKind::NotFound,
                         ..
                     }),

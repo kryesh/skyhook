@@ -67,7 +67,7 @@ mod tests {
                 file: Some("shot.png".into()),
                 image,
             }],
-            model: None,
+            choice: None,
             mode: None,
         };
         let message = encode(&prompt).unwrap();
@@ -145,7 +145,12 @@ mod tests {
             result: Some(serde_json::Value::Null),
             ..JobView::default()
         };
-        let reply: <Output as Operation>::Reply = (view, Vec::new());
+        let (files, next_byte) = (Vec::new(), Some(4096));
+        let reply: <Output as Operation>::Reply = crate::Inspected {
+            view,
+            files,
+            next_byte,
+        };
         assert_eq!(crossed(&reply), reply);
     }
 
@@ -161,6 +166,7 @@ mod tests {
                 block: BlockRef::single("text"),
                 kind: ItemKind::Text,
                 text: "partial".into(),
+                began: 0,
             }],
             how: Settlement::Failed(TurnFailure::Failed(failure)),
         };

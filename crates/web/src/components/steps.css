@@ -1,0 +1,18 @@
+/* Steps: the marker carries the state. */
+.steps {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 0;
+  list-style: none; font-family: var(--sk-font-body); font-size: var(--sk-text-body); line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.steps-step { display: flex; gap: 9px; min-width: 0; --steps-edge: var(--sk-edge); --steps-ink: var(--sk-ink); --steps-text: var(--sk-ink); }
+.steps-current { --steps-edge: var(--sk-accent); --steps-ink: var(--sk-accent); }
+.steps-done { --steps-ink: var(--sk-good); --steps-text: var(--sk-ink-2); }
+.steps-marker {
+  flex: none; box-sizing: border-box; display: flex; align-items: center; justify-content: center; width: 24px; height: 24px;
+  border: 1px solid var(--steps-edge); border-radius: var(--sk-radius-pill); font-family: var(--sk-font-mono);
+  font-size: var(--sk-text-caption); color: var(--steps-ink);
+}
+.steps-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 7px; }
+.steps-line { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; }
+.steps-text { flex: 1 1 240px; min-width: 0; color: var(--steps-text); }
+.steps-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.steps-status { font-size: var(--sk-text-small); }

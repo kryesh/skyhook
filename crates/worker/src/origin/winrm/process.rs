@@ -17,7 +17,7 @@ use super::{
     error::WinrmError,
     soap::{CommandId, Request, Response, SEND_BYTES, ShellId, Stream},
 };
-use crate::op::ExitStatus;
+use skyhook_base::process::ExitStatus;
 
 /// Output buffered between Receive replies and its reader. A reader that falls behind
 /// stops the Receive loop, and the service then holds the command's output.

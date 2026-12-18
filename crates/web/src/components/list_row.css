@@ -1,0 +1,24 @@
+/* ListRow: a choice holds its rule within its step; a line is a step tall inside its rule. */
+.list-row {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; align-items: center; gap: 7px;
+  min-height: var(--sk-h-form); padding: var(--sk-list-pad); font-family: var(--sk-font-body);
+  line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.list-row-choice { background: transparent; border: 0; text-align: left; cursor: pointer; }
+.list-row-option { cursor: pointer; }
+.list-row-highlighted { background-color: var(--sk-hover); }
+.list-row-ruled { border-top: 1px solid var(--sk-hairline); }
+.list-row-line.list-row-ruled { min-height: calc(var(--sk-h-form) + 1px); }
+.list-row-disabled { color: var(--sk-ink-muted); }
+.list-row-words { flex: 1; min-width: 0; display: flex; flex-direction: var(--sk-stack); gap: 1px 0; }
+.list-row-head { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; }
+.list-row-title {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--sk-text-toolbar);
+}
+.list-row-mono { font-family: var(--sk-font-mono); font-size: calc(var(--sk-text-toolbar) - 1px); font-weight: 500; }
+.list-row-detail {
+  flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: var(--sk-text-small); color: var(--sk-ink-muted);
+}
+.list-row-dot { display: var(--sk-wide); white-space: pre; }
+.list-row-check { flex: none; display: flex; width: 14px; justify-content: center; color: var(--sk-accent); }

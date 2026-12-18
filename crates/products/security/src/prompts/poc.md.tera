@@ -4,10 +4,9 @@ Work on one candidate: open the test with `research_begin` `{phase: "test", subj
 [candidate]}` and settle it at the end with `research_test`. Read it with `research_node`, including any test the analysis wrote into the evidence as the one that would settle a
 question. An analytically validated candidate is the most severe untested scenario of its root
 flaw's group: demonstrate it end to end at its assessed severity, since a confirmation also
-covers the group's scenarios that are no more severe. Demonstrate in the same way an unproven
-one whose only undecided premises are deployment premises left open, in an environment meeting
-their conditions. Any other unproven one is tested for its code premises, as the last section
-says.
+covers the group's scenarios that are no more severe. Demonstrate in the same way a conditional
+one, unproven only on deployment premises left open, in an environment meeting their conditions.
+An unproven one is tested for its code premises, as the last section says.
 
 Define a minimal demonstration with explicit preconditions and observable success criteria that
 distinguish the violation under test from an unrelated error, and a control run on the same

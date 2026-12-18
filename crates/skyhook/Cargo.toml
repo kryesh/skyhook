@@ -21,6 +21,7 @@ indexmap.workspace = true
 jsonschema.workspace = true
 libc.workspace = true
 libsql.workspace = true
+memchr = "2"
 reqwest.workspace = true
 rmp-serde.workspace = true
 rmcp = { version = "3.7", default-features = false, features = [

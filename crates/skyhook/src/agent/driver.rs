@@ -1,6 +1,7 @@
 //! Agent command loop and completion coordination.
 
-use super::selection::Adopting;
+use super::queue::Intake;
+use super::selection::{Adopting, Selecting};
 use super::{
     AgentCommand, AgentLoop, ChildCompletion, Flow, HarnessError, Invocation, RequestCompletion,
     SessionRuntime, Turn, TurnContext, Was, agents, calls, inbox, recovery,
@@ -8,9 +9,9 @@ use super::{
 use crate::job::CancellationToken;
 use crate::session::{Command, CoreState, Key, Plan, SessionError, Wait};
 use recovery::{FailureRecord, TurnError};
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
-use skyhook_display::session::{EventRecord, Message, SessionEvent, TurnFailure};
-use skyhook_worker::job::JobId;
+use skyhook_display::session::{EventRecord, SessionEvent, TurnFailure};
 use std::sync::Arc;
 
 // This is only the retained command loop's state; the core owns job liveness,
@@ -120,16 +121,6 @@ impl DriverPhase {
     }
 }
 
-/// What a turn begins with: input whose selection and message are still to
-/// commit, or work its agent took and committed, for its waiter if it has one:
-/// delivered events together with their selection, or queued input. The session
-/// may have refused that work, which fails the turn, or an interrupt stopped it
-/// first, which the turn then ends.
-enum Begins {
-    Input(super::queue::Input, Option<RequestCompletion>),
-    Taken(Result<(), HarnessError>, Option<RequestCompletion>),
-}
-
 /// What an agent's loop takes next.
 enum Work {
     Command(AgentCommand),
@@ -181,7 +172,10 @@ pub(super) fn takes_deliveries(state: &CoreState, id: &AgentId) -> bool {
 /// Whether live jobs, queued input or pending deliveries keep `id`'s answered
 /// invocation open.
 fn kept_open(state: &CoreState, id: &AgentId) -> bool {
-    let queued = state.agents.queued(id);
+    let queued = state
+        .agents
+        .get(id)
+        .is_some_and(|facts| !facts.queue.is_empty());
     queued || state.jobs.has_live(id) || state.jobs.has_pending(id)
 }
 
@@ -219,7 +213,7 @@ impl SessionRuntime {
             // A cancelled turn takes no work: what it was sent waits for its loop
             // to end with its owner's cancellation.
             let cancelled = matches!(facts.turn, Turn::Cancelled(_));
-            if !cancelled && !facts.inbox.is_empty() {
+            if !cancelled && facts.command_ready() {
                 return Some(Taking::Command);
             }
             if !cancelled && state.agents.queued(id) {
@@ -256,10 +250,7 @@ impl SessionRuntime {
                 }
                 Taking::Jobs => Work::Jobs,
                 Taking::Queued => Work::Queued,
-                Taking::Command => {
-                    let input = facts(&mut state.agents, &id).inbox.pop_front();
-                    Work::Command(input.expect("decided on a command"))
-                }
+                Taking::Command => Work::Command(facts(&mut state.agents, &id).take_command()),
             };
             let facts = facts(&mut state.agents, &id);
             // The work that begins an invocation an interrupt stopped first runs as a
@@ -478,7 +469,7 @@ impl SessionRuntime {
             owner_job,
             mut context,
             location,
-            mut settings,
+            mut capabilities,
         } = agent_loop;
         let mut phase =
             owner_job.map_or(DriverPhase::Root, |_| DriverPhase::Child(ChildPhase::Idle));
@@ -528,40 +519,93 @@ impl SessionRuntime {
                 agent: &id,
                 owner_job,
                 cancellation: &cancellation,
+                streaming: None,
                 location: &location,
-                settings: &mut settings,
+                capabilities: &mut capabilities,
             };
             let work = match work {
-                Work::Queued => match self.consume_queued(&mut turn, &mut context).await {
-                    Ok(false) => None,
-                    consumed => Some(Begins::Taken(consumed.map(drop), None)),
+                Work::Queued => match self
+                    .take_queued(&mut turn, &mut context, Intake::Queued)
+                    .await
+                {
+                    Ok(false) | Err(HarnessError::Interrupted) => None,
+                    consumed => Some((consumed.map(drop).map_err(TurnError::refused), None)),
                 },
                 // A `continue` runs as a turn from the moment it claims the root,
                 // so an interrupt stops it and a second `continue` leaves it alone;
                 // one refused rests as it was.
-                Work::Command(AgentCommand::Continue {
-                    selection,
-                    resting,
-                    taken,
-                }) => {
-                    let continued =
-                        self.continue_root(&mut turn, &mut context, selection, *resting);
+                Work::Command(AgentCommand::Continue { resting, taken }) => {
+                    let continued = self.take_queued(&mut turn, &mut context, Intake::Continue);
                     if let Err(error) = continued.await {
+                        self.unwind(&id, *resting).await;
                         let _ = taken.send(Err(error));
                         continue;
                     }
                     let (done, answer) = tokio::sync::oneshot::channel();
                     let _ = taken.send(Ok(answer));
-                    Some(Begins::Taken(Ok(()), Some(RequestCompletion::Root(done))))
+                    Some((Ok(()), Some(RequestCompletion::Root(done))))
+                }
+                Work::Command(AgentCommand::Prompt { id: row, done }) => {
+                    let result = match self
+                        .take_queued(&mut turn, &mut context, Intake::Queued)
+                        .await
+                    {
+                        Ok(true) => Ok(()),
+                        Ok(false) | Err(HarnessError::Interrupted) => {
+                            Err(TurnError::from(HarnessError::Interrupted))
+                        }
+                        Err(error @ HarnessError::Unreachable(_)) => Err(TurnError::refused(error)),
+                        Err(error) => {
+                            let root = id.clone();
+                            self.store
+                                .live(move |state| state.agents.refused(&root, row, resting))
+                                .await;
+                            if let Some(done) = done {
+                                done.settle(Err(error));
+                            }
+                            continue;
+                        }
+                    };
+                    Some((result, done))
                 }
                 Work::Command(AgentCommand::Input { input, done }) => {
-                    Some(Begins::Input(input, done))
+                    let selected = self.select(
+                        &mut turn,
+                        &mut context,
+                        &input.options,
+                        Selecting::Work {
+                            images: input.images(),
+                        },
+                    );
+                    let result = match selected.await {
+                        Ok(selected) => {
+                            let empty = input.content.is_empty() && input.attachments.is_empty();
+                            let adopting = Adopting::Taken((!empty).then_some(input));
+                            let adopted = self.adopt(&mut turn, &mut context, selected, adopting);
+                            adopted.await.map_err(TurnError::from)
+                        }
+                        Err(error) => {
+                            // The phase is untouched: a parked child stays parked until
+                            // an input with an admissible selection resumes its task.
+                            self.unwind(&id, resting).await;
+                            if let Some(done) = done {
+                                done.settle(Err(error));
+                            }
+                            continue;
+                        }
+                    };
+                    Some((result, done))
                 }
                 Work::Command(AgentCommand::Begin(done)) => {
-                    Some(Begins::Taken(Ok(()), Some(RequestCompletion::Child(done))))
+                    Some((Ok(()), done.map(RequestCompletion::Child)))
                 }
                 Work::Command(AgentCommand::Select { options, done }) => {
-                    let selected = self.select(&mut turn, &mut context, options, false);
+                    let selecting = if options.model.is_some() && options.mode.is_none() {
+                        Selecting::ModelOnly
+                    } else {
+                        Selecting::Work { images: false }
+                    };
+                    let selected = self.select(&mut turn, &mut context, &options, selecting);
                     let adopted = match selected.await {
                         Ok(selected) => {
                             let adopting = Adopting::Taken(None);
@@ -575,69 +619,35 @@ impl SessionRuntime {
                 }
                 Work::Jobs => {
                     let delivered = self.deliver_selected(&mut turn, &mut context);
-                    let delivered = delivered.await;
-                    delivered.map(|delivered| Begins::Taken(delivered, None))
+                    delivered
+                        .await
+                        .map(|result| (result.map_err(TurnError::refused), None))
                 }
             };
-            let begins = match work {
-                Some(begins) => begins,
+            let (delivered, done) = match work {
+                Some(taken) => taken,
                 // Work that runs no turn may still have been what kept an answered
                 // invocation open.
-                None if self.rest(&id, resting.clone()).await => {
+                None if self.rest(&id, resting).await => {
                     self.settle_answered(&id, owner_job, &mut phase).await;
                     continue;
                 }
                 // An interrupt stopped the work first: its turn still begins, and
                 // ends interrupted as any stopped turn does. Deliveries it refused
                 // stay pending.
-                None => Begins::Taken(Ok(()), None),
+                None => (Ok(()), None),
             };
-            let (done, delivered) = match begins {
-                Begins::Input(input, done) => {
-                    let (options, images) = (input.options.clone(), input.images());
-                    let selected = self.select(&mut turn, &mut context, options, images);
-                    match selected.await {
-                        Ok(selected) => {
-                            let done = phase.begin(done);
-                            let adopted = async {
-                                let content = self.content(&input).await?;
-                                let taken = (!content.is_empty()).then(|| Message::User(content));
-                                let adopting = Adopting::Taken(taken);
-                                (self.adopt(&mut turn, &mut context, selected, adopting)).await
-                            };
-                            (done, adopted.await.map_err(TurnError::from))
-                        }
-                        // The root's prompt waits for its root as a queued one does: the
-                        // session holds it, ahead of what it held, and the turn fails.
-                        Err(error @ HarnessError::Unreachable(_)) if !child => {
-                            let root = id.clone();
-                            let retake =
-                                move |state: &mut CoreState| state.agents.retake(&root, input);
-                            self.store.live(retake).await;
-                            (phase.begin(done), Err(TurnError::refused(error)))
-                        }
-                        Err(error) => {
-                            // The phase is untouched: a parked child stays parked until
-                            // an input with an admissible selection resumes its task.
-                            self.unwind(&id, resting).await;
-                            if let Some(done) = done {
-                                done.settle(Err(error));
-                            }
-                            continue;
-                        }
-                    }
-                }
-                Begins::Taken(delivered, done) => {
-                    (phase.begin(done), delivered.map_err(TurnError::refused))
-                }
-            };
+            let done = phase.begin(done);
             // Work refused before its request fails the turn it began, as the
             // request's own failure would.
             let result = match delivered {
                 Ok(()) => tokio::select! {
                     biased;
-                    () = owner_cancellation.cancelled() => Err(HarnessError::Interrupted.into()),
-                    result = self.run_turn(turn, &mut context) => result,
+                    () = owner_cancellation.cancelled() => Err(TurnError {
+                        error: HarnessError::Interrupted,
+                        record: turn.streaming.map(recovery::Attempt::interrupted),
+                    }),
+                    result = self.run_turn(&mut turn, &mut context) => result,
                 },
                 Err(error) => Err(error),
             };
@@ -726,20 +736,17 @@ fn rest_ended(state: &mut CoreState, id: &AgentId, failure: &Option<TurnFailure>
         let at = state.published;
         state.agents.hold(id, Some(at));
     }
-    let holds = state.agents.holds(id);
-    let open = holds
-        || (state.stopped_turn(id))
-            .or_else(|| super::agents::held_deliveries(state, id))
-            .is_some();
-    let parks = match failure {
-        Some(TurnFailure::Cancelled) => failure.clone(),
-        failure => failure.clone().filter(|_| open),
-    };
+    let parks = failure.as_ref().filter(|failure| {
+        matches!(failure, TurnFailure::Cancelled)
+            || state.agents.holds(id)
+            || state.stopped_turn(id).is_some()
+            || state.jobs.has_pending(id)
+    });
     let Some(facts) = state.agents.get_mut(id) else {
         return;
     };
     if facts.turn != Turn::Cancelled(Was::Idle) {
-        facts.set_turn(parks.map_or(Turn::Idle, Turn::Parked));
+        facts.set_turn(parks.cloned().map_or(Turn::Idle, Turn::Parked));
     }
 }
 
@@ -857,7 +864,7 @@ mod tests {
         let agent = job_found(&session, &session.root, |job| job.spec.tool == "agent").await;
         until(&session, agent, |job| job.state == JobState::Interrupted).await;
         assert!(pending(&session, &child));
-        bounded(session.continue_turn()).await.unwrap();
+        bounded(continue_turn(&session)).await.unwrap();
         assert_eq!(bounded(prompt).await.unwrap().unwrap(), "root done");
         assert!(rendered(&requests.lock().unwrap()[3]).contains("released"));
         session.shutdown().await.unwrap();
@@ -872,16 +879,16 @@ mod tests {
         let provider = scripted_provider(&requests, [answer("unrequested")]);
         let other = crate::tests::profile("other", false);
         let harness = Harness::new(serving(root.path(), provider, [("other", other)]));
-        let session = ephemeral_session(&harness.await.unwrap()).await;
+        let session = open_session(&harness.await.unwrap()).await;
         // Its model change journals while the loop holds the input it took.
-        let selection = session.selection(Some(&model_ref("other")), None);
+        let selection = session.selection(Some(&model_choice("other")), None);
         // Queued behind that append, ahead of the loop's next step.
         let interrupted = interrupt_on(&session, &session.root, |_| true).await;
         let prompt = tokio::spawn({
             let session = session.clone();
             async move {
                 session
-                    .prompt_with_options("task", &[], selection.unwrap())
+                    .prompt_with_options("task", vec![], selection.unwrap())
                     .await
             }
         });
@@ -912,12 +919,7 @@ mod tests {
             recovered(),
             Step::new(answer("parent done")),
         ];
-        let requests = Requests::default();
-        let provider = Script::new(steps, &requests);
-        let root = tempfile::tempdir().unwrap();
-        let sessions = root.path().join("sessions");
-        let harness = test_harness(root.path(), &sessions, provider.clone()).await;
-        let session = ephemeral_session(&harness).await;
+        let (_root, provider, session) = stepped_session(steps).await;
         let parent = spawn_prompt(&session, "delegate");
         provider.request(2).await;
         root_waiting(&session).await;
@@ -930,7 +932,7 @@ mod tests {
         assert!(!provider.requested_from(3));
         // Resume immediately, even before the child worker journals Interrupted.
         assert_eq!(turn(&session, &session.root), Turn::Held);
-        assert_eq!(bounded(session.continue_turn()).await.unwrap(), "");
+        assert_eq!(bounded(continue_turn(&session)).await.unwrap(), "");
         provider.request(4).await;
         // Resume must leave the original parent wait pending, and shows it waiting
         // again rather than interrupted.
@@ -959,7 +961,7 @@ mod tests {
         let resumed = resumed_jobs.iter().map(|job| job.id);
         assert!(resumed.eq(original_jobs.iter().map(|job| job.id)));
         assert!(resumed_jobs.iter().all(|j| j.state == JobState::Running));
-        for request in &requests.lock().unwrap()[3..5] {
+        for request in &provider.requests.lock().unwrap()[3..5] {
             let text = serde_json::to_string(&request.context).unwrap();
             assert_eq!(text.matches("child task").count(), 1);
         }
@@ -980,16 +982,15 @@ mod tests {
             Step::new(answer("child recovered")),
             Step::new(answer("parent done")),
         ];
-        let root = tempfile::tempdir().unwrap();
-        let (_harness, session, provider, _, parent, job) =
-            held_on_interrupted_child(root.path(), false, after).await;
+
+        let (_root, provider, session, parent, job) = held_on_interrupted_child(after).await;
         assert_eq!(
             bounded(session.prompt("new direction")).await.unwrap(),
             "redirected"
         );
         assert!(bounded(parent).await.unwrap().is_err());
         until(&session, job, |job| job.state == JobState::Interrupted).await;
-        assert_eq!(bounded(session.continue_turn()).await.unwrap(), "");
+        assert_eq!(bounded(continue_turn(&session)).await.unwrap(), "");
         let woken = provider.request(4).await;
         assert!(rendered(&woken).contains("child recovered"));
         let records = session.runtime.store.records();
@@ -1001,10 +1002,9 @@ mod tests {
     /// request carries the child's interrupted result and the instruction together.
     #[tokio::test]
     async fn queued_input_redirects_a_parent_holding_an_interrupted_child() {
-        let root = tempfile::tempdir().unwrap();
-        let (_harness, session, _, requests, parent, _) =
-            held_on_interrupted_child(root.path(), false, [Step::new(answer("redirected"))]).await;
-        let prompt = QueuedPrompt {
+        let (_root, provider, session, parent, _) =
+            held_on_interrupted_child([Step::new(answer("redirected"))]).await;
+        let prompt = Queued {
             text: "use the right user".into(),
             ..Default::default()
         };
@@ -1012,7 +1012,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bounded(parent).await.unwrap().unwrap(), "redirected");
-        let history = serde_json::to_string(&requests.lock().unwrap()[2].context).unwrap();
+        let history = rendered(&provider.request(2).await);
         assert!(
             history.contains("interrupted") && history.contains("use the right user"),
             "{history}"
@@ -1029,8 +1029,6 @@ mod tests {
     /// and it asks again for what failed, on its own context and history.
     #[tokio::test]
     async fn a_failed_child_parks_and_continue_asks_again() {
-        let root = tempfile::tempdir().unwrap();
-        let requests = Requests::default();
         let arguments = json!({"prompt": "child task", "depth": 0});
         let failure = skyhook_display::provider::ProviderErrorKind::Protocol.error("not retried");
         let steps = [
@@ -1040,10 +1038,7 @@ mod tests {
             Step::new(answer("child recovered")),
             Step::new(answer("root again")),
         ];
-        let provider = Script::new(steps, &requests);
-        let sessions = root.path().join("sessions");
-        let harness = test_harness(root.path(), &sessions, provider.clone()).await;
-        let session = ephemeral_session(&harness).await;
+        let (_root, provider, session) = stepped_session(steps).await;
         let child = session.root.child(1);
         let mut observed = session.store().observe();
         assert_eq!(session.prompt("delegate").await.unwrap(), "root done");
@@ -1058,10 +1053,10 @@ mod tests {
             jobs.iter()
                 .any(|job| job.spec.tool == "agent" && job.retryable())
         );
-        let continued = bounded(session.continue_turn_with(Selection::default())).await;
+        let continued = bounded(continue_turn_with(&session, Selection::default())).await;
         assert_eq!(continued.unwrap().children_resumed, 1);
         provider.request(4).await;
-        let captured = requests.lock().unwrap().clone();
+        let captured = provider.requests.lock().unwrap().clone();
         assert_eq!(captured[3].context_id, ContextId::from(&child));
         // The retried request is the failed one's, but for the time its state shows.
         let timeless = |request: &ModelRequest| {
@@ -1137,7 +1132,7 @@ mod tests {
             ..test_config(root.path(), &root.path().join("sessions"), provider, false)
         });
         let harness = harness.await.unwrap();
-        let session = ephemeral_session(&harness).await;
+        let session = open_session(&harness).await;
         let jobs = &session.runtime.jobs;
         let parent = spawn_prompt(&session, "wait for input");
         let running = |job: &skyhook_display::job::JobEnvelope| {
@@ -1248,74 +1243,62 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
-    /// Input to a parked child starts its loop again on a context of its own,
-    /// under its job: cancelling the job ends the woken turn, and the child parks.
+    /// Cancel just behind the restart input or while the new stream is held.
+    /// Both end the same job cancelled and park the child; only a stream that
+    /// actually started contributes an interrupted attempt and its last usage.
     #[tokio::test]
-    async fn a_woken_child_ends_with_its_cancelled_job() {
-        let steps = [
-            Step::new(answer("first")),
-            Step::new(Vec::new()).midstream(),
-        ];
-        let requests = Requests::default();
-        let provider = Script::new(steps, &requests);
-        let root = tempfile::tempdir().unwrap();
-        let sessions = root.path().join("sessions");
-        let harness = test_harness(root.path(), &sessions, provider.clone()).await;
-        let session = ephemeral_session(&harness).await;
-        let root_inbox = quiet_root(&session);
-        let (jobs, child) = (&session.runtime.jobs, session.root.child(1));
-        let arguments = json!({"prompt": "work", "depth": 0});
-        let executor = session.runtime.executor();
-        let first = executor.execute(session.root.clone(), "agent", arguments, None);
-        let job = first.await.unwrap().job;
-        until_parked(&session, &child).await;
-        provider.released(&ContextId::from(&child)).await;
-        let opened = provider.opened.load(std::sync::atomic::Ordering::SeqCst);
-        jobs.send(job, json!("again")).await.unwrap();
-        provider.held(1).await;
-        let reopened = provider.opened.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(reopened, opened + 1);
-        jobs.cancel(job).await.unwrap();
-        assert_eq!(terminal(&session, job).await.state, JobState::Cancelled);
-        until_parked(&session, &child).await;
-        drop(root_inbox);
-        session.shutdown().await.unwrap();
-    }
-
-    /// A cancellation requested of a parked child's job right behind the restart
-    /// input commits ends the child cancelled before it requests again, parked.
-    #[tokio::test]
-    async fn a_cancel_requested_of_a_parked_childs_job_stops_it() {
-        let (_root, requests, session) = scripted_session([answer("first")]).await;
-        let root_inbox = quiet_root(&session);
-        let (jobs, executor) = (&session.runtime.jobs, session.runtime.executor());
-        let arguments = json!({"prompt": "work", "depth": 0});
-        let launched = executor.execute(session.root.clone(), "agent", arguments, None);
-        let restarted = launched.await.unwrap().job;
-        until_parked(&session, &session.root.child(1)).await;
-        let restart: fn(&SessionEvent) -> bool =
-            |event| matches!(event, SessionEvent::JobStateChanged { .. });
-        let cancelling = jobs.clone();
-        let store = &session.runtime.store;
-        let cancelled =
-            crate::session::tests::on_commit(store, &session.root, restart, move || async move {
-                cancelling.cancel(restarted).await.map(drop)
-            });
-        let cancelled = cancelled.await;
-        jobs.send(restarted, json!("again")).await.unwrap();
-        bounded(cancelled).await.unwrap();
-        assert_eq!(
-            terminal(&session, restarted).await.state,
-            JobState::Cancelled
-        );
-        until_parked(&session, &session.root.child(1)).await;
-        assert_eq!(
-            requests.lock().unwrap().len(),
-            1,
-            "a cancelled child requested"
-        );
-        drop(root_inbox);
-        session.shutdown().await.unwrap();
+    async fn cancelling_a_restarted_child_records_only_the_work_it_started() {
+        let spent = usage(11, 7, 3);
+        for streaming in [false, true] {
+            let mut partial = vec![
+                ResponseEvent::Usage(usage(11, 7, 1)),
+                ResponseEvent::Usage(spent),
+            ];
+            partial.extend(answer("never released"));
+            let steps = [Step::new(answer("first")), Step::new(partial).midstream()];
+            let (_root, provider, session) = stepped_session(steps).await;
+            let root_inbox = quiet_root(&session);
+            let (jobs, child) = (&session.runtime.jobs, session.root.child(1));
+            let arguments = json!({"prompt": "work", "depth": 0});
+            let executor = session.runtime.executor();
+            let first = executor.execute(session.root.clone(), "agent", arguments, None);
+            let job = first.await.unwrap().job;
+            until_parked(&session, &child).await;
+            provider.released(&ContextId::from(&child)).await;
+            if streaming {
+                let opened = || provider.opened.load(std::sync::atomic::Ordering::SeqCst);
+                let before = opened();
+                jobs.send(job, json!("again")).await.unwrap();
+                provider.held(1).await;
+                assert_eq!(opened(), before + 1);
+                jobs.cancel(job).await.unwrap();
+            } else {
+                let restart =
+                    |event: &SessionEvent| matches!(event, SessionEvent::JobStateChanged { .. });
+                let cancelling = jobs.clone();
+                let cancelled = on_commit(
+                    session.store(),
+                    &session.root,
+                    restart,
+                    move || async move { cancelling.cancel(job).await.map(drop) },
+                )
+                .await;
+                jobs.send(job, json!("again")).await.unwrap();
+                bounded(cancelled).await.unwrap();
+            }
+            assert_eq!(terminal(&session, job).await.state, JobState::Cancelled);
+            until_parked(&session, &child).await;
+            assert_eq!(provider.requested_from(1), streaming);
+            let records = session.runtime.store.records();
+            let interrupted = events!(&records, SessionEvent::ModelAttemptInterrupted(attempt) => attempt.request);
+            let reported =
+                events!(&records, SessionEvent::Usage { request, usage } => (*request, *usage));
+            assert_eq!(interrupted.len(), usize::from(streaming));
+            let expected = interrupted.into_iter().map(|request| (request, spent));
+            assert_eq!(reported, expected.collect::<Vec<_>>());
+            drop(root_inbox);
+            session.shutdown().await.unwrap();
+        }
     }
 
     /// A failed child whose own work still runs keeps its loop; cancelling its
@@ -1330,11 +1313,7 @@ mod tests {
             Step::fail(failure),
             Step::new(answer("unrequested")),
         ];
-        let requests = Requests::default();
-        let provider = Script::new(steps, &requests);
-        let root = tempfile::tempdir().unwrap();
-        let harness = test_harness(root.path(), &root.path().join("sessions"), provider).await;
-        let session = ephemeral_session(&harness).await;
+        let (_root, provider, session) = stepped_session(steps).await;
         let root_inbox = quiet_root(&session);
         let (jobs, child) = (&session.runtime.jobs, session.root.child(1));
         let arguments = json!({"prompt": "work", "bg": true});
@@ -1350,11 +1329,7 @@ mod tests {
         let records = session.runtime.store.records();
         let interrupted = records.iter().filter(|record| record.agent == child);
         assert_eq!(count!(interrupted, SessionEvent::AgentInterrupted), 1);
-        assert_eq!(
-            requests.lock().unwrap().len(),
-            2,
-            "a cancelled child requested"
-        );
+        assert!(!provider.requested_from(2), "a cancelled child requested");
         drop(root_inbox);
         session.shutdown().await.unwrap();
     }
@@ -1416,7 +1391,7 @@ mod tests {
             assert_eq!(answer, "initial");
             let result = JobOutcome::Completed(ToolOutput::new(answer.into()).into());
             jobs.finish(owner, result).await.unwrap();
-            let delivery = jobs.pending_delivery(&session.root).await.unwrap();
+            let delivery = jobs.pending_delivery(&session.root).await;
             assert!(delivery.messages().is_empty());
             drop((delivery, root_inbox));
             session.shutdown().await.unwrap();
@@ -1428,9 +1403,7 @@ mod tests {
     async fn retained_child(session: &SessionHandle, background: bool) -> (JobId, AgentId, JobId) {
         let child = session.root.child(1);
         let owner = owner(session, background).await;
-        let launch = child_launch(session, None);
-        let spawned = (session.runtime).spawn_agent(child.clone(), Some(owner), launch);
-        spawned.await.unwrap();
+        spawn_child(session, &child, owner).await;
         let spec = crate::tests::job_spec("manual");
         let job = session.runtime.jobs.test_create(&child, spec).await;
         (owner, child, job)
@@ -1447,12 +1420,8 @@ mod tests {
     // waiter or starting another turn.
     async fn mailbox_barrier(session: &SessionHandle, child: &AgentId) {
         let (done, received) = oneshot::channel();
-        let model = SessionModel {
-            runtime: session.runtime.instance,
-            name: model_ref("driver-test-model"),
-        };
         let selection = Selection {
-            model: Some(model),
+            model: Some(model_choice("driver-test-model")),
             ..Default::default()
         };
         send(session, child, input("", selection, Some(done))).await;
@@ -1530,12 +1499,7 @@ mod tests {
             Step::new(answer("redirected")),
             Step::new(answer("child recovered")).gated(),
         ];
-        let requests = Requests::default();
-        let provider = Script::new(steps, &requests);
-        let root = tempfile::tempdir().unwrap();
-        let sessions = root.path().join("sessions");
-        let harness = test_harness(root.path(), &sessions, provider.clone()).await;
-        let session = ephemeral_session(&harness).await;
+        let (_root, provider, session) = stepped_session(steps).await;
         let (executor, owner) = (session.runtime.executor().clone(), session.root.clone());
         let arguments = json!({"prompt":"child task", "depth":0});
         let host =
@@ -1557,7 +1521,7 @@ mod tests {
         let replayed = jobs.test_replay();
         assert!(replayed.is_background(child).await.unwrap());
 
-        assert_eq!(bounded(session.continue_turn()).await.unwrap(), "");
+        assert_eq!(bounded(continue_turn(&session)).await.unwrap(), "");
         provider.request(2).await;
         let root_inbox = quiet_root(&session);
         provider.release(2);
@@ -1623,29 +1587,19 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for overtaken in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let sessions = root.path().join("sessions");
-            let requests = Requests::default();
             let refused = Step::new(cut(Vec::new(), CutReason::Refusal)).gated();
-            let provider = Script::new([refused], &requests);
-            let harness = test_harness(root.path(), &sessions, provider.clone()).await;
-            let session = ephemeral_session(&harness).await;
-            let (store, agent) = (&session.runtime.store, session.root.clone());
-            let mut updates = session.store().observe().updates;
+            let (_root, provider, session) = stepped_session([refused]).await;
+            let store = &session.runtime.store;
+            let mut updates = store.observe().updates;
             let prompt = spawn_prompt(&session, "refused");
             provider.request(0).await;
-            // An image the root's model cannot take fails its next turn before
-            // that turn's request.
-            let image = skyhook_media::Attachment::Image {
-                file: None,
-                image: crate::tests::png(b"").await,
-            };
-            let attachment = store.store_attachment(&image).await.unwrap();
-            let image = Message::User(vec![UserPart::Attachment { attachment }]);
-            let seeded = session.runtime.commit(&agent, image);
             if overtaken {
-                // The core stalls on the seed's commit, with the interrupt queued
-                // behind it, and the turn's end behind that once the refusal is in.
+                // Stall on a status commit with the interrupt queued behind it,
+                // then let the model's refusal arrive before either applies.
+                let status = SessionEvent::Status {
+                    message: "working".into(),
+                };
+                let seeded = store.append(session.root.clone(), status);
                 let held = crate::session::tests::hold_connection(store);
                 tokio::pin!(seeded);
                 assert!(futures_util::poll!(seeded.as_mut()).is_pending());
@@ -1667,7 +1621,6 @@ mod tests {
                 bounded(seeded).await.unwrap();
                 assert_eq!(bounded(interrupt).await, 1);
             } else {
-                seeded.await.unwrap();
                 provider.release(0);
             }
             let refusal = bounded(prompt).await.unwrap();
@@ -1692,7 +1645,23 @@ mod tests {
                     assert_matches!(records[failed + 1].event, SessionEvent::AgentFailed { .. })
                 }
             }
+            // An image already in history would refuse the prompt before a turn.
+            // Commit it just behind the prompt so the accepted turn fails before
+            // its request, independently of the previous model failure.
+            let mut seed = Plan::journal(Vec::new());
+            let image = crate::agent::queue::tests::unsupported().await;
+            seed.user(session.root.clone(), Vec::new(), vec![image]);
+            let written =
+                |event: &SessionEvent| matches!(event, SessionEvent::MessageCommitted { .. });
+            let journal = store.clone();
+            let seeded = on_commit(store, &session.root, written, move || async move {
+                journal
+                    .commit::<_, SessionError>(Command::Journal, move |_| Ok(seed))
+                    .await
+            })
+            .await;
             let next = bounded(session.prompt("again")).await;
+            bounded(seeded).await.unwrap();
             assert_matches!(next, Err(HarnessError::ImagesUnsupported(_)));
             let expected = match overtaken {
                 true => vec![false],
@@ -1701,7 +1670,7 @@ mod tests {
             let ledger = crate::session::tests::ledger(store);
             assert_eq!(reports(&ledger, &store.records()), expected);
             assert_matches!(ledger.requests[&request].phase, RequestPhase::Failed { .. });
-            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert_eq!(provider.requests.lock().unwrap().len(), 1);
             session.shutdown().await.unwrap();
         }
     }
@@ -1730,7 +1699,7 @@ mod tests {
                 let facts = state.agents.get_mut(&root).unwrap();
                 facts.set_turn(Turn::Busy);
                 state.agents.queue(&root, vec![input("refused")]);
-                state.agents.claim(&root);
+                state.agents.claim(&root, false).unwrap();
                 state.agents.queue(&root, vec![input("behind")]);
                 rest_ended(state, &root, &failed, false);
             }
@@ -1766,38 +1735,34 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
-    fn row(text: &str) -> QueuedPrompt {
-        QueuedPrompt {
+    fn row(text: &str) -> Queued {
+        Queued {
             text: text.into(),
             ..Default::default()
         }
-    }
-
-    /// The model's request `index`, as JSON.
-    fn history(requests: &Requests, index: usize) -> String {
-        serde_json::to_string(&requests.lock().unwrap()[index].context).unwrap()
     }
 
     /// A `continue` takes a held root on: a row from a viewer that had not seen the
     /// stop then joins the running turn, as any queued row does.
     #[tokio::test]
     async fn a_continued_root_takes_rows_queued_behind_the_turn_it_runs() {
-        let root = tempfile::tempdir().unwrap();
         let after = [
             Step::new(answer("child done")).gated(),
             Step::new(answer("parent done")),
         ];
-        let (_harness, session, provider, requests, parent, _) =
-            held_on_interrupted_child(root.path(), false, after).await;
-        assert_eq!(bounded(session.continue_turn()).await.unwrap(), "");
+        let (_root, provider, session, parent, _) = held_on_interrupted_child(after).await;
+        assert_eq!(bounded(continue_turn(&session)).await.unwrap(), "");
         provider.request(2).await;
-        session
-            .enqueue_prompts(vec![row("late row")], skyhook_display::agent::Seen::At(0))
-            .await
-            .unwrap();
+        crate::agent::tests::enqueue_at(
+            &session,
+            vec![row("late row")],
+            skyhook_display::agent::Seen::At(0),
+        )
+        .await
+        .unwrap();
         provider.release(2);
         assert_eq!(bounded(parent).await.unwrap().unwrap(), "parent done");
-        assert!(history(&requests, 3).contains("late row"));
+        assert!(rendered(&provider.request(3).await).contains("late row"));
         session.shutdown().await.unwrap();
     }
 
@@ -1807,11 +1772,7 @@ mod tests {
     async fn a_viewer_that_folded_the_failure_sends_a_new_prompt() {
         let error = skyhook_display::provider::ProviderErrorKind::InvalidRequest.error("scripted");
         let steps = [Step::fail(error), Step::new(answer("after"))];
-        let requests = Requests::default();
-        let provider = Script::new(steps, &requests);
-        let root = tempfile::tempdir().unwrap();
-        let harness = test_harness(root.path(), &root.path().join("sessions"), provider).await;
-        let session = ephemeral_session(&harness).await;
+        let (_root, provider, session) = stepped_session(steps).await;
         let mut updates = session.store().observe().updates;
         let _ = bounded(session.prompt("hello")).await;
         let failed = bounded(async {
@@ -1825,17 +1786,14 @@ mod tests {
             }
         })
         .await;
-        let new = session.enqueue_prompts(
+        let new = crate::agent::tests::enqueue_at(
+            &session,
             vec![row("new prompt")],
             skyhook_display::agent::Seen::At(failed),
         );
         bounded(new).await.unwrap();
-        bounded(async {
-            while requests.lock().unwrap().len() < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
+        let request = provider.request(1).await;
+        assert!(rendered(&request).contains("new prompt"));
         session.shutdown().await.unwrap();
     }
 
@@ -1851,95 +1809,33 @@ mod tests {
         let launched = executor.execute(session.root.clone(), "script", arguments, None);
         let job = launched.await.unwrap().job;
         until(&session, job, |job| job.state == JobState::Running).await;
-        let refused = QueuedPrompt {
+        let refused = Queued {
             text: "oversized".into(),
             attachments: crate::tests::over_limit_images().await,
-            ..QueuedPrompt::default()
+            ..Queued::default()
         };
-        session
-            .enqueue_prompts(vec![refused], skyhook_display::agent::Seen::At(0))
+        let rows = enqueue_at(&session, vec![refused], skyhook_display::agent::Seen::At(0))
             .await
             .unwrap();
-        bounded(async {
-            while crate::agent::queue::tests::held(&session).is_none_or(|held| held.len() != 1) {
-                tokio::task::yield_now().await;
-            }
+        let root = session.root.clone();
+        found(&session, [Key::Agent(root.clone())], move |state| {
+            crate::agent::activity(state, &root)?.holds().then_some(())
         })
         .await;
         session.runtime.jobs.send(job, json!("done")).await.unwrap();
         until_pending(&session, &session.root).await;
         assert_eq!(requests.lock().unwrap().len(), 1);
-        let root = session.root.clone();
-        let row = session
-            .runtime
-            .store
-            .read(|state| state.agents.get(&root).unwrap().queue[0].id);
-        assert!(session.withdraw(row).await.is_some());
-        assert_eq!(bounded(session.continue_turn()).await.unwrap(), "delivered");
+        assert!(session.withdraw(rows[0]).await.is_some());
+        assert_eq!(bounded(continue_turn(&session)).await.unwrap(), "delivered");
         assert!(rendered(&requests.lock().unwrap()[1]).contains("done"));
         session.shutdown().await.unwrap();
     }
 
-    /// A direct prompt that cannot begin because the session's root cannot be reached
-    /// fails the root's turn as a queued one does: its caller is refused, the failure
-    /// is journaled for every viewer, the session holds the prompt, and a continue
-    /// once the root is back runs it.
+    /// A direct prompt refused on losing the root is journaled as a failed turn,
+    /// but the row stays held until withdrawn intact or committed by a continue.
     #[tokio::test]
-    async fn a_direct_prompt_the_root_cannot_take_fails_its_turn_and_is_held() {
-        let modes = [(mode_name("work"), mode(&[Capability::Read], None))];
-        let served = served_root_with([answer("first"), answer("second")], "", |config, _| {
-            HarnessConfig {
-                modes: Modes::of(modes.into(), mode_name("work")),
-                ..config
-            }
-        })
-        .await;
-        let session = bounded(served.harness.new_session(new_id())).await.unwrap();
-        assert_eq!(bounded(session.prompt("go")).await.unwrap(), "first");
-        served.connector.fail(true);
-        served.cut(&session).await;
-        let journaled = session.runtime.store.records().len();
-        let refused = bounded(session.prompt("again")).await.unwrap_err();
-        assert_matches!(refused, HarnessError::Unreachable(_));
-        let records = session.runtime.store.records();
-        let failed =
-            |record: &Arc<EventRecord>| matches!(record.event, SessionEvent::AgentFailed { .. });
-        assert!(records[journaled..].iter().any(failed));
-        let observed = session.runtime.store.observe().snapshot;
-        let activity = &observed.activity[&session.root];
-        let held = activity.queued.iter().map(|row| row.text.as_str());
-        assert_eq!((activity.held, Vec::from_iter(held)), (true, vec!["again"]));
-        assert_matches!(
-            activity.state,
-            skyhook_display::session::AgentActivity::Stopped(_)
-        );
-        served.connector.fail(false);
-        assert_eq!(bounded(session.continue_turn()).await.unwrap(), "second");
-        assert!(rendered(&served.requests.lock().unwrap()[1]).contains("again"));
-        shutdown_session(session).await;
-    }
-
-    /// A direct prompt the root cannot take is held as a queued one is, its
-    /// attachments kept apart from what it says: taken back, it gives back both.
-    #[tokio::test]
-    async fn a_held_direct_prompt_is_taken_back_with_its_attachments() {
+    async fn a_refused_direct_prompt_stays_withdrawable_until_continued() {
         use skyhook_media::Attachment;
-        let modes = [(mode_name("work"), mode(&[Capability::Read], None))];
-        let served = served_root_with([answer("first")], "", |mut config, _| {
-            let seeing = |entry: &mut crate::provider::ModelEntry| {
-                entry.profile.supports_images = true;
-            };
-            config.models.values_mut().for_each(seeing);
-            HarnessConfig {
-                modes: Modes::of(modes.into(), mode_name("work")),
-                ..config
-            }
-        })
-        .await;
-        let session = bounded(served.harness.new_session(new_id())).await.unwrap();
-        assert_eq!(bounded(session.prompt("go")).await.unwrap(), "first");
-        served.connector.fail(true);
-        served.cut(&session).await;
         let attachments = vec![
             Attachment::Image {
                 file: Some("look.png".into()),
@@ -1950,14 +1846,54 @@ mod tests {
                 content: "notes".into(),
             },
         ];
-        let prompted = session.prompt_with_options("again", &attachments, Default::default());
-        assert_matches!(bounded(prompted).await, Err(HarnessError::Unreachable(_)));
-        let root = session.root.clone();
-        let row =
-            (session.runtime.store).read(|state| state.agents.get(&root).unwrap().queue[0].id);
-        let withdrawn = bounded(session.withdraw(row)).await.unwrap();
-        assert_eq!(withdrawn.text(), "again");
-        assert_eq!(withdrawn.attachments, attachments);
-        shutdown_session(session).await;
+        for (withdraw, attachments) in [(false, vec![]), (true, attachments)] {
+            let modes = [(mode_name("work"), mode(&[Capability::Read], None))];
+            let responses = [answer("first"), answer("second")];
+            let served = served_root_with(responses, Default::default(), |mut config, _| {
+                for entry in config.models.values_mut() {
+                    entry.profile.supports_images = !attachments.is_empty();
+                }
+                config.modes = Modes::of(modes.into(), mode_name("work"));
+                config
+            })
+            .await;
+            let session = bounded(served.harness.new_session(new_id())).await.unwrap();
+            assert_eq!(bounded(session.prompt("go")).await.unwrap(), "first");
+            served.connector.fail(true);
+            served.cut(&session).await;
+            let store = session.store();
+            let before = store.records().len();
+            let prompted =
+                session.prompt_with_options("again", attachments.clone(), Default::default());
+            assert_matches!(bounded(prompted).await, Err(HarnessError::Unreachable(_)));
+            let records = store.records();
+            assert_eq!(
+                count!(&records[before..], SessionEvent::AgentFailed { .. }),
+                1
+            );
+            let observed = store.observe().snapshot;
+            let activity = &observed.activity[&session.root];
+            assert_matches!(
+                activity.state,
+                skyhook_display::session::AgentActivity::Stopped(_)
+            );
+            let [row] = activity.held_rows() else {
+                panic!("{activity:?}")
+            };
+            assert_eq!(row.text, "again");
+            assert_eq!(row.attachments, attachments.len());
+            if withdraw {
+                let withdrawn = bounded(session.withdraw(row.id)).await.unwrap();
+                assert_eq!(withdrawn.text(), row.text);
+                assert_eq!(withdrawn.attachments, attachments);
+            } else {
+                served.connector.fail(false);
+                assert_eq!(bounded(continue_turn(&session)).await.unwrap(), "second");
+                let request = &served.requests.lock().unwrap()[1];
+                assert_eq!(rendered(request).matches("again").count(), 1);
+            }
+            assert!(session.withdraw(row.id).await.is_none());
+            shutdown_session(session).await;
+        }
     }
 }

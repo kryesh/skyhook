@@ -92,20 +92,18 @@ pub fn sent(
     (entries(0..split), entries(split..context.len()))
 }
 
-/// A state entry.
-#[cfg(test)]
-pub fn state(text: &str, lifetime: StateLifetime) -> Entry {
-    Entry::State(State {
-        text: text.into(),
-        lifetime,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::provider::protocol::AssistantItem;
     use crate::tests::user;
+
+    fn state(text: &str, lifetime: StateLifetime) -> Entry {
+        Entry::State(State {
+            text: text.into(),
+            lifetime,
+        })
+    }
 
     /// A state is sent only when a response or the end follows it; the split starts at
     /// the first current state.

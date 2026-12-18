@@ -12,7 +12,7 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use zeroize::Zeroizing;
 
 use super::{
-    BaseUrl, Connection, Dialect, DialectConfig, DialectError, Login, LoginCommand, Wire,
+    BaseUrl, CodecSetting, Connection, Dialect, DialectConfig, Login, LoginCommand, Wire,
     entry::{KeySource, ProviderOptions},
 };
 use crate::provider::{
@@ -77,7 +77,7 @@ crate::provider::settings::settings! {
     pub struct Options => OptionsPatch {
         /// The OAuth issuer `skyhook auth login` and token refresh talk to.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub auth_url: Option<auth::Issuer> => default,
+        pub auth_url: Option<auth::Issuer> => default, label = "Sign-in address",
     }
 }
 
@@ -107,23 +107,22 @@ impl Options {
 }
 
 impl DialectConfig for Config {
+    const CODECS: &'static [CodecName] = &[CodecName::Responses];
+
+    /// The service places every cache breakpoint itself.
+    const WITHHELD: &'static [CodecSetting] = &[CodecSetting::ExplicitCaching];
+
     /// The ChatGPT backend; Codex inference and account usage are services beneath it.
     fn base_url() -> BaseUrl {
         BaseUrl::Default("https://chatgpt.com/backend-api")
     }
 
-    fn admit(&self, codec: CodecName) -> Result<Wire, DialectError> {
-        if codec != CodecName::Responses {
-            return Err(DialectError::UnsupportedCodec {
-                dialect: Dialect::Codex,
-                codec,
-            });
-        }
+    fn admit(&self, _codec: CodecName) -> Wire {
         let codec = Codec::Responses(responses());
         let mut wire = Wire::new(codec, transport(), Dialect::Codex, super::openai::IMAGES);
         wire.service = Some("codex");
         wire.fixed(ORIGINATOR, SKYHOOK);
-        Ok(wire)
+        wire
     }
 }
 
@@ -193,7 +192,7 @@ mod tests {
     use crate::provider::{
         Provider,
         codec::common::tests::reduce,
-        dialect::{Common, ModelError},
+        dialect::{AdmissionError, Common, DialectError, ModelError},
         http::tests::reasoning_tool_request,
     };
     use crate::tests::{Plan, Server, header_values, reply};
@@ -212,8 +211,8 @@ mod tests {
             base_url: Some(server.url.trim_end_matches("/responses").to_owned()),
             ..Common::default()
         };
-        let wire = Config::default().admit(request.codec).unwrap();
-        let wire = request.apply(wire).unwrap();
+        let wire = Config::default().admit(CodecName::Responses);
+        let wire = request.apply(wire);
         let connection = common.admit(BaseUrl::Required).unwrap();
         let credentials = subscription(auth::tests::test_manager(directory).await);
         super::super::build(
@@ -281,7 +280,8 @@ mod tests {
     #[test]
     fn takes_no_key_or_explicit_caching_at_the_service_or_a_mirror() {
         // A key is refused whether or not the entry has models yet.
-        let model = "    models:\n      m:\n        model: m\n        codec: responses\n        max_context: 4096\n        max_output: 512\n";
+        let model = "    models:\n      m:\n        model: m\n        max_context: 4096\n        max_output: 512\n";
+        let setting = CodecSetting::ExplicitCaching;
         for (entry, error) in [
             (
                 "    api_key: k\n".to_owned(),
@@ -292,7 +292,19 @@ mod tests {
             ),
             (
                 format!("    explicit_caching: true\n{model}"),
-                ModelError::ExplicitCaching.to_string(),
+                AdmissionError::Inapplicable {
+                    setting,
+                    dialect: Dialect::Codex,
+                }
+                .to_string(),
+            ),
+            (
+                format!("{model}        explicit_caching: true\n"),
+                ModelError::Inapplicable {
+                    setting,
+                    codec: CodecName::Responses,
+                }
+                .to_string(),
             ),
         ] {
             let yaml = format!("providers:\n  codex:\n    dialect: codex\n{entry}");
@@ -301,13 +313,9 @@ mod tests {
                 .to_string();
             assert!(refused.contains(&error), "{refused}");
         }
-        let uncached = format!(
-            "providers:\n  codex:\n    dialect: codex\n    explicit_caching: false\n{model}"
-        );
-        crate::config::Config::from_yaml(&uncached).unwrap();
         let options = Options::default();
         assert_eq!(options.issuer().as_str(), "https://auth.openai.com/");
-        Config::default().admit(CodecName::Responses).unwrap();
+        Config::default().admit(CodecName::Responses);
         assert_eq!(
             (Common::default().admit(Config::base_url()).unwrap().root).as_str(),
             "https://chatgpt.com/backend-api"

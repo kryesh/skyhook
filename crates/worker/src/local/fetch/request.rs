@@ -7,8 +7,11 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use tokio::io::AsyncReadExt;
 
 use super::os;
-use crate::diagnostic::{Failure, Fault};
-use crate::op::{Events, FetchBody, FetchEvent, FetchStep, FsError, OsError, TargetPath};
+use crate::op::{Events, FetchBody, FetchEvent, FetchStep, FsError};
+use skyhook_base::{
+    failure::{Failure, Fault, OsError},
+    path::TargetPath,
+};
 
 const UPLOAD_CHUNK: usize = 64 * 1024;
 
@@ -139,7 +142,7 @@ pub fn transport_error(error: reqwest::Error) -> Fault {
             detail: None,
             ..OsError::from(io)
         };
-        if failure.code.is_some() || failure.kind != crate::op::IoKind::Other {
+        if failure.code.is_some() || failure.kind != skyhook_base::failure::IoKind::Other {
             return Fault::Os(failure);
         }
     }
@@ -200,7 +203,7 @@ mod tests {
         assert!(matches!(
             failure,
             Fault::Os(OsError {
-                kind: crate::op::IoKind::NotFound,
+                kind: skyhook_base::failure::IoKind::NotFound,
                 ..
             })
         ));

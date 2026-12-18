@@ -87,7 +87,7 @@ impl Templates {
         let keys = Arc::new(Keys::new(declared, modes)?);
         // Which names a context defines does not depend on what the agent holds.
         let capabilities = CapabilitySet::default();
-        let workspace = skyhook_worker::op::TargetPath::from("");
+        let workspace = skyhook_base::path::TargetPath::from("");
         let agent = Agent {
             depth: 0,
             available_depth: 0,
@@ -100,7 +100,7 @@ impl Templates {
             facts: None,
             rooting: Rooting::Workspace,
         };
-        let system = System::new(PromptContext::new(&agent, &keys), None, None, &[]);
+        let system = System::new(PromptContext::new(&agent, &keys), false, None, None, &[]);
         let agent = tera::Context::from_serialize(&system.agent)?;
         let system = tera::Context::from_serialize(&system)?;
         let tera = registered(
@@ -289,12 +289,13 @@ impl Prompts {
         instructions: Option<&Prose>,
         files: &[String],
     ) -> Result<String, TemplateError> {
+        let child = agent.depth != 0;
         let agent = PromptContext::new(agent, &self.keys);
         let persona = self.persona.as_ref();
         let persona = persona
             .map(|name| self.rendered(name.as_str(), &agent))
             .transpose()?;
-        let system = System::new(agent, persona.as_deref(), instructions, files);
+        let system = System::new(agent, child, persona.as_deref(), instructions, files);
         let context = tera::Context::from_serialize(&system)?;
         Ok(self.tera.render(SYSTEM, &context)?)
     }
@@ -318,7 +319,7 @@ pub struct Agent<'a> {
     pub mode: Option<&'a ModeName>,
     /// The configured modes, of which it may give a child those offered to it.
     pub modes: &'a IndexMap<ModeName, Mode<Instructions>>,
-    pub workspace: &'a skyhook_worker::op::TargetPath,
+    pub workspace: &'a skyhook_base::path::TargetPath,
     pub target: &'a TargetRef,
     /// The target's definition; None on the session host.
     pub definition: Option<TargetDefinition>,
@@ -332,6 +333,8 @@ pub struct Agent<'a> {
 struct System {
     #[serde(flatten)]
     agent: PromptContext,
+    /// Task roles include unattended roots, but only children must drain owned work.
+    child: bool,
     persona: Option<String>,
     /// The mode's instructions, then the workspace's files.
     instructions: Vec<String>,
@@ -340,6 +343,7 @@ struct System {
 impl System {
     fn new(
         agent: PromptContext,
+        child: bool,
         persona: Option<&str>,
         instructions: Option<&Prose>,
         files: &[String],
@@ -349,6 +353,7 @@ impl System {
             format!("<mode name={name}>\n{}\n</mode>", text.as_str().trim())
         });
         Self {
+            child,
             persona: persona.map(|text| text.trim().to_owned()),
             instructions: mode.into_iter().chain(files.iter().cloned()).collect(),
             agent,
@@ -453,12 +458,13 @@ impl PromptContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skyhook_worker::{
-        op::TargetPath,
-        target::{Arch, Os, Platform, TimeZone},
+    use skyhook_base::{
+        host::{Arch, Os, Platform},
+        path::TargetPath,
     };
+    use skyhook_worker::target::TimeZone;
 
-    static WORKSPACE: std::sync::LazyLock<skyhook_worker::op::TargetPath> =
+    static WORKSPACE: std::sync::LazyLock<skyhook_base::path::TargetPath> =
         std::sync::LazyLock::new(|| "/workspace".into());
 
     static UNCONFIGURED: LazyLock<IndexMap<ModeName, Mode<Instructions>>> =
@@ -507,6 +513,7 @@ mod tests {
         }
         let role = library.render("skyhook/child.md", &bare).unwrap();
         assert!(after_role(&text, &role).is_some(), "{text}");
+        assert!(!text.contains("cannot complete"));
         let interactive = [Capability::Read, Capability::Interactive]
             .into_iter()
             .collect();
@@ -528,11 +535,15 @@ mod tests {
             capabilities: capabilities.clone().try_into().unwrap(),
             instructions: Some(Instructions::Template("host/look.md".parse().unwrap())),
             hint: Some("Looks".parse().unwrap()),
+            description: None,
         };
         let modes = IndexMap::from([("look-up".parse().unwrap(), look)]);
         let look = "{% if capability_agents %}Mode text.{% endif %}";
         let sources = [
-            ("host/persona.md", Source::Template("Persona text.")),
+            (
+                "host/persona.md",
+                Source::Template("Persona text. {{ role }}"),
+            ),
             ("host/look.md", Source::Template(look)),
             (
                 "host/keys.md",
@@ -542,6 +553,8 @@ mod tests {
         let named: Vec<_> = modes.keys().cloned().collect();
         let templates = Templates::with(sources, &declared, &named).unwrap();
         let prompts = Prompts::host(&templates, "host/persona.md".parse().unwrap());
+        let unattended = prompts.system(&bare, None, &[]).unwrap();
+        assert!(unattended.contains("Persona text. child"));
         let target = TargetDefinition {
             name: "box".parse().unwrap(),
             os: Os::Windows,
@@ -585,6 +598,7 @@ mod tests {
         let text = prompts
             .system(&child, edition.instructions.as_ref(), &files)
             .unwrap();
+        assert!(text.contains("cannot complete while owned work is active"));
         for name in gated {
             let fragment = prompts.render(name, &child).unwrap();
             assert!(text.contains(&fragment), "{name}");
@@ -649,15 +663,12 @@ mod tests {
     /// confined to its own directory.
     #[test]
     fn the_paragraph_after_the_role_describes_where_the_session_is_rooted() {
-        let workspace = "Workspaces set the base directory; they do not isolate files. Agents \
-            on the same target share its filesystem. Paths/cwd may be absolute or relative \
-            (including `..`) on the selected machine.";
-        let scratch = "Files live in this session's own directory, shown as the workspace in \
-            context. No other file can be written, and of other files only offered skills can \
-            be read.";
         let capabilities = [Capability::Read].into_iter().collect();
         let library = Prompts::default();
-        for (rooting, given) in [(Rooting::Workspace, workspace), (Rooting::Scratch, scratch)] {
+        for (rooting, fragment) in [
+            (Rooting::Workspace, "skyhook/workspace.md"),
+            (Rooting::Scratch, "skyhook/scratch.md"),
+        ] {
             let agent = Agent {
                 rooting,
                 ..root(&capabilities)
@@ -665,6 +676,7 @@ mod tests {
             let text = library.system(&agent, None, &[]).unwrap();
             let role = library.render("skyhook/child.md", &agent).unwrap();
             let rooted = after_role(&text, &role).unwrap_or_else(|| panic!("{text}"));
+            let given = library.render(fragment, &agent).unwrap();
             assert!(rooted.starts_with(&format!("{given}\n\n")), "{text}");
         }
     }

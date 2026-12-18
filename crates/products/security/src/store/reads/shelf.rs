@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use skyhook::db::{Db, enum_column, optional_enum_column, params};
+use skyhook_display::Direction;
 use skyhook_display::job::JobState;
 
 use super::{super::*, list, vector_column};
@@ -30,11 +31,22 @@ pub(crate) struct ShelfRow {
     pub(crate) last: Option<LastTask>,
 }
 
-/// The first rows of a kind, and how many live nodes it has.
+/// What a section's nodes are ordered by in place of their relevance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeOrder {
+    Id,
+    Title,
+    /// The score of a candidate's standing assessment; an unassessed one is the lowest.
+    Score,
+}
+
+/// The first rows of a kind, and how many live nodes it has, with the assessments of the
+/// candidates among those rows that were assessed.
 #[derive(Clone, Debug)]
 pub(crate) struct Shelf {
     pub(crate) total: u64,
     pub(crate) rows: Vec<ShelfRow>,
+    pub(crate) assessed: BTreeMap<NodeId, Assessed>,
 }
 
 /// A member of a root group, as the Research page lists it.
@@ -84,23 +96,28 @@ fn last_tasks(db: &Db, nodes: &[NodeId]) -> Result<BTreeMap<NodeId, LastTask>> {
     Ok(found.into_iter().collect())
 }
 
-/// The live nodes of `kind` a section lists, with their statuses, and the filters it binds: a
-/// candidate shows its standing as its results last left it, where a listing shows its state.
+/// The live nodes of `kind` a section lists. Candidate standing is expensive and not
+/// needed for a count or a column sort; read it with the latest tasks below.
 fn shelved(kind: NodeKind) -> (&'static str, Vec<libsql::Value>) {
+    if kind == NodeKind::Candidate {
+        return (
+            "SELECT n.id,n.title,NULL FROM candidate c CROSS JOIN node n ON n.id=c.node WHERE \
+             n.merged_into IS NULL",
+            Vec::new(),
+        );
+    }
     let (_, sql, filters) = list::every(kind);
-    let sql = match kind {
-        NodeKind::Candidate => {
-            "SELECT n.id,n.title,s.standing FROM node n JOIN candidate_state s ON s.candidate=n.id \
-             WHERE n.merged_into IS NULL"
-        }
-        _ => sql,
-    };
     // Every filter binds unset: a kept statement holds what it last bound until bound again.
     (sql, [params![0_i64, kind], filters].concat())
 }
 
-/// The first `limit` rows of `kind`, each with what `summary` finds it owes.
-fn shelf(db: &Db, summary: &Summary, kind: NodeKind, limit: usize) -> Result<Shelf> {
+/// The first `limit` rows of `kind`, most relevant first or in `order`.
+fn shelf(
+    db: &Db,
+    summary: &Summary,
+    (kind, order): (NodeKind, Option<(NodeOrder, Direction)>),
+    limit: usize,
+) -> Result<Shelf> {
     let (sql, bound) = shelved(kind);
     let mut rows = rows(db, sql, bound, |row| {
         Ok(ShelfRow {
@@ -109,18 +126,86 @@ fn shelf(db: &Db, summary: &Summary, kind: NodeKind, limit: usize) -> Result<She
             last: None,
         })
     })?;
+    let total = rows.len() as u64;
+    // Column sorts need neither standing nor work. Sort first, to read those only
+    // for the visible prefix. A score sort needs all assessments, but only once.
+    let mut assessed = None;
+    if let Some((order, direction)) = order {
+        match order {
+            NodeOrder::Id => rows.sort_by_key(|row| row.node.id),
+            NodeOrder::Title => {
+                rows.sort_by_cached_key(|row| (row.node.title.to_lowercase(), row.node.id))
+            }
+            NodeOrder::Score => {
+                let all = assessments(db, &rows)?;
+                let tenths = |id: &NodeId| {
+                    all.get(id)
+                        .map(|a| (a.vector.score() * 10.0).round() as i64)
+                };
+                rows.sort_by_cached_key(|row| (tenths(&row.node.id), row.node.id));
+                assessed = Some(all);
+            }
+        }
+        if direction == Direction::Descending {
+            rows.reverse();
+        }
+        rows.truncate(limit);
+    }
     let ids: Vec<NodeId> = rows.iter().map(|row| row.node.id).collect();
+    if kind == NodeKind::Candidate {
+        standings(db, &ids, &mut rows)?;
+    }
     let mut owing = summary.owing(kind);
     let mut last = last_tasks(db, &ids)?;
     for row in &mut rows {
         row.owing = owing.remove(&row.node.id).unwrap_or_default();
         row.last = last.remove(&row.node.id);
     }
-    let facts = Facts::read(db, kind, &ids)?;
-    rows.sort_by_cached_key(|row| facts.rank(kind, row));
-    let total = rows.len() as u64;
-    rows.truncate(limit);
-    Ok(Shelf { total, rows })
+    if order.is_none() {
+        let facts = Facts::read(db, kind, &ids)?;
+        rows.sort_by_cached_key(|row| facts.rank(kind, row));
+        rows.truncate(limit);
+    }
+    let assessed = match (assessed, kind) {
+        (Some(assessed), _) => assessed,
+        (None, NodeKind::Candidate) => assessments(db, &rows)?,
+        (None, _) => BTreeMap::new(),
+    };
+    Ok(Shelf {
+        total,
+        rows,
+        assessed,
+    })
+}
+
+/// A candidate shows its standing as its results last left it, not its current state.
+fn standings(db: &Db, ids: &[NodeId], candidates: &mut [ShelfRow]) -> Result<()> {
+    let sql = "SELECT j.key,s.standing FROM json_each(?1) j JOIN candidate_state s ON \
+               s.candidate=j.value";
+    rows(db, sql, params![json_list(ids)?], |row| {
+        let index = row.get::<i64>(0)? as usize;
+        candidates[index].node.status = Some(NodeStatus::Candidate(enum_column(row, 1)?));
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Keep `stale` in a predicate so SQLite can skip the expensive review checks for
+/// candidates without a verdict. Projecting the boolean evaluates both branches.
+fn assessments(db: &Db, candidates: &[ShelfRow]) -> Result<BTreeMap<NodeId, Assessed>> {
+    let ids: Vec<_> = candidates.iter().map(|row| row.node.id).collect();
+    let sql = "SELECT c.candidate,c.vector,EXISTS (SELECT 1 FROM candidate_state s WHERE \
+               s.candidate=c.candidate AND s.stale) FROM candidate_result c WHERE c.candidate IN \
+               (SELECT value FROM json_each(?1)) AND c.vector IS NOT NULL";
+    let found = rows(db, sql, params![json_list(&ids)?], |row| {
+        let vector = vector_column(row, 1)?;
+        let currency = match row.get::<bool>(2)? {
+            true => Currency::Stale,
+            false => Currency::Current,
+        };
+        Ok((NodeId(row.get(0)?), Assessed { vector, currency }))
+    })?;
+    Ok(found.into_iter().collect())
 }
 
 /// Where a row sorts within its section, most relevant first: its standing, then the facts that
@@ -319,9 +404,15 @@ fn work(row: &ShelfRow) -> RowWork {
 }
 
 impl Store {
-    /// The first `limit` live nodes of `kind`, unswept paths first, each with what `summary`
-    /// finds it owes and its latest task.
-    pub(crate) fn shelf(&self, summary: &Summary, kind: NodeKind, limit: usize) -> Result<Shelf> {
+    /// The first `limit` live nodes of `kind`, most relevant first or in `order`, each with
+    /// what `summary` finds it owes and its latest task. Every live node of the kind is read
+    /// to order them, so no order needs an index of its own.
+    pub(crate) fn shelf(
+        &self,
+        summary: &Summary,
+        kind: (NodeKind, Option<(NodeOrder, Direction)>),
+        limit: usize,
+    ) -> Result<Shelf> {
         self.read(|db| shelf(db, summary, kind, limit))
     }
 
@@ -353,24 +444,6 @@ impl Store {
             })
         })
     }
-
-    /// The assessments of those of `candidates` that were assessed, each with whether its
-    /// results still stand.
-    pub(crate) fn assessments(&self, candidates: &[NodeId]) -> Result<BTreeMap<NodeId, Assessed>> {
-        self.read(|db| {
-            let sql = "SELECT candidate,vector,stale FROM candidate_state WHERE candidate IN \
-                       (SELECT value FROM json_each(?1)) AND vector IS NOT NULL";
-            let found = rows(db, sql, params![json_list(candidates)?], |row| {
-                let vector = vector_column(row, 1)?;
-                let currency = match row.get::<bool>(2)? {
-                    true => Currency::Stale,
-                    false => Currency::Current,
-                };
-                Ok((NodeId(row.get(0)?), Assessed { vector, currency }))
-            })?;
-            Ok(found.into_iter().collect())
-        })
-    }
 }
 
 #[cfg(test)]
@@ -384,7 +457,7 @@ mod tests {
     /// The first rows of `kind`, with what the run's summary finds they owe.
     fn first(store: &Store, kind: NodeKind) -> Shelf {
         store
-            .shelf(&store.run_facts().unwrap().summary, kind, 10)
+            .shelf(&store.run_facts().unwrap().summary, (kind, None), 10)
             .unwrap()
     }
 

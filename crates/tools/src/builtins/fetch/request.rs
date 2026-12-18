@@ -1,7 +1,7 @@
 //! Request bodies as the target sends them.
 use super::RequestBody;
 use crate::error::AdmissionError;
-use skyhook_worker::diagnostic::{Operation, Subject};
+use skyhook_base::failure::{Operation, Subject};
 use skyhook_worker::{op, op::ContentType};
 
 /// The body a request sends: its bytes, encoded as it is admitted, or a file on the

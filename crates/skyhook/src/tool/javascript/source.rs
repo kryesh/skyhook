@@ -81,8 +81,8 @@ mod tests {
     use std::assert_matches;
 
     use crate::tool::javascript::tests::plain;
+    use skyhook_base::failure::{Effects, Operation};
     use skyhook_tools::diagnostic::Cause;
-    use skyhook_worker::diagnostic::{Effects, Operation};
 
     #[tokio::test]
     async fn syntax_errors_report_body_positions() {

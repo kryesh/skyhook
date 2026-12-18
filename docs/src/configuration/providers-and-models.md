@@ -2,14 +2,18 @@
 
 A provider entry names an endpoint and the models served through it, under `models`. Everywhere a
 model is chosen or recorded—`--model`, the `/model` picker, the `agent` tool, `default_model`,
-session history and `skyhook stats`—it is named `provider/model` from the two keys, so neither key
-may contain `/`. The `model` field inside a profile is the identifier sent on the wire and stays
-free-form. `default_model` selects the model a new session starts with when neither `--model` nor
-the model last submitted in the workspace chooses one; without it, the first model of the first
-provider is used.
+[delegations](delegations.md), session history and `skyhook stats`—it is named `provider/model`
+from the two keys, so neither key may contain `/`. The `model` field inside a profile is the
+identifier sent on the wire and stays free-form.
+
+For a new CLI session, `--model` or `--delegation` takes priority. Next comes the last selection
+submitted in the workspace (terminal only), then `default_delegation`, then `default_model`.
+Otherwise Skyhook uses the first model of the first provider.
 
 Every provider names a **dialect**, the server's wire conventions. Each model selects a **codec**,
 either directly or from its provider's defaults: `chat_completions`, `responses`, or `messages`.
+A dialect that serves one codec alone (`anthropic`, `codex`) supplies it, so its models need not
+name it.
 The codec is the API family; `base_url` names the shared API root and Skyhook appends
 `/chat/completions`, `/responses`, or `/messages` for the selected model
 (`/codex/responses` for a `codex` provider).
@@ -20,8 +24,8 @@ Different models on one provider may use different supported codecs:
 | `compatible` | any | Standards-following servers: OpenAI- or Anthropic-compatible endpoints need only `base_url`. A key is sent as each API specifies: a bearer token, or `x-api-key` on `messages`. Response schemas are sent as written, in strict mode on `responses`. Extra field: `state_role` (default `user`). |
 | `openai` | `chat_completions`, `responses` | `base_url` defaults to `https://api.openai.com/v1`. Response schemas are sent in strict mode, prompt caching is keyed per conversation, and Chat keeps reasoning local because the API accepts none back. Reasoning summaries need a verified organisation; an unverified one is refused, so set `reasoning_summary: null` for it. Extra fields: `organization`, `project`. |
 | `anthropic` | `messages` | `base_url` defaults to `https://api.anthropic.com/v1`. Extra fields: `workspace_id`, `cache_ttl: "5m"` or `"1h"`, `state_role` (default `system`). |
-| `codex` | `responses` | The ChatGPT subscription service; no `api_key`—run `skyhook auth login <provider>`, which on a [tethered command line](../guide/tethering.md#provider-logins) signs the server's entry in. `base_url` defaults to the ChatGPT backend root `https://chatgpt.com/backend-api` and the extra field `auth_url` to `https://auth.openai.com`; set them only for a mirror. Each conversation's identity rides the `session-id` and `thread-id` headers and `prompt_cache_key`, which the service keys cache affinity on; the service caches implicitly, so `explicit_caching` is refused. The system prompt is sent as a developer message opening `input`, inside the prefix the service caches. Response schemas are sent in strict mode. |
-| `openrouter` | any | `base_url` defaults to `https://openrouter.ai/api/v1`. Reasoning effort and returned reasoning follow OpenRouter's conventions, history is marked for prompt caching (on Responses, through OpenRouter's automatic caching), and each conversation keeps its routing affinity. Response schemas are sent in strict mode on `chat_completions` and `responses`. Extra fields: `routing`, `cache_ttl: "5m"` or `"1h"` on every codec, and `state_role` (default `user`). `routing` is sent on every codec as OpenRouter's `provider` preferences and `models` fallbacks: `order` (provider slugs to try first; a preference unless `allow_fallbacks: false`, which restricts routing to them), `only` (provider slugs allowed), `ignore` (provider slugs skipped), `allow_fallbacks`, `require_parameters`, `data_collection: "allow"` or `"deny"`, `quantizations`, `zdr`, and `fallback_models`. A response schema always sets `require_parameters`. |
+| `codex` | `responses` | The ChatGPT subscription service; no `api_key`—run `skyhook auth login <provider>`, which on a [tethered command line](../guide/tethering.md#provider-logins) signs the server's entry in. `base_url` defaults to the ChatGPT backend root `https://chatgpt.com/backend-api` and the extra field `auth_url` to `https://auth.openai.com`; set them only for a mirror. Each conversation's identity rides the `session-id` and `thread-id` headers and `prompt_cache_key`, which the service keys cache affinity on; the service caches implicitly, so it does not carry `explicit_caching`. The system prompt is sent as a developer message opening `input`, inside the prefix the service caches. Response schemas are sent in strict mode. |
+| `openrouter` | any | `base_url` defaults to `https://openrouter.ai/api/v1`. Reasoning effort and returned reasoning follow OpenRouter's conventions, history is marked for prompt caching (on Responses, through OpenRouter's automatic caching), and each conversation keeps its routing affinity. Response schemas are sent in strict mode on `chat_completions` and `responses`. Extra fields: `routing`, `cache_ttl: "5m"` or `"1h"` on every codec, and `state_role` (default `user`). `routing` is sent on every codec as OpenRouter's `provider` preferences and `models` fallbacks: `order` (provider slugs to try first; a preference unless `allow_fallbacks: false`, which restricts routing to them), `only` (provider slugs allowed), `ignore` (provider slugs skipped), `allow_fallbacks`, `require_parameters`, `data_collection: "allow"` or `"deny"`, `quantizations`, `zdr`, and `fallback_models`. Requests with a response schema, including compaction, default `require_parameters` to `true`. An explicit `false` still allows endpoints that may ignore the schema. |
 | `litellm` | any | A LiteLLM proxy; `api_key` is the virtual key, sent as a bearer token for every codec, including `messages`. Each model needs `upstream: "openai"`, `"anthropic"` or `"bedrock"` after inheritance. This asserts the family behind the alias; it does not configure proxy routing. Behind `anthropic`, Chat replays signed thinking and takes prompt caching. Behind `openai`, Chat and Responses take OpenAI's conventions, with neither. Behind `bedrock`, which serves both families, they take OpenAI's conventions too, but Chat still replays the thinking blocks the proxy returns, and both Chat and `messages` replay unsigned thinking until signed thinking appears. Response schemas are sent in strict mode on `chat_completions` and `responses`, except behind `anthropic`, which does not honour it. `messages` behind an Anthropic upstream reaches the service as sent and gets the `anthropic` dialect's conventions: turn-scoped system state, signed thinking kept, and the betas both need, which the proxy forwards. Behind Bedrock it does not, since LiteLLM drops the turn-scoped beta on its Bedrock path; behind OpenAI it goes through the proxy's translation, which drops reasoning. Chat, and `messages` behind Bedrock, drop superseded state, which breaks models that bind thinking to the exact earlier conversation (Claude Fable 5.1, Opus 5.5, Sonnet 5.5, Haiku 5.5): use `messages` behind Anthropic for them, or `state_mode: persist`. Each conversation's identity rides `x-litellm-session-id`, which LiteLLM's session affinity and spend logs key on but which it forwards to no service; Chat and Responses behind `openai` or `bedrock` also send it as `prompt_cache_key`, which LiteLLM passes on for the service's own cache affinity. LiteLLM refuses `prompt_cache_key` for every model it serves through Bedrock's Converse API: Claude, Nova, Llama, Mistral, and OpenAI-family models such as GPT-OSS unless they are routed to Bedrock's OpenAI endpoint. Serve Claude through `messages`, whatever its upstream. For the others, send the identity in the header alone with `cache_key: {header: "x-litellm-session-id"}`. Optional `tags` select LiteLLM's tag-based routing and label its spend logs. Extra field: `state_role` (default `system` for `messages` behind Anthropic, `user` otherwise). |
 
 Every dialect but `codex` accepts `api_key` (see [authentication](authentication.md)); every
@@ -30,7 +34,8 @@ dialect accepts fixed request `headers` for proxies or attribution, the
 `anthropic-beta` adds to the betas Skyhook announces rather than replacing them. The credential
 header and header placements (`cache_key: {header: …}`, or a dialect's own) replace an entry
 header of the same name; so does `Accept`, which is always `text/event-stream`. A shadowed
-header's command does not run for that request.
+header's command does not run for that request. A configured `User-Agent` replaces
+[Skyhook's](../reference/http.md#request-options).
 
 ## Provider defaults and model settings
 
@@ -41,7 +46,7 @@ directly beside `model`.
 | --- | --- |
 | Provider only | `dialect`, `base_url`, `api_key`, `headers`, `startup_timeout_secs`, `read_idle_timeout_secs`; Codex's `auth_url`. |
 | Provider defaults or direct model settings | `codec`; `service_tier`; all placement selections listed below; the Responses settings `reasoning_summary`, `access_programs`; `explicit_caching`; `image_limits`; the dialect's request fields: OpenAI's `organization`, `project`; Anthropic's `workspace_id`, `cache_ttl`, `state_role`; OpenRouter's `routing`, `cache_ttl`, `state_role`; LiteLLM's `upstream`, `tags`, `state_role`; Compatible's `state_role`. |
-| Model only | `model`, `reasoning`, `max_context`, `max_output`, `supports_images`, `state_mode`, `hint`. |
+| Model only | `model`, `reasoning`, `max_context`, `max_output`, `supports_images`, `state_mode`. |
 
 Missing model settings inherit from the provider. Explicit values win even when they are `false`,
 `[]`, or a setting's usual default. Lists replace inherited lists rather than append. Under
@@ -49,6 +54,13 @@ OpenRouter's `routing`, only declared members change: a model's `order` replaces
 order while an undeclared `allow_fallbacks` still inherits. The same leaf-by-leaf inheritance
 applies to `access_programs` and `image_limits`: `{}` inherits its leaves, rather than clearing
 the object.
+
+Some settings are carried only by some codecs or dialects, as each setting's section below says.
+A model inherits only what its codec can carry: a provider default its codec does not carry is
+not inherited, and the model takes its own default instead. Written beside `model`, a setting its
+codec does not carry is refused whatever its value, `false` and `{}` included; only leaving it out
+is accepted, or `null` where the codec does not have the setting at all. A provider default that
+no model of its dialect could carry is refused.
 
 Every request setting in the table above reads the same way, apart from lists. Left out, it
 inherits, and with nothing to inherit takes its default. An explicit `null` sends nothing: `organization: null` removes the
@@ -58,12 +70,10 @@ sends something, such as `state_role` or `reasoning_effort`, refuses `null`; lea
 its default. Lists, such as LiteLLM's `tags`, refuse `null` too: `[]` is the empty list. A
 placement selection's list of locations is never empty; `null` is how it places nothing.
 
-Every model must have `codec`, even on a dialect that serves one codec alone, such as `codex`,
-and LiteLLM models must also have `upstream`, **after inheritance**.
-A provider may omit either if every model supplies it. Defaults and compatibility checks apply to
-each effective model, not to the provider defaults in isolation. Unknown fields, provider-only
-fields under a model, fields for another dialect, and unsupported codec/setting combinations are
-rejected. API keys, credential-command caches, and connection resources remain shared by all
+Every model of a dialect that serves several codecs must have `codec`, and LiteLLM models must
+also have `upstream`, **after inheritance**. A provider may omit either if every model supplies
+it. A codec the dialect does not serve is refused. Defaults apply to each effective model. Unknown
+fields, provider-only fields under a model, and fields for another dialect are rejected. API keys, credential-command caches, and connection resources remain shared by all
 models in one provider instance, regardless of their request settings.
 
 For example, one proxy can serve different families and APIs without duplicating credentials:
@@ -107,8 +117,7 @@ a subscription; see [ChatGPT speed](https://learn.chatgpt.com/docs/agent-configu
 
 Any dialect serving `codec: "responses"` accepts two optional settings, as provider defaults
 or beside `model`. A backend serving Responses need not accept them; check that the endpoint,
-model, and account support a setting before selecting it. Other codecs refuse a selection, so a
-model that switches away from Responses must clear inherited ones with `null`.
+model, and account support a setting before selecting it. Other codecs do not carry them.
 
 - `reasoning_summary` is the detail of the reasoning summaries requested: `"auto"` (every
   dialect's default), `"concise"` or `"detailed"`, or `null` to request none.
@@ -122,7 +131,7 @@ model that switches away from Responses must clear inherited ones with `null`.
 
 `explicit_caching: true`, as a provider default or beside `model`, switches a
 `chat_completions` or `responses` request to explicit prompt caching
-(`prompt_cache_options: {mode: "explicit"}`) on every dialect but `codex`, which refuses the
+(`prompt_cache_options: {mode: "explicit"}`) on every dialect but `codex`, which does not carry the
 setting: the backend caches only at the breakpoints
 Skyhook marks, never on the changing runtime state, so later requests can reuse the prefix.
 Both mark the end of the stable history and the point where each earlier request's history
@@ -132,7 +141,7 @@ Chat (`openrouter`, and `litellm` behind `anthropic`) places the same marks with
 On `openrouter` Responses, `cache_ttl` applies to automatic caching only; explicit marks are
 cached for the backend's default lifetime.
 Neither marks the history of a request with no reusable prefix, such as compaction. Left unset, the backend's
-automatic caching is unchanged. `messages` refuses the setting. Check that the endpoint and
+automatic caching is unchanged. `messages` does not carry the setting. Check that the endpoint and
 model support it; see the
 [prompt-caching guide](https://developers.openai.com/api/docs/guides/prompt-caching) for
 supported models and pricing.
@@ -213,8 +222,7 @@ The selectable dimensions are `output_limit`, `reasoning_effort`, `reasoning_rep
 field path. Each selection names one location or a nonempty list of distinct locations, and the
 value is written at every one. A selection left
 out inherits, and with nothing to inherit keeps the preset for the model's effective codec and
-dialect settings; an explicit `null` places nothing. Changing `codec` does not discard inherited
-selections: set `null` for any the new codec has no place for, or replace them.
+dialect settings; an explicit `null` places nothing.
 
 A field path is dot-separated (`metadata.user_id`); `cache_key` and `user_id` carry the
 conversation identity.
@@ -224,8 +232,8 @@ overlap, including one inside another (`reasoning` and `reasoning.effort`), with
 across two. A `cache_key` header
 must not be `accept`, `content-type`, or a header the codec sends itself (such as
 `anthropic-version` on `messages`). A `reasoning_replay`
-field moves the provider's replay to other keys in the same form. Messages requires an output
-limit, so `output_limit: null` is refused there, as is `reasoning_effort: null` everywhere.
+field moves the provider's replay to other keys in the same form. Messages always sends an output
+limit, so it does not carry `output_limit: null`; `reasoning_effort: null` is refused everywhere.
 
 ## Context and output budgets
 
@@ -233,10 +241,9 @@ Every model profile requires `max_context` and `max_output`. Both must be positi
 `max_output` must be smaller than `max_context`. Prompt/history, reasoning, and generated
 text share the context window. Automatic [compaction](../guide/sessions-and-context.md#conversation-compaction)
 is triggered by a response whose reported input, cached input, and output tokens reach
-90% of `max_context - max_output`. Compaction precedes
-tool execution, or, after a final answer, the agent's next request. The summarizer sees the
-pending calls, and their results reach the first post-compaction request intact; a pending `todo`
-replacement is superseded by its reconciled list.
+90% of `max_context - max_output`. Compaction precedes tool execution unless the response includes
+a `todo` edit or a `script` call. In that case the calls run first so the summarizer can reconcile
+the updated todo list. After a final answer, compaction waits until the agent's next request.
 A `max_output` of at least 50% of `max_context` produces a startup warning for that model, whether
 or not it is selected: reserving that much output space leaves most of the window unused for
 input. The configuration remains valid.
@@ -355,7 +362,7 @@ for server options.
 
 ## Model failure recovery
 
-For every provider, **transient/network failures retry until success or cancellation**,
+For every provider, **transient/network failures retry until success, replacement or cancellation**,
 with no attempt limit. This includes connection failures, interrupted streams, timeouts,
 rate limits, temporary server errors, an expired credential from a command or file
 ([authentication](authentication.md#api-keys)), and a response with
@@ -371,10 +378,16 @@ Without a valid hint, delays grow exponentially: **1s, 2s, 4s, 8s, 16s, 30s**, t
 remain at 30s. The backoff restarts when a new request is prepared, including after compaction.
 Cancellation interrupts the wait.
 
-Retries resend the same request: queued input and notifications wait until that response
-completes. Completed tools are not rerun, and partial tool calls from failed attempts are never
-executed. The failed partial response is discarded. The interface and session records may show
-retry status, but agents receive only the successful response or a terminal failure.
+Retries resend the same request unless you steer the turn. A queued message ready to send or a
+switch to another model or delegation interrupts the wait, even for a compaction request.
+Skyhook prepares a new request with that input or selection and marks the old request interrupted.
+An attempt already started can still finish; notifications alone do not interrupt backoff.
+
+Completed tools are not rerun, and partial tool calls from failed attempts are never
+executed. If the provider contradicts a complete tool call, the request fails without retrying
+or running any of that response's calls. The failed partial response is discarded. The interface
+and session records may show retry status, but agents receive only the successful response or a
+terminal failure.
 
 Context-window overflow triggers [compaction](../guide/sessions-and-context.md#conversation-compaction)
 rather than resending an oversized request indefinitely. Recovery stops after three context

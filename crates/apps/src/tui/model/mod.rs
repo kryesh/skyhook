@@ -16,21 +16,20 @@ mod window;
 pub use cache::ContentCache;
 pub use changes::{Changes, Splice};
 pub use entries::entries;
-pub use jobs::{state_glyph, state_name, state_role, target_suffix};
+pub use jobs::{state_glyph, state_role, target_suffix};
 pub use outputs::{LoadedOutput, MAX_LOADS, OutputAttempt, OutputStore};
-#[cfg(test)]
-pub use projection::AgentLifecycle;
-pub use projection::{AgentDisplayState, AgentInfo, Projection, WaitReason};
+pub use projection::{AgentInfo, Projection};
 pub use requests::RequestRow;
+pub use skyhook_display::session::{AgentDisplayState, WaitReason};
 pub use window::{Budget, Direction, Edge, Focus, Near, Window};
 
 use super::format::{Clean, Timing};
 use super::tool_view::{Document, Run};
 pub use entries::Inputs;
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::provider::protocol::BlockRef;
 use skyhook_display::session::{MessageSeq, RecordSeq, RequestSeq};
-use skyhook_worker::job::JobId;
 use std::collections::HashMap;
 
 /// Pointer identity of one local asynchronous attempt, such as a composer draft's
@@ -300,51 +299,17 @@ impl Title {
     }
 }
 
-/// One canonical payload owns all correlated presentation data.
 #[derive(Clone, PartialEq, Eq)]
 enum EntryBody {
-    /// A titled or bare text body with its eager plain projection.
     Text {
         title: Option<Title>,
         body: Clean,
-        plain: String,
     },
-    Request {
-        row: RequestRow,
-        text: String,
+    Request(RequestRow),
+    Card {
+        header: Vec<Run>,
+        body: Option<Document>,
     },
-    Card(Card),
-}
-
-/// Header-free structured body and its eager, constructor-derived plain projection.
-/// Neither the header nor the projection can be mutated independently.
-#[derive(Clone, PartialEq, Eq)]
-struct Card {
-    header: Vec<Run>,
-    body: Option<Document>,
-    plain: String,
-}
-impl Card {
-    /// The plain text leads with the disclosure glyph of whether a body
-    /// exists; the header runs do not, as rendering draws it as decoration.
-    fn new(header: Vec<Run>, body: Option<Document>) -> Self {
-        let mut plain = Disclosure::new(body.is_some()).glyph().to_owned();
-        for run in &header {
-            plain.push_str(run.text());
-        }
-        if let Some(body) = &body {
-            let body_text = body.plain_text();
-            if !body.sections.is_empty() {
-                plain.push('\n');
-                plain.push_str(&body_text);
-            }
-        }
-        Self {
-            header,
-            body,
-            plain,
-        }
-    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -370,61 +335,82 @@ impl Entry {
         }
     }
 
-    /// The whole entry as plain text, title included.
-    pub fn text(&self) -> &str {
+    /// Export from the same parts the terminal draws. No plain copy is kept.
+    pub fn text(&self) -> String {
         match &self.body {
-            EntryBody::Text { plain, .. } | EntryBody::Request { text: plain, .. } => plain,
-            EntryBody::Card(card) => &card.plain,
+            EntryBody::Text { title: None, body } => body.to_string(),
+            EntryBody::Text {
+                title: Some(title),
+                body,
+            } => {
+                let mut text = title.line();
+                if !body.is_empty() {
+                    text.push('\n');
+                    text.push_str(body);
+                }
+                text
+            }
+            EntryBody::Request(row) => row.metadata().join(" · "),
+            EntryBody::Card { header, body } => {
+                let mut text = Disclosure::new(body.is_some()).glyph().to_owned();
+                for run in header {
+                    text.push_str(run.text());
+                }
+                if let Some(body) = body
+                    && !body.sections.is_empty()
+                {
+                    text.push('\n');
+                    text.push_str(&body.plain_text());
+                }
+                text
+            }
         }
     }
 
     pub fn title(&self) -> Option<&Title> {
         match &self.body {
             EntryBody::Text { title, .. } => title.as_ref(),
-            EntryBody::Request { .. } | EntryBody::Card(_) => None,
+            _ => None,
         }
     }
 
-    /// The text under the title; the whole text of an untitled entry.
+    /// Text under a title or on its own, not a card or request row.
     pub fn body(&self) -> &str {
         match &self.body {
             EntryBody::Text { body, .. } => body,
-            EntryBody::Request { text, .. } => text,
-            EntryBody::Card(card) => &card.plain,
+            _ => "",
         }
     }
 
     pub fn request(&self) -> Option<&RequestRow> {
         match &self.body {
-            EntryBody::Request { row, .. } => Some(row),
+            EntryBody::Request(row) => Some(row),
             _ => None,
         }
     }
 
     pub fn header(&self) -> Option<&[Run]> {
         match &self.body {
-            EntryBody::Card(card) => Some(&card.header),
+            EntryBody::Card { header, .. } => Some(header),
             _ => None,
         }
     }
 
-    /// Expanded card body only: render the separate header exactly once.
     pub fn document(&self) -> Option<&Document> {
         match &self.body {
-            EntryBody::Card(card) => card.body.as_ref(),
+            EntryBody::Card { body, .. } => body.as_ref(),
             _ => None,
         }
     }
 
-    /// Expansion as projection built it: a title's disclosure, or whether a
-    /// card carries its body.
     pub fn disclosure(&self) -> Option<Disclosure> {
         match &self.body {
             EntryBody::Text { title, .. } => title.as_ref()?.disclosure,
             // The scope panel is edited through its fields, never folded.
-            EntryBody::Request { .. } | EntryBody::Card(_) if self.key == EntryKey::Scope => None,
-            EntryBody::Request { .. } => None,
-            EntryBody::Card(card) => Some(Disclosure::new(card.body.is_some())),
+            EntryBody::Card { body, .. } if self.key != EntryKey::Scope => {
+                Some(Disclosure::new(body.is_some()))
+            }
+            _ => None,
         }
     }
 
@@ -447,17 +433,10 @@ impl Entry {
                 ))
     }
 
-    /// Projection chooses key variants from semantic source kinds; untrusted
-    /// text and historical values never choose the key/payload pairing.
-    pub(crate) fn new(key: EntryKey, body: String, surface: Surface) -> Self {
-        let body = Clean::from(body);
+    fn with(key: EntryKey, body: EntryBody, surface: Surface) -> Self {
         Self {
             key,
-            body: EntryBody::Text {
-                title: None,
-                plain: body.to_string(),
-                body,
-            },
+            body,
             surface,
             timing: Timing::Untimed,
             footer: None,
@@ -466,17 +445,26 @@ impl Entry {
         }
     }
 
-    pub(crate) fn titled(key: EntryKey, title: Title, body: String, surface: Surface) -> Self {
-        let body = Clean::from(body);
-        let plain = titled_text(&title, &body);
-        Self {
-            body: EntryBody::Text {
-                title: Some(title),
-                body,
-                plain,
+    pub(crate) fn new(key: EntryKey, body: String, surface: Surface) -> Self {
+        Self::with(
+            key,
+            EntryBody::Text {
+                title: None,
+                body: body.into(),
             },
-            ..Self::new(key, String::new(), surface)
-        }
+            surface,
+        )
+    }
+
+    pub(crate) fn titled(key: EntryKey, title: Title, body: String, surface: Surface) -> Self {
+        Self::with(
+            key,
+            EntryBody::Text {
+                title: Some(title),
+                body: body.into(),
+            },
+            surface,
+        )
     }
 
     /// A collapsible entry under a plain label, its body built only while open.
@@ -492,34 +480,18 @@ impl Entry {
     }
 
     pub(crate) fn card(key: EntryKey, header: Vec<Run>, body: Option<Document>) -> Self {
-        Self {
-            body: EntryBody::Card(Card::new(header, body)),
-            ..Self::new(key, String::new(), Surface::Tool)
-        }
+        Self::with(key, EntryBody::Card { header, body }, Surface::Tool)
     }
 
     pub(crate) fn request_entry(row: RequestRow) -> Self {
         let key = EntryKey::Request(row.sequence);
         Self {
             timing: row.timing,
-            body: EntryBody::Request {
-                text: row.metadata().join(" · "),
-                row,
-            },
-            ..Self::new(key, String::new(), Surface::Tool)
+            ..Self::with(key, EntryBody::Request(row), Surface::Tool)
         }
     }
 }
 
-/// A titled entry's whole text: its title's line, then any body.
-fn titled_text(title: &Title, body: &str) -> String {
-    let mut plain = title.line();
-    if !body.is_empty() {
-        plain.push('\n');
-        plain.push_str(body);
-    }
-    plain
-}
 #[derive(Clone, Copy)]
 pub struct EntryView<'a> {
     pub agent: &'a AgentId,
@@ -534,17 +506,57 @@ pub struct EntryView<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::tool_view::Run;
+    pub(crate) use super::projection::AgentLifecycle;
     use super::*;
     use crate::tui::{model::OutputStore, tool_view::tests::view};
     use skyhook_display::identity::SessionId;
+    use skyhook_display::job::{JobEnvelope, JobRole, JobSpec, JobState};
     use skyhook_display::provider::protocol::{Binding, Provenance, Replay, ReplayFormat, Scope};
+
+    pub(super) fn job(id: u64, role: JobRole, state: JobState) -> JobEnvelope {
+        JobEnvelope {
+            id: JobId::new(id).unwrap(),
+            agent: root(1),
+            spec: JobSpec {
+                parent: None,
+                origin: None,
+                tool: if role == JobRole::Tool {
+                    "exec"
+                } else {
+                    role.as_str()
+                }
+                .into(),
+                role,
+                name: None,
+                arguments: serde_json::json!({}),
+                output_schema: None,
+                accepts_input: false,
+                background: false,
+                location: skyhook_tools::target::ExecutionLocation::root("/work".into()),
+            }
+            .into(),
+            invocation: Default::default(),
+            timing: Default::default(),
+            state,
+            images: Vec::new(),
+            outcome: None,
+            diagnostic: None,
+            resumable: false,
+            moved: None,
+        }
+    }
 
     /// Install a job view of `fields` as `job`'s output through the store's refresh path.
     pub(super) fn loaded(outputs: &mut OutputStore, job: JobId, fields: serde_json::Value) {
         let attempt = outputs.begin(job).unwrap();
-        outputs.complete(attempt, Ok((view(fields), Vec::new())));
+        let read = skyhook_display::Inspected {
+            view: view(fields),
+            files: Vec::new(),
+            next_byte: None,
+        };
+        outputs.complete(attempt, Ok(read));
     }
 
     pub(super) fn header_text(runs: &[Run]) -> String {

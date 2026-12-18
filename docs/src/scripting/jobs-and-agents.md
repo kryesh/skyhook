@@ -5,22 +5,31 @@
 Child agents retain their conversation for follow-up work. Send instructions with
 `control({job: id, send: instructions})`, directly or as `tool.control(...)` in a script; the call
 completes, without a result, once the input is accepted. A running child receives the input at its next model-request boundary,
-without interrupting its current request or tools. Children do not need `receive()` for these
-updates.
+without interrupting its current request or tools. If an interruption comes first, the child
+receives the queued instructions once when it resumes, after its original task. Until they enter
+the conversation, they survive only in the open session. Children do not need `receive()` for
+these updates.
 
-A retained child whose job is `completed`, `failed`, `interrupted`, or `cancelled` resumes under
-the same job and agent identity, including after a session restart. New instructions are appended
-to its existing conversation. A cancelled child is not restarted when the session continues or is
-reopened, only when it is sent input. Cancelled non-agent jobs cannot be resumed.
-`jobs({job})` then exposes the latest run's saved result, not an archive of earlier results;
-the child conversation and messages already delivered to the parent remain intact. A final reply
-whose completion the parent had yet to receive when the child resumed, as when input races that
-reply, arrives as a message event instead, unless a script already received it as the call's
-result.
+A retained child whose job is `completed`, `failed`, `interrupted`, or `cancelled` resumes under the
+same job and agent identity, including after a session restart. New instructions are appended to its
+existing conversation. A cancelled child is not restarted when the session continues or is reopened,
+only when it is sent input, and neither is anything beneath a child a script launched that the
+continue leaves ended. A script waits on the foreground children it launched; a child launched with
+`bg: true` reports to the agent that ran the script, as any background job does. Once its script has
+ended, a foreground child is restarted by nothing and reports nothing to that agent: an
+interrupt, a close or a reopen ends it, and the children it waited on are cancelled; so does the
+next continue if an interrupt held it while its script still ran. Input to it, an answer to its
+question included, restarts it for that agent, which then hears from it; `jobs({all: true})` lists
+it. While its script still runs, a continue restarts it only if it was interrupted: the script
+reads any other end at once. Cancelled non-agent jobs cannot be resumed. `jobs({job})` then exposes
+the latest run's saved result, not an archive of earlier results; the child conversation and
+messages already delivered to the parent remain intact. A final reply whose completion the parent
+had yet to receive when the child resumed, as when input races that reply, arrives as a message
+event instead, unless a script already received it as the call's result.
 
-After a session interruption, retry resumes every retained failed/interrupted child without
-selecting them individually. A child-only retry leaves a parent waiting on work untouched and
-does not add a root model request. Retrying without an instruction continues the same history
+After a session interruption, retry resumes every retained failed/interrupted child, as above,
+without selecting them individually. A child-only retry leaves a parent waiting on work untouched
+and does not add a root model request. Retrying without an instruction continues the same history
 without adding a synthetic message.
 
 A child whose turn fails on its model provider fails its job with only the failure's class, such
@@ -40,8 +49,9 @@ reply in `.result.reply`; earlier replies are not concatenated into it. A foregr
 earlier visible replies are not message events: its result saves them in `messages`, oldest
 first, each `{text, at}` with `at` the RFC 3339 UTC time it was made. Like any large result, a
 long `messages` is shortened in the call's view and listed in `presentation.truncated`; read the
-rest with `jobs({job, field: "/result/messages", start, unit: "elements"})`. Replies a session restart cuts off
-from a call whose child still ran arrive as message events. `messages` is absent when there are
+rest with `jobs({job, field: "/result/messages", start, unit: "elements"})`. Replies a session
+restart cuts off from a call whose child still ran arrive as message events, unless a script
+made the call. `messages` is absent when there are
 none. The parent cannot make another model request until its foreground calls return.
 
 When a child asks, the model's own foreground call blocked on it moves to the background, so the
@@ -89,8 +99,13 @@ headers in the waiting job's `questions` output. A lone question also takes its 
 under its header. An answer to a question taking one answer is a string (a suggestion label or
 free-form text), or `{"answer": "selected label", "comment": "user text"}`. An answer to a
 question with `multiple: true` is a list of labels and free-form text, or
-`{"answers": [...], "comment": "user text"}`. An answer of another shape is refused, and nothing
-of that reply is delivered. A single question returns its answer directly; a merged batch keeps
+`{"answers": [...], "comment": "user text"}`. A reply to a merged batch must name at least
+one pending header. An unknown key fails the whole `control` call, even if other keys match.
+As with a malformed answer, nothing is delivered and all questions stay pending. While a
+child has questions pending, what its parent sends answers them or is refused; it never reaches
+the child as a message. A background question still pending when the session is interrupted is
+asked again once the child is continued or sent input; the interrupt cancels a foreground one
+with the turn that asked it. A single question returns its answer directly; a merged batch keeps
 each answer under its header.
 Root-agent questions go to the host interface instead of a parent agent.
 `ask` also accepts optional `bg` (boolean, default `false`). With `bg: true`, the call returns
@@ -107,11 +122,13 @@ child a leaf. The value must be less than the caller's own available depth; once
 `agent` is omitted from both model tools and script bindings. Its optional `workspace` accepts relative or
 absolute directories for both local and remote children. Relative overrides resolve against the
 workspace selected by the target rules. Children receive a fresh conversation, shared session
-instructions and host-owned skills, and their parent's active model, including model switches and
-restored session selections. An explicit child `model` overrides the inherited model, and `mode`
-runs the child in a mode in place of the caller's capabilities. Both take only entries configured
-with a `hint`, and `mode` only
-those granting nothing the caller lacks; an input with nothing to offer is absent.
+instructions and host-owned skills, and their parent's active model and mode. Omitting `mode`
+inherits the caller's mode instructions and permissions, even for a mode with no hint. An explicit
+`model` or `mode` overrides the corresponding choice. `model` takes only the models
+the caller's [delegation](../configuration/delegations.md) offers, each with its hint, and none
+in a session on a model alone; a child is offered what its caller is. `mode` takes only modes
+configured with a `hint` granting nothing the caller lacks; an input with nothing to offer is
+absent.
 This applies equally to local children, remote children, and deeper descendants. Agents on
 the same target share files; a workspace override creates no filesystem isolation. Children must
 finish or cancel all owned jobs and descendants before their agent job completes. Only root agents
@@ -137,9 +154,10 @@ Unanswered questions do not expire. Send answers to the stable child-agent job I
 Cancellation cascades through descendant jobs and agents and terminates managed command process
 groups locally and remotely. It is a request: use `jobs({job})` to confirm termination. Deliberately
 detached processes and unreachable remote hosts limit cleanup. Command timeouts are optional;
-omission or null means no deadline. Explicit timeouts of 1–3600 seconds terminate execution,
-retaining captured output. A nonzero command exit is a normal result; see
-[tool result shapes](../reference/job-output.md#tool-result-shapes) for process payloads.
+omission or null means no deadline. An explicit timeout is a positive whole number of seconds.
+When it expires, execution stops and captured output is retained. A nonzero command exit is a
+normal result; see [tool result shapes](../reference/job-output.md#tool-result-shapes) for process
+payloads.
 
 ## Job names
 
@@ -167,8 +185,9 @@ agent indefinitely:
   background job of the agent finishing or asking, or input for the agent (your queued message,
   or a parent's follow-up to a child). An event that arrives sooner waits until then; a call
   that ends first returns its result as usual. A child's progress reply is not an event here.
-- After 3 minutes the calls move anyway, except a child agent's, which reports through its own
-  replies and questions.
+- Once they have run 3 minutes, counted from when the last of them started (a call waiting for
+  its approval has not), the calls move anyway, except a child agent's, which reports through its
+  own replies and questions.
 
 Every still-running foreground call of the response moves together. Each returns its job ID in
 state `running` with a notice saying why it moved; the job then behaves exactly like one launched

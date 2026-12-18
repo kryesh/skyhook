@@ -1,0 +1,5 @@
+/* Spans: what holds them may set --spans-mono, the size a mono run takes there. */
+.spans-mono { font-family: var(--sk-font-mono); font-size: var(--spans-mono, var(--sk-text-code)); }
+.spans-strong { font-weight: 600; }
+.spans-wide { display: var(--sk-wide); }
+.spans-link { position: relative; z-index: 1; color: var(--sk-link); text-decoration: underline; }

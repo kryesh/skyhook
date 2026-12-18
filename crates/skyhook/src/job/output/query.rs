@@ -229,7 +229,12 @@ mod tests {
     #[test]
     fn match_pages_count_their_framing() {
         let items: Vec<_> = (0..3000).collect();
-        let page = run(&json!(items), "$[*]", 0, super::super::args::MAX_LIMIT);
+        let page = run(
+            &json!(items),
+            "$[*]",
+            0,
+            skyhook_display::job::output::MAX_LIMIT,
+        );
         assert!(json_bytes(&page.matches) <= Accounting::Page.budget());
         assert_eq!(page.next_start, Some(page.matches.len() + 1));
     }

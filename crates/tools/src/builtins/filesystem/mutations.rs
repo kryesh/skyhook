@@ -1,26 +1,32 @@
 //! Atomic writes, exact replacements, and removals.
-use crate::diagnostic::PartialContext;
-use crate::output::ProducedOutput;
-use crate::spec::SOURCE_ARGUMENT;
-use crate::spec::TargetTool;
-use crate::{
-    error::{AdmissionError, CallError},
-    spec::{Call, ended},
-};
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use skyhook_base::{
+    failure::{Effects, Operation, Subject},
+    limits::MODEL_CONTENT_BYTES,
+    path::TargetPath,
+};
+use skyhook_worker::op::{self, PathKind, RemoveKind};
 
-use crate::path::{PathAccess, PathArgument};
-use skyhook_base::limits::MODEL_CONTENT_BYTES;
-use skyhook_worker::{
-    op,
-    op::{PathKind, RemoveKind},
+use crate::{
+    diagnostic::PartialContext,
+    error::{AdmissionError, CallError},
+    output::ProducedOutput,
+    path::{PathAccess, PathArgument},
+    spec::{Call, SOURCE_ARGUMENT, TargetTool, ended},
+    target::TargetedPath,
 };
 
 /// Atomically create or replace a file.
 pub struct WriteFile;
+
+impl WriteFile {
+    /// A caller that cannot read can only supply an inline write.
+    pub fn content_only(schema: &mut serde_json::Value, description: &mut String) {
+        *schema = crate::schema::input_schema_for::<Inline>();
+        *description = "Atomically create or replace a workspace file with UTF-8 `content`".into();
+    }
+}
 
 impl TargetTool for WriteFile {
     const NAME: &'static str = "write";
@@ -34,27 +40,43 @@ impl TargetTool for WriteFile {
     }
 
     fn admit(input: WriteArgs) -> Result<Write, AdmissionError> {
-        input.admit()
+        let path = input.path;
+        match (input.content, input.source) {
+            (Some(content), None) if content.len() > MODEL_CONTENT_BYTES => {
+                let message =
+                    crate::diagnostic::write_too_large(content.len(), MODEL_CONTENT_BYTES);
+                Err(AdmissionError::failed(message).context(unchanged(Operation::Validate, &path)))
+            }
+            (Some(content), None) => Ok(Write::Content(Inline { path, content })),
+            (None, Some(source)) => Ok(Write::Copy { path, source }),
+            _ => Err(
+                AdmissionError::invalid_arguments("supply exactly one of content or source")
+                    .context(unchanged(Operation::Validate, &path)),
+            ),
+        }
     }
 
     fn paths(write: &mut Write) -> Vec<PathArgument<'_>> {
+        let (Write::Content(Inline { path, .. }) | Write::Copy { path, .. }) = write;
         vec![PathArgument::new(
-            &mut write.path,
+            path,
             PathAccess::Write,
             PathKind::Writable,
         )]
     }
 
     fn op(write: &mut Write, call: &Call) -> Result<op::Write, CallError> {
-        let content = match &mut write.data {
-            WriteData::Content(content) => op::Content::Inline(std::mem::take(content).into()),
-            WriteData::Source(_) => call.source()?.content()?,
+        let (path, content) = match write {
+            Write::Content(Inline { path, content }) => {
+                (path, op::Content::Inline(std::mem::take(content).into()))
+            }
+            Write::Copy { path, .. } => (path, call.source()?.content()?),
         };
-        let path = write.path.clone();
         Ok(op::Write {
-            path,
+            path: path.clone(),
             content,
             mode: None,
+            expected: None,
         })
     }
 
@@ -166,63 +188,44 @@ impl TargetTool for RemoveEntry {
     }
 }
 
-fn unchanged(operation: Operation, path: &op::TargetPath) -> PartialContext {
+fn unchanged(operation: Operation, path: &TargetPath) -> PartialContext {
     PartialContext::new(operation, Subject::path(path)).effects(Effects::Unchanged)
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteArgs {
-    path: op::TargetPath,
+    path: TargetPath,
     /// Complete replacement file contents
     content: Option<String>,
-    source: Option<crate::target::TargetedPath>,
+    source: Option<TargetedPath>,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Inline {
+    path: TargetPath,
+    /// Complete replacement file contents
+    content: String,
 }
 
 /// A write admitted with exactly one of content or a source.
-pub struct Write {
-    path: op::TargetPath,
-    data: WriteData,
-}
-
-enum WriteData {
-    Content(String),
+pub enum Write {
+    Content(Inline),
     /// The executor loads the source's bytes into the call's context.
-    Source(crate::target::TargetedPath),
+    Copy {
+        path: TargetPath,
+        source: TargetedPath,
+    },
 }
 
 impl Write {
     /// The file whose bytes the write copies, when it names one.
-    pub fn source(&self) -> Option<&crate::target::TargetedPath> {
-        match &self.data {
-            WriteData::Source(source) => Some(source),
-            WriteData::Content(_) => None,
+    pub fn source(&self) -> Option<&TargetedPath> {
+        match self {
+            Write::Copy { source, .. } => Some(source),
+            Write::Content(_) => None,
         }
-    }
-}
-
-impl WriteArgs {
-    fn admit(self) -> Result<Write, AdmissionError> {
-        let data = match (self.content, self.source) {
-            (Some(content), None) if content.len() > MODEL_CONTENT_BYTES => {
-                let message =
-                    crate::diagnostic::write_too_large(content.len(), MODEL_CONTENT_BYTES);
-                return Err(AdmissionError::failed(message)
-                    .context(unchanged(Operation::Validate, &self.path)));
-            }
-            (Some(content), None) => WriteData::Content(content),
-            (None, Some(source)) => WriteData::Source(source),
-            _ => {
-                return Err(AdmissionError::invalid_arguments(
-                    "supply exactly one of content or source",
-                )
-                .context(unchanged(Operation::Validate, &self.path)));
-            }
-        };
-        Ok(Write {
-            path: self.path,
-            data,
-        })
     }
 }
 
@@ -246,7 +249,7 @@ mod tests {
     use super::*;
     use crate::diagnostic::Cause;
     use crate::spec::tests::Workspace;
-    use skyhook_worker::op::IoKind;
+    use skyhook_base::failure::{IoKind, OsError};
 
     #[tokio::test]
     async fn replacement_mismatch_reports_counts_and_lines_not_source_text() {
@@ -256,7 +259,7 @@ mod tests {
         fs::write(&path, original).await.unwrap();
         let arguments = json!({"path":"mismatch.txt", "old":"private-search",
             "new":"private-replacement", "count":2});
-        let error = workspace.run("replace", arguments).await.unwrap_err();
+        let error = workspace.run::<ReplaceText>(arguments).await.unwrap_err();
         let diagnostic = error.diagnostic();
         assert_eq!(diagnostic.context.effects, Effects::Unchanged);
         assert_eq!(
@@ -270,18 +273,13 @@ mod tests {
     async fn mutation_preflight_validates_limits_before_resolving_paths() {
         let workspace = Workspace::new();
         let oversized = "z".repeat(MODEL_CONTENT_BYTES + 1);
-        for (tool, arguments) in [
-            ("write", json!({"path":"missing/file", "content":oversized})),
-            (
-                "replace",
-                json!({"path":"missing/file", "old":"x", "new":oversized}),
-            ),
+        let write = json!({"path":"missing/file", "content":oversized});
+        let replace = json!({"path":"missing/file", "old":"x", "new":oversized});
+        for result in [
+            workspace.run::<WriteFile>(write).await,
+            workspace.run::<ReplaceText>(replace).await,
         ] {
-            let diagnostic = workspace
-                .run(tool, arguments)
-                .await
-                .unwrap_err()
-                .diagnostic();
+            let diagnostic = result.unwrap_err().diagnostic();
             assert_eq!(diagnostic.context.subject, Subject::path("missing/file"));
             assert_matches!(&diagnostic.cause,
                 Cause::InvalidArguments(text) | Cause::Message(text) if text.contains("limit"),
@@ -299,7 +297,7 @@ mod tests {
         let root = workspace.path();
         let write = async |path: &str, content: &str| {
             let arguments = json!({"path": path, "content": content});
-            workspace.run("write", arguments).await
+            workspace.run::<WriteFile>(arguments).await
         };
         fs::write(root.join("file"), "unchanged").await.unwrap();
         let absolute = root.join("absolute/nested/file.txt");
@@ -336,17 +334,19 @@ mod tests {
         );
     }
 
+    /// A removal of one entry that fails leaves it as it was.
     #[tokio::test]
     async fn remove_requires_recursion_and_refuses_the_workspace_root() {
         let workspace = Workspace::new();
-        let remove = async |arguments| workspace.run("remove", arguments).await;
+        let remove = async |arguments| workspace.run::<RemoveEntry>(arguments).await;
         let root = workspace.path();
         fs::create_dir(root.join("directory")).await.unwrap();
         fs::write(root.join("directory/file"), "data")
             .await
             .unwrap();
         let error = remove(json!({"path":"directory"})).await.unwrap_err();
-        let Cause::Io(op::OsError {
+        assert_eq!(error.diagnostic().context.effects, Effects::Unchanged);
+        let Cause::Io(OsError {
             kind: IoKind::DirectoryNotEmpty,
             detail: Some(detail),
             ..
@@ -359,6 +359,19 @@ mod tests {
             .await
             .unwrap();
         assert!(!fs::try_exists(root.join("directory")).await.unwrap());
+        // A directory's mode keeps its file from all but root, whose removal succeeds and
+        // pins nothing here.
+        let kept = root.join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::write(kept.join("file"), "kept").unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode;
+        std::fs::set_permissions(&kept, mode(0o500)).unwrap();
+        let removed = remove(json!({"path":"kept/file"})).await;
+        std::fs::set_permissions(&kept, mode(0o700)).unwrap();
+        if let Err(error) = removed {
+            assert_eq!(error.diagnostic().context.effects, Effects::Unchanged);
+            assert!(kept.join("file").exists());
+        }
         std::fs::write(root.join("target"), "safe").unwrap();
         std::os::unix::fs::symlink("target", root.join("link")).unwrap();
         let result = remove(json!({"path":"link"})).await.unwrap();

@@ -19,22 +19,29 @@
 //! carries the display protocol's [messages](messages). A client may run several
 //! terminals on one key; the server tells their connections apart by the terminal.
 //!
+//! A command line may instead [attach](attach) to the server a daemon of its user on its
+//! computer serves, by the daemon's key: one display connection, which roots nothing.
+//!
 //! What asks a process to [stop](stop) is here too: the server, the daemon and the
 //! command line keep one rule for it, and the shim, which links none of this, stops on
 //! no signal of its own.
 
+#[cfg(unix)]
+pub mod attach;
 mod connector;
 mod control;
 mod dial;
+pub mod download;
 mod endpoint;
 mod handshake;
 mod identity;
+mod sampler;
 mod socket;
 pub mod stop;
 mod tether;
 
 pub use connector::{Admission, Connector, State, admit};
-pub use control::{CHALLENGE, Control, Tickets, Unopened, Unredeemed};
+pub use control::{CHALLENGE, Control, Parting, Reports, SAMPLE, Tickets, Unopened, Unredeemed};
 pub use dial::{Dial, Tungstenite, WebSocket};
 pub use endpoint::{Endpoint, InvalidServerUrl, Purpose, Role, ServerUrl, Version};
 pub use handshake::{Presented, Proven, Refusal, Unadmitted, challenge};
@@ -42,10 +49,11 @@ pub use identity::{Identity, InvalidKey, KeyError, PublicKey};
 pub use socket::{Heard, Messages, Sent, Socket, messages};
 pub use tether::{Offer, Peer, Terminal, Tether, Tethered, Untethered};
 
-/// The version of this crate's own messages: a handshake's verdict, what a server asks
-/// on a control connection, and how a stream names its ticket. It changes with every
-/// breaking change to them, and a peer of another is refused as out of date.
-pub const VERSION: u32 = 1;
+/// The version of this crate's own messages: the handshake, what a server asks
+/// on a control connection, how a stream names its ticket, and what a client's display
+/// connection offers. It changes with every breaking change to them, and a peer of
+/// another is refused as out of date.
+pub const VERSION: u32 = 2;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -189,7 +197,7 @@ pub(crate) mod tests {
             socket: S,
             endpoint: &Endpoint<'_>,
         ) -> Result<(PublicKey, S), Unadmitted> {
-            let proven = challenge(socket, endpoint).await?;
+            let proven = challenge(socket, endpoint.purpose, Some(endpoint.server)).await?;
             let Presented { key, version, .. } = proven.presented;
             let standing = self.0.lock().unwrap().get(&key).copied();
             let refusal = match (standing, proven.presented.token.as_deref()) {
@@ -205,7 +213,7 @@ pub(crate) mod tests {
             let server = endpoint.version();
             match refusal.or((version != server).then_some(Refusal::Version { server })) {
                 Some(refusal) => Err(proven.refuse(refusal).await),
-                None => Ok((key, proven.admit(key.to_string()).await?)),
+                None => Ok((key, proven.admit(key.to_string().parse().unwrap()).await?)),
             }
         }
     }

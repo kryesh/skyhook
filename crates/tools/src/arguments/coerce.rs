@@ -3,22 +3,41 @@
 //! requires are tried, and a repair is kept only if the result validates.
 use crate::schema::navigate::{MAX_DEPTH, Node, Resolver, accepts, declared_types, value_type};
 use jsonschema::{JsonType, JsonTypeSet, Validator};
+use serde::de::{self, Deserialize, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
 /// 2^53: larger floats cannot be converted to integers exactly.
 const MAX_EXACT_FLOAT_INTEGER: f64 = 9_007_199_254_740_992.0;
 
-/// Repair `arguments` in place when that makes them valid against `schema`,
-/// whose compiled form is `validator`.
-pub(crate) fn coerce_arguments(schema: &Value, validator: &Validator, arguments: &mut Value) {
-    // JSON Schema accepts `3.0` as an integer but typed tools do not, so
-    // valid arguments still get integral floats normalized, and nothing else.
-    let integral_only = validator.is_valid(arguments);
-    let mut repaired = arguments.clone();
-    Walk::new(schema, integral_only).coerce_root(&mut repaired);
-    if validator.is_valid(&repaired) {
-        *arguments = repaired;
+/// Try a repair without losing the original failure. JSON Schema accepts `3.0`
+/// as an integer but typed tools do not. Only those numbers can need repair in
+/// valid arguments; otherwise there is nothing to copy, walk or validate again.
+pub(super) fn repair(
+    schema: &Value,
+    validator: &Validator,
+    arguments: &Value,
+    valid: bool,
+) -> Option<Value> {
+    if valid && !has_integral_float(arguments) {
+        return None;
     }
+    let mut repaired = arguments.clone();
+    Walk::new(schema, valid).coerce_root(&mut repaired);
+    validator.is_valid(&repaired).then_some(repaired)
+}
+
+fn has_integral_float(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => object.values().any(has_integral_float),
+        Value::Array(items) => items.iter().any(has_integral_float),
+        Value::Number(number) if number.is_f64() => integer(number).is_some(),
+        _ => false,
+    }
+}
+
+fn integer(number: &Number) -> Option<i64> {
+    let float = number.as_f64()?;
+    (float.fract() == 0.0 && float.abs() < MAX_EXACT_FLOAT_INTEGER).then_some(float as i64)
 }
 
 struct Walk<'a> {
@@ -36,11 +55,6 @@ impl<'a> Walk<'a> {
 
     fn coerce_root(&self, value: &mut Value) {
         self.coerce(self.resolver.root(), value, 0);
-    }
-
-    /// Spend one step of the budget; false once it or the depth is exhausted.
-    fn spend(&self, depth: usize) -> bool {
-        depth <= MAX_DEPTH && self.resolver.spend()
     }
 
     /// Convert `value` only when the schema's declared types reject it, then
@@ -67,7 +81,7 @@ impl<'a> Walk<'a> {
     /// Follow `$ref`s within the nearest `$id` resource (or the named one),
     /// spending one step per node.
     fn resolve(&self, node: Node<'a>, depth: usize) -> Option<Node<'a>> {
-        if !self.spend(depth) {
+        if depth > MAX_DEPTH || !self.resolver.spend() {
             return None;
         }
         self.resolver.resolve(node)
@@ -81,87 +95,59 @@ impl<'a> Walk<'a> {
         if let Some(kinds) = declared_types(schema) {
             return Some(kinds);
         }
-        let mut kinds = JsonTypeSet::empty();
-        let values = schema.get("const").into_iter().chain(
-            schema
-                .get("enum")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten(),
-        );
-        let mut constrained = false;
-        for value in values {
-            kinds = kinds.insert(value_type(value));
-            constrained = true;
+        let values = schema
+            .get("const")
+            .into_iter()
+            .chain(schema["enum"].as_array().into_iter().flatten());
+        let mut kinds = values
+            .map(value_type)
+            .fold(JsonTypeSet::empty(), JsonTypeSet::insert);
+        if kinds.is_empty() {
+            // Any untyped alternative accepts every value.
+            for branch in node.branches(["anyOf", "oneOf"]) {
+                kinds = kinds.union(self.kinds(branch, depth + 1)?);
+            }
         }
-        if constrained {
-            return Some(kinds);
-        }
-        if !has_union(schema) {
-            return None;
-        }
-        // Any untyped alternative accepts every value.
-        for branch in branches(node) {
-            kinds = kinds.union(self.kinds(branch, depth + 1)?);
-        }
-        Some(kinds)
+        (!kinds.is_empty()).then_some(kinds)
     }
 
     fn descend(&self, node: Node<'a>, value: &mut Value, depth: usize) {
         let Some(node) = self.resolve(node, depth) else {
             return;
         };
-        let schema = node.schema;
-        let child = |schema| node.child(schema);
         match value {
             Value::Object(object) => {
-                let properties = schema.get("properties").and_then(Value::as_object);
-                let additional = schema
+                let additional = node
+                    .schema
                     .get("additionalProperties")
-                    .filter(|value| value.is_object());
-                for (key, property) in object.iter_mut() {
-                    if let Some(schema) = properties
-                        .and_then(|properties| properties.get(key))
-                        .or(additional)
-                    {
-                        self.coerce(child(schema), property, depth + 1);
+                    .filter(|schema| schema.is_object())
+                    .map(|schema| node.child(schema));
+                for (key, property) in object {
+                    if let Some(schema) = node.property(key).or(additional) {
+                        self.coerce(schema, property, depth + 1);
                     }
                 }
-                for all in schema
-                    .get("allOf")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    self.descend(child(all), value, depth + 1);
+                for all in node.branches(["allOf"]) {
+                    self.descend(all, value, depth + 1);
                 }
             }
             Value::Array(items) => {
-                match schema.get("prefixItems").or_else(|| schema.get("items")) {
-                    Some(Value::Array(tuple)) => {
-                        for (item, schema) in items.iter_mut().zip(tuple) {
-                            self.coerce(child(schema), item, depth + 1);
-                        }
-                    }
-                    Some(schema @ Value::Object(_)) => {
-                        for item in items {
-                            self.coerce(child(schema), item, depth + 1);
-                        }
-                    }
-                    _ => {}
+                for (index, item) in items.iter_mut().enumerate() {
+                    let Some(schema) = node.item(index) else {
+                        break;
+                    };
+                    self.coerce(schema, item, depth + 1);
                 }
             }
             _ => {}
         }
         // Refine through the first alternative that accepts the value and
         // whose discriminators (`const`/`enum` properties) it does not contradict.
-        if has_union(schema)
-            && let Some(branch) = branches(node).into_iter().find(|branch| {
-                self.kinds(*branch, depth + 1)
-                    .is_none_or(|kinds| accepts(kinds, value))
-                    && !self.contradicts(*branch, value, depth + 1)
-            })
-        {
+        if let Some(branch) = node.branches(["anyOf", "oneOf"]).find(|branch| {
+            self.kinds(*branch, depth + 1)
+                .is_none_or(|kinds| accepts(kinds, value))
+                && !self.contradicts(*branch, value, depth + 1)
+        }) {
             self.descend(branch, value, depth + 1);
         }
     }
@@ -194,22 +180,6 @@ impl<'a> Walk<'a> {
     }
 }
 
-fn has_union(schema: &Value) -> bool {
-    ["anyOf", "oneOf"]
-        .iter()
-        .any(|key| schema.get(*key).is_some_and(Value::is_array))
-}
-
-/// The `anyOf`/`oneOf` alternatives of a node with a union.
-fn branches(node: Node<'_>) -> Vec<Node<'_>> {
-    ["anyOf", "oneOf"]
-        .iter()
-        .filter_map(|key| node.schema.get(*key)?.as_array())
-        .flatten()
-        .map(|schema| node.child(schema))
-        .collect()
-}
-
 fn convert(value: &Value, kind: JsonType) -> Option<Value> {
     match (value, kind) {
         (Value::String(text), JsonType::Integer) => {
@@ -223,25 +193,15 @@ fn convert(value: &Value, kind: JsonType) -> Option<Value> {
             let number: Number = serde_json::from_str(text.trim()).ok()?;
             Some(Value::Number(number))
         }
-        (Value::Number(number), JsonType::Integer) => {
-            let float = number.as_f64()?;
-            (float.fract() == 0.0 && float.abs() < MAX_EXACT_FLOAT_INTEGER)
-                .then(|| Value::from(float as i64))
-        }
+        (Value::Number(number), JsonType::Integer) => integer(number).map(Value::from),
         (Value::String(text), JsonType::Boolean) => match text.trim() {
             "true" => Some(Value::Bool(true)),
             "false" => Some(Value::Bool(false)),
             _ => None,
         },
         (Value::String(text), JsonType::Null) => (text.trim() == "null").then_some(Value::Null),
-        (Value::String(text), JsonType::Object) => {
-            serde_json::from_str::<Map<String, Value>>(text.trim())
-                .ok()
-                .map(Value::Object)
-        }
-        (Value::String(text), JsonType::Array) => serde_json::from_str::<Vec<Value>>(text.trim())
-            .ok()
-            .map(Value::Array),
+        (Value::String(text), JsonType::Object) => container(text, '{'),
+        (Value::String(text), JsonType::Array) => container(text, '['),
         // Only integers: a float's spelling (`1.10` → `1.1`) is not preserved.
         (Value::Number(number), JsonType::String) if number.is_i64() || number.is_u64() => {
             Some(Value::String(number.to_string()))
@@ -251,67 +211,152 @@ fn convert(value: &Value, kind: JsonType) -> Option<Value> {
     }
 }
 
+fn container(text: &str, opening: char) -> Option<Value> {
+    let text = text.trim();
+    if !text.starts_with(opening) {
+        return None;
+    }
+    let Unique(value) = serde_json::from_str(text).ok()?;
+    Some(value)
+}
+
+/// Decode like `Value`, but never let a later member replace an earlier one,
+/// even in an object nested inside an array. A failed conversion is a non-repair.
+struct Unique(Value);
+
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueVisitor).map(Self)
+    }
+}
+
+struct UniqueVisitor;
+
+impl<'de> Visitor<'de> for UniqueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON with unique object keys")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut object: A) -> Result<Value, A::Error> {
+        let mut values = Map::new();
+        while let Some((key, Unique(value))) = object.next_entry()? {
+            if values.insert(key, value).is_some() {
+                return Err(de::Error::custom("duplicate object key"));
+            }
+        }
+        Ok(Value::Object(values))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut array: A) -> Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(Unique(value)) = array.next_element()? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arguments::{Author, admit_arguments, argument_validator};
     use serde_json::json;
 
-    fn coerced(schema: Value, mut arguments: Value) -> Value {
-        let validator = jsonschema::validator_for(&schema).unwrap();
-        coerce_arguments(&schema, &validator, &mut arguments);
-        arguments
+    fn coerced(schema: Value, arguments: Value) -> Value {
+        let validator = argument_validator(&schema).unwrap();
+        Value::Object(admit_arguments(&schema, &validator, Author::Model, arguments).unwrap())
     }
 
     #[test]
-    fn stringified_scalars_become_declared_types() {
-        let schema = json!({"type":"object", "properties":{
-            "timeout":{"type":"integer"}, "ratio":{"type":"number"}, "bg":{"type":"boolean"},
-            "limit":{"type":["integer","null"]}, "name":{"type":"string"},
-            "count":{"type":"integer"}, "either":{"type":["integer","number"]}
-        }});
-        let arguments = json!({"timeout":"30", "ratio":"0.5", "bg":"true", "limit":"null",
-            "name":42, "count":3.0});
-        assert_eq!(
-            coerced(schema.clone(), arguments),
-            json!({"timeout":30, "ratio":0.5, "bg":true, "limit":null, "name":"42", "count":3})
-        );
-        // Valid as JSON Schema, but typed tools reject `3.0` for an integer.
-        // Only that is normalized; other valid values are untouched.
-        assert_eq!(
-            coerced(
-                schema,
-                json!({"count":3.0, "ratio":2.0, "name":"5", "either":4.0})
+    fn only_models_get_lossless_atomic_repairs() {
+        let cases = [
+            ("integer", json!("30"), Some(json!(30))),
+            (
+                "integer",
+                json!(u64::MAX.to_string()),
+                Some(json!(u64::MAX)),
             ),
-            json!({"count":3, "ratio":2.0, "name":"5", "either":4.0})
-        );
-    }
-
-    #[test]
-    fn valid_lossy_and_unrepairable_arguments_are_left_alone() {
-        let schema = json!({"type":"object", "properties":{
-            "n":{"type":"integer"}, "s":{"type":"string"}, "b":{"type":"boolean"},
-            "either":{"type":["string","integer"]}, "big":{"type":"string"}
-        }});
-        // "1.5" cannot become an integer losslessly, and floats have no
-        // preserved spelling, so the whole repair is discarded.
-        for arguments in [
-            json!({"n":"1.5", "s":"30", "b":"true", "either":"7", "extra":"1"}),
-            json!({"big":1e20, "b":"true"}),
-            json!({"big":1.10, "b":"true"}),
-            json!({"b":"yes"}),
-            json!({"n":3.5}),
-        ] {
-            assert_eq!(coerced(schema.clone(), arguments.clone()), arguments);
+            ("integer", json!(3.0), Some(json!(3))),
+            ("integer", json!("1.5"), None),
+            ("integer", json!(3.5), None),
+            ("number", json!("0.5"), Some(json!(0.5))),
+            ("number", json!(2.0), Some(json!(2.0))),
+            ("boolean", json!("true"), Some(json!(true))),
+            ("boolean", json!("yes"), None),
+            ("null", json!("null"), Some(Value::Null)),
+            ("string", json!(42), Some(json!("42"))),
+            ("string", json!(false), Some(json!("false"))),
+            ("string", json!(1.10), None),
+            ("string", json!(1e20), None),
+            ("object", json!(r#"{"a":1,"a":2}"#), None),
+            ("array", json!(r#"[{"a":1,"\u0061":2}]"#), None),
+            ("object", json!(r#"{"a":[{"x":true,"x":true}]}"#), None),
+            (
+                "array",
+                json!(r#"[{"x":1},{"x":18446744073709551615}]"#),
+                Some(json!([{"x":1},{"x":u64::MAX}])),
+            ),
+        ];
+        for (kind, value, expected) in cases {
+            let schema = json!({"type":"object", "properties":{
+                "items":{"type":"array", "prefixItems":[{"type":"boolean"}], "items":{"type":kind}},
+                "either":{"type":["integer","number"]}
+            }});
+            let validator = argument_validator(&schema).unwrap();
+            for flag in [json!(true), json!("true"), json!("yes")] {
+                let arguments = json!({"items":[flag, value], "either":4.0});
+                let admit = |author, input| {
+                    admit_arguments(&schema, &validator, author, input).map(Value::Object)
+                };
+                let strict = admit(Author::Program, arguments.clone());
+                assert_eq!(strict.is_ok(), validator.is_valid(&arguments));
+                if let Ok(strict) = &strict {
+                    assert_eq!(strict, &arguments);
+                }
+                let model = admit(Author::Model, arguments.clone());
+                if let Some(expected) = &expected
+                    && flag != "yes"
+                {
+                    let repaired = model.unwrap();
+                    assert_eq!(repaired, json!({"items":[true, expected], "either":4.0}));
+                    assert_eq!(admit(Author::Program, repaired.clone()).unwrap(), repaired);
+                    assert_eq!(admit(Author::Model, repaired.clone()).unwrap(), repaired);
+                } else {
+                    // Even if the first failure could be fixed, explain the original input.
+                    assert_eq!(
+                        model.unwrap_err().diagnostic(),
+                        strict.unwrap_err().diagnostic(),
+                        "{arguments}"
+                    );
+                }
+            }
         }
-        // Already valid: untouched even where a conversion would be possible.
-        let valid = json!({"s":"30", "either":"7"});
-        assert_eq!(coerced(schema, valid.clone()), valid);
-        let union = json!({"type":"object", "oneOf":[
-            {"properties":{"kind":{"const":"a"}, "n":{"type":"integer"}}, "required":["kind"]},
-            {"properties":{"kind":{"const":"b"}, "n":{"type":"string"}}, "required":["kind"]}
-        ]});
-        let arguments = json!({"kind":"b", "n":"5"});
-        assert_eq!(coerced(union, arguments.clone()), arguments);
     }
 
     #[test]
@@ -320,7 +365,6 @@ mod tests {
             "properties":{
                 "items":{"type":"array", "items":{"$ref":"#/$defs/Item"}},
                 "opt":{"anyOf":[{"$ref":"#/$defs/Item"}, {"type":"null"}]},
-                "tuple":{"type":"array", "prefixItems":[{"type":"integer"},{"type":"boolean"}]},
                 "json":{"type":"object", "properties":{"x":{"type":"integer"}}},
                 "list":{"type":"array", "items":{"type":"integer"}},
                 "mode":{"enum":[1, 2]}
@@ -330,14 +374,13 @@ mod tests {
         let arguments = json!({
             "items":[{"size":"4"}, {"size":5}],
             "opt":{"size":"6"},
-            "tuple":["7", "false"],
             "json":"{\"x\":\"8\"}",
             "list":"[9, \"10\"]",
             "mode":"2"
         });
         assert_eq!(
             coerced(schema, arguments),
-            json!({"items":[{"size":4}, {"size":5}], "opt":{"size":6}, "tuple":[7, false],
+            json!({"items":[{"size":4}, {"size":5}], "opt":{"size":6},
                 "json":{"x":8}, "list":[9, 10], "mode":2})
         );
     }
@@ -376,9 +419,11 @@ mod tests {
             "s":{"type":["string","integer"]},
             "b":{"type":"integer"}
         }});
+        let accepted = json!({"a":"5", "s":"6", "b":7});
+        assert_eq!(coerced(schema.clone(), accepted.clone()), accepted);
         assert_eq!(
             coerced(schema, json!({"a":"5", "s":"6", "b":"7"})),
-            json!({"a":"5", "s":"6", "b":7})
+            accepted
         );
         // A root's own properties are repaired alongside its alternatives.
         let schema = json!({"type":"object",

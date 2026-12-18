@@ -6,8 +6,6 @@
 use super::*;
 
 mod stream;
-#[cfg(test)]
-pub(crate) use stream::StoredCapture;
 pub(crate) use stream::{CompletedCapture, HostOutput};
 
 use skyhook_tools::output::CaptureKind;
@@ -26,8 +24,8 @@ pub(super) fn field_files(saved: &Saved, location: &ExecutionLocation) -> Vec<Fi
             ),
             CaptureBytes::Target(TargetFile { file, .. }) => (
                 FilePlace::Target(location.target.clone()),
-                file.path().clone(),
-                file.extent().bytes,
+                file.path.clone(),
+                file.extent.bytes,
             ),
         };
         Some(FieldFile {
@@ -67,4 +65,9 @@ pub(crate) fn available_captures(saved: &Saved, terminal: bool) -> Vec<CaptureDe
                 && !saved.unreadable.contains_key(&capture.pointer),
         })
         .collect()
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    pub(crate) use super::stream::StoredCapture;
 }

@@ -2,7 +2,7 @@
 use crate::identity::AgentId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use skyhook_worker::job::JobId;
+use skyhook_base::job::JobId;
 
 mod capability;
 mod resource;
@@ -11,7 +11,9 @@ pub use capability::{
     Capability, CapabilitySet, HostCapability, HostCapabilityDeclaration, InvalidCapability,
     InvalidHostCapability, UnknownCapability, undeclared,
 };
-pub use resource::{ApprovalCoverage, ApprovalGrant, PermissionUse, ResourceId, ResourceKind};
+pub use resource::{
+    ApprovalCoverage, ApprovalGrant, Described, PermissionUse, ResourceId, ResourceKind,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuthorizationRequest {
@@ -21,6 +23,13 @@ pub struct AuthorizationRequest {
     pub tool: String,
     pub permissions: Vec<PermissionUse>,
     pub arguments: Value,
+}
+
+impl AuthorizationRequest {
+    /// What approving its proposed scope grants: each permission's proposed grant.
+    pub fn proposed_grants(&self) -> impl Iterator<Item = ApprovalGrant> + '_ {
+        (self.permissions.iter()).filter_map(PermissionUse::proposed_grant)
+    }
 }
 
 /// What a mode grants. Interaction follows the host, so a mode never lists it.
@@ -57,11 +66,9 @@ impl ModeCapabilities {
         Self(CapabilitySet::empty())
     }
 
-    /// Every default session capability a host does not supply.
+    /// Every built-in capability a mode may name: the built-in `general` mode's.
     pub fn general() -> Self {
-        let mut capabilities = CapabilitySet::default();
-        capabilities.remove(&Capability::Interactive);
-        Self(capabilities)
+        Self(Capability::listed().collect())
     }
 
     pub fn set(&self) -> &CapabilitySet {

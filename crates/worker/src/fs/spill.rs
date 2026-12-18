@@ -9,8 +9,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::diagnostic::Fault;
-use crate::op::{OsError, TargetPath};
+use skyhook_base::{
+    failure::{Fault, OsError},
+    path::TargetPath,
+};
 
 /// A spill file as the host names it: a session's directory and a file in it, neither
 /// of which can name anything outside the spill directory.
@@ -34,6 +36,15 @@ impl SpillName {
         Self::try_from((session.to_string(), format!("{stem}-{token}")))
             .expect("session ids and stems are plain names")
     }
+
+    /// The spill a path names: its last two parts, the session's directory and the file,
+    /// where each is one plain name.
+    pub fn of(path: &str) -> Option<Self> {
+        let mut parts = path.rsplit(['/', '\\']).filter(|part| !part.is_empty());
+        let file = parts.next()?.to_owned();
+        let session = parts.next()?.to_owned();
+        Self::try_from((session, file)).ok()
+    }
 }
 
 impl TryFrom<(String, String)> for SpillName {
@@ -54,6 +65,22 @@ impl TryFrom<(String, String)> for SpillName {
 impl From<SpillName> for (String, String) {
     fn from(name: SpillName) -> Self {
         (name.session, name.file)
+    }
+}
+
+/// The spill `name` kept under `root`, opened as a regular file reached through no link:
+/// its session's directory and the file each looked at as themselves from `root` down.
+/// None where it is no longer there so.
+pub fn open(root: &Path, name: &SpillName) -> Result<Option<super::OpenFile>, crate::op::FsError> {
+    let directory = root.join(&name.session);
+    if !super::unlinked_directory(root) || !super::unlinked_directory(&directory) {
+        return Ok(None);
+    }
+    let file = directory.join(&name.file);
+    match fs::symlink_metadata(&file) {
+        Ok(looked) => super::open_as_looked(&file, &looked, u64::MAX),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 

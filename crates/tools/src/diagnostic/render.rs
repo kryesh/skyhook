@@ -2,10 +2,10 @@
 
 use super::{Cause, Diagnostic, Effects, FailureSite, RequestEffects, Subject};
 use crate::target::ExecutionLocation;
+use skyhook_base::failure::{PathFact, PathRole};
+use skyhook_base::host::Os;
+use skyhook_base::path::TargetPath;
 use skyhook_config::target::TargetRef;
-use skyhook_worker::diagnostic::{PathFact, PathRole};
-use skyhook_worker::op::TargetPath;
-use skyhook_worker::target::Os;
 
 /// Whether a viewer may learn which target something ran on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,20 +200,6 @@ impl Diagnostic {
     }
 }
 
-/// Show control characters as escapes, so untrusted names and messages can
-/// neither drive a terminal nor fake line structure.
-pub fn escape_controls(value: impl std::fmt::Display) -> String {
-    let mut output = String::new();
-    for character in value.to_string().chars() {
-        if character.is_control() {
-            output.extend(character.escape_default());
-        } else {
-            output.push(character);
-        }
-    }
-    output
-}
-
 /// Bound externally opaque text and remove terminal controls and URL credentials.
 /// This is presentation sanitization, never failure classification.
 pub(crate) fn safe_text(value: &str) -> String {
@@ -283,7 +269,7 @@ pub(crate) fn quoted(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::diagnostic::PartialContext;
-    use skyhook_worker::diagnostic::Operation;
+    use skyhook_base::failure::Operation;
 
     #[test]
     fn rendering_preserves_paths_but_hides_targets_and_opaque_credentials() {

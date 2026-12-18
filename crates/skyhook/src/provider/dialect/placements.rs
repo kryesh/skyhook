@@ -35,20 +35,9 @@ pub enum PlacementKey {
     UserId,
 }
 
-/// A selection the codec has no dimension for, or one that would write where
-/// something else already does.
+/// A selection that would write where something else already does.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PlacementError {
-    #[error("{key} is not a {family} setting")]
-    Foreign {
-        key: PlacementKey,
-        family: CodecName,
-    },
-    #[error("{family} requires a field for {key}")]
-    RequiresField {
-        key: PlacementKey,
-        family: CodecName,
-    },
     #[error("{key} `{path}` is a field {family} requests already carry")]
     Reserved {
         key: PlacementKey,
@@ -78,38 +67,28 @@ crate::provider::settings::settings! {
     #[derive(Default)]
     pub struct Placements => PlacementsPatch {
         #[serde(default, skip_serializing_if = "Nullable::is_default")]
-        pub output_limit: Nullable<NonEmpty<BodyPath>> => default,
+        pub output_limit: Nullable<NonEmpty<BodyPath>> => default for OutputLimit,
+            label = "Output limit",
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub reasoning_effort: Option<NonEmpty<BodyPath>> => optional(NonEmpty<BodyPath>),
-        /// Chat Completions only. A field keeps the dialect's replay shape.
+            label = "Reasoning effort",
+        /// A field keeps the dialect's replay shape.
         #[serde(default, skip_serializing_if = "Nullable::is_default")]
-        pub reasoning_replay: Nullable<NonEmpty<BodyPath>> => default,
-        /// Chat Completions only.
+        pub reasoning_replay: Nullable<NonEmpty<BodyPath>> => default for ReasoningReplay,
+            label = "Reasoning replay",
         #[serde(default, skip_serializing_if = "Nullable::is_default")]
-        pub tool_stream: Nullable<NonEmpty<BodyPath>> => default,
+        pub tool_stream: Nullable<NonEmpty<BodyPath>> => default for ToolStream,
+            label = "Tool stream",
         #[serde(default, skip_serializing_if = "Nullable::is_default")]
-        pub cache_key: Nullable<NonEmpty<CacheKey>> => default,
+        pub cache_key: Nullable<NonEmpty<CacheKey>> => default, label = "Cache key",
         #[serde(default, skip_serializing_if = "Nullable::is_default")]
-        pub user_id: Nullable<NonEmpty<BodyPath>> => default,
+        pub user_id: Nullable<NonEmpty<BodyPath>> => default, label = "User id",
     }
 }
 
 impl Placements {
-    /// The codec with these selections applied, or the first selection the
-    /// codec has no dimension for or that withholds a value it needs.
-    pub(crate) fn apply(&self, mut codec: Codec) -> Result<Codec, PlacementError> {
-        let family = codec.name();
-        if family != CodecName::ChatCompletions {
-            for (key, selection) in [
-                (PlacementKey::ReasoningReplay, &self.reasoning_replay),
-                (PlacementKey::ToolStream, &self.tool_stream),
-            ] {
-                // Placing nothing is a selection every family can honour.
-                if matches!(selection, Nullable::Value(_)) {
-                    return Err(PlacementError::Foreign { key, family });
-                }
-            }
-        }
+    /// The codec with these selections applied where it has a dimension for them.
+    pub(crate) fn apply(&self, mut codec: Codec) -> Codec {
         if let Some(effort) = &self.reasoning_effort {
             *codec.effort_mut() = effort.clone();
         }
@@ -136,18 +115,11 @@ impl Placements {
                     dialect.output_limit = limit;
                 }
             }
-            Codec::Messages(dialect) => match &self.output_limit {
-                Nullable::Default => {}
-                Nullable::Null => {
-                    return Err(PlacementError::RequiresField {
-                        key: PlacementKey::OutputLimit,
-                        family,
-                    });
-                }
-                Nullable::Value(fields) => {
+            Codec::Messages(dialect) => {
+                if let Nullable::Value(fields) = &self.output_limit {
                     dialect.output_limit = fields.clone();
                 }
-            },
+            }
         }
         let identity = codec.identity_mut();
         if let Some(keys) = chosen(&self.cache_key) {
@@ -156,7 +128,7 @@ impl Placements {
         if let Some(user) = chosen(&self.user_id) {
             identity.user_id = user;
         }
-        Ok(codec)
+        codec
     }
 }
 
@@ -243,13 +215,12 @@ mod tests {
     };
 
     #[test]
-    fn selections_apply_per_family_and_reject_foreign_ones() {
+    fn selections_apply_per_family() {
         let placements: Placements = skyhook_config::yaml::parse(
             "output_limit: max_tokens\nreasoning_replay: null\ncache_key: {header: x-session-id}\nuser_id: metadata.user\n",
         )
         .unwrap();
-        let Codec::ChatCompletions(chat) =
-            placements.apply(base(CodecName::ChatCompletions)).unwrap()
+        let Codec::ChatCompletions(chat) = placements.apply(base(CodecName::ChatCompletions))
         else {
             panic!()
         };
@@ -264,29 +235,11 @@ mod tests {
         );
         assert_eq!(chat.identity.user_id, Locations::one(path("metadata.user")));
         assert_eq!(chat.effort, NonEmpty::one(path("reasoning_effort")));
-        // Placing no replay suits every family; naming a field only Chat.
-        assert!(placements.apply(base(CodecName::Responses)).is_ok());
-        let replay: Placements =
-            skyhook_config::yaml::parse("reasoning_replay: reasoning").unwrap();
-        assert_eq!(
-            replay.apply(base(CodecName::Responses)).unwrap_err(),
-            PlacementError::Foreign {
-                key: PlacementKey::ReasoningReplay,
-                family: CodecName::Responses
-            }
-        );
         let omitted = Placements {
             output_limit: Nullable::Null,
             ..Default::default()
         };
-        assert_eq!(
-            omitted.apply(base(CodecName::Messages)).unwrap_err(),
-            PlacementError::RequiresField {
-                key: PlacementKey::OutputLimit,
-                family: CodecName::Messages
-            }
-        );
-        let Codec::Responses(responses) = omitted.apply(base(CodecName::Responses)).unwrap() else {
+        let Codec::Responses(responses) = omitted.apply(base(CodecName::Responses)) else {
             panic!()
         };
         assert_eq!(responses.output_limit, Locations::NONE);
@@ -316,7 +269,7 @@ mod tests {
             skyhook_config::yaml::parse::<Placements>(&written).unwrap(),
             placements
         );
-        let applied = placements.apply(base(CodecName::ChatCompletions)).unwrap();
+        let applied = placements.apply(base(CodecName::ChatCompletions));
         assert_eq!(check(&applied, &Fields::default()), Ok(()));
         let Codec::ChatCompletions(chat) = applied else {
             panic!()
@@ -345,7 +298,7 @@ mod tests {
             skyhook_config::yaml::parse("output_limit: [limits, limits.output]").unwrap();
         assert_eq!(
             check(
-                &nested.apply(base(CodecName::Responses)).unwrap(),
+                &nested.apply(base(CodecName::Responses)),
                 &Fields::default()
             ),
             Err(PlacementError::Overlap {
@@ -396,7 +349,7 @@ mod tests {
                 reasoning_replay: preset,
                 ..chat_completions::Dialect::compatible()
             });
-            let Codec::ChatCompletions(chat) = field.apply(codec).unwrap() else {
+            let Codec::ChatCompletions(chat) = field.apply(codec) else {
                 panic!()
             };
             assert_eq!(chat.reasoning_replay, expected);
@@ -408,39 +361,33 @@ mod tests {
         use crate::provider::dialect::{
             DialectConfig, anthropic, codex, compatible, litellm, openai, openrouter,
         };
+        fn presets<C: DialectConfig>(settings: &C) {
+            for &family in C::CODECS {
+                let wire = settings.admit(family);
+                let checked = check(&wire.codec, &wire.transport.fields);
+                assert_eq!(checked, Ok(()), "{} {family}", wire.scope);
+            }
+        }
         let litellm = |upstream| litellm::Config {
             upstream,
             tags: Vec::new(),
             state_role: None,
         };
-        let presets: [&dyn DialectConfig; 8] = [
-            &compatible::Config::default(),
-            &openai::Config::default(),
-            &anthropic::Config::default(),
-            &codex::Config::default(),
-            &openrouter::Config::default(),
-            &litellm(litellm::Upstream::Openai),
-            &litellm(litellm::Upstream::Anthropic),
-            &litellm(litellm::Upstream::Bedrock),
-        ];
-        for (index, settings) in presets.into_iter().enumerate() {
-            for family in [
-                CodecName::ChatCompletions,
-                CodecName::Responses,
-                CodecName::Messages,
-            ] {
-                if let Ok(wire) = settings.admit(family) {
-                    assert_eq!(
-                        check(&wire.codec, &wire.transport.fields),
-                        Ok(()),
-                        "preset {index} {family}"
-                    );
-                }
-            }
+        presets(&compatible::Config::default());
+        presets(&openai::Config::default());
+        presets(&anthropic::Config::default());
+        presets(&codex::Config::default());
+        presets(&openrouter::Config::default());
+        for upstream in [
+            litellm::Upstream::Openai,
+            litellm::Upstream::Anthropic,
+            litellm::Upstream::Bedrock,
+        ] {
+            presets(&litellm(upstream));
         }
         let checked = |family, text: &str| {
             let placements: Placements = skyhook_config::yaml::parse(text).unwrap();
-            check(&placements.apply(base(family)).unwrap(), &Fields::default())
+            check(&placements.apply(base(family)), &Fields::default())
         };
         let chat = CodecName::ChatCompletions;
         let header = |name: &'static str, family| PlacementError::ReservedHeader {

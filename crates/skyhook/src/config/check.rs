@@ -7,7 +7,6 @@
 use crate::config::mode::Instructions;
 use std::collections::BTreeMap;
 
-use indexmap::IndexMap;
 use skyhook_base::decode::{Context, Decode, Diagnostics, Expected, Node, Path, Segment, Value};
 
 use super::Config;
@@ -38,6 +37,20 @@ impl Refused {
             item: None,
             about: None,
         }
+    }
+
+    /// Report this refusal at the value it refuses, or the nearest one written.
+    pub(crate) fn report(self, root: &Node, cx: &mut Context) {
+        let mut path = self.path.0;
+        let item = self
+            .item
+            .as_deref()
+            .and_then(|item| match &root.locate(&path).value {
+                Value::Seq(items) => items.iter().position(|node| node.as_str() == Some(item)),
+                _ => None,
+            });
+        path.extend(item.map(Segment::Index));
+        cx.error_within(root, path, self.message);
     }
 
     /// The refusal of a name of what `about` holds.
@@ -76,34 +89,20 @@ pub(super) fn process_in<T: Decode>(
         };
         let refusals: Vec<_> = refusals.filter(|refused| !moot(refused)).collect();
         for refused in refusals {
-            report(root, &mut cx, refused);
+            refused.report(root, &mut cx);
         }
     }
     cx.finish(value)
 }
 
-/// `refused` reported at the value it refuses, or the nearest one written.
-fn report(root: &Node, cx: &mut Context, refused: Refused) {
-    let mut path = refused.path.0;
-    let item = refused
-        .item
-        .as_deref()
-        .and_then(|item| match &root.locate(&path).value {
-            Value::Seq(items) => items.iter().position(|node| node.as_str() == Some(item)),
-            _ => None,
-        });
-    path.extend(item.map(Segment::Index));
-    cx.error_within(root, path, refused.message);
-}
-
 /// Every capability a mode or an MCP server lists that `declared` does not, refused at the
 /// grant.
-pub fn undeclared_capabilities(
-    modes: &IndexMap<ModeName, Mode<Instructions>>,
+pub fn undeclared_capabilities<'a>(
+    modes: impl IntoIterator<Item = (&'a ModeName, &'a Mode<Instructions>)>,
     mcp: &BTreeMap<String, McpServerConfig>,
     declared: &[HostCapabilityDeclaration],
 ) -> Vec<Refused> {
-    let modes = (modes.iter()).map(|(name, mode)| {
+    let modes = modes.into_iter().map(|(name, mode)| {
         let capabilities = Vec::from_iter(mode.capabilities.iter());
         ("modes", name.as_str(), capabilities)
     });
@@ -155,10 +154,8 @@ impl Config {
     /// is not refused for them; a host that keeps the configuration a product is
     /// launched from may refuse a change for them.
     pub fn defaults(&self) -> Result<Option<(usize, usize)>, Refused> {
-        if !self.modes.contains_key(&self.default_mode) {
-            let declared = self.declared_modes();
-            let message = format!("default_mode is not a declared mode, {declared}");
-            return Err(Refused::new(vec![key("default_mode")], message));
+        if let Some(undeclared) = self.undeclared_default() {
+            return Err(undeclared);
         }
         let Some(model) = &self.default_model else {
             return Ok(None);
@@ -168,6 +165,18 @@ impl Config {
             let message = format!("{error}, {}", self.configured_models());
             Refused::new(vec![key("default_model")], message)
         })
+    }
+
+    /// The mode new sessions start in, where it names none declared.
+    pub fn undeclared_default(&self) -> Option<Refused> {
+        if self.modes.contains_key(&self.default_mode) {
+            return None;
+        }
+        let message = format!(
+            "default_mode is not a declared mode, {}",
+            self.declared_modes()
+        );
+        Some(Refused::new(vec![key("default_mode")], message))
     }
 
     /// The configured models, as a refused model name lists them.

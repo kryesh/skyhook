@@ -5,7 +5,8 @@ use std::{collections::BTreeSet, num::NonZeroU32};
 
 use libsql::Row;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_with::rust::double_option;
 use skyhook::db::{Db, Sql, enum_column, params};
 
 use crate::store::*;
@@ -114,7 +115,9 @@ pub(crate) struct PremiseEdit {
     pub(crate) title: Option<Text>,
     pub(crate) body: Option<Text>,
     pub(crate) scope: Option<PremiseScope>,
-    pub(crate) location: Option<Location>,
+    #[serde(default, deserialize_with = "double_option::deserialize")]
+    #[schemars(!default, with = "Option<Location>")]
+    pub(crate) location: Option<Option<Location>>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -134,7 +137,9 @@ pub(crate) struct FlawEdit {
     pub(crate) body: Option<Text>,
     pub(crate) component: Option<ComponentId>,
     pub(crate) location: Option<Location>,
-    pub(crate) cwe: Option<NonZeroU32>,
+    #[serde(default, deserialize_with = "double_option::deserialize")]
+    #[schemars(!default, with = "Option<NonZeroU32>")]
+    pub(crate) cwe: Option<Option<NonZeroU32>>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -278,11 +283,19 @@ fn set(db: &Db, sql: &'static str, node: NodeId, value: Option<libsql::Value>) -
 struct Owned {
     owner: &'static str,
     own: &'static str,
+    transfer: &'static str,
 }
 
 macro_rules! owned {
     ($table:literal, $column:literal) => {
         Owned {
+            transfer: concat!(
+                "INSERT INTO ",
+                $column,
+                "_transfer(event,",
+                $column,
+                ",previous,recipient) VALUES (?1,?2,?3,?4)"
+            ),
             owner: concat!("SELECT component FROM ", $table, " WHERE ", $column, "=?1"),
             own: concat!(
                 "INSERT INTO ",
@@ -321,6 +334,7 @@ impl Owned {
             }
             db.execute(self.own, params![name, component, event])?;
             if let Some(owner) = owner {
+                db.execute(self.transfer, params![event, name, owner, component])?;
                 marks.mark(owner, EventEffect::Concerns);
             }
             changed = true;
@@ -329,14 +343,9 @@ impl Owned {
     }
 }
 
-/// The kind fields of a new node: the live node already recorded with them, which a create
-/// returns instead, or else insert its detail row and anything it holds as event `event` does,
-/// marking the other nodes it bears on.
+/// Insert the new node's detail row and anything it holds, marking the other nodes it bears on.
 trait Detail {
     const KIND: NodeKind;
-    fn recorded(&self, _: &Db) -> Result<Option<NodeId>> {
-        Ok(None)
-    }
     fn create(&self, db: &Db, node: NodeId, event: EventId, marks: &mut Marks) -> Result<()>;
 }
 
@@ -423,38 +432,61 @@ fn set_steps(db: &Db, node: NodeId, steps: &[PathStep], marks: &mut Marks) -> Re
     Ok(STEPS.set(db, node, &wanted, marks)?.is_some())
 }
 
-/// The input state read at `location`: only a live input state holds one.
-fn input_at(db: &Db, location: LocationId) -> Result<Option<StateId>> {
-    optional(
-        db,
-        "SELECT state FROM input_state WHERE location=?1",
-        params![location],
-        |row| Ok(StateId(row.get(0)?)),
-    )
+impl NewInput {
+    fn duplicate(&self, db: &Db, at: LocationId) -> Result<Option<UpsertResult>> {
+        optional(
+            db,
+            "SELECT i.state,s.status,n.title!=?2 OR n.body!=?3 OR i.trust!=?4 FROM input_state i \
+             JOIN state s ON s.node=i.state JOIN node n ON n.id=i.state WHERE i.location=?1",
+            params![at, &self.title, &self.body, self.trust],
+            |row| {
+                let status = match enum_column(row, 1)? {
+                    RecordStatus::Recorded => DuplicateStatus::Reused,
+                    RecordStatus::Retracted => DuplicateStatus::Inactive,
+                };
+                Ok(UpsertResult::Duplicate {
+                    id: StateId(row.get(0)?),
+                    status,
+                    differs: row.get(2)?,
+                })
+            },
+        )
+    }
 }
 
-impl Detail for NewState {
-    const KIND: NodeKind = NodeKind::State;
-    fn recorded(&self, db: &Db) -> Result<Option<NodeId>> {
-        match self {
-            Self::Input(NewInput { location, .. }) => {
-                Ok(input_at(db, location_id(db, location)?)?.map(NodeId::from))
+/// Resolve the defining location once, before inserting any node or event.
+fn create_state(
+    db: &Db,
+    actor: &AgentId,
+    new: &NewState,
+    text: (&Text, &Text),
+) -> Result<UpsertResult> {
+    let state = match new {
+        NewState::Input(input) => {
+            let at = location_id(db, &input.location)?;
+            if let Some(duplicate) = input.duplicate(db, at)? {
+                return Ok(duplicate);
             }
-            Self::Handed(_) | Self::Instance(_) | Self::Stored(_) => Ok(None),
+            StateScoped::Input((at, input.trust))
         }
-    }
+        NewState::Instance(_) => StateScoped::Instance(()),
+        NewState::Handed(_) => StateScoped::Handed(()),
+        NewState::Stored(_) => StateScoped::Stored(()),
+    };
+    create(db, actor, &state, text)
+}
+
+impl Detail for StateScoped<(LocationId, Trust)> {
+    const KIND: NodeKind = NodeKind::State;
     fn create(&self, db: &Db, node: NodeId, _: EventId, _: &mut Marks) -> Result<()> {
         db.execute(
             "INSERT INTO state(node,scope) VALUES (?1,?2)",
             params![node, self.kind()],
         )?;
-        if let Self::Input(NewInput {
-            location, trust, ..
-        }) = self
-        {
+        if let Self::Input((location, trust)) = self {
             db.execute(
                 "INSERT INTO input_state(state,location,trust) VALUES (?1,?2,?3)",
-                params![node, location_id(db, location)?, *trust],
+                params![node, *location, *trust],
             )?;
         }
         Ok(())
@@ -473,8 +505,13 @@ impl DetailEdit for StateEdit {
             return Err(Error::NotInput);
         }
         let location = optional_location(db, self.location.as_ref())?;
-        if let Some(state) = location.map(|at| input_at(db, at)).transpose()?.flatten()
-            && NodeId::from(state) != node
+        if let Some(at) = location
+            && let Some(state) = optional(
+                db,
+                "SELECT state FROM input_state WHERE location=?1 AND state!=?2",
+                params![at, node],
+                |row| Ok(StateId(row.get(0)?)),
+            )?
         {
             return Err(Error::StateAt(state));
         }
@@ -504,7 +541,11 @@ impl DetailEdit for PremiseEdit {
             "UPDATE premise SET scope=?2 WHERE node=?1 AND scope!=?2",
             "UPDATE premise SET location=?2 WHERE node=?1 AND location IS NOT ?2",
         );
-        let location = optional_location(db, self.location.as_ref())?;
+        let location = self
+            .location
+            .as_ref()
+            .map(|at| optional_location(db, at.as_ref()))
+            .transpose()?;
         Ok(set(db, scoped, node, self.scope.map(Sql::sql))?
             | set(db, located, node, location.map(Sql::sql))?)
     }
@@ -534,9 +575,10 @@ impl DetailEdit for FlawEdit {
         );
         let component = self.component.map(|id| live(db, id)).transpose()?;
         let location = optional_location(db, self.location.as_ref())?;
+        let cwe = self.cwe.map(|cwe| cwe.map(NonZeroU32::get));
         Ok(set(db, moved, node, component.map(Sql::sql))?
             | set(db, located, node, location.map(Sql::sql))?
-            | set(db, classed, node, self.cwe.map(|cwe| cwe.get().sql()))?)
+            | set(db, classed, node, cwe.map(Sql::sql))?)
     }
 }
 
@@ -698,10 +740,12 @@ impl DetailEdit for CandidateEdit {
     }
 }
 
-fn create<D: Detail>(db: &Db, actor: &AgentId, new: &D, text: (&Text, &Text)) -> Result<NodeId> {
-    if let Some(node) = new.recorded(db)? {
-        return Ok(node);
-    }
+fn create<D: Detail>(
+    db: &Db,
+    actor: &AgentId,
+    new: &D,
+    text: (&Text, &Text),
+) -> Result<UpsertResult> {
     audit(db, actor, EventKind::Created, None, |event| {
         let node = NodeId(db.insert(
             "INSERT INTO node(kind,title,body) VALUES (?1,?2,?3)",
@@ -709,7 +753,7 @@ fn create<D: Detail>(db: &Db, actor: &AgentId, new: &D, text: (&Text, &Text)) ->
         )?);
         let mut marks = Marks::of(node, EventEffect::Changed);
         new.create(db, node, event, &mut marks)?;
-        Ok((node, marks))
+        Ok((UpsertResult::Written(node), marks))
     })
 }
 
@@ -719,7 +763,7 @@ fn edit(
     id: impl KindId,
     edit: &impl DetailEdit,
     (title, body): (Option<&Text>, Option<&Text>),
-) -> Result<NodeId> {
+) -> Result<UpsertResult> {
     let node: NodeId = live(db, id)?.into();
     audit(db, actor, EventKind::Edited, None, |event| {
         let (titled, bodied) = (
@@ -737,7 +781,7 @@ fn edit(
                 false => EventEffect::Concerns,
             },
         );
-        Ok((node, marks))
+        Ok((UpsertResult::Written(node), marks))
     })
 }
 
@@ -848,17 +892,36 @@ impl IntoIterator for Premises {
     }
 }
 
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum UpsertResult {
+    Written(NodeId),
+    Duplicate {
+        #[schemars(schema_with = "StateId::json_schema")]
+        id: StateId,
+        status: DuplicateStatus,
+        differs: bool,
+    },
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DuplicateStatus {
+    Reused,
+    Inactive,
+}
+
 impl Store {
-    /// Create a node or edit one, returning its id: a merged node's edit goes to the node it
-    /// was merged into, and an input state at a location already recorded is the one there.
-    pub(crate) fn upsert(&self, actor: &AgentId, upsert: &Upsert) -> Result<NodeId> {
+    /// An edit follows a merge to its survivor. A duplicate input location returns its
+    /// existing state, even when retracted, without editing it or recording a write.
+    pub(crate) fn upsert(&self, actor: &AgentId, upsert: &Upsert) -> Result<UpsertResult> {
         self.write(|db| match upsert {
             Upsert::Create(new) => {
                 let text = new.text();
                 match new {
                     NewNode::Component(new) => create(db, actor, new, text),
                     NewNode::Path(new) => create(db, actor, new, text),
-                    NewNode::State(new) => create(db, actor, new, text),
+                    NewNode::State(new) => create_state(db, actor, new, text),
                     NewNode::Premise(new) => create(db, actor, new, text),
                     NewNode::Flaw(new) => create(db, actor, new, text),
                     NewNode::Candidate(new) => create(db, actor, new, text),
@@ -935,6 +998,9 @@ impl Store {
                                    WHERE node=?1 AND scope IN ('instance','handed') ON \
                                    CONFLICT(state) DO UPDATE SET event=excluded.event";
                         db.execute(sql, params![node, event])?;
+                        // The event's marks retain its premises. Only the latest check's set
+                        // belongs in the live graph, even if it omits an earlier premise.
+                        db.execute("DELETE FROM state_premise WHERE state=?1", params![node])?;
                         for premise in rests_on {
                             let premise = live(db, premise)?;
                             let sql = "INSERT INTO state_premise(state,premise) SELECT state,?2 \
@@ -1022,7 +1088,12 @@ mod tests {
     #[test]
     fn nodes_are_created_and_edited_in_place() {
         let (_session, store, actor) = fixture();
-        let upsert = |value| store.upsert(&actor, &parse(value)).unwrap();
+        let upsert = |value| {
+            let UpsertResult::Written(id) = store.upsert(&actor, &parse(value)).unwrap() else {
+                panic!("expected a write")
+            };
+            id
+        };
         let at = json!({"code": {"file": "inflate.c", "start_line": 3, "end_line": 4}});
         let decoder = upsert(
             json!({"kind": "component", "title": "decoder", "body": "inflate", "input": true,
@@ -1034,14 +1105,6 @@ mod tests {
         );
         let input = upsert(json!({"kind": "state", "title": "socket", "body": "reads",
             "scope": "input", "location": at, "trust": "untrusted"}));
-        let recorded = last_event(&store);
-        assert_eq!(
-            upsert(json!({"kind": "state", "title": "again", "body": "reads",
-                "scope": "input", "location": at, "trust": "local"})),
-            input,
-            "an input state read at a recorded location is the one there"
-        );
-        assert_eq!(last_event(&store), recorded);
         let elsewhere = upsert(json!({"kind": "state", "title": "pipe", "body": "reads",
             "scope": "input", "location": {"code": {"file": "pipe.c", "start_line": 1,
             "end_line": 1}}, "trust": "local"}));
@@ -1126,22 +1189,27 @@ mod tests {
                 (candidate, EventEffect::Changed)
             ]
         );
-        for owned in [
-            json!({"files": ["inflate.c"]}),
-            json!({"interfaces": ["inflate-api"]}),
-        ] {
-            let mut edit = json!({"kind": "component", "id": tables});
-            edit.as_object_mut()
-                .unwrap()
-                .extend(owned.as_object().unwrap().clone());
-            upsert(edit);
+        upsert(
+            json!({"kind": "component", "id": tables, "files": ["inflate.c"], "interfaces": ["inflate-api"]}),
+        );
+        assert_eq!(
+            effects(),
+            [
+                (decoder, EventEffect::Concerns),
+                (tables, EventEffect::Changed)
+            ],
+            "a file or an interface named again moves, changing its new owner"
+        );
+        for owner in [decoder, tables] {
+            let history = store.history(Some(owner), Page::default()).unwrap();
+            let event = history.last().unwrap();
+            assert_eq!(event.id, last_event(&store));
             assert_eq!(
-                effects(),
-                [
-                    (decoder, EventEffect::Concerns),
-                    (tables, EventEffect::Changed)
-                ],
-                "a file or an interface named again moves, changing its new owner"
+                json!(event)["transfers"],
+                json!([
+                    {"kind": "file", "name": "inflate.c", "from": decoder, "to": tables},
+                    {"kind": "interface", "name": "inflate-api", "from": decoder, "to": tables}
+                ])
             );
         }
         let other = upsert(json!({"kind": "flaw", "title": "copy", "body": "again",
@@ -1163,11 +1231,107 @@ mod tests {
             (view.head.title.as_str(), view.cwe),
             ("unbounded copy", Some(787))
         );
+        upsert(json!({"kind": "flaw", "id": flaw, "cwe": null}));
+        let NodeView::Flaw(view) = store.node(flaw).unwrap() else {
+            panic!("a flaw")
+        };
+        assert_eq!(view.cwe, None);
+        let site = || {
+            let NodeView::Premise(view) = store.node(premise).unwrap() else {
+                panic!("a premise")
+            };
+            view.location
+        };
+        upsert(json!({"kind": "premise", "id": premise, "location": at}));
+        upsert(json!({"kind": "premise", "id": premise, "title": "length checked"}));
+        assert_eq!(json!(site()), at);
+        upsert(json!({"kind": "premise", "id": premise, "location": null}));
+        assert_eq!(site(), None);
+        let NodeView::Component(view) = store.node(decoder).unwrap() else {
+            panic!("a component")
+        };
+        assert!(view.files.is_empty() && view.interfaces.is_empty());
         let NodeView::Component(view) = store.node(tables).unwrap() else {
             panic!("a component")
         };
         assert_eq!(view.files, ["inflate.c", "tables.c"]);
         assert_eq!(view.interfaces, ["inflate-api".parse().unwrap()]);
+    }
+
+    #[test]
+    fn duplicate_input_locations_report_reuse_without_writing() {
+        let (_session, store, actor) = fixture();
+        let at = crate::store::tests::location("source.c", 7);
+        let original = json!({"kind": "state", "title": "socket", "body": "reads",
+            "scope": "input", "location": at, "trust": "untrusted"});
+        let create = |value| store.upsert(&actor, &parse(value)).unwrap();
+        let UpsertResult::Written(input) = create(original.clone()) else {
+            panic!("the first create writes the state")
+        };
+        let recorded = last_event(&store);
+        for (field, value) in [("title", "again"), ("body", "other"), ("trust", "local")] {
+            let mut changed = original.clone();
+            changed[field] = json!(value);
+            assert_eq!(
+                json!(create(changed)),
+                json!({"id": input, "status": "reused", "differs": true})
+            );
+        }
+        assert_eq!(
+            json!(create(original.clone())),
+            json!({"id": input, "status": "reused", "differs": false})
+        );
+        assert_eq!(last_event(&store), recorded);
+        let retract = StateMark::Retracted {
+            id: StateId::of(input),
+        };
+        store
+            .set_status(&actor, StatusChange::State(retract), &text("withdrawn"))
+            .unwrap();
+        assert_eq!(
+            json!(create(original)),
+            json!({"id": input, "status": "inactive", "differs": false})
+        );
+        let NodeView::State(state) = store.node(input).unwrap() else {
+            panic!("a state")
+        };
+        assert_eq!(state.status, RecordStatus::Retracted);
+    }
+
+    #[test]
+    fn a_check_replaces_current_premises_but_keeps_history() {
+        use crate::store::tests::{premise, state};
+
+        let (_session, store, actor) = fixture();
+        let id = state(&store, &actor, NewState::Instance);
+        let [a, b] = [(); 2].map(|_| premise(&store, &actor, PremiseScope::Code));
+        let check = |premises| {
+            let change = StateMark::Checked {
+                id,
+                rests_on: Some(premises).try_into().unwrap(),
+            };
+            store
+                .set_status(&actor, StatusChange::State(change), &text("checked"))
+                .unwrap();
+        };
+        check(vec![a, b]);
+        let first = last_event(&store);
+        check(vec![a]);
+        let NodeView::State(state) = store.node(id.into()).unwrap() else {
+            panic!("a state")
+        };
+        let latest = state.check.unwrap();
+        assert_eq!(latest.event, last_event(&store));
+        assert_eq!(
+            latest.rests_on.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [a]
+        );
+        let NodeView::Premise(old) = store.node(b.into()).unwrap() else {
+            panic!("a premise")
+        };
+        assert!(old.states.is_empty());
+        let history = store.history(Some(b.into()), Page::default()).unwrap();
+        assert_eq!(history.last().unwrap().id, first);
     }
 
     /// Any agent marks a path swept, retracted or unswept: its view and listing show the

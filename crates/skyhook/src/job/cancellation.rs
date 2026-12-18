@@ -38,18 +38,12 @@ impl JobManager {
     /// recorded at once of each job in the tree input could restart that has not
     /// ended cancelled, which no continue then restarts, whatever end a running one
     /// publishes afterwards and even if the process stops before the cancellation
-    /// settles. A turn an interrupt left held on the job runs on with its result.
+    /// settles. Ending a held wait does not resume its interrupted owner.
     pub async fn cancel(&self, id: JobId) -> Result<JobEnvelope, JobError> {
         let manager = self.clone();
         let cancel = move |state: &CoreState| {
             let entry = state.job(id)?;
             let metadata = entry.envelope(id);
-            // Only the last link the holder waits on lets its turn run on.
-            let held = entry.child().is_some()
-                && entry.live()
-                && !views::effectively_background(&state.jobs, id)
-                && !state.jobs.waits_on_another_child(&entry.agent, id);
-            let holder = held.then(|| entry.agent.clone());
             let jobs = &state.jobs;
             let recorded = (jobs.trees(vec![id]).into_iter())
                 .filter_map(|job| Some((job, jobs.get(job)?)))
@@ -63,9 +57,6 @@ impl JobManager {
                 .collect();
             Ok(Plan::new(recorded, move |state, _| {
                 manager.cancel_trees(state, vec![id], CancelScope::Outcome);
-                if let Some(holder) = holder {
-                    state.agents.run_on(&holder);
-                }
                 metadata
             }))
         };
@@ -132,13 +123,6 @@ impl JobManager {
                 });
             }
         });
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn cancel_all(&self, owner: &AgentId, scope: CancelScope) -> usize {
-        let (manager, owner) = (self.clone(), owner.clone());
-        let cancel = move |state: &mut CoreState| manager.cancel_owned(state, &[owner], scope);
-        self.inner.store.live(cancel).await
     }
 
     /// Cancel the jobs of `owners` that `scope` covers, with their descendants.
@@ -212,12 +196,15 @@ impl JobManager {
     /// Abort `run`'s worker and settle its cancellation, if that changes its outcome.
     pub(super) async fn force_cancel(&self, run: Run) {
         let Run(job, invocation) = run;
-        let worker = self.entry(job, |entry| entry.live.handles.as_ref()?.task_abort.clone());
+        let worker = self.entry(job, |entry| {
+            let attached = entry.live.handles.as_ref()?.attached.as_ref()?;
+            Some((attached.invocation, attached.abort.clone()))
+        });
         let worker = worker.await.ok().flatten();
-        if let Some((running, task_abort)) = worker
+        if let Some((running, abort)) = worker
             && running == invocation
         {
-            task_abort.abort();
+            abort.abort();
         }
         let cancelled = async { ToolError::cancelled().into() };
         let _ = super::supervisor::spawn_completion(self.clone(), run, cancelled).await;
@@ -238,6 +225,14 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use tokio::sync::Notify;
+
+    impl JobManager {
+        pub(crate) async fn cancel_all(&self, owner: &AgentId, scope: CancelScope) -> usize {
+            let (manager, owner) = (self.clone(), owner.clone());
+            let cancel = move |state: &mut CoreState| manager.cancel_owned(state, &[owner], scope);
+            self.inner.store.live(cancel).await
+        }
+    }
 
     #[derive(Deserialize, JsonSchema)]
     struct NoArgs {}
@@ -266,12 +261,12 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_preserves_published_results_and_denials() {
+        use skyhook_base::failure::{Operation, Subject};
         use skyhook_media::ImageFormat;
         use skyhook_tools::{
             diagnostic::{Cause, FailureSite, PartialContext, RequestEffects},
             output::StreamEnd,
         };
-        use skyhook_worker::diagnostic::{Operation, Subject};
 
         let (_root, jobs, agent) = crate::job::tests::runtime().await;
         let context = PartialContext::new(Operation::Wait, Subject::Process)
@@ -299,11 +294,11 @@ mod tests {
             let id = jobs
                 .test_create(&agent, crate::tests::job_spec("finished"))
                 .await;
-            let saved = jobs.output(id).await;
+            let saved = jobs.test_output(id).await;
             let stdout = "/result/stdout".parse().unwrap();
             let kind = CaptureKind::Text;
             let mut capture =
-                crate::job::output::StoredCapture::reserve(&saved, &stdout, kind).unwrap();
+                crate::job::output::tests::StoredCapture::reserve(&saved, &stdout, kind).unwrap();
             capture.append(text.as_bytes()).unwrap();
             let mut output = ToolOutput::new(serde_json::json!({"partial": true}))
                 .with_captures(vec![capture.finish().unwrap()])
@@ -343,7 +338,7 @@ mod tests {
                     manager.snapshot(id).await.unwrap().images,
                     vec![image.clone()]
                 );
-                let saved = manager.output(id).await;
+                let saved = manager.test_output(id).await;
                 assert_eq!(saved.test_document(), document);
                 assert_eq!(saved.test_fields(), fields);
                 assert_eq!(saved.test_bytes("/result/stdout").unwrap(), text.as_bytes());
@@ -422,7 +417,7 @@ mod tests {
     async fn cancelling_a_reopened_parent_reaches_descendants_nothing_runs() {
         let TestRuntime {
             root, jobs, agent, ..
-        } = TestRuntime::on_disk().await;
+        } = TestRuntime::new().await;
         let parent = jobs
             .test_running(&agent, crate::tests::job_spec("script"))
             .await;
@@ -601,14 +596,14 @@ mod tests {
 
     /// An interrupt cancelling a script ends the agent running under it and
     /// records no cancellation: the finished ones stay as journaled, so observers,
-    /// the core and a reopened session agree, a continue, live or reopened,
-    /// restarts the failed one, and input resumes the completed one.
+    /// the core and a reopened session agree, and input resumes each, live or
+    /// reopened; a continue restarts neither, as their script has ended.
     #[tokio::test]
     async fn an_interrupted_tree_leaves_its_finished_children_restartable() {
         for reopened in [false, true] {
             let TestRuntime {
                 root, jobs, agent, ..
-            } = TestRuntime::on_disk().await;
+            } = TestRuntime::new().await;
             let script = jobs
                 .test_running(&agent, crate::tests::job_spec("script"))
                 .await;
@@ -639,12 +634,14 @@ mod tests {
                 false => jobs,
             };
             assert_eq!(jobs.snapshot(failed).await.unwrap(), shown);
-            assert!(shown.retryable());
+            assert_eq!((shown.state, shown.resumable), (JobState::Failed, true));
             for id in [failed, completed] {
                 jobs.test_resume_with(id, resumes());
             }
-            assert_eq!(continued(&jobs).await, [failed]);
-            jobs.send(completed, json!("again")).await.unwrap();
+            assert_eq!(continued(&jobs).await, []);
+            for id in [failed, completed] {
+                jobs.send(id, json!("again")).await.unwrap();
+            }
             for id in [failed, completed] {
                 assert_eq!(answered(&jobs, id).await, JobState::Completed);
             }
@@ -654,13 +651,14 @@ mod tests {
     /// A cancel by tool call is journaled, so no continue restarts what it
     /// cancelled, live or reopened, but input still resumes each cancelled agent;
     /// not a cancelled script. Resumed, an agent is an ordinary one again: once
-    /// interrupted, a continue restarts it, live or reopened.
+    /// interrupted, a continue restarts it, live or reopened, unless its script
+    /// has ended.
     #[tokio::test]
     async fn a_cancelled_agent_restarts_only_when_sent_input() {
         for reopened in [false, true] {
             let TestRuntime {
                 root, jobs, agent, ..
-            } = TestRuntime::on_disk().await;
+            } = TestRuntime::new().await;
             let spec = JobSpec {
                 accepts_input: true,
                 role: JobRole::Script,
@@ -720,7 +718,10 @@ mod tests {
                     .unwrap();
             }
             let jobs = reopening(jobs).await;
-            assert_eq!(continued(&jobs).await, agents);
+            assert_eq!(continued(&jobs).await, [running, failed]);
+            for id in [under, running_under] {
+                jobs.send(id, json!("again")).await.unwrap();
+            }
             for id in agents {
                 assert_eq!(answered(&jobs, id).await, JobState::Completed);
             }
@@ -736,7 +737,7 @@ mod tests {
         for reopened in [false, true] {
             let TestRuntime {
                 root, jobs, agent, ..
-            } = TestRuntime::on_disk().await;
+            } = TestRuntime::new().await;
             let spec = JobSpec {
                 role: JobRole::Script,
                 ..crate::tests::job_spec("script")
@@ -776,7 +777,7 @@ mod tests {
         for interrupted in [false, true] {
             let TestRuntime {
                 root, jobs, agent, ..
-            } = TestRuntime::on_disk().await;
+            } = TestRuntime::new().await;
             let spec = crate::tests::job_spec("agent");
             let (lease, child) = jobs.test_agent(&agent, spec, resumes()).await;
             let id = lease.into_test_id();

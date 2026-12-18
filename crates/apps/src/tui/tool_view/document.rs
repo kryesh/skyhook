@@ -1,13 +1,16 @@
 //! Build semantic documents from tool arguments and job views.
-use super::hints::{Hints, Syntax};
 use super::{CodeSource, Document, Role, Run, Section, Wrap};
-use crate::text::grouped;
 use crate::tui::format::{Clean, clean, pretty};
-use serde::Deserialize;
 use serde_json::Value;
 use skyhook_display::agent::Question;
-use skyhook_display::job::{JobView, OutputPreview, OutputTruncation, Presentation};
-use skyhook_tools::output::FieldPointer;
+use skyhook_display::code::Language;
+use skyhook_display::job::shown::{self, OUTPUT, Part, Text, Whole, Written, omit_nulls};
+use skyhook_display::job::{JobView, OutputPreview, OutputTruncation};
+use skyhook_display::tool::hints::{
+    ARGUMENTS, Argument, Emphasis, Hints, Literal, NO_ARGUMENTS, Shown, Syntax,
+};
+use skyhook_display::words::grouped;
+use skyhook_tools::output::{FieldPointer, json::container};
 use unicode_width::UnicodeWidthStr;
 
 impl Document {
@@ -42,178 +45,106 @@ impl Document {
         self.sections.push(Section::Markdown { source, indent });
     }
     pub fn arguments(&mut self, hints: Hints<'_>) {
-        self.line("Arguments", Role::Heading);
-        if hints.args.as_object().is_some_and(|v| v.is_empty()) {
-            self.indented(2, "No arguments", Role::Muted, Wrap::Hard);
-        } else {
-            self.fields(hints.args, 2, hints, false);
+        self.line(ARGUMENTS, Role::Heading);
+        match hints.arguments() {
+            Some(shown) => self.argument_block(&shown, 2),
+            None => self.indented(2, NO_ARGUMENTS, Role::Muted, Wrap::Hard),
         }
     }
-    /// A literal ancestor keeps its descendants literal; lack of syntax never
-    /// turns literal data into prose.
-    fn fields(&mut self, value: &Value, indent: usize, hints: Hints<'_>, literal: bool) {
-        let entries: Vec<(String, &Value)> = match value {
-            Value::Object(values) => values
-                .iter()
-                // Clean before measuring, so the label column aligns.
-                .map(|(key, value)| (clean(key).replace('\n', " "), value))
-                .collect(),
-            Value::Array(values) => values
-                .iter()
-                .enumerate()
-                .map(|(index, value)| (format!("{}.", index + 1), value))
-                .collect(),
-            _ => {
-                self.argument_block(value, indent, literal);
-                return;
-            }
-        };
-        let width = entries
+    fn fields(&mut self, entries: &[Argument<'_>], indent: usize) {
+        // Clean before measuring, so the label column aligns.
+        let names: Vec<_> = entries.iter().map(|entry| clean(&entry.name)).collect();
+        let width = names
             .iter()
-            .map(|(name, _)| name.width())
+            .map(|name| name.width())
             .max()
             .unwrap_or(0)
             .min(24);
-        for (name, value) in entries {
-            let source = hints.source(&name);
-            let literal = literal || source.is_some();
-            if let Some((language, role)) = source
-                && let Some(text) = value.as_str()
-            {
-                let (label, gutter) = match role {
-                    Role::Removed => (format!("{name} (removed)"), Some("− ")),
-                    Role::Added => (format!("{name} (added)"), Some("+ ")),
-                    _ => (name, None),
-                };
-                self.indented(indent, label, Role::Label, Wrap::Hard);
-                self.code(text, &language, indent + 2, gutter.map(Clean::from), role);
-            } else if let Some((text, role)) = scalar(value) {
-                if text.contains('\n') {
-                    self.indented(indent, name, Role::Label, Wrap::Hard);
-                    self.argument_block(value, indent + 2, literal);
-                } else {
+        for (entry, name) in entries.iter().zip(names) {
+            match &entry.value {
+                Shown::Prose(text) | Shown::Literal(text, _) if entry.value.beside() => {
+                    let wrap = match entry.value {
+                        Shown::Prose(_) => Wrap::Words,
+                        _ => Wrap::Hard,
+                    };
                     let runs = vec![
                         Run::new(name.clone(), Role::Label),
                         Run::new(
                             " ".repeat(width.saturating_sub(name.width()) + 2),
                             Role::Plain,
                         ),
-                        Run::new(text, role),
+                        Run::new(text.as_ref(), value_role(&entry.value)),
                     ];
-                    let wrap = if value.is_string() && !literal {
-                        Wrap::Words
-                    } else {
-                        Wrap::Hard
-                    };
                     self.sections.push(Section::Text { indent, runs, wrap });
                 }
-            } else {
-                self.indented(indent, name, Role::Label, Wrap::Hard);
-                self.fields(value, indent + 2, hints, literal);
+                value => {
+                    self.indented(indent, entry.label(), Role::Label, Wrap::Hard);
+                    self.argument_block(value, indent + 2);
+                }
             }
         }
     }
-    fn argument_block(&mut self, value: &Value, indent: usize, literal: bool) {
-        let Some((text, role)) = scalar(value) else {
-            return;
-        };
-        if value.is_string() && !literal {
-            self.indented(indent, text, role, Wrap::Words);
-        } else {
-            self.code(&text, "", indent, None, role);
+    fn argument_block(&mut self, shown: &Shown<'_>, indent: usize) {
+        let role = value_role(shown);
+        match shown {
+            Shown::Fields(entries) => self.fields(entries, indent),
+            Shown::Prose(text) => self.indented(indent, text.as_ref(), role, Wrap::Words),
+            Shown::Literal(text, _) => self.code(text, "", indent, None, role),
+            Shown::Source {
+                text,
+                language,
+                emphasis,
+            } => {
+                let gutter = match emphasis {
+                    Emphasis::Removed => Some("− "),
+                    Emphasis::Added => Some("+ "),
+                    Emphasis::Plain => None,
+                };
+                self.code(
+                    text,
+                    &token(language.clone()),
+                    indent,
+                    gutter.map(Clean::from),
+                    role,
+                );
+            }
         }
     }
     /// Error summaries belong to the expanded Output section, never the header.
-    /// Each distinct error renders once, before the output it describes.
     pub fn output(&mut self, hints: Hints<'_>, view: Option<&JobView>, summaries: &[&str]) {
-        self.line("Output", Role::Heading);
-        let mut shown = Vec::new();
-        for error in summaries
-            .iter()
-            .copied()
-            .chain(view.and_then(|view| view.error.as_deref()))
-        {
-            self.error(hints, error, &mut shown);
-        }
-        if let Some(view) = view {
-            self.job_view(hints, view, &mut shown);
-        }
-    }
-    /// A historical tool result is the JobView the model received; anything
-    /// else renders as the raw JSON it is. Every view field is optional and
-    /// unknown fields are ignored, so only a view that reproduces the value
-    /// exactly is one; `{"stdout": …}` would otherwise parse as an empty view.
-    pub fn historical_output(&mut self, hints: Hints<'_>, result: &Value) {
-        match JobView::deserialize(result) {
-            Ok(view) if serde_json::to_value(&view).is_ok_and(|value| value == *result) => {
-                self.output(hints, Some(&view), &[]);
-            }
-            _ => {
-                self.line("Output", Role::Heading);
-                self.code(&pretty(result), "json", 2, None, Role::Plain);
-            }
-        }
-    }
-    fn error<'a>(&mut self, hints: Hints<'_>, error: &'a str, shown: &mut Vec<&'a str>) {
-        if !shown.contains(&error) {
-            self.text(error, hints, Syntax::Detect, Role::Error);
-            shown.push(error);
-        }
-    }
-    fn job_view<'a>(&mut self, hints: Hints<'_>, view: &'a JobView, shown: &mut Vec<&'a str>) {
-        let presentation = view.presentation.as_ref();
-        // Envelope notices describe the capture, not the selected payload.
-        // Reaching the final preview page does not imply that the original
-        // output was captured completely.
-        if let Some(notice) = presentation.and_then(|presentation| presentation.notice) {
-            self.line("Notice", Role::Label);
-            self.code(notice.as_str(), "", 2, None, Role::Muted);
-        }
-        self.questions(presentation.map_or(&[], Presentation::questions));
-        let captures = presentation.map_or(&[][..], Presentation::captures);
-        let pages = captures.iter().filter_map(|capture| {
-            let page = capture.output.as_deref()?;
-            Some((
-                &capture.field,
-                page,
-                page.presentation.as_ref().and_then(|p| p.preview.as_ref()),
-            ))
-        });
-        match presentation.and_then(|presentation| presentation.preview.as_ref()) {
-            // Live output may have no saved whole document yet. The capture
-            // pages are more useful than an empty complete result pane.
-            Some(preview @ OutputPreview::Lines(page))
-                if preview.field().is_some_and(FieldPointer::is_root)
-                    && page.lines().is_empty()
-                    && pages.clone().any(|(.., page)| page.is_some()) => {}
-            Some(preview) => self.preview(hints, preview),
-            None => {
-                if let Some(result) = &view.result {
-                    self.result(hints, result);
+        self.line(OUTPUT, Role::Heading);
+        for part in shown::parts(view, summaries) {
+            match part {
+                Part::Error(error) => self.text(error, hints, Syntax::Detect, Role::Error),
+                Part::Notice(notice) => {
+                    self.line("Notice", Role::Label);
+                    self.code(notice.as_str(), "", 2, None, Role::Muted);
                 }
-                if let Some(presentation) = presentation {
-                    self.cuts(presentation.truncated(), presentation.shape.as_ref());
-                    if !presentation.truncated().is_empty() {
+                Part::Questions(questions) => self.questions(questions),
+                Part::Preview(preview) => self.preview(hints, preview),
+                Part::Result(result) => self.result(hints, result),
+                Part::Cuts { truncated, shape } => {
+                    self.cuts(truncated, shape);
+                    if !truncated.is_empty() {
                         self.line("More saved output available", Role::Muted);
                     }
                 }
+                Part::Unread { field, error } => {
+                    self.line(field.as_str(), Role::Label);
+                    self.text(error, hints, Syntax::Detect, Role::Error);
+                }
+                Part::Latest(total) => self.line(format!("Latest of {total} lines"), Role::Muted),
             }
         }
-        for (field, page, preview) in pages {
-            if let Some(error) = page.error.as_deref().filter(|error| !shown.contains(error)) {
-                self.line(field.as_str(), Role::Label);
-                self.error(hints, error, shown);
-            }
-            if let Some(preview) = preview {
-                // A running job's capture pages follow the end of its output.
-                if let OutputPreview::Lines(lines) = preview
-                    && !view.state().is_terminal()
-                    && let Some(total) = lines.total_lines
-                    && total > lines.lines().len()
-                {
-                    self.line(format!("Latest of {total} lines"), Role::Muted);
-                }
-                self.preview(hints, preview);
+    }
+    /// A historical tool result is the view the model received, where it is one; anything
+    /// else renders as the raw JSON it is.
+    pub fn historical_output(&mut self, hints: Hints<'_>, result: &Value) {
+        match JobView::received(result) {
+            Some(view) => self.output(hints, Some(&view), &[]),
+            None => {
+                self.line(OUTPUT, Role::Heading);
+                self.code(&pretty(result), "json", 2, None, Role::Plain);
             }
         }
     }
@@ -264,26 +195,20 @@ impl Document {
     }
     /// Literal text fields are split out of the display copy of the result.
     fn result(&mut self, hints: Hints<'_>, result: &Value) {
-        if let Some(text) = result.as_str() {
-            return self.text(text, hints, Syntax::Detect, Role::Plain);
-        }
-        let mut rest = result.clone();
-        omit_null_fields(&mut rest);
-        let mut texts = Vec::new();
-        if let Some(object) = rest.as_object_mut() {
-            for (field, label, syntax) in hints.texts() {
-                if let Some(Value::String(text)) = object.get(field) {
-                    texts.push((label, syntax, text.clone()));
-                    object.shift_remove(field);
-                }
-            }
-        }
-        if !rest.as_object().is_some_and(serde_json::Map::is_empty) {
+        let Whole { rest, texts } = Whole::of(hints, result);
+        if let Some(rest) = rest {
             self.code(&pretty(&rest), "json", 2, None, Role::Plain);
         }
-        for (label, syntax, text) in texts {
-            self.line(label, Role::Label);
-            self.text(&text, hints, syntax, Role::Plain);
+        for Text {
+            label,
+            syntax,
+            text,
+        } in texts
+        {
+            if let Some(label) = label {
+                self.line(label, Role::Label);
+            }
+            self.text(text, hints, syntax, Role::Plain);
         }
     }
     fn preview(&mut self, hints: Hints<'_>, preview: &OutputPreview) {
@@ -308,7 +233,13 @@ impl Document {
                 // precedes it, so it shows as the source it is.
                 match formatted.flatten() {
                     Some(formatted) => self.code(&formatted, "json", 2, None, Role::Plain),
-                    None => self.code(&source, &hints.language(syntax), 2, None, Role::Plain),
+                    None => self.code(
+                        &source,
+                        &token(hints.language(syntax)),
+                        2,
+                        None,
+                        Role::Plain,
+                    ),
                 }
             }
             OutputPreview::Elements(page) => {
@@ -318,7 +249,7 @@ impl Document {
             OutputPreview::Members(page) => {
                 let mut members = Value::Object(page.members.clone());
                 if root {
-                    omit_null_fields(&mut members);
+                    omit_nulls(&mut members);
                 }
                 self.code(&pretty(&members), "json", 2, None, Role::Plain);
             }
@@ -356,29 +287,11 @@ impl Document {
         }
     }
     fn text(&mut self, text: &str, hints: Hints<'_>, syntax: Syntax, role: Role) {
-        if syntax.detects_json()
-            && let Some(value) = json_container(text)
-        {
-            self.code(&pretty(&value), "json", 2, None, role);
-        } else if let Syntax::Markdown = syntax {
-            self.markdown(text, 2);
-        } else {
-            self.code(text, &hints.language(syntax), 2, None, role);
+        match Written::of(text, syntax) {
+            Written::Json(value) => self.code(&pretty(&value), "json", 2, None, role),
+            Written::Text(text) if syntax == Syntax::Markdown => self.markdown(text, 2),
+            Written::Text(text) => self.code(text, &token(hints.language(syntax)), 2, None, role),
         }
-    }
-}
-
-/// Omit null-valued object fields from a display copy; never from model, history,
-/// saved output, or script data. Null array entries and literal strings stay intact
-/// to preserve indices and text.
-fn omit_null_fields(value: &mut Value) {
-    match value {
-        Value::Object(fields) => fields.retain(|_, value| {
-            omit_null_fields(value);
-            !value.is_null()
-        }),
-        Value::Array(values) => values.iter_mut().for_each(omit_null_fields),
-        _ => {}
     }
 }
 
@@ -386,13 +299,13 @@ fn omit_null_fields(value: &mut Value) {
 /// Format valid prefixes too, without completing them or changing saved source
 /// offsets. Non-JSON text and continuation pages that start mid-token stay raw.
 fn pretty_json_preview(text: &str, more: bool, root: bool) -> Option<String> {
-    match serde_json::from_str::<Value>(text) {
-        Ok(mut value @ (Value::Object(_) | Value::Array(_))) => {
-            if root {
-                omit_null_fields(&mut value);
-            }
-            Some(pretty(&value))
+    if let Some(mut value) = container(text) {
+        if root {
+            omit_nulls(&mut value);
         }
+        return Some(pretty(&value));
+    }
+    match serde_json::from_str::<Value>(text) {
         Err(error) if more && error.is_eof() && text.trim_start().starts_with(['{', '[']) => {
             Some(format_json_container_prefix(text))
         }
@@ -467,28 +380,38 @@ fn format_json_container_prefix(text: &str) -> String {
     output
 }
 
-fn json_container(text: &str) -> Option<Value> {
-    let value: Value = serde_json::from_str(text).ok()?;
-    matches!(value, Value::Object(_) | Value::Array(_)).then_some(value)
+/// What syntect looks the syntax of `language` up by: a language's name, or a file's
+/// extension, but for the files syntect knows by their whole name; empty for plain text.
+fn token(language: Option<Language>) -> String {
+    match language {
+        None => String::new(),
+        Some(Language::Named(name)) => name,
+        Some(Language::File(name)) => match name.as_str() {
+            "Dockerfile" | "Makefile" => name,
+            name => name
+                .rsplit_once('.')
+                .map_or("", |(_, extension)| extension)
+                .to_ascii_lowercase(),
+        },
+    }
 }
 
-fn scalar(value: &Value) -> Option<(String, Role)> {
-    Some(match value {
-        Value::String(text) => (
-            if text.is_empty() {
-                "(empty text)".into()
-            } else {
-                text.clone()
-            },
-            Role::String,
-        ),
-        Value::Null => ("none".into(), Role::Constant),
-        Value::Bool(value) => (value.to_string(), Role::Constant),
-        Value::Number(value) => (value.to_string(), Role::Number),
-        Value::Array(values) if values.is_empty() => ("(empty list)".into(), Role::Muted),
-        Value::Object(values) if values.is_empty() => ("(empty object)".into(), Role::Muted),
-        _ => return None,
-    })
+fn value_role(shown: &Shown<'_>) -> Role {
+    match shown {
+        Shown::Prose(_) | Shown::Literal(_, Literal::Text) => Role::String,
+        Shown::Literal(_, Literal::Number) => Role::Number,
+        Shown::Literal(_, Literal::Constant) => Role::Constant,
+        Shown::Literal(_, Literal::Empty) => Role::Muted,
+        Shown::Source {
+            emphasis: Emphasis::Removed,
+            ..
+        } => Role::Removed,
+        Shown::Source {
+            emphasis: Emphasis::Added,
+            ..
+        } => Role::Added,
+        Shown::Source { .. } | Shown::Fields(_) => Role::Plain,
+    }
 }
 #[cfg(test)]
 mod tests {

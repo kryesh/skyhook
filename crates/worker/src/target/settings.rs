@@ -1,10 +1,9 @@
 //! The settings one connection to a worker runs under.
 use serde::{Deserialize, Serialize};
+use skyhook_base::failure::OsError;
 
-use crate::op::OsError;
-
-/// What one connection to a worker runs under. A relative path is in the home
-/// directory (`%USERPROFILE%` on Windows), where a login starts.
+/// What one connection to a worker runs under. `~` names the home directory
+/// (`%USERPROFILE%` on Windows), where a login starts, and a relative path is in it.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Settings {
     pub authorization_root: String,

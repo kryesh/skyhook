@@ -4,7 +4,7 @@
 use serde::Serialize;
 use skyhook_base::decode::Segment;
 
-use super::{DialectError, PlacementError, ResponseSetting};
+use super::{CodecSetting, Dialect, DialectError, PlacementError};
 use crate::provider::{
     codec::EffortLevels,
     http::{
@@ -15,7 +15,10 @@ use crate::provider::{
     },
 };
 use skyhook_base::bounded::TimeoutSecs;
-use skyhook_display::provider::model::{LimitsError, ModelName};
+use skyhook_display::provider::{
+    CodecName,
+    model::{LimitsError, ModelName},
+};
 use skyhook_worker::secret::Credential;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -28,10 +31,11 @@ pub enum ModelError {
     Limits(#[from] LimitsError),
     #[error(transparent)]
     Placement(#[from] PlacementError),
-    #[error("{0} applies only to the responses codec")]
-    ResponsesOnly(ResponseSetting),
-    #[error("explicit_caching applies only where the service takes request cache breakpoints")]
-    ExplicitCaching,
+    #[error("{setting} as given does not apply to a {codec} model of this dialect")]
+    Inapplicable {
+        setting: CodecSetting,
+        codec: CodecName,
+    },
     #[error("reasoning `{effort}` is not one of: {levels}")]
     Reasoning {
         effort: skyhook_display::provider::model::Effort,
@@ -50,6 +54,12 @@ pub enum AdmissionError {
     Header(#[from] HeaderError),
     #[error(transparent)]
     Dialect(#[from] DialectError),
+    /// An entry's setting that no model of its dialect could inherit.
+    #[error("{setting} as given applies to no model of dialect {dialect}")]
+    Inapplicable {
+        setting: CodecSetting,
+        dialect: Dialect,
+    },
     #[error("models.{model}: {error}")]
     Model { model: ModelName, error: ModelError },
     #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
@@ -88,6 +98,7 @@ impl AdmissionError {
                 header(name, message)
             }
             Self::Dialect(error) => (dialect(error), error.to_string()),
+            Self::Inapplicable { setting, .. } => (vec![key(setting.as_str())], self.to_string()),
             Self::Unset(unset) => {
                 let unset = unset.iter().map(|unset| (Vec::new(), unset.to_string()));
                 return unset.collect();
@@ -96,8 +107,7 @@ impl AdmissionError {
                 let field = match error {
                     ModelError::Dialect(error) => dialect(error),
                     ModelError::Limits(_) => vec![key("max_output")],
-                    ModelError::ResponsesOnly(setting) => vec![key(setting.as_str())],
-                    ModelError::ExplicitCaching => vec![key("explicit_caching")],
+                    ModelError::Inapplicable { setting, .. } => vec![key(setting.as_str())],
                     ModelError::Reasoning { .. } => vec![key("reasoning")],
                     ModelError::Settings(_) | ModelError::Placement(_) => Vec::new(),
                 };
@@ -116,17 +126,22 @@ pub struct Common {
     /// The API root; Skyhook appends the path of the service it calls. Absent
     /// only where the dialect has its own service (Codex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[decode(label = "Base URL")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[decode(label = "API key", applies = super::entry::KeySource::ApiKey)]
     pub api_key: Option<Credential>,
     /// Fixed request headers, for proxies and attribution.
     #[serde(default)]
+    #[decode(label = "Headers", key_label = "Header", group = "Headers")]
     pub headers: indexmap::IndexMap<String, Credential>,
     /// Time to receive HTTP response headers per attempt.
     #[serde(default = "default_timeout")]
+    #[decode(label = "Start-up timeout", group = "Timeouts")]
     pub startup_timeout_secs: TimeoutSecs,
     /// Maximum interval between HTTP response body reads.
     #[serde(default = "default_timeout")]
+    #[decode(label = "Read idle timeout", group = "Timeouts")]
     pub read_idle_timeout_secs: TimeoutSecs,
 }
 

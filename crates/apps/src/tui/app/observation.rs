@@ -1,11 +1,12 @@
 use super::events::Work;
+use super::lifecycle::Claim;
 use super::{App, Phase};
 use crate::tui::model;
 use crate::tui::model::{Projection, Tab, Ticket};
 use skyhook::display::{Observation, Sessions, Updates, Viewer};
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::identity::AgentId;
-use skyhook_display::provider::model::ModelRef;
-use skyhook_display::session::{ObservationSnapshot, ObservedEvent, RuntimeEvent, SessionPhase};
+use skyhook_display::session::ObservationSnapshot;
 use skyhook_display::{Begin, Missed, Opening, Outline, Outlined, Refusal, Update, ViewerFacts};
 
 /// The attached viewer remains authoritative even after its update stream closes.
@@ -14,12 +15,22 @@ pub(super) struct ActiveObservation {
     link: Link,
 }
 
+impl ActiveObservation {
+    pub(super) fn new(viewer: Viewer) -> Self {
+        Self {
+            viewer,
+            link: Link::New,
+        }
+    }
+}
+
 /// How the app receives the session's updates.
 enum Link {
+    /// A viewer handed off by the opening, not yet observed.
+    New,
     Live(Box<Updates>),
-    /// Updates were lost, and the session is being observed again, as `attempt`,
-    /// after a read that `failed` if one did: nothing arrives until what it read
-    /// does.
+    /// The session is being observed as `attempt`, after a read that `failed` if
+    /// one did: nothing arrives until what it read does.
     Observing {
         attempt: Ticket,
         failed: bool,
@@ -34,7 +45,7 @@ impl Link {
     fn updates(&mut self) -> Option<&mut Updates> {
         match self {
             Self::Live(updates) => Some(updates.as_mut()),
-            Self::Observing { .. } | Self::Failed | Self::Closed => None,
+            Self::New | Self::Observing { .. } | Self::Failed | Self::Closed => None,
         }
     }
 }
@@ -58,16 +69,15 @@ pub struct Shown {
     pub(super) window: Option<Box<model::Window>>,
 }
 impl PreparedObservation {
-    /// Open a session of `sessions` as `opening` asks and begin it, its root on
-    /// `model` if one is named, then observe it, off the event loop; a session that
-    /// cannot be begun or observed is left as it is, whoever else views it.
+    /// Join a saved session, switch it to `choice` if named and read its scope and
+    /// first view before showing it. A failed join leaves other viewers alone.
     pub async fn open(
         sessions: &Sessions,
         opening: Opening,
-        model: Option<ModelRef>,
+        choice: Option<ModelChoice>,
     ) -> Result<Self, Refusal> {
         let viewer = sessions.open(opening).await?;
-        let scope = viewer.call(Begin { model }).await?;
+        let scope = viewer.call(Begin { choice }).await?;
         let mut observation = Self::load(viewer, model::Budget::DEFAULT).await?;
         observation.scope = scope;
         Ok(observation)
@@ -139,7 +149,7 @@ impl Shown {
     }
 }
 
-/// What a resubscription read: what the app shows after the session's snapshot, the
+/// What an observation read: what the app shows after the session's snapshot, the
 /// stream of what follows it, and what that stream yielded while the rest was read.
 pub type Reobserved = Result<Box<(Shown, Updates, Vec<Update>)>, Unread>;
 
@@ -235,13 +245,9 @@ impl App {
         if let Phase::Open { observation, .. } = &mut self.phase {
             observation.link = Link::Closed;
         }
-        self.claim_root(super::lifecycle::Claim::Free);
-        self.take_prompts(|prompt| prompt.asked().is_some());
-        // What it left going reads as its reopen reads it, as though its stream had told
-        // of its closing.
-        let event = RuntimeEvent::Phase(SessionPhase::Closed);
-        let revision = self.snapshot.revision + 1;
-        let records = self.observe(Update::Event(ObservedEvent { revision, event }));
+        self.claim_root(Claim::Free);
+        self.remove_prompts(|prompt| prompt.asked().is_some());
+        let records = self.observe(Update::Event(self.snapshot.closing()));
         self.observed(records);
     }
 
@@ -262,7 +268,7 @@ impl App {
         }
     }
 
-    /// Observe the session again once updates were lost, off the event loop, and read
+    /// Observe a new session or one whose updates were lost, off the event loop, and read
     /// what the app shows of it after that snapshot, its agents and the viewed pages,
     /// keeping what the new stream yields meanwhile, so none is lost again: all of it
     /// lands at once.
@@ -302,10 +308,13 @@ impl App {
         });
     }
 
-    /// Install what the resubscription `attempt` read, if this session still waits for
+    /// Install what the observation `attempt` read, if this session still waits for
     /// it, then fold what streamed meanwhile.
     pub(super) fn observed_again(&mut self, attempt: &Ticket, result: Reobserved) {
-        let Phase::Open { observation, .. } = &mut self.phase else {
+        let Phase::Open {
+            observation, claim, ..
+        } = &mut self.phase
+        else {
             return;
         };
         let Link::Observing {
@@ -333,13 +342,18 @@ impl App {
             }
         };
         observation.link = Link::Live(Box::new(updates));
+        if matches!(claim, Claim::First) {
+            *claim = Claim::Free;
+        }
         let Shown {
             snapshot,
             projection,
             window,
         } = shown;
+        let warnings = std::mem::take(&mut self.snapshot.warnings);
         self.snapshot = *snapshot;
         self.projection = *projection;
+        self.show_warnings(&warnings);
         self.sync_prompts();
         // A view read for what is still shown replaces it. One shown since, or kept
         // through the loss, missed updates: it is read again.
@@ -361,8 +375,6 @@ impl App {
             }
             (_, None) => None,
         };
-        // Notices of output written while lagging are lost with the updates.
-        self.outputs.changed_all();
         self.refresh();
         self.load_title();
         let mut records = false;
@@ -375,7 +387,6 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::super::played::*;
     use super::super::tests::*;
     use super::*;
     use skyhook_display::Attendance::Attended;
@@ -453,15 +464,24 @@ mod tests {
         assert_eq!(entries.filter(|entry| entry.text() == told).count(), 1);
     }
 
-    /// A view that closed before the app observed it again ends as its stream would
-    /// have: the app says why once and observes it no more.
+    /// Closure between opening and observing ends the view, not the opening.
     #[tokio::test]
-    async fn a_view_closed_before_it_is_observed_again_is_not_observed_again() {
-        let (_root, mut app) = fixture().await;
-        shut_down(&app).await;
-        resubscribed(&mut app).await;
+    async fn a_view_closed_before_the_first_read_keeps_its_committed_input() {
+        let (_root, mut app) = draft_fixture().await;
+        let mut work = capture_work(&mut app);
+        app.submit("first".into());
+        let started = next_lifecycle(&mut work).await;
+        let Work::Started { result: Ok(viewer) } = &started else {
+            panic!("the first input opened a session");
+        };
+        let session = viewer.facts().id;
+        shutdown(viewer).await;
+        app.work(started);
+        reobserved(&mut app, &mut work).await;
         app.tick();
-        assert!(!observing(&app));
+        assert_eq!(app.session_id(), Some(session));
+        assert_eq!(app.history, ["first"]);
+        assert!(app.queue.is_empty() && app.closed() && !app.busy());
         let told = skyhook_display::Closure::Stopped.to_string();
         assert_eq!(unsaved(&app, app.root_agent()), [told]);
     }
@@ -480,7 +500,10 @@ mod tests {
             let asked = ask(app.viewer().unwrap(), "question");
             let turn = model.turn().await;
             let opening = Opening::resume(session.id(), Attended);
-            let unknown = "test/unknown".parse().unwrap();
+            let unknown = "test/unknown"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into();
             let joined = PreparedObservation::open(&sessions, opening, Some(unknown));
             let refused = crate::tests::bounded(joined).await.err().unwrap();
             assert_matches!(refused, skyhook_display::Refusal::UnknownModel(_));
@@ -494,26 +517,48 @@ mod tests {
         }
     }
 
-    /// A read a later resubscription superseded leaves that one waiting, even failed.
+    /// A failed first read is retried on the same viewer, unless another read has
+    /// already taken its place. The session runs even if it cannot report its scope.
     #[tokio::test]
-    async fn a_superseded_failed_read_leaves_the_current_one_reading() {
-        let (_root, mut app) = fixture().await;
-        let viewer = app.viewer().unwrap().clone();
-        let root = viewer.facts().root.clone();
-        let mut work = capture_work(&mut app);
-        app.resubscribe();
-        let Work::Observed { attempt, .. } = recv(&mut work).await else {
-            panic!("a resubscription reads its view");
-        };
-        record_status(&viewer, root, "between".into())
-            .await
-            .unwrap();
-        app.resubscribe();
-        let result = Err(Unread::Failed(Refusal::Interrupted));
-        app.work(Work::Observed { attempt, result });
-        assert!(observing(&app));
-        app.work(recv(&mut work).await);
-        assert!(!observing(&app) && has_status(&mut app, "between"));
+    async fn a_failed_first_read_recovers_on_the_committed_viewer() {
+        use skyhook::agent::SessionHandle;
+        use skyhook::product::{HookFuture, SessionExtension};
+        use skyhook_display::product::form::ScopeForm;
+        struct UnreadableScope;
+        impl SessionExtension for UnreadableScope {
+            fn scope<'a>(&'a self, _: &'a SessionHandle) -> HookFuture<'a, Option<ScopeForm>> {
+                Box::pin(async { Err("scope unavailable".into()) })
+            }
+        }
+        for superseded in [false, true] {
+            let (_root, mut app) = draft_fixture().await;
+            let extension = std::sync::Arc::new(UnreadableScope);
+            let (_model, _kept) = play(&mut app, crate::tests::CONFIG, None, extension).await;
+            let mut work = capture_work(&mut app);
+            app.submit("first".into());
+            app.work(next_lifecycle(&mut work).await);
+            let viewer = app.viewer().unwrap().clone();
+            let root = viewer.facts().root.clone();
+            let Work::Observed { attempt, .. } = recv(&mut work).await else {
+                panic!("the first observation reads its view");
+            };
+            record_status(&viewer, root, "between".into())
+                .await
+                .unwrap();
+            if superseded {
+                app.resubscribe();
+            }
+            let result = Err(Unread::Failed(Refusal::Interrupted));
+            app.work(Work::Observed { attempt, result });
+            assert_eq!(observing(&app), superseded);
+            assert!(app.busy() && app.queue.is_empty());
+            app.tick();
+            reobserved(&mut app, &mut work).await;
+            assert_eq!(app.session_id(), Some(viewer.facts().id));
+            assert_eq!(app.history, ["first"]);
+            assert!(!observing(&app) && has_status(&mut app, "between"));
+            shut_down(&app).await;
+        }
     }
 
     /// A lagged app, once its one read lands, shows what an app that never lagged
@@ -523,7 +568,7 @@ mod tests {
         use skyhook_display::provider::protocol::{AssistantItem, ItemKind};
         let (_root, mut lagged, mut model, _session) = played_fixture().await;
         let viewer = lagged.viewer().unwrap().clone();
-        let (_steady_root, mut steady) = viewing(&viewer, Tab::Conversation).await;
+        let mut steady = viewing(&lagged, Tab::Conversation).await;
         let asked = ask(&viewer, "question");
         let turn = model.turn().await;
         turn.delta("text", ItemKind::Text, "before");

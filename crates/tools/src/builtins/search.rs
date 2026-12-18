@@ -6,7 +6,8 @@ use crate::{
     error::{AdmissionError, CallError},
     spec::{Call, ended},
 };
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
+use skyhook_base::failure::{Effects, Operation, Subject};
+use skyhook_base::path::TargetPath;
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
@@ -32,7 +33,7 @@ async fn stream<O: op::Operation, U: Into<CallError> + Send + 'static, R: Send +
     mut running: op::Running<O, U>,
     call: &Call,
     (tool, field, shape): (&str, &str, Shape),
-    (operation, root): (Operation, op::TargetPath),
+    (operation, root): (Operation, TargetPath),
     render: impl Fn(O::Event) -> R + Send + Sync + 'static,
     mut push: impl FnMut(&mut CapturedOutput, R) -> std::io::Result<()> + Send + 'static,
 ) -> Result<(O::End, FinishedOutput), CallError>
@@ -342,7 +343,7 @@ pub struct SearchArgs {
     pattern: String,
     /// File or directory to search
     #[serde(default = "super::default_dot")]
-    path: op::TargetPath,
+    path: TargetPath,
     /// Include/exclude globs. Prefix exclusions with `!`; later globs override earlier ones
     #[serde(default)]
     glob: super::OneOrMany<String>,
@@ -378,7 +379,7 @@ pub struct GlobArgs {
     pattern: String,
     /// Directory to enumerate
     #[serde(default = "super::default_dot")]
-    path: op::TargetPath,
+    path: TargetPath,
     /// Include hidden files and directories
     #[serde(default)]
     hidden: bool,
@@ -400,7 +401,7 @@ mod tests {
     use crate::diagnostic::Cause;
     use crate::output::capture::tests::{CaptureStage, FailingCapture};
     use serde_json::json;
-    use skyhook_worker::op::IoKind;
+    use skyhook_base::failure::IoKind;
     use skyhook_worker::target::Target as _;
     use std::sync::Arc;
 
@@ -413,16 +414,14 @@ mod tests {
     async fn invalid_patterns_identify_their_arguments() {
         let workspace = crate::spec::tests::Workspace::new();
         let invalid = "[z-a]";
-        for (tool, arguments, argument) in [
-            ("search", json!({"pattern":invalid}), "/pattern"),
-            (
-                "search",
-                json!({"pattern":"needle", "glob":["*.rs", invalid]}),
-                "/glob/1",
-            ),
-            ("glob", json!({"pattern":invalid}), "/pattern"),
+        let pattern = json!({"pattern": invalid});
+        let glob = json!({"pattern":"needle", "glob":["*.rs", invalid]});
+        for (result, argument) in [
+            (workspace.run::<Search>(pattern.clone()).await, "/pattern"),
+            (workspace.run::<Search>(glob).await, "/glob/1"),
+            (workspace.run::<Glob>(pattern).await, "/pattern"),
         ] {
-            let error = workspace.run(tool, arguments).await.unwrap_err();
+            let error = result.unwrap_err();
             let diagnostic = error.diagnostic();
             assert_matches!(diagnostic.cause, Cause::InvalidArguments(_));
             assert_eq!(diagnostic.context.operation, Operation::Validate);
@@ -462,8 +461,8 @@ mod tests {
                 || std::io::Error::from(std::io::ErrorKind::PermissionDenied),
             )));
             let search = op::Search {
-                root: op::TargetPath::new(input.to_str().unwrap()),
-                workspace: op::TargetPath::new(root.path().to_str().unwrap()),
+                root: TargetPath::new(input.to_str().unwrap()),
+                workspace: TargetPath::new(root.path().to_str().unwrap()),
                 pattern: "needle".into(),
                 fixed: false,
                 word: false,
@@ -484,7 +483,7 @@ mod tests {
             assert_eq!(diagnostic.context.effects, Effects::OutputIncomplete);
             assert_matches!(
                 diagnostic.cause,
-                Cause::Io(skyhook_worker::op::OsError {
+                Cause::Io(skyhook_base::failure::OsError {
                     kind: IoKind::PermissionDenied,
                     ..
                 })
@@ -541,14 +540,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grouped_search_preserves_whitespace_and_drops_binary_files() {
+    async fn grouped_search_preserves_whitespace_and_reports_binary_files() {
         let workspace = crate::spec::tests::Workspace::new();
         let directory = workspace.path().join("files");
         std::fs::create_dir(&directory).unwrap();
         std::fs::write(directory.join("a.txt"), "  needle  \nneedle again\n").unwrap();
-        std::fs::write(directory.join("b.bin"), b"needle\n\0hidden").unwrap();
+        // Discover the NUL after the matching line has already been read.
+        let binary = format!("needle\n{}\0hidden", "x".repeat(128 * 1024));
+        std::fs::write(directory.join("b.bin"), binary).unwrap();
         std::fs::write(directory.join("z.txt"), "needle last\n").unwrap();
-        let search = async |args| workspace.run("search", args).await.unwrap();
+        let search = async |args| workspace.run::<Search>(args).await.unwrap();
         // Paths are spelled natively.
         let native = |name| {
             std::path::Path::new("files")
@@ -557,15 +558,23 @@ mod tests {
                 .into_string()
                 .unwrap()
         };
-        let grouped = json!({"matches":{
-            (native("a.txt")):["1:   needle  ", "2: needle again"], (native("z.txt")):["1: needle last"]
-        }});
+        let skipped = json!([{"path":native("b.bin"),"reason":"binary"}]);
         assert_eq!(
             search(json!({"path":"files","pattern":"needle"})).await,
-            grouped
+            json!({"matches":{
+                (native("a.txt")):["1:   needle  ", "2: needle again"],
+                (native("z.txt")):["1: needle last"]
+            }, "skipped":skipped})
         );
-        let empty = search(json!({"path":"files","pattern":"absent"})).await;
-        assert_eq!(empty, json!({"matches":{}}));
+        let only_skipped = json!({"matches":{}, "skipped":skipped});
+        assert_eq!(
+            search(json!({"path":"files","pattern":"absent"})).await,
+            only_skipped
+        );
+        assert_eq!(
+            search(json!({"path":native("b.bin"),"pattern":"needle"})).await,
+            only_skipped
+        );
     }
 
     /// A file or directory the search cannot read is listed and skipped; the other
@@ -586,7 +595,7 @@ mod tests {
         };
         mode("closed", 0o000);
         mode("locked.txt", 0o000);
-        let searched = workspace.run("search", json!({"path":"files","pattern":"needle"}));
+        let searched = workspace.run::<Search>(json!({"path":"files","pattern":"needle"}));
         let searched = searched.await;
         mode("closed", 0o700);
         let value = searched.unwrap();

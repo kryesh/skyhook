@@ -1,0 +1,58 @@
+/* SettingRows */
+.setting-rows {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; border-bottom: 1px solid var(--sk-hairline);
+  font-family: var(--sk-font-body); font-size: var(--sk-text-small); line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.setting-rows-empty { border-bottom: 0; }
+.setting-rows { container-type: inline-size; }
+.setting-rows-row {
+  box-sizing: border-box; min-width: 0; display: grid; align-items: center; column-gap: 10px; row-gap: 4px;
+  min-height: var(--sk-h-table); padding: 2px 0; border-top: 1px solid var(--sk-hairline);
+  grid-template-columns: 168px minmax(0, 480px) auto;
+}
+.setting-rows-top { align-items: start; }
+.setting-rows-label {
+  min-width: 0; display: flex; align-items: center; gap: 5px; min-height: var(--sk-h-toolbar); font-weight: 400; color: var(--sk-ink-2);
+}
+.setting-rows-set { font-weight: 600; color: var(--sk-ink-strong); }
+.setting-rows-needed { font-weight: 600; color: var(--sk-warn); }
+.setting-rows-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.setting-rows-control { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; }
+.setting-rows-control > .field { flex: 1 1 auto; }
+.setting-rows-checks { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; min-height: var(--sk-h-toolbar); }
+.setting-rows-table, .setting-rows-entries { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: 4px; padding: 2px 0; }
+.setting-rows-add { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; }
+.setting-rows-entry { display: flex; flex-direction: column; border-bottom: 1px solid var(--sk-hairline); }
+.setting-rows-entry-head { display: flex; align-items: center; gap: 4px; }
+.setting-rows-entry-body { display: grid; padding: 2px 0 6px 18px; }
+.setting-rows-fixed {
+  min-height: var(--sk-h-toolbar); display: flex; flex-direction: column; justify-content: center; align-items: flex-start;
+  color: var(--sk-ink); overflow-wrap: anywhere;
+}
+.setting-rows-beneath { font-size: var(--sk-text-caption); color: var(--sk-ink-muted); }
+.setting-rows-link { display: inline-flex; color: var(--sk-link); text-decoration: underline; }
+.setting-rows-end { display: flex; align-items: center; gap: 2px; min-height: var(--sk-h-toolbar); }
+.setting-rows-wide { grid-template-columns: 168px minmax(0, 1fr) auto; }
+.setting-rows-full { grid-template-columns: minmax(0, 1fr); padding: 0 0 4px; }
+/* A table that opens its tab sits right under the tabs, with no rule of its own. */
+.setting-rows-full:first-child { border-top: 0; }
+.setting-rows-full > .setting-rows-label { display: none; }
+.setting-rows-either, .setting-rows-secret { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; gap: 4px; }
+.setting-rows-either > .field, .setting-rows-secret > .field { flex: 1 1 160px; }
+.setting-rows-source { flex: none; display: flex; }
+.setting-rows-source > .select { width: auto; }
+.setting-rows-document { flex: 1 1 100%; min-width: 0; display: grid; padding: 2px 0; }
+/* A narrow pane puts each control under its label, its None and Clear beside the label. */
+@container (max-width: 520px) {
+  .setting-rows-row, .setting-rows-wide { grid-template-columns: minmax(0, 1fr) auto; }
+  .setting-rows-row > .setting-rows-label { grid-column: 1; grid-row: 1; }
+  .setting-rows-row > .setting-rows-end { grid-column: 2; grid-row: 1; }
+  .setting-rows-row > .setting-rows-control { grid-column: 1 / -1; grid-row: 2; }
+}
+.setting-rows-under { grid-template-columns: minmax(0, 1fr) auto; padding: 4px 0; }
+.setting-rows-under > .setting-rows-label { grid-column: 1; grid-row: 1; }
+.setting-rows-under > .setting-rows-end { grid-column: 2; grid-row: 1; }
+.setting-rows-under > .setting-rows-control { grid-column: 1 / -1; grid-row: 2; }
+/* Values by name with none yet: their add link alone, no empty table's rule above it. */
+.setting-rows-table-empty .data-table { display: none; }
+.setting-rows-fixed-mono { font-family: var(--sk-font-mono); font-size: var(--sk-text-code); }

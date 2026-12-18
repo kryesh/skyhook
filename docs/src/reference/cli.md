@@ -13,6 +13,12 @@ Run `skyhook --help`, `skyhook --version`, or `skyhook <subcommand> --help` for 
 binary's command help. `skyhook` itself requires an interactive terminal; `batch`, `dump` and
 `stats` do not.
 
+The session itself and every subcommand but `register` take one option more:
+
+| Option | Meaning |
+| --- | --- |
+| `--attach FILE` | Attach to the server of the daemon whose file this is, through that daemon's key, whatever the configuration says; see [how the command line runs](../configuration/overview.md#how-the-command-line-runs). It follows a subcommand's name, as `--config` does. A path where there is no file, one that is not a regular file, a file no running daemon holds, and one whose key is not its owner's alone each stop the command, saying why. |
+
 ## Session options
 
 | Option | Meaning |
@@ -21,11 +27,12 @@ binary's command help. `skyhook` itself requires an interactive terminal; `batch
 | `-w, --workspace PATH` | Set the workspace base directory (default `.`). A directory whose path, once resolved, is not valid UTF-8 is refused before anything starts. |
 | `--resume SESSION_ID` | Reopen a saved session. |
 | `-m, --model PROVIDER/MODEL` | Choose a configured model for a new session, named by its provider and model keys; one that is not configured stops the command before anything runs. With `--resume`, the session switches to it before anything runs, including a `--prompt` or `--script`. Otherwise a resumed session keeps its recorded model. A session resumed with `--model` while its root is in the middle of a turn, as a tethered terminal can join one, opens at once and switches with the next work its root takes, not when that turn ends: a `--prompt` runs on the named model, and a `--script` is refused while the turn runs. |
+| `--delegation NAME` | Choose a configured [delegation](../configuration/delegations.md) for a new session: its model for the root, and its models for agents' children. Mutually exclusive with `--model`, and otherwise like it: one that is not offered stops the command before anything runs, and with `--resume` the session switches to it before anything runs. |
 | `-p, --prompt TEXT` | Submit an initial user message. |
 | `-s, --script PATH` | Run a JavaScript workflow. Mutually exclusive with `--prompt`. |
-| `--image PATH` | Attach an image to the initial prompt; repeat for multiple images. Requires `--prompt`, conflicts with `--script`. |
+| `--image PATH` | Attach an image to the initial prompt; repeat for multiple images. The CLI reads a regular file on your machine, inside or outside the workspace. Relative paths start at the workspace. The file must decode as PNG, JPEG, GIF or WebP within the [image limits](../configuration/providers-and-models.md#image-limits). Requires `--prompt`, conflicts with `--script`. |
 | `--block-capabilities LIST` | Create the new session blocking these comma-separated capabilities: they are removed from every mode, for its root and every child agent, and no agent of it is granted one. They are the session's: resuming it, from any front end, keeps them, so the option is not accepted with `--resume`. It takes the names a mode's `capabilities` may list, the product's own declared ones among them, and never `interactive` or what the product's root cannot run without (for `skyhook-security`, see its [guide](../guide/security.md)). `--block-capabilities=` blocks none. |
-| `--mode NAME` | Start the new-session prompt in this configured [mode](../guide/permissions.md#modes) instead of the default. With `--resume`, the next message switches the session to it. A mode the session does not offer stops the command before any `--prompt` or `--script` runs. |
+| `--mode NAME` | Start a new session in this configured [mode](../guide/permissions.md#modes). With `--resume`, the next prompt switches the session to it, so `--resume --script` cannot take `--mode`. A mode the session does not offer stops the command before any `--prompt` or `--script` runs. |
 | `-h, --help` | Print command help. |
 | `-V, --version` | Print the version. |
 
@@ -39,12 +46,11 @@ just its own options, after its name.
 ## Batch
 
 `skyhook batch` runs exactly one prompt or script without a terminal, then exits. It takes the
-session options above except that `--prompt` or `--script` is required. A resumed session whose
-recorded model is no longer configured needs `--model` to run either. Batch also takes:
-
-| Option | Meaning |
-| --- | --- |
-| `--mode NAME` | Run in this configured mode instead of the default. With `--resume`, the prompt switches the session to it; a script has no prompt, so that combination is an error. |
+session options above except that `--prompt` or `--script` is required. A new batch session
+uses configured defaults for omitted choices. Batch never reads or changes the terminal's
+saved choices. On resume, use `--model` or `--delegation` to replace an unavailable selection.
+If the mode needs [reselection](../guide/permissions.md#modes), resume with a prompt and
+`--mode` before running a script.
 
 Stdout contains only the session ID and newline, flushed before execution; results remain in
 session logs. See the [headless guide](../guide/headless.md) for completion, errors, shutdown,
@@ -91,13 +97,11 @@ value and MCP environment entries; treat its output as potentially sensitive. En
 values are not expanded and credential commands are not executed. Diagnostic control characters
 are escaped for safe terminal display.
 
-On a [tethered command line](../guide/tethering.md#reports-and-inspection) the config dump
-prints, in the same form, the configuration a new session of the product launches with for
-your account on the server, defaults included: each entry or key your account's layer defines
-in full, and each the system's layer defines by its name alone, with no value. It takes no
-product option there. The skills dump lists the skills the server holds
-for your account, the system's and your own over them, each by the layer that holds it rather
-than a path, beneath the workspace's own.
+On a [tethered command line](../guide/tethering.md#reports-and-inspection), the dump shows
+the server configuration for your account, including defaults and workspace modes and
+targets, but not the workspace's MCP servers. System entries have limited detail; literal
+credentials and MCP environment values are masked. The command takes no product option
+there. The skills dump lists system and account skills by layer beneath the workspace's own.
 
 ### Skills dump
 
@@ -118,10 +122,11 @@ search locations: `~/.agents/skills` plus `.agents/skills` along workspace ances
 `skyhook stats SESSION_ID` reads a saved session and reports where its tokens went,
 how its model requests ended, what each agent delegated, and which tools it called. Like
 `--resume`, it finds the session in the selected workspace's history
-(`<workspace>/.skyhook/sessions`). It needs no configuration, credentials, or terminal, and it
-can read a session another process still has open. Sessions from other Skyhook products share
-this history; each binary reports only the sessions its own product made, refusing another's,
-and all report formats identify the creating host.
+(`<workspace>/.skyhook/sessions` when standalone). Local statistics need no provider, credentials
+or terminal. [Configuration discovery](../configuration/overview.md#how-the-command-line-runs)
+still runs. The command can read a session another process still has open. Skyhook products
+share this history, but each binary reports only its own product's sessions. All report
+formats identify the creating host.
 
 | Option | Meaning |
 | --- | --- |
@@ -152,18 +157,21 @@ row, then totals per model and per tool.
   per-tool totals and the session totals.
 
 `--list` prints one row per session: id, host, start time, the initial prompt's first 60 characters,
-and the same totals as a report's total row. Other products' sessions, and sessions written by
-an earlier session format, are left out.
+and the same totals as a report's total row. Statistics require the current session format
+and never upgrade a session. `--list` leaves out other products' sessions and other formats;
+asking for one by id exits nonzero. A session awaiting upgrade can still appear in `/sessions`:
+[reopen it](../guide/sessions-and-context.md#session-lifecycle) before asking for its statistics.
 
 Agent paths are built from names like directories: the root agent is `/`, and an agent named
 `bar` spawned by `/foo` is `/foo/bar`; a later sibling with the same name is `/foo/bar#2`.
 Names come from the job that spawned the agent. Model call counts
-cover agent turns only, while token figures include compaction requests. Sessions written by an
-earlier session format are refused with a nonzero exit.
+cover agent turns only, while token figures include compaction requests.
 
 On a [tethered command line](../guide/tethering.md#reports-and-inspection) the server reports,
 on the sessions this command line rooted in the selected workspace, in the same formats; a
-session it did not root there is refused, and `--list` lists them all, of any product.
+session it did not root there is refused, and `--list` lists those it can read. On one
+[attached to a daemon's server](../guide/tethering.md#attached-to-a-daemons-server) it reports
+on the product's sessions rooted on the daemon's machine.
 
 ## Authentication commands
 
@@ -183,6 +191,9 @@ provider's `auth_url`. `auth status` checks that provider's stored credentials a
 contacting the service; `--check` also presents them to the service in a request that spends no
 quota, and fails unless the provider is logged in and the service accepts them. To sign out, delete the provider's credentials file.
 See [authentication](../configuration/authentication.md) for credential ownership and storage.
+
+On a command line [attached to a daemon's server](../guide/tethering.md#attached-to-a-daemons-server)
+neither command is available.
 
 On a [tethered command line](../guide/tethering.md#provider-logins) both commands work on the
 login the server keeps for the entry your account's configuration there defines: `auth login`

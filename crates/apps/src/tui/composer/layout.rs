@@ -70,13 +70,7 @@ impl Composer {
     /// A full last row gets an empty caret row; callers must not wrap these rows
     /// again. Tabs occupy four cells and other terminal controls are made visible.
     pub fn layout(&self, width: usize) -> std::sync::Arc<ComposerLayout> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::hash::DefaultHasher::new();
-        (&*self.text, self.cursor, self.anchor, width).hash(&mut hasher);
-        for (offset, paste) in &self.pastes {
-            (offset, paste.id, paste.lines).hash(&mut hasher);
-        }
-        let key = hasher.finish();
+        let key = (self.revision, self.draft.cursor, self.draft.anchor, width);
         let mut cache = self.layout_cache.borrow_mut();
         if let Some((cached, layout)) = &*cache
             && *cached == key
@@ -85,9 +79,9 @@ impl Composer {
         }
         let layout = std::sync::Arc::new(ComposerLayout::from_tokens(
             self.tokens(),
-            self.text.len(),
-            self.cursor,
-            self.anchor,
+            self.draft.text.len(),
+            self.draft.cursor,
+            self.draft.anchor,
             width,
         ));
         *cache = Some((key, layout.clone()));
@@ -290,7 +284,7 @@ mod tests {
     fn paste_label_wraps_as_one_item_and_clips_on_narrow_terminal() {
         let mut editor = plain("prefix ");
         editor.insert_paste("one\ntwo\n".into());
-        let label = editor.pastes.values().next().unwrap().label();
+        let label = editor.draft.pastes.values().next().unwrap().label();
         assert_eq!(
             rows(&editor, label.len()),
             ["prefix ".to_string(), label.clone()]
@@ -362,7 +356,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                editor.cursor, newline,
+                editor.draft.cursor, newline,
                 "vertical movement preserves edge column"
             );
         }

@@ -5,15 +5,27 @@
 
 use std::sync::Arc;
 
-use skyhook::agent::Root;
-use skyhook_display::{Machine, MachineId, MachineOwner, Refusal, identity::SessionId};
-use skyhook_worker::op::TargetPath;
+use skyhook::remote::RootConnector;
+use skyhook_base::path::TargetPath;
+use skyhook_display::{
+    MachineId, Refusal,
+    identity::{HostName, SessionId},
+};
 
 use super::failed;
 use crate::{
-    account::AccountId,
-    link::{self, Links, Owner, PeerId, Sought, Status, Unreachable, Which},
+    account::{Account, AccountId},
+    link::{self, Links, PeerId, PeerStatus, Sought, Unreachable, Which},
 };
+
+/// A command line attached through the key of `machine`, one of `account`'s own: it
+/// opens, lists and resumes `product`'s sessions rooted on that machine, and reaches
+/// nothing else of the account.
+pub(crate) struct Attached {
+    pub(crate) account: Account,
+    pub(crate) machine: PeerId,
+    pub(crate) product: HostName,
+}
 
 /// The root of a session of `account` on `machine`, in its `workspace`, which the
 /// machine resolves: a relative one under the home directory of the user its daemon runs
@@ -27,7 +39,7 @@ pub(super) async fn root(
     machine: MachineId,
     workspace: &TargetPath,
     resume: Option<SessionId>,
-) -> Result<Root, Refusal> {
+) -> Result<Arc<dyn RootConnector>, Refusal> {
     let machine = PeerId::from(machine);
     let usable = links.usable_machine(account, machine).await;
     let Some(link::Machine { peer, .. }) = usable.map_err(failed)? else {
@@ -36,7 +48,7 @@ pub(super) async fn root(
     let which = || Which::Target(peer.name.clone().into());
     match (peer.status, peer.out_of_date) {
         _ if resume.is_some() => {}
-        (Status::Revoked, _) => return Err(Unreachable::Revoked(which()).into()),
+        (PeerStatus::Revoked, _) => return Err(Unreachable::Revoked(which()).into()),
         (_, Some(out_of_date)) => {
             let which = which();
             return Err(Unreachable::OutOfDate { which, out_of_date }.into());
@@ -46,26 +58,6 @@ pub(super) async fn root(
     }
     let workspace = workspace.clone();
     Ok(links.root(account, Sought::Root { machine, workspace }))
-}
-
-/// The machines `account` may root a new session on: those it may use that are not
-/// revoked.
-pub(super) async fn usable(links: &Links, account: AccountId) -> Result<Vec<Machine>, Refusal> {
-    let usable = links.usable(account).await.map_err(failed)?;
-    let enrolled = usable
-        .into_iter()
-        .filter(|usable| usable.peer.status == Status::Enrolled);
-    let listed = enrolled.map(|link::Machine { owner, peer, .. }| Machine {
-        id: peer.id.into(),
-        name: peer.name.to_string(),
-        owner: match owner {
-            Owner::System => MachineOwner::System,
-            Owner::Account(name) => MachineOwner::Account(name.to_string()),
-        },
-        platform: peer.platform,
-        online: peer.online,
-    });
-    Ok(listed.collect())
 }
 
 #[cfg(test)]
@@ -80,13 +72,20 @@ pub(super) mod tests {
         display::{Sessions, Updates, Viewer},
         session::SessionStore,
     };
+    use skyhook_base::files::{Beginning, DirectoryNames};
+    use skyhook_base::host::Platform;
     use skyhook_display::{
-        Answer, Interrupt, List, Machines, Opening, Place, Site, Stats, Update,
+        Account as Chore, Answer, Begin, Directories, DraftPlace, Interrupt, List, Machine,
+        MachineOwner, Opening, Place, Site, Stats, Update, Workspaces,
         interaction::{ApprovalReply, PromptAnswer},
+        remote,
         session::RuntimeEvent,
+        wire::{Roots, TerminalTold},
     };
-    use skyhook_link::{Identity, Refusal as Refused};
-    use skyhook_worker::target::Platform;
+    use skyhook_link::{
+        Dial, Endpoint, Identity, Offer, Purpose, Refusal as Refused, Sent, Unadmitted, WebSocket,
+        admit, messages,
+    };
 
     use super::*;
     use crate::{
@@ -98,14 +97,17 @@ pub(super) mod tests {
             Enrols, Role, Whose,
             tests::{MACHINE, Running, machine},
         },
-        sessions::tests::{Asked, Hosted, ended, open, prompt},
+        sessions::tests::{
+            Asked, Hosted, SPEAKS, chat, drafted, ended, open, opening, owned, plain, prompt,
+            registered, root_runs, tether,
+        },
         tests::{bounded, until},
     };
 
     /// A machine's daemon, enrolled and online, and the machine's id.
     pub(crate) struct Daemon {
         pub(crate) id: MachineId,
-        identity: Identity,
+        pub(crate) identity: Identity,
         name: &'static str,
         pub(crate) running: Option<Running>,
     }
@@ -119,9 +121,9 @@ pub(super) mod tests {
         let root = caller(&hosted.app.accounts, "root").await;
         let machines = hosted.app.links.machines(&root.account).await.unwrap();
         let key = identity.public_key().to_string();
-        let enrolled = machines.iter().find(|machine| machine.peer.key == key);
+        let enrolled = machines.iter().find(|machine| machine.key == key);
         Daemon {
-            id: enrolled.unwrap().peer.id.into(),
+            id: enrolled.unwrap().id,
             identity,
             name,
             running: Some(running),
@@ -148,9 +150,9 @@ pub(super) mod tests {
         pub(crate) async fn stop(&mut self, sessions: &Sessions) {
             self.running = None;
             until(async || {
-                let listed = sessions.call(Machines).await.unwrap();
+                let listed = listed(sessions).await;
                 let shown = listed.iter().find(|listed| listed.id == self.id)?;
-                (!shown.online).then_some(())
+                (!shown.online()).then_some(())
             })
             .await;
         }
@@ -169,6 +171,74 @@ pub(super) mod tests {
             running.admitted().await;
             self.running = Some(running);
         }
+    }
+
+    /// A command line of the plain product attached to `hosted` through `daemon`'s key.
+    pub(crate) struct Attachment {
+        pub(crate) sessions: Sessions,
+        /// Where it was told the sessions it opens are rooted.
+        pub(crate) roots: Roots,
+        /// Why the server ended its connection, once it has, if it said.
+        pub(crate) ended: tokio::task::JoinHandle<Option<Refusal>>,
+    }
+
+    pub(crate) async fn attach(hosted: &Hosted, daemon: &Daemon) -> Result<Attachment, Unadmitted> {
+        let socket = handshaken(hosted, daemon).await?;
+        Ok(offered(socket).await.unwrap())
+    }
+
+    /// A connection to `hosted`'s display endpoint that `daemon`'s key proved, admitted.
+    async fn handshaken(
+        hosted: &Hosted,
+        daemon: &Daemon,
+    ) -> Result<<WebSocket as Dial>::Socket, Unadmitted> {
+        let server = hosted.origin().parse().unwrap();
+        let endpoint = Endpoint {
+            server: &server,
+            purpose: Purpose::Display,
+            protocol: skyhook_display::wire::VERSION,
+        };
+        let dial = WebSocket::default();
+        let admitted = admit(&dial, &endpoint, &daemon.identity, "bench", None);
+        Ok(bounded(admitted).await?.socket)
+    }
+
+    /// A command line of the plain product attached over `socket`, as it offers that
+    /// product; or what the server told it instead.
+    async fn offered(mut socket: <WebSocket as Dial>::Socket) -> Result<Attachment, String> {
+        use futures_util::SinkExt as _;
+        let offer = Offer::Machine {
+            product: "skyhook".to_owned(),
+        };
+        let offer = skyhook_display::codec::encode(&offer).unwrap();
+        socket.send(Sent::Binary(offer.into())).await.unwrap();
+        let display = messages(socket);
+        let connected = remote::Sessions::connect(display.incoming, display.outgoing, plain());
+        let connected: Result<(_, TerminalTold, _), _> = bounded(connected).await;
+        let (remote, told, work) = connected.map_err(|refused| refused.to_string())?;
+        Ok(Attachment {
+            sessions: Sessions::Remote(remote),
+            roots: told.roots,
+            ended: tokio::spawn(work),
+        })
+    }
+
+    impl Attachment {
+        /// Its new session in `workspace`, as it opens one, begun.
+        pub(crate) async fn open(&self, workspace: &TargetPath) -> Result<Viewer, Refusal> {
+            let place = self.roots.draft(workspace.as_str());
+            let drafted = drafted(&self.sessions, "skyhook", place).await?;
+            let place = self.roots.place(workspace.as_str());
+            let viewer = bounded(self.sessions.open(opening(&drafted, place))).await?;
+            bounded(viewer.call(Begin { choice: None })).await.unwrap();
+            Ok(viewer)
+        }
+    }
+
+    /// The machines `sessions` lists now.
+    pub(crate) async fn listed(sessions: &Sessions) -> Vec<Machine> {
+        let (hosts, _) = bounded(sessions.subscribe_hosts()).await.unwrap();
+        hosts.machines
     }
 
     /// A directory of the machine, as the machine spells it.
@@ -293,15 +363,27 @@ pub(super) mod tests {
         let mut hosted = Hosted::start().await;
         let daemon = system(&hosted, "peer", &["alice"]).await;
         let alice = hosted.connect("alice").await;
-        let listed = bounded(alice.call(Machines)).await.unwrap();
-        let expected = Machine {
-            id: daemon.id,
-            name: "peer".to_owned(),
-            owner: MachineOwner::System,
-            platform: Platform::current(),
-            online: true,
+        let listed = listed(&alice).await;
+        let shown = |machine: &Machine| {
+            let Machine {
+                id,
+                name,
+                owner,
+                platform,
+                uses,
+                ..
+            } = machine.clone();
+            (id, name, owner, platform, uses, machine.online())
         };
-        assert_eq!(listed, [expected]);
+        let expected = (
+            daemon.id,
+            "peer".to_owned(),
+            MachineOwner::System,
+            Platform::current(),
+            true,
+            true,
+        );
+        assert_eq!(Vec::from_iter(listed.iter().map(shown)), [expected]);
         let directory = tempfile::tempdir().unwrap();
         let workspace = workspace(directory.path());
         let viewer = open(&alice, on(daemon.id, &workspace), None).await.unwrap();
@@ -312,7 +394,7 @@ pub(super) mod tests {
         drop((viewer, alice));
         closed(&hosted, "alice", session).await;
         let alice = hosted.connect("alice").await;
-        let listed = bounded(alice.call(List)).await.unwrap();
+        let listed = bounded(alice.call(List::newest())).await.unwrap().rows;
         let site = Site::Machine {
             machine: daemon.id,
             name: Some("peer".to_owned()),
@@ -326,6 +408,111 @@ pub(super) mod tests {
             .unwrap();
         let printed = called(&mut hosted, &resumed, "exec", json!({"command": "pwd"})).await;
         assert!(printed.contains(workspace.as_str()), "{printed}");
+    }
+
+    /// A directory of the machine whose configuration file is `written`.
+    fn configured(written: &str) -> (tempfile::TempDir, TargetPath) {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join(".skyhook")).unwrap();
+        std::fs::write(directory.path().join(".skyhook/config.yaml"), written).unwrap();
+        let workspace = workspace(directory.path());
+        (directory, workspace)
+    }
+
+    /// What a workspace's file writes of its sessions' modes and their default.
+    const MODED: &str = "default_mode: look\nmodes:\n  look: {capabilities: [read, targets]}\n\
+                         targets:\n  web:\n    host: web.internal\n    transport: {ssh: {}}\n";
+
+    /// What `viewer`'s session warns of as it opens.
+    async fn warned(viewer: &Viewer) -> Vec<String> {
+        bounded(viewer.observe()).await.unwrap().snapshot.warnings
+    }
+
+    /// A draft that names a workspace on a machine is offered the modes its file sets, its
+    /// default among them, and a session opened there starts in that default with the
+    /// file's targets, from one read of it each. A fault in the file refuses the draft,
+    /// launch and reopen rather than giving the session another mode.
+    #[tokio::test]
+    async fn a_workspaces_file_sets_the_modes_of_drafts_and_sessions_there() {
+        let mut hosted = Hosted::start().await;
+        let mut daemon = system(&hosted, "peer", &["alice"]).await;
+        let (alice, machine) = (hosted.connect("alice").await, daemon.id);
+        let draft = async |workspace: Option<&TargetPath>| {
+            let workspace = workspace.cloned();
+            let place = DraftPlace::Machine { machine, workspace };
+            drafted(&alice, "skyhook", place).await
+        };
+        let file = format!(
+            "{MODED}mcp:\n  docs: {{transport: stdio, start_command: [skyhook-test-no-such-mcp-server]}}\n"
+        );
+        let (directory, moded) = configured(&file);
+        let drafted = draft(Some(&moded)).await.unwrap();
+        // One stream reads the file for the draft.
+        let mut streams = || daemon.running.as_mut().unwrap().begun_since();
+        assert_eq!(streams(), [moded.as_str()]);
+        assert!(drafted.catalog.modes.contains_key("look"));
+        assert_eq!(drafted.default_mode.as_str(), "look");
+        let unnamed = draft(None).await.unwrap();
+        assert!(!unnamed.catalog.modes.contains_key("look"));
+        assert_eq!(unnamed.default_mode.as_str(), "general");
+        let mut start = opening(&drafted, on(machine, &moded));
+        if let Opening::New { blocked, .. } = &mut start {
+            use skyhook_display::tool::policy::{Capability, CapabilitySet};
+            *blocked = CapabilitySet::from_iter([Capability::Mcp])
+                .try_into()
+                .unwrap();
+        }
+        let viewer = bounded(alice.open(start)).await.unwrap();
+        bounded(viewer.call(Begin { choice: None })).await.unwrap();
+        assert_eq!(root_runs(&viewer).await.1.as_str(), "look");
+        let targets = called(&mut hosted, &viewer, "targets", json!({})).await;
+        assert!(targets.contains("web.internal"), "{targets}");
+        // The machine got the workspace's server, but the opening blocked MCP.
+        let servers = bounded(viewer.observe()).await.unwrap().snapshot.mcp;
+        assert!(matches!(
+            servers["docs"],
+            skyhook_display::mcp::McpServerStatus::Skipped
+        ));
+        // The opening reads it once, and its session's root reads nothing of it.
+        assert_eq!(streams(), [moded.as_str(), moded.as_str()]);
+
+        let session = viewer.facts().id;
+        drop(viewer);
+        closed(&hosted, "alice", session).await;
+        let path = directory.path().join(".skyhook/config.yaml");
+        std::fs::write(&path, file.replace("web.internal", "a b")).unwrap();
+        let refusal = draft(Some(&moded)).await.unwrap_err();
+        let Refusal::Misconfigured(said) = &refusal else {
+            panic!("{refusal}")
+        };
+        assert!(said.contains(&path.display().to_string()), "{said}");
+        assert!(said.contains("targets.web.host"), "{said}");
+        let launched = open(&alice, on(machine, &moded), None).await;
+        assert_eq!(launched.err(), Some(refusal.clone()));
+        let reopened = bounded(alice.open(Opening::resume(session, Attended))).await;
+        assert_eq!(reopened.err(), Some(refusal));
+    }
+
+    /// A session reopened while its machine is offline keeps the mode its root ran in, as
+    /// it recorded it, though the workspace's file that set it cannot be read, and says
+    /// so as it opens.
+    #[tokio::test]
+    async fn a_session_reopened_while_its_machine_is_offline_keeps_its_mode() {
+        let hosted = Hosted::start().await;
+        let mut daemon = system(&hosted, "peer", &["alice"]).await;
+        let alice = hosted.connect("alice").await;
+        let (_moded, moded) = configured(MODED);
+        let opened = open(&alice, on(daemon.id, &moded), None).await;
+        let session = opened.unwrap().facts().id;
+        closed(&hosted, "alice", session).await;
+        daemon.stop(&alice).await;
+        let reopened = bounded(alice.open(Opening::resume(session, Attended))).await;
+        let reopened = reopened.unwrap();
+        assert_eq!(root_runs(&reopened).await.1.as_str(), "look");
+        assert!(reopened.facts().catalog.modes.contains_key("look"));
+        let offline = Refusal::Offline("peer".parse().unwrap());
+        let said = format!("could not load the workspace config.yaml\n  {offline}");
+        assert_eq!(warned(&reopened).await, [said]);
     }
 
     /// No account roots a session on a machine it may not use, nor resumes one there:
@@ -347,7 +534,7 @@ pub(super) mod tests {
         let workspace = workspace(directory.path());
 
         let alice = hosted.connect("alice").await;
-        let listed = bounded(alice.call(Machines)).await.unwrap();
+        let listed = listed(&alice).await;
         assert_eq!(
             Vec::from_iter(listed.iter().map(|listed| listed.id)),
             [granted.id]
@@ -375,7 +562,7 @@ pub(super) mod tests {
         drop((viewer, alice));
         closed(&hosted, "alice", session).await;
         let alice = hosted.connect("alice").await;
-        let listed = bounded(alice.call(List)).await.unwrap();
+        let listed = bounded(alice.call(List::newest())).await.unwrap().rows;
         let unnamed = Site::Machine {
             machine: granted.id,
             name: None,
@@ -385,6 +572,280 @@ pub(super) mod tests {
         let resumed = bounded(alice.open(Opening::resume(session, Attended))).await;
         let message = resumed.err().unwrap().to_string();
         assert_eq!(message, format!("You may use no machine {}", granted.id));
+    }
+
+    /// A command line attached through the key of one of its account's own machines is
+    /// told the sessions it opens are rooted on that machine, and reaches its product's
+    /// sessions there alone: it opens, drafts, lists, resumes and is offered the
+    /// workspaces of those, and is answered of every other session as of one that is not
+    /// its account's, and of every other machine as of one its account may not use. Of
+    /// its account it reads the configuration and the skills its sessions launch with, as
+    /// a tethered command line of the account reads them, the configuration of its own
+    /// product alone, and is answered of every login, sign-in and subscription as a host
+    /// that keeps no account answers. The machine's row shows it while it is attached.
+    #[tokio::test]
+    async fn a_command_line_attached_through_its_machines_key_reaches_that_machines_sessions_alone()
+    {
+        let hosted = Hosted::start().await;
+        let bench = owned(&hosted, "alice", "bench").await;
+        let rack = owned(&hosted, "alice", "rack").await;
+        let shared = system(&hosted, "shared", &["alice"]).await;
+        let server = "{transport: streamable_http, url: 'http://127.0.0.1:1/db', \
+                      headers: {authorization: machine-secret}}";
+        let row = crate::config::tests::machined("bench", "mcp", "db");
+        let user = crate::layer::Layer::User;
+        hosted.set("alice", user, row, server).await.unwrap();
+        let alice = hosted.connect("alice").await;
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = workspace(directory.path());
+        let mut elsewhere = Vec::new();
+        for machine in [rack.id, shared.id] {
+            let viewer = open(&alice, on(machine, &workspace), None).await.unwrap();
+            elsewhere.push(viewer.facts().id);
+        }
+        elsewhere.push(chat(&alice, None).await.facts().id);
+        let benched = open(&alice, on(bench.id, &workspace), None).await.unwrap();
+
+        let attached = attach(&hosted, &bench).await.unwrap();
+        assert_eq!(attached.roots, Roots::Machine(bench.id));
+        let row = self::listed(&alice)
+            .await
+            .into_iter()
+            .find(|row| row.id == bench.id);
+        let terminals = row.unwrap().terminals;
+        assert!(matches!(&terminals[..], [terminal] if terminal.serving.is_none()));
+        let sessions = &attached.sessions;
+        let opened = attached.open(&workspace).await.unwrap();
+        let mut listed = bounded(sessions.call(List::newest())).await.unwrap().rows;
+        listed.sort_by_key(|row| row.id != opened.facts().id);
+        let ids = Vec::from_iter(listed.iter().map(|row| row.id));
+        assert_eq!(ids, [opened.facts().id, benched.facts().id]);
+        let resumed = sessions.open(Opening::resume(benched.facts().id, Attended));
+        bounded(resumed).await.unwrap();
+        for session in elsewhere {
+            let resumed = bounded(sessions.open(Opening::resume(session, Attended))).await;
+            assert_eq!(resumed.err(), Some(Refusal::NotYours(session)));
+        }
+        let unused = Refusal::NoMachine(rack.id);
+        let drafted_here = attached.roots.draft(workspace.as_str());
+        let drafted_here = drafted(sessions, "skyhook", drafted_here).await;
+        let elsewhere = opening(&drafted_here.unwrap(), on(rack.id, &workspace));
+        let elsewhere = bounded(sessions.open(elsewhere)).await;
+        assert_eq!(elsewhere.err(), Some(unused.clone()));
+        let drafted_there = drafted(
+            sessions,
+            "skyhook",
+            DraftPlace::Machine {
+                machine: rack.id,
+                workspace: None,
+            },
+        )
+        .await;
+        assert_eq!(drafted_there.err(), Some(unused));
+        for place in [DraftPlace::Scratch, DraftPlace::Own] {
+            assert!(
+                drafted(sessions, "skyhook", place.clone()).await.is_err(),
+                "{place:?}"
+            );
+        }
+        let recent = async |machine| {
+            let page = bounded(sessions.call(Workspaces {
+                machine,
+                after: None,
+            }));
+            page.await.unwrap().workspaces
+        };
+        assert_eq!(recent(bench.id).await, std::slice::from_ref(&workspace));
+        assert_eq!(recent(rack.id).await, []);
+
+        // It reads what its sessions launch with, as a tethered command line of the account
+        // reads it but with its machine's rows, and acts on nothing of the account.
+        let identity = registered(&hosted, "alice").await;
+        let (_root, root) = super::super::tests::directory();
+        let terminal = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
+        let read = async |sessions: &Sessions, chore| bounded(sessions.call(chore)).await.unwrap();
+        let skills = format!("{:?}", read(&terminal.sessions, Chore::Skills).await);
+        assert_eq!(format!("{:?}", read(sessions, Chore::Skills).await), skills);
+        let configuration = async |sessions| {
+            let product = "skyhook".parse().unwrap();
+            match read(
+                sessions,
+                Chore::Configuration {
+                    product,
+                    workspace: None,
+                },
+            )
+            .await
+            {
+                skyhook_display::Accounted::Configuration { document, .. } => document,
+                answered => panic!("the configuration is answered: {answered:?}"),
+            }
+        };
+        let tethered = configuration(&terminal.sessions).await;
+        let composed = configuration(sessions).await;
+        assert!(!tethered.contains("127.0.0.1:1/db"), "{tethered}");
+        assert!(!composed.contains("machine-secret"), "{composed}");
+        let rows: serde_json::Value = skyhook_config::yaml::from_str(&composed).unwrap();
+        let server = &rows["mcp"]["db"];
+        assert_eq!(server["url"], "http://127.0.0.1:1/db", "{composed}");
+        let set = json!({"authorization": {"set": true}});
+        assert_eq!(server["headers"], set, "{composed}");
+        // Neither reads another product's, which a signed-in front end reads.
+        let tools = || "tools".parse().unwrap();
+        let other = || Chore::Configuration {
+            product: tools(),
+            workspace: None,
+        };
+        for sessions in [&terminal.sessions, sessions] {
+            let refused = bounded(sessions.call(other())).await;
+            assert_eq!(refused.err(), Some(Refusal::NoProduct(tools())));
+        }
+        assert!(bounded(alice.call(other())).await.is_ok());
+        let (provider, layer) = (|| "test".parse().unwrap(), crate::layer::Layer::User);
+        for chore in [
+            Chore::LogIn {
+                provider: provider(),
+                layer,
+            },
+            Chore::Login {
+                provider: provider(),
+                layer,
+                settle: skyhook_display::Settle::Now,
+            },
+            Chore::Check {
+                provider: provider(),
+                layer,
+            },
+            Chore::LogOut {
+                provider: provider(),
+                layer,
+            },
+            Chore::Cancel {
+                provider: provider(),
+                layer,
+            },
+        ] {
+            let answered = bounded(sessions.call(chore)).await;
+            assert_eq!(answered.err(), Some(Refusal::NoAccount));
+        }
+        let (hosts, _) = bounded(sessions.subscribe_hosts()).await.unwrap();
+        assert_eq!(hosts, Default::default());
+        let Sessions::Remote(remote) = sessions else {
+            panic!("attached across a connection");
+        };
+        let accounts = bounded(remote.subscribe_accounts()).await;
+        assert_eq!(accounts.err(), Some(Refusal::NoAccount));
+        let document = skyhook_display::config::row::Named::Config;
+        let theirs = skyhook_display::config::skill::TheirSkills::Hidden;
+        let configuration = bounded(remote.subscribe_configuration(document, theirs)).await;
+        assert_eq!(configuration.err(), Some(Refusal::NoAccount));
+
+        drop((opened, attached));
+        until(async || {
+            let row = self::listed(&alice).await;
+            let row = row.into_iter().find(|row| row.id == bench.id)?;
+            row.terminals.is_empty().then_some(())
+        })
+        .await;
+    }
+
+    /// A machine's directories are listed without a session for exactly whom a session
+    /// may be rooted there for: an account that may use the machine, and of a command
+    /// line attached through a machine's key, that machine alone; a tethered terminal,
+    /// which roots none on a machine, is refused as for a draft there, and an offline
+    /// machine is refused as a launch there is.
+    #[tokio::test]
+    async fn a_machines_directories_are_listed_for_whom_a_session_may_be_rooted_there() {
+        let hosted = Hosted::start().await;
+        let bench = owned(&hosted, "alice", "bench").await;
+        let rack = owned(&hosted, "alice", "rack").await;
+        let mut shared = system(&hosted, "shared", &["alice"]).await;
+        let ungranted = system(&hosted, "ungranted", &[]).await;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("src")).unwrap();
+        let dir = workspace(directory.path());
+        let listed = async |sessions: &Sessions, machine| {
+            let asked = Directories {
+                product: "skyhook".parse().unwrap(),
+                machine,
+                dir: dir.clone(),
+                beginning: Beginning::default(),
+            };
+            bounded(sessions.call(asked)).await
+        };
+        let src = DirectoryNames {
+            names: vec!["src".to_owned()],
+            more: false,
+        };
+
+        let alice = hosted.connect("alice").await;
+        for machine in [bench.id, rack.id, shared.id] {
+            assert_eq!(listed(&alice, machine).await, Ok(src.clone()));
+        }
+        let unused = Refusal::NoMachine(ungranted.id);
+        assert_eq!(listed(&alice, ungranted.id).await, Err(unused));
+        let attached = attach(&hosted, &bench).await.unwrap();
+        assert_eq!(listed(&attached.sessions, bench.id).await, Ok(src));
+        let elsewhere = listed(&attached.sessions, rack.id).await;
+        assert_eq!(elsewhere, Err(Refusal::NoMachine(rack.id)));
+        let identity = registered(&hosted, "alice").await;
+        let (_root, root) = super::super::tests::directory();
+        let terminal = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
+        let tethered = listed(&terminal.sessions, bench.id).await;
+        assert!(
+            matches!(tethered, Err(Refusal::NotOffered { .. })),
+            "{tethered:?}"
+        );
+
+        shared.stop(&alice).await;
+        let offline = listed(&alice, shared.id).await;
+        assert!(matches!(offline, Err(Refusal::Offline(_))), "{offline:?}");
+    }
+
+    /// A command line attached through a machine's key, once the machine is revoked, is
+    /// told so once the machine's sessions have ended, and is refused from then on; one
+    /// whose key proved itself as the machine was revoked is told so before any welcome.
+    #[tokio::test]
+    async fn an_attached_command_line_ends_with_its_machines_revocation() {
+        let hosted = Hosted::start().await;
+        let bench = owned(&hosted, "alice", "bench").await;
+        let attached = attach(&hosted, &bench).await.unwrap();
+        let connecting = handshaken(&hosted, &bench).await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let viewer = attached.open(&workspace(directory.path())).await.unwrap();
+        let mut updates = bounded(viewer.observe()).await.unwrap().updates;
+        let root = caller(&hosted.app.accounts, "root").await.admin().unwrap();
+        let revoked = hosted
+            .app
+            .links
+            .revoke(root, Role::Machine, bench.id.into());
+        bounded(revoked).await.unwrap().await;
+        let revoked = skyhook_display::Missed::Closed(skyhook_display::Closure::MachineRevoked);
+        assert_eq!(ended(&mut updates).await, revoked);
+        let departed = bounded(attached.ended).await.unwrap();
+        let closed = Refusal::Closed(skyhook_display::Closure::MachineRevoked);
+        assert_eq!(departed, Some(closed));
+        let told = offered(connecting).await.err();
+        let revoked = "The key this command line connects with was revoked";
+        assert_eq!(told.as_deref(), Some(revoked));
+        let again = attach(&hosted, &bench).await.err();
+        assert!(
+            matches!(again, Some(Unadmitted::Refused(Refused::Revoked))),
+            "{again:?}"
+        );
+    }
+
+    /// A command line attached through a machine's key is told the machine's daemon
+    /// stopped, once it has stopped in order.
+    #[tokio::test]
+    async fn an_attached_command_line_ends_with_its_daemons_orderly_stop() {
+        let hosted = Hosted::start().await;
+        let mut bench = owned(&hosted, "alice", "bench").await;
+        let attached = attach(&hosted, &bench).await.unwrap();
+        bench.running.as_mut().unwrap().stop();
+        let departed = bounded(attached.ended).await.unwrap();
+        let stopped = Refusal::Closed(skyhook_display::Closure::MachineStopped);
+        assert_eq!(departed, Some(stopped));
     }
 
     /// Work on a machine that is offline waits for it, and goes on once its daemon
@@ -417,7 +878,10 @@ pub(super) mod tests {
 
     /// What `account`'s session `session` journaled of its turns and jobs, one line per
     /// record, with `workspace` written as a placeholder, in no fixed order: jobs ending
-    /// side by side record in none.
+    /// side by side record in none. Of a job's failure it keeps what the failure left and
+    /// why, not the step it names, nor a result's error text that names it: a cancelled
+    /// call that has not stopped within its grace is abandoned, and its failure names no
+    /// step, however the call was ended.
     pub(crate) async fn journaled(
         hosted: &Hosted,
         account: &str,
@@ -434,13 +898,13 @@ pub(super) mod tests {
         let journal = Db::connect(&kept.join("session.db"), OpenMode::ReadOnly).unwrap();
         let sql = "SELECT e.agent || ' ' || e.kind, coalesce(t.state, f.state, ''), \
                    coalesce(j.tool || ' ' || j.background, ''), \
-                   coalesce(d.operation || ' ' || d.subject || ' ' || d.site || ' ' || \
-                   d.effects || ' ' || d.request || ' ' || d.cause, '') \
+                   coalesce(d.effects || ' ' || d.request || ' ' || d.cause, '') \
                    FROM entry e LEFT JOIN job_transition t ON t.entry = e.seq \
                    LEFT JOIN job_finish f ON f.entry = e.seq \
                    LEFT JOIN job j ON j.id = coalesce(t.job, f.job) \
                    LEFT JOIN job_finish_diagnostic d ON d.finish = e.seq \
-                   UNION ALL SELECT 'tool_result', result, is_error || '', '' FROM tool_result";
+                   UNION ALL SELECT 'tool_result', json_remove(result, '$.error'), is_error || '', '' \
+                   FROM tool_result";
         let records = journal.query(sql, Vec::new(), |row| {
             let columns = (0..4).map(|column| row.get::<String>(column));
             Ok(columns.collect::<Result<Vec<_>, _>>()?.join(" | "))
@@ -472,20 +936,31 @@ pub(super) mod tests {
             ("agent", json!({"prompt": "help", "bg": true})),
         ]);
         hosted.model.asked().await;
-        let (mut commands, mut output) = (BTreeSet::new(), BTreeSet::new());
+        let mut commands = BTreeSet::new();
         bounded(async {
-            while commands.intersection(&output).count() < 2 {
+            while commands.len() < 2 {
                 let Update::Event(update) = updates.recv().await.unwrap() else {
                     continue;
                 };
-                match update.event {
-                    RuntimeEvent::Job(job) if job.spec.tool == "exec" => commands.insert(job.id),
-                    RuntimeEvent::OutputChanged { job, .. } => output.insert(job),
-                    _ => false,
-                };
+                if let RuntimeEvent::Job(job) = update.event
+                    && job.spec.tool == "exec"
+                {
+                    commands.insert(job.id);
+                }
             }
         })
         .await;
+        for job in commands {
+            let output = skyhook_display::Output::whole(job);
+            let (mut read, mut followed) = bounded(viewer.follow_output(output)).await.unwrap();
+            while !serde_json::to_string(&read.view).unwrap().contains("begun") {
+                let pushed = bounded(followed.recv()).await.unwrap();
+                let skyhook_display::OutputPush::Replaced(again) = pushed else {
+                    panic!("a whole is pushed whole");
+                };
+                read = again;
+            }
+        }
     }
 
     /// A root taken away while its session works leaves the session as a terminal's quit
@@ -600,8 +1075,8 @@ pub(super) mod tests {
                 "{ending:?}"
             );
             assert!(hosted.model.asked.try_recv().is_err());
-            let (model, mode) = crate::sessions::tests::root_runs(&viewer).await;
-            let continued = bounded(viewer.call(Continue { model, mode })).await;
+            let (choice, mode) = crate::sessions::tests::root_runs(&viewer).await;
+            let continued = bounded(viewer.call(Continue { choice, mode })).await;
             match ending {
                 Ending::Revoked => {
                     let refused = continued.err().unwrap().to_string();
@@ -697,7 +1172,8 @@ pub(super) mod tests {
         assert!(printed.contains(absolute.as_str()), "{printed}");
         let account = caller(&hosted.app.accounts, "alice").await.account.id;
         let session = viewer.facts().id;
-        let find = move |db: &skyhook::db::Db| super::super::index::find(db, account, session);
+        let scope = super::super::listed::tests::scope(&hosted, account);
+        let find = move |db: &skyhook::db::Db| super::super::index::find(db, &scope, session);
         let (_, kept) = hosted.app.layers.system.read(find).await.unwrap().unwrap();
         let rooted = super::super::index::Rooted::Machine {
             machine: daemon.id,
@@ -737,8 +1213,9 @@ pub(super) mod tests {
 
     /// Deleting a revoked machine ends a view of a session on it, which its revocation
     /// left to resume, and keeps the session listed as one whose machine was deleted: a
-    /// signed-in front end opens it to read, where a prompt is refused saying so, and a
-    /// terminal opens none. The machine's key enrols again, as a new machine.
+    /// signed-in front end opens it to read, in the mode its workspace's file set, where a
+    /// prompt is refused saying so, and a terminal opens none. The machine's key enrols
+    /// again, as a new machine.
     #[tokio::test]
     async fn a_deleted_machines_session_is_kept_to_read_and_runs_no_more() {
         use crate::sessions::tests::{SPEAKS, directory, registered, tether};
@@ -746,8 +1223,8 @@ pub(super) mod tests {
         let hosted = Hosted::start().await;
         let daemon = system(&hosted, "peer", &["alice"]).await;
         let alice = hosted.connect("alice").await;
-        let kept = tempfile::tempdir().unwrap();
-        let place = on(daemon.id, &workspace(kept.path()));
+        let (_kept, kept) = configured(MODED);
+        let place = on(daemon.id, &kept);
         let session = open(&alice, place, None).await.unwrap().facts().id;
         let root = caller(&hosted.app.accounts, "root").await.admin().unwrap();
         let (links, peer) = (&hosted.app.links, daemon.id.into());
@@ -764,12 +1241,13 @@ pub(super) mod tests {
         drop(viewer);
         closed(&hosted, "alice", session).await;
 
-        let listed = bounded(alice.call(List)).await.unwrap();
+        let listed = bounded(alice.call(List::newest())).await.unwrap().rows;
         assert_eq!(listed[0].site, Site::Deleted(Uprooted::Machine));
         bounded(alice.call(Stats { session })).await.unwrap();
         let reader = bounded(alice.open(Opening::resume(session, Attended))).await;
         let reader = reader.unwrap();
         bounded(reader.call(Outline)).await.unwrap();
+        assert!(reader.facts().catalog.modes.contains_key("look"));
         let refused = bounded(prompt(&reader, "again", Vec::new())).await.unwrap();
         let deleted = "the machine this session is rooted on was deleted";
         let refused = refused.unwrap_err().to_string();
@@ -788,7 +1266,7 @@ pub(super) mod tests {
         again.admitted().await;
         let admin = caller(&hosted.app.accounts, "root").await.account;
         let listed = links.machines(&admin).await.unwrap();
-        let ids = Vec::from_iter(listed.iter().map(|listed| MachineId::from(listed.peer.id)));
+        let ids = Vec::from_iter(listed.iter().map(|listed| listed.id));
         assert_eq!(ids.len(), 1);
         assert_ne!(ids[0], daemon.id);
     }
@@ -809,12 +1287,11 @@ pub(super) mod tests {
         );
         let upload = tokio::spawn(async move {
             let (name, path) = ("kit".parse().unwrap(), "notes.txt".to_owned());
-            app.layers
-                .put(&root, crate::layer::Layer::System, name, path, body)
-                .await
+            let at = (crate::layer::Layer::System, name, path);
+            app.put_skill_file(&root, at, None, body).await
         });
         sending.write_all(b"half of ").await.unwrap();
-        let staging = hosted.data.join("staging");
+        let staging = hosted.data.join("skills").join(crate::layer::STAGING);
         until(async || std::fs::read_dir(&staging).ok()?.next())
             .await
             .unwrap();

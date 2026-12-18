@@ -1,7 +1,7 @@
 //! What a failed call leaves of the directories it created.
 
 use crate::error::OperationError;
-use skyhook_worker::op::Directories;
+use skyhook_base::files::Directories;
 
 /// `error` as it leaves the directories `created` for a destination it did not
 /// replace.

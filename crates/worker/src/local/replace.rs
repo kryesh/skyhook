@@ -1,9 +1,12 @@
 //! Exact-text replacement in a UTF-8 file, read, edited and committed in one step.
+use skyhook_base::files::Expected;
+use skyhook_base::hex::Sha256;
 use skyhook_base::limits::WHOLE_VALUE_BYTES;
 
-use crate::diagnostic::{Failure, Fault, Operation};
-use crate::fs::Contents;
+use crate::fs::{Contents, WriteError};
 use crate::op::{Events, Never, Replace, SHOWN_LINES};
+use skyhook_base::failure::Operation;
+use skyhook_base::failure::{Failure, Fault};
 
 impl crate::op::Operation for Replace {
     type On = crate::local::Local;
@@ -11,52 +14,72 @@ impl crate::op::Operation for Replace {
     type End = ();
     type Error = Failure;
 
-    fn paths(&mut self) -> Vec<&mut crate::op::TargetPath> {
+    fn paths(&mut self) -> Vec<&mut skyhook_base::path::TargetPath> {
         vec![&mut self.path]
     }
 
     async fn perform(self, _: &super::Local, _: Events<Never>) -> Result<(), Failure> {
-        let replace = self;
-        let unchanged =
-            |operation, fault: Fault| Failure::unchanged(operation, &replace.path, fault);
-        let path = replace.path.native();
-        let bytes = crate::fs::read_regular(path, WHOLE_VALUE_BYTES as u64)
-            .await
-            .map_err(|error| unchanged(Operation::Read, error.into()))?;
-        let text = String::from_utf8(bytes).map_err(|error| {
-            let error = error.utf8_error();
+        let path = self.path.native();
+        // Each pass edits the file as it is then, and commits only over what it read, so
+        // another write committed between the two is kept and the edit is made over it.
+        loop {
+            // The commit judges the file the path itself names, which the read reads unless
+            // a link was put there since the path resolved: that is read through and
+            // replaced whole, as any write replaces a link, never written through.
+            let named = tokio::fs::symlink_metadata(path).await;
+            let named = named.is_ok_and(|named| named.is_file());
+            let bytes = crate::fs::read_regular(path, WHOLE_VALUE_BYTES as u64)
+                .await
+                .map_err(|error| self.unchanged(Operation::Read, error.into()))?;
+            let Some(output) = self.edited(&bytes)? else {
+                return Ok(());
+            };
+            let read = named.then(|| Expected::Digest(*Sha256::of(&bytes).as_bytes()));
+            let written = crate::fs::atomic_write(path, Contents::Bytes(output), None, read);
+            match written.await {
+                Ok(_) => return Ok(()),
+                Err(WriteError::Changed) => {}
+                Err(error) => return Err(error.failure(&self.path)),
+            }
+        }
+    }
+}
+
+impl Replace {
+    fn unchanged(&self, operation: Operation, fault: Fault) -> Failure {
+        Failure::unchanged(operation, &self.path, fault)
+    }
+
+    /// Validate the text and match count, returning new bytes only for an actual change.
+    fn edited(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
+        let text = std::str::from_utf8(bytes).map_err(|error| {
             let fault = Fault::NotText {
                 valid_up_to: error.valid_up_to(),
                 error_len: error.error_len().map(|length| length as u8),
             };
-            unchanged(Operation::Deserialize, fault)
+            self.unchanged(Operation::Deserialize, fault)
         })?;
-        let ending = LineEnding::of(&text);
-        let (old, new) = (ending.apply(replace.old), ending.apply(replace.new));
-        let found = text.matches(&old).count();
-        if found != replace.count {
+        let (old, new) = (self.old.as_str(), self.new.as_str());
+        let found = text.matches(old).count();
+        if found != self.count {
             let fault = Fault::CountMismatch {
-                expected: replace.count,
+                expected: self.count,
                 found,
-                lines: match_lines(&text, &old),
+                lines: match_lines(text, old),
             };
-            return Err(unchanged(Operation::Validate, fault));
+            return Err(self.unchanged(Operation::Validate, fault));
+        }
+        if found == 0 || old == new {
+            return Ok(None);
         }
         // Bound the result before allocating it: a short search string and
         // a large replacement can otherwise expand a small input enormously.
         let bytes = replacement_size(text.len(), old.len(), new.len(), found);
         if bytes > WHOLE_VALUE_BYTES {
             let limit = WHOLE_VALUE_BYTES;
-            return Err(unchanged(
-                Operation::Validate,
-                Fault::EditTooLarge { bytes, limit },
-            ));
+            return Err(self.unchanged(Operation::Validate, Fault::EditTooLarge { bytes, limit }));
         }
-        let output = text.replace(&old, &new);
-        crate::fs::atomic_write(path, Contents::Bytes(output.into_bytes()), None)
-            .await
-            .map_err(|error| Failure::atomic(&replace.path, error))?;
-        Ok(())
+        Ok(Some(text.replace(old, new).into_bytes()))
     }
 }
 
@@ -72,35 +95,6 @@ fn match_lines(text: &str, old: &str) -> Vec<usize> {
     lines
 }
 
-/// How the model's line breaks map onto a file's.
-#[derive(Clone, Copy)]
-enum LineEnding {
-    /// Every line break in the file is CRLF, so each of the model's line breaks, bare `\n` or
-    /// `\r\n`, stands for `\r\n`.
-    Crlf,
-    /// LF, mixed, or no line breaks: the model's text is matched and written exactly. A mixed
-    /// file has no single ending to follow, so guessing one could match or write the wrong one.
-    Exact,
-}
-
-impl LineEnding {
-    fn of(text: &str) -> Self {
-        let breaks = text.matches('\n').count();
-        if breaks > 0 && breaks == text.matches("\r\n").count() {
-            Self::Crlf
-        } else {
-            Self::Exact
-        }
-    }
-
-    fn apply(self, text: String) -> String {
-        match self {
-            Self::Crlf => text.replace("\r\n", "\n").replace('\n', "\r\n"),
-            Self::Exact => text,
-        }
-    }
-}
-
 /// `count` non-overlapping matches of `old` lie within `text`.
 fn replacement_size(text: usize, old: usize, new: usize, count: usize) -> usize {
     (text - old * count).saturating_add(new.saturating_mul(count))
@@ -109,7 +103,7 @@ fn replacement_size(text: usize, old: usize, new: usize, count: usize) -> usize 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::op::TargetPath;
+    use skyhook_base::path::TargetPath;
 
     #[test]
     fn match_lines_reports_starting_lines_and_one_past_the_shown() {
@@ -183,16 +177,86 @@ mod tests {
         assert_eq!(mismatch.fault, fault);
     }
 
-    /// A uniformly CRLF file reads the model's line breaks, bare or CRLF, as its own;
-    /// LF and mixed files are matched and written exactly as given.
     #[tokio::test]
-    async fn replace_follows_a_uniform_crlf_file_and_matches_others_exactly() {
+    async fn replace_validates_no_ops_and_preserves_hard_links() {
+        use crate::fs::live::regular;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        std::fs::write(&path, [0xff]).unwrap();
+        let invalid = replace(edit(&path, "a", "a", 0)).await.unwrap_err();
+        assert!(matches!(invalid.fault, Fault::NotText { .. }));
+
+        let link = root.path().join("link");
+        let original = b"a\r\nb\r\n";
+        std::fs::write(&path, original).unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        let identity = regular(&link).unwrap();
+
+        let mismatch = replace(edit(&path, "a", "a", 0)).await.unwrap_err();
+        assert!(matches!(
+            mismatch.fault,
+            Fault::CountMismatch { found: 1, .. }
+        ));
+        assert_eq!(regular(&path).unwrap(), identity);
+        for edit in [
+            edit(&path, "a\nb", "new", 0),
+            edit(&path, "\r\n", "\r\n", 2),
+        ] {
+            replace(edit).await.unwrap();
+            assert_eq!(regular(&path).unwrap(), identity);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+
+        let mismatch = replace(edit(&path, "\r\n", "\n", 1)).await.unwrap_err();
+        assert!(matches!(
+            mismatch.fault,
+            Fault::CountMismatch { found: 2, .. }
+        ));
+        assert_eq!(regular(&path).unwrap(), identity);
+        replace(edit(&path, "\r\n", "\n", 2)).await.unwrap();
+        assert_ne!(regular(&path).unwrap(), identity);
+        assert_eq!(std::fs::read(&path).unwrap(), b"a\nb\n");
+        assert_eq!(std::fs::read(&link).unwrap(), original);
+    }
+
+    /// A link at the path is read through and replaced whole by the edited text, what it
+    /// leads to left as it was.
+    #[tokio::test]
+    async fn a_link_at_the_path_is_replaced_by_the_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let (real, link) = (root.path().join("real.txt"), root.path().join("link.txt"));
+        std::fs::write(&real, "alpha").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        crate::tests::bounded(replace(edit(&link, "alpha", "beta", 1)))
+            .await
+            .unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "beta");
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "alpha");
+    }
+
+    /// Replacements of different text in one file made at once each keep the others'.
+    #[tokio::test]
+    async fn replacements_made_at_once_keep_each_others_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("shared.txt");
+        let words = |prefix| Vec::from_iter((0..16).map(|n| format!("{prefix}{n};")));
+        std::fs::write(&path, words("a").concat()).unwrap();
+        let edits = (0..16).map(|n| replace(edit(&path, &format!("a{n};"), &format!("b{n};"), 1)));
+        for replaced in futures_util::future::join_all(edits).await {
+            replaced.unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), words("b").concat());
+    }
+
+    #[tokio::test]
+    async fn replace_matches_and_writes_line_endings_literally() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("endings.txt");
         for (original, old, new, edited) in [
-            ("a\r\nb\r\n", "a\nb", "a\nc", Some("a\r\nc\r\n")),
-            ("a\r\nb\r\n", "a\r\nb", "x\r\ny\nz", Some("x\r\ny\r\nz\r\n")),
-            ("a\nb\n", "a\nb", "a\nc", Some("a\nc\n")),
+            ("a\r\nb\r\n", "a\nb", "a\nc", None),
+            ("a\r\nb\r\n", "a\r\nb", "a\nb", Some("a\nb\r\n")),
+            ("a\nb\n", "a\nb", "a\r\nb", Some("a\r\nb\n")),
             ("a\nb\n", "a\r\nb", "a\nc", None),
             ("a\r\nb\nc\r\n", "b\nc", "b\nd", Some("a\r\nb\nd\r\n")),
             ("a\r\nb\nc\r\n", "a\nb", "a\nd", None),

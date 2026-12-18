@@ -2,18 +2,16 @@
 //! a call's operation runs there and its output is imported into the call's job.
 use crate::remote::{Flown, Landed, PreparedConnection, RemoteError};
 use crate::tool::catalog::{
-    Admitted, Invocation, RegistryError, TARGET, ToolOptions, ToolPlacement, Work,
+    Admitted, Invocation, RegistryError, TARGET, TargetInput, ToolOptions, ToolPlacement, Work,
 };
 use crate::tool::{ToolContext, ToolError, ToolOutput, ToolRegistryBuilder};
 use futures_util::future::BoxFuture;
 use skyhook_display::tool::policy::{Capability, PermissionUse, ResourceId};
 use skyhook_tools::{
-    arguments::{Arguments, deserialize_arguments},
     builtins::{Fetch, Glob, Read, RemoveEntry, ReplaceText, RunCommand, Search, WriteFile},
     error::AdmissionError,
     output::{OutputContext, OutputEvent, OutputSink},
     path::PathArgument,
-    schema::input_schema_for,
     spec::{Call, TargetTool},
     target::{ExecutionLocation, TargetedPath},
 };
@@ -72,9 +70,19 @@ pub(crate) async fn read_file(
     read: op::Read,
     location: &ExecutionLocation,
 ) -> Result<(u64, u64, impl tokio::io::AsyncRead + Send + Unpin + 'static), ToolError> {
+    streamed(target.run(read).await?, location).await
+}
+
+/// What `running`, a read of a file at `location`, answers as [`read_file`] answers it.
+pub(crate) async fn streamed<O>(
+    mut running: Running<O, RemoteError>,
+    location: &ExecutionLocation,
+) -> Result<(u64, u64, impl tokio::io::AsyncRead + Send + Unpin + 'static), ToolError>
+where
+    O: op::Operation<Event = op::ReadEvent, Error = skyhook_base::failure::Failure>,
+{
+    use skyhook_base::failure::{Failure, Fault};
     use skyhook_tools::diagnostic::{FailureSite, PartialContext};
-    use skyhook_worker::diagnostic::{Failure, Fault};
-    let mut running = target.run(read).await?;
     let Some(op::ReadEvent::Opened { length, offset, .. }) = running.event().await else {
         let site = FailureSite::Execution(location.clone());
         return Err(match running.end().await? {
@@ -120,23 +128,27 @@ pub(crate) fn register(builder: &mut ToolRegistryBuilder) -> Result<(), Registry
 
 /// A tool that reads where its `target` selects.
 fn reads() -> ToolOptions {
-    ToolOptions::new(vec![Capability::Read]).placement(ToolPlacement::TargetedWorkspace)
+    ToolOptions::new(vec![Capability::Read])
+        .placement(ToolPlacement::Workspace(TargetInput::Execution))
 }
 
-/// A tool that writes where its caller works.
+/// A tool that writes where its `target` selects.
 fn writes() -> ToolOptions {
-    ToolOptions::new(vec![Capability::Write]).placement(ToolPlacement::InheritWorkspace)
+    ToolOptions::new(vec![Capability::Write])
+        .placement(ToolPlacement::Workspace(TargetInput::Destination))
 }
 
 pub(crate) fn filesystem(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryError> {
     register_target::<Read>(builder, reads(), None, None)?;
     // The source's `target` follows the tool-level target rules.
-    let source = writes().conditional_nested_input(
-        TargetedPath::SCHEMA,
-        TARGET,
-        Capability::Targets,
-        TargetedPath::target_schema(&schemars::generate::Contract::Deserialize),
-    );
+    let source = writes()
+        .conditional_nested_input(
+            TargetedPath::SCHEMA,
+            TARGET,
+            Capability::Targets,
+            TargetedPath::target_schema(&schemars::generate::Contract::Deserialize),
+        )
+        .without(Capability::Read, WriteFile::content_only);
     let named = <<WriteFile as TargetTool>::Admitted>::source;
     register_target::<WriteFile>(builder, source, None, Some(named))?;
     register_target::<ReplaceText>(builder, writes(), None, None)?;
@@ -150,7 +162,7 @@ pub(crate) fn search(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryEr
 
 pub(crate) fn exec(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryError> {
     let options = ToolOptions::new(vec![Capability::Exec])
-        .placement(ToolPlacement::TargetedWorkspace)
+        .placement(ToolPlacement::Workspace(TargetInput::Execution))
         .managed_agent()
         .named()
         .background();
@@ -160,7 +172,8 @@ pub(crate) fn exec(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryErro
 pub(crate) fn fetch(builder: &mut ToolRegistryBuilder) -> Result<(), RegistryError> {
     let options = ToolOptions::new(vec![Capability::Network])
         .conditional_input("save_to", Capability::Write, Fetch::save_to_schema())
-        .placement(ToolPlacement::TargetedWorkspace)
+        .without(Capability::Read, |schema, _| Fetch::omit_upload(schema))
+        .placement(ToolPlacement::Workspace(TargetInput::Execution))
         .background()
         .named();
     let origin = |location: &ExecutionLocation, plan: &<Fetch as TargetTool>::Admitted| {
@@ -176,7 +189,7 @@ type Named<A> = fn(&A) -> Option<&TargetedPath>;
 /// Register target tool `S` under `options`, each call's admitted input deriving its
 /// `permissions` where it runs and naming its `source`. A tool without a result schema
 /// completes without a result.
-pub(crate) fn register_target<S: TargetTool>(
+fn register_target<S: TargetTool>(
     builder: &mut ToolRegistryBuilder,
     options: ToolOptions,
     permissions: Option<Derived<S::Admitted>>,
@@ -186,10 +199,8 @@ pub(crate) fn register_target<S: TargetTool>(
         Some(schema) => (options.output_schema(schema), true),
         None => (options, false),
     };
-    let schema = input_schema_for::<S::Input>();
-    let typed = schema.clone();
-    let admit = move |arguments: &Arguments, location: &ExecutionLocation| {
-        let admitted = S::admit(deserialize_arguments::<S::Input>(&typed, arguments)?)?;
+    let admit = move |input, location: &ExecutionLocation| {
+        let admitted = S::admit(input)?;
         Ok(Admitted {
             permissions: permissions.map_or_else(Vec::new, |derive| derive(location, &admitted)),
             source: source.and_then(|named| named(&admitted).cloned()),
@@ -202,7 +213,7 @@ pub(crate) fn register_target<S: TargetTool>(
             })),
         })
     };
-    builder.register_schema(S::NAME, S::DESCRIPTION, schema, options, admit)?;
+    builder.register_at(S::NAME, S::DESCRIPTION, options, admit)?;
     Ok(())
 }
 
@@ -379,12 +390,12 @@ mod tests {
     /// The one file holding a field of `job`, as host inspection tells of it.
     async fn file(
         runtime: &crate::tests::TestRuntime,
-        job: skyhook_worker::job::JobId,
+        job: skyhook_base::job::JobId,
     ) -> skyhook_display::job::FieldFile {
         let args = crate::job::output::OutputArgs::new(job);
         let (cancellation, capabilities) = Default::default();
         let inspected =
-            (runtime.jobs).inspect_output_with_captures(args, cancellation, &capabilities);
+            (runtime.jobs).inspect_output_with_captures(args, cancellation, &capabilities, None);
         let files = inspected.await.unwrap().files;
         let [file] = &files[..] else {
             panic!("one field is kept in a file: {files:?}")
@@ -410,7 +421,7 @@ mod tests {
     async fn page(
         executor: &crate::tool::executor::ToolExecutor,
         agent: &skyhook_display::identity::AgentId,
-        (job, field, start): (skyhook_worker::job::JobId, &str, usize),
+        (job, field, start): (skyhook_base::job::JobId, &str, usize),
     ) -> Result<Value, String> {
         let arguments = json!({"job": job, "field": field, "start": start, "limit": 2});
         jobs(executor, agent, arguments).await
@@ -420,7 +431,7 @@ mod tests {
     async fn held(
         runtime: &crate::tests::TestRuntime,
         executor: &crate::tool::executor::ToolExecutor,
-        job: skyhook_worker::job::JobId,
+        job: skyhook_base::job::JobId,
     ) -> Result<Value, String> {
         let agent = &runtime.agent;
         let spec = skyhook_display::job::JobSpec {
@@ -583,12 +594,179 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         assert_eq!(polled["result"]["value"], expected, "{polled}");
     }
 
-    /// A text file past the limit is not copied: the session records its path, what
-    /// its target counted of it and the first bytes it showed, and each later page
-    /// reads the file as it is then, changed or shorter. What was shown stays as it
-    /// was shown, and a file that is gone is saved output no longer available.
+    /// A command's stdout its target keeps past what the session holds is read there by
+    /// a reader that reaches it, a viewer reaching the session's root among them; one
+    /// that does not pages what the session holds, told how many lines the field has,
+    /// and is answered, past that, where the rest is kept and how large it is. A viewer
+    /// reaches what the root wrote, a file snapshot too, but not what a further
+    /// target keeps. Its pages, by the byte each says the next begins at or without it,
+    /// join to the field whole, a line begun in what the session holds and running past
+    /// it among them. What the session holds a viewer reads without the root, which it is
+    /// answered, past that, as unreachable while it is.
     #[tokio::test]
-    async fn a_file_past_the_limit_is_read_where_it_is_each_time_it_is_paged() {
+    async fn a_field_kept_on_its_target_is_read_there_or_told_where_it_is() {
+        use crate::job::output::{OutputArgs, PageLimit, PresentedOutput, Reach};
+        use crate::target::TargetRouter;
+        use skyhook_config::target::TargetRef;
+        use skyhook_display::Refusal;
+        use skyhook_display::job::output::{OutputPreview, PageUnit, Unheld};
+        use std::sync::Arc;
+        let runtime = crate::tests::TestRuntime::new().await.spilling_past(4096);
+        let policy = Arc::new(crate::tool::policy::AllowAll);
+        let scratch = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(scratch.path()).unwrap();
+        let build = crate::target::tests::definition("build", crate::tests::text(&workspace), None);
+        let router = TargetRouter::test(&runtime, [build], policy.clone()).await;
+        let spills = tempfile::tempdir().unwrap();
+        let factory = Arc::new(crate::remote::tests::ServingFactory::spilling_in(
+            spills.path(),
+        ));
+        let router = router.with_connection_factory(factory);
+        let mut capabilities = skyhook_display::tool::policy::CapabilitySet::default();
+        capabilities.insert(skyhook_display::tool::policy::Capability::Targets);
+        let executor = runtime.routed_executor(tools(&runtime), router.clone());
+        let executor = executor.with_capabilities(capabilities);
+        let run = async |tool, arguments| {
+            let ran = executor.run_model(&runtime.agent, tool, arguments).await;
+            ran.unwrap().job
+        };
+        let ran = run("exec", json!({"command": "seq 1 2000"})).await;
+        let path = runtime.root.path().join("numbers");
+        let numbers: String = (1..=2000).map(|line| format!("{line}\n")).collect();
+        std::fs::write(&path, &numbers).unwrap();
+        let snapshot = run("read", json!({"path": "numbers"})).await;
+        std::fs::remove_file(&path).unwrap();
+        let further = run("exec", json!({"command": "seq 1 2000", "target": "build"})).await;
+        // Forty lines fill less than the session holds, so the long line after them starts
+        // in it; eighty fill more, so it starts past it.
+        let mut long = Vec::new();
+        for lines in [40, 80] {
+            let short = |word| (0..lines).map(move |line| format!("{word} {line:>90}\n"));
+            let text: String = (short("short").chain(["\u{20ac}".repeat(40_000) + "\n"]))
+                .chain(short("after"))
+                .collect();
+            std::fs::write(runtime.root.path().join("long"), &text).unwrap();
+            long.push((run("exec", json!({"command": "cat long"})).await, text));
+        }
+        let read = async |(job, field, start): (_, &str, _), reach: Option<&dyn Reach>| {
+            let mut args = OutputArgs::new(job);
+            (args.field, args.start, args.unit) = (
+                Some(field.parse().unwrap()),
+                Some(start),
+                Some(PageUnit::Lines),
+            );
+            args.limit = Some(PageLimit::new::<2>());
+            let capabilities = Default::default();
+            let read = (runtime.jobs).inspect_output_with_captures(
+                args,
+                Default::default(),
+                &capabilities,
+                reach,
+            );
+            let read = PresentedOutput::into_inspection(read.await.map_err(drop)?);
+            Ok(read.map(
+                |read| match read.view.presentation.and_then(|shown| shown.preview) {
+                    Some(OutputPreview::Lines(page)) => (page.lines().join(" "), page.total_lines),
+                    preview => panic!("no line page: {preview:?}"),
+                },
+            ))
+        };
+        let lines = |text: &str| Ok(Ok((text.to_owned(), Some(2000))));
+        let (stdout, content) = ("/result/stdout", "/result/content");
+        let viewer = router.viewer_reach();
+        assert_eq!(
+            read((ran, stdout, 1999), Some(&viewer)).await,
+            lines("1999 2000")
+        );
+        assert_eq!(read((ran, stdout, 1), None).await, lines("1 2"));
+        let unheld = |field: &str, target| {
+            let (field, bytes) = (field.parse().unwrap(), numbers.len() as u64);
+            Ok(Err(Refusal::Unheld(Unheld {
+                field,
+                target,
+                bytes,
+            })))
+        };
+        assert_eq!(
+            read((ran, stdout, 1999), None).await,
+            unheld(stdout, TargetRef::Root)
+        );
+        assert_eq!(
+            read((snapshot, content, 1), Some(&viewer)).await,
+            lines("1 2")
+        );
+        let past = read((snapshot, content, 1999), Some(&viewer)).await;
+        assert_eq!(past, lines("1999 2000"));
+        let past = read((further, stdout, 1999), Some(&viewer)).await;
+        assert_eq!(
+            past,
+            unheld(stdout, TargetRef::Named("build".parse().unwrap()))
+        );
+
+        let walk = async |job, by_byte: bool| {
+            let (mut at, mut lines) = ((1, None, None), Vec::<String>::new());
+            loop {
+                let mut args = OutputArgs::new(job);
+                (args.field, args.start, args.unit, args.offset) = (
+                    Some(stdout.parse().unwrap()),
+                    Some(at.0),
+                    Some(PageUnit::Lines),
+                    at.1,
+                );
+                (args.byte, args.limit) = (at.2.filter(|_| by_byte), Some(PageLimit::new::<7>()));
+                let (viewer, capabilities) = (router.viewer_reach(), Default::default());
+                let read = (runtime.jobs).inspect_output_with_captures(
+                    args,
+                    Default::default(),
+                    &capabilities,
+                    Some(&viewer),
+                );
+                let read = PresentedOutput::into_inspection(read.await.unwrap()).unwrap();
+                let shown = read.view.presentation.and_then(|shown| shown.preview);
+                let Some(OutputPreview::Lines(page)) = shown else {
+                    panic!("no line page: {shown:?}");
+                };
+                let mut got = page.lines().into_iter().map(String::from);
+                if at.1.is_some()
+                    && let Some(rest) = got.next()
+                {
+                    lines.last_mut().unwrap().push_str(&rest);
+                }
+                lines.extend(got);
+                match page.next_start {
+                    Some(start) => at = (start, page.next_offset, read.next_byte),
+                    None => break lines,
+                }
+            }
+        };
+        for ((job, text), by_byte) in long.iter().flat_map(|long| [(long, true), (long, false)]) {
+            assert!(walk(*job, by_byte).await == text.lines().collect::<Vec<_>>());
+        }
+
+        let offline = crate::remote::tests::ServingConnector::serving(runtime.root.path());
+        offline.fail(true);
+        let offline_router =
+            TargetRouter::connected(&runtime.jobs, offline.clone(), policy.clone());
+        let unreached = offline_router.viewer_reach();
+        assert_eq!(read((ran, stdout, 1), Some(&unreached)).await, lines("1 2"));
+        assert_eq!(offline.connects(), 0);
+        assert_eq!(read((ran, stdout, 1999), Some(&unreached)).await, Err(()));
+        let unanswered = unreached.unanswered().map(Refusal::from);
+        let said = "the root's machine is not connected";
+        assert!(
+            unanswered
+                .as_ref()
+                .is_some_and(|told| told.to_string().contains(said))
+        );
+        for router in [router, offline_router] {
+            router.shutdown().await;
+        }
+    }
+
+    /// A large read keeps the original text in its target's spill directory.
+    /// Later pages and whole reads need that spill, never the source.
+    #[tokio::test]
+    async fn a_read_past_the_limit_keeps_the_original_through_edits_and_deletion() {
         let runtime = crate::tests::TestRuntime::new().await.spilling_past(4096);
         let executor = spilling(&runtime, std::sync::Arc::new(crate::tool::policy::AllowAll));
         let agent = &runtime.agent;
@@ -609,7 +787,11 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
             (&json!(201), &json!(12_000))
         );
         let kept = file(&runtime, read.job).await;
-        assert_eq!(kept.path.as_str(), path.to_str().unwrap());
+        assert!(
+            kept.path
+                .native()
+                .starts_with(runtime.root.path().join("spills"))
+        );
         assert_eq!(kept.bytes, original.len() as u64);
         let output = runtime.jobs.output(read.job).await;
         let head = output.test_bytes("/result/content").unwrap();
@@ -620,15 +802,14 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         assert_eq!(later["lines"], json!(["line 11000", "line 11001"]));
         assert_eq!(later["total_lines"], 12_000);
         std::fs::write(&path, lines("changed", 12_000)).unwrap();
-        let changed = page(&executor, agent, field).await.unwrap();
-        assert_eq!(changed["lines"], json!(["changed 11000", "changed 11001"]));
+        assert_eq!(page(&executor, agent, field).await.unwrap(), later);
         std::fs::write(&path, lines("short", 10)).unwrap();
-        let shorter = page(&executor, agent, field).await.unwrap();
-        assert_eq!(
-            (&shorter["lines"], shorter.get("next_start")),
-            (&json!([]), None)
-        );
+        assert_eq!(page(&executor, agent, field).await.unwrap(), later);
         std::fs::remove_file(&path).unwrap();
+        assert_eq!(page(&executor, agent, field).await.unwrap(), later);
+        let saved = held(&runtime, &executor, read.job).await.unwrap();
+        assert_eq!(saved["result"]["content"], original);
+        std::fs::remove_file(kept.path.native()).unwrap();
         let gone = page(&executor, agent, field).await.unwrap_err();
         assert!(
             gone.ends_with("saved output for /result/content is no longer available"),
@@ -639,20 +820,17 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         assert_eq!(again.output.value["result"]["content"], shown);
     }
 
-    /// A session resumed with no grants reads back the output it had kept in a file,
-    /// and reads a file a `read` referenced as a read of it: it asks for that path.
+    /// A session resumed with no grants reads back its own snapshots and streams
+    /// without asking, even for a source outside the workspace.
     /// A script that calls a tool holds that call's fields whole.
     #[tokio::test]
-    async fn a_resumed_session_reads_its_saved_output_and_asks_for_a_referenced_file() {
+    async fn a_resumed_session_reads_saved_streams_and_snapshots_without_asking() {
         use crate::tests::RecordingPolicy;
         use crate::tool::policy::PolicyDecision;
-        use skyhook_display::tool::policy::PermissionUse;
         let runtime = crate::tests::TestRuntime::new().await.spilling_past(4096);
         let granting = || {
             RecordingPolicy::deciding(|request| PolicyDecision::Allow {
-                grants: (request.permissions.iter())
-                    .filter_map(PermissionUse::proposed_grant)
-                    .collect(),
+                grants: request.proposed_grants().collect(),
             })
         };
         let agent = &runtime.agent;
@@ -676,20 +854,9 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         let field = (read.job, "/result/content", 11_000);
         let later = page(&resumed, agent, field).await.unwrap();
         assert_eq!(later["lines"], json!(["line 11000", "line 11001"]));
-        let requests = std::mem::take(&mut *policy.requests.lock().unwrap());
-        let [request] = &requests[..] else {
-            panic!("the page of the file asked once: {requests:?}")
-        };
-        assert_eq!(request.tool, "jobs");
-        let file = crate::tests::path_resource(&"root".parse().unwrap(), &path);
-        assert!(
-            request
-                .permissions
-                .iter()
-                .any(|asked| asked.resource == file)
-        );
         let whole = held(&runtime, &resumed, read.job).await.unwrap();
         assert_eq!(whole["result"]["content"], text);
+        assert!(policy.requests.lock().unwrap().is_empty());
 
         let spec = skyhook_display::job::JobSpec {
             background: true,
@@ -711,7 +878,7 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
     async fn a_fetch_body_kept_in_a_file_is_the_sessions_own_to_read() {
         use crate::tool::policy::PolicyDecision;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let mut runtime = crate::tests::TestRuntime::on_disk().await;
+        let mut runtime = crate::tests::TestRuntime::new().await;
         let outside = tempfile::tempdir().unwrap();
         let spill = crate::job::output::Spill {
             root: Some(outside.path().join("spills")),
@@ -767,30 +934,110 @@ return {first, state: status.state, lines: lines.length - 1, last: lines[1999]};
         unasked(&spilling(&runtime, policy())).await;
     }
 
-    /// A download names its file and whether to replace it together, where the
-    /// caller may write.
+    /// File inputs need read, saving a response needs write, and only callers
+    /// with target selection may name a destination or a source target.
     #[test]
-    fn fetch_saves_to_a_file_only_where_the_caller_may_write() {
+    fn file_alternatives_follow_capabilities() {
+        use crate::tool::catalog::{InvocationKind, split_envelope};
         use skyhook_display::identity::{AgentId, SessionId};
         use skyhook_display::tool::policy::{Capability, CapabilitySet};
         let mut builder = crate::tool::ToolRegistryBuilder::default();
+        super::filesystem(&mut builder).unwrap();
         super::fetch(&mut builder).unwrap();
         let registry = builder.build();
         let root = AgentId::root(SessionId::from_bytes([1; 16]));
-        let admits = |capabilities: &CapabilitySet, save_to: Value| {
-            let surface = registry.surface_for_agent(capabilities, &root);
-            let arguments = json!({"url": "https://example.org", "save_to": save_to});
-            let kind = crate::tool::catalog::InvocationKind::Host;
-            surface.get("fetch").unwrap().admit(kind, arguments).is_ok()
-        };
-        let mut capabilities: CapabilitySet = Capability::ALL.into_iter().collect();
-        assert!(admits(&capabilities, json!({"path": "out"})));
-        assert!(admits(
-            &capabilities,
-            json!({"path": "out", "overwrite": true})
-        ));
-        capabilities.remove(&Capability::Write);
-        assert!(!admits(&capabilities, json!({"path": "out"})));
+        let location = super::ExecutionLocation::root(".".into());
+        for read in [false, true] {
+            for write in [false, true] {
+                for targets in [false, true] {
+                    let capabilities: CapabilitySet = [
+                        Some(Capability::Network),
+                        read.then_some(Capability::Read),
+                        write.then_some(Capability::Write),
+                        targets.then_some(Capability::Targets),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    let surface = registry.surface_for_agent(&capabilities, None, &root);
+                    let admit = |name: &str, arguments: &Value, offered| {
+                        let spec = surface.offered(name).unwrap();
+                        let validator =
+                            skyhook_tools::arguments::argument_validator(&spec.input_schema)
+                                .unwrap();
+                        let structural = spec.admit(InvocationKind::Model, arguments.clone());
+                        assert_eq!(
+                            (validator.is_valid(arguments), structural.is_ok()),
+                            (offered, offered),
+                            "{arguments} {capabilities:?}"
+                        );
+                        let tool = registry.get(name).unwrap();
+                        let mut arguments = structural?;
+                        split_envelope(spec, &tool, &mut arguments)?;
+                        tool.admit(&arguments, &location).map(drop)
+                    };
+                    let check = |name: &str, arguments: Value, allowed| {
+                        let result = admit(name, &arguments, allowed);
+                        assert_eq!(
+                            result.is_ok(),
+                            allowed,
+                            "{arguments} {capabilities:?}: {result:?}"
+                        );
+                    };
+                    if write {
+                        let description = &surface.offered("write").unwrap().description;
+                        assert_eq!(description.contains("copy"), read);
+                        assert_eq!(description.contains("source"), read);
+                        check("write", json!({"path":"out","content":"text"}), true);
+                        check(
+                            "write",
+                            json!({"path":"out","content":"text","target":"db"}),
+                            targets,
+                        );
+                        check(
+                            "replace",
+                            json!({"path":"out","old":"a","new":"b","target":"db"}),
+                            targets,
+                        );
+                        check("remove", json!({"path":"out","target":"db"}), targets);
+                        check("remove", json!({"path":"out","target":null}), false);
+                        check("write", json!({"path":"out","source":{"path":"in"}}), read);
+                        check(
+                            "write",
+                            json!({"path":"out","source":{"path":"in","target":"db"}}),
+                            read && targets,
+                        );
+                        // With read, the type decides exclusivity. Otherwise the
+                        // schema itself must require string content.
+                        for invalid in [json!({"path":"out"}), json!({"path":"out","content":null})]
+                        {
+                            let error = admit("write", &invalid, read).unwrap_err().to_string();
+                            assert!(error.contains("content"), "{error}");
+                            assert_eq!(error.contains("source"), read, "{error}");
+                        }
+                        let both = json!({"path":"out","content":"text","source":{"path":"in"}});
+                        assert!(admit("write", &both, read).is_err());
+                    }
+                    let url = "https://example.org";
+                    check("fetch", json!({"url":url}), true);
+                    check(
+                        "fetch",
+                        json!({"url":url,"body":{"kind":"text","value":"text"}}),
+                        true,
+                    );
+                    let body = json!({"kind":"file","path":"in"});
+                    check("fetch", json!({"url":url,"body":body}), read);
+                    check("fetch", json!({"url":url,"save_to":{"path":"out"}}), write);
+                    let save = json!({"path":"out","overwrite":true});
+                    check("fetch", json!({"url":url,"save_to":save}), write);
+                    check(
+                        "fetch",
+                        json!({"url":url,"save_to":save,"body":body}),
+                        write && read,
+                    );
+                }
+            }
+        }
     }
 
     /// Whether another description could take a write lock on SQLite's first-opener

@@ -23,6 +23,12 @@ pub struct PresentedOutput {
     pub images: Vec<ImageRef>,
     /// The files holding the job's fields, as host inspection tells its user.
     pub files: Vec<skyhook_display::job::output::FieldFile>,
+    /// What a read that does not reach the job's target found past what the session
+    /// holds of the field whose page it selects.
+    pub unheld: Option<skyhook_display::job::output::Unheld>,
+    /// Where in the field's bytes its page's next page starts, for a page of a field its
+    /// target keeps past what the session holds.
+    pub next_byte: Option<u64>,
     /// How presenting the view again shows its fields: not at all when it is a
     /// presentation already, else as its saved result's fields are shown.
     pub(super) presented: Presented,
@@ -70,14 +76,19 @@ impl PresentedOutput {
             .with_images(self.images)
             .with_presented(presented)
     }
-    pub fn into_view(self) -> Value {
-        self.view.into_value()
-    }
     pub fn into_job_view(self) -> JobView {
         self.view
     }
-    /// The view, with the files holding the job's fields.
-    pub fn into_inspection(self) -> (JobView, Vec<skyhook_display::job::output::FieldFile>) {
-        (self.view, self.files)
+    /// The view, with the files holding the job's fields, as host inspection reads it:
+    /// refused where it selects past what the session holds of a field.
+    pub fn into_inspection(self) -> Result<skyhook_display::Inspected, skyhook_display::Refusal> {
+        match self.unheld {
+            Some(unheld) => Err(skyhook_display::Refusal::Unheld(unheld)),
+            None => Ok(skyhook_display::Inspected {
+                view: self.view,
+                files: self.files,
+                next_byte: self.next_byte,
+            }),
+        }
     }
 }

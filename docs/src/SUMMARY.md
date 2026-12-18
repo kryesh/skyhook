@@ -24,6 +24,7 @@
 
 - [Overview](configuration/overview.md)
 - [Providers and models](configuration/providers-and-models.md)
+- [Delegations](configuration/delegations.md)
 - [Authentication](configuration/authentication.md)
 - [MCP servers](configuration/mcp.md)
 

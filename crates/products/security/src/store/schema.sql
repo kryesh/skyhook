@@ -89,7 +89,7 @@ CREATE TABLE event(
     note TEXT,
     UNIQUE(id,kind)
 ) STRICT;
-CREATE INDEX event_agent ON event(agent,id);
+CREATE INDEX event_agent ON event(agent);
 
 -- Every graph object; per-kind detail tables share its id. A merged node points at the live
 -- one it was merged into, one hop.
@@ -103,7 +103,7 @@ CREATE TABLE node(
     CHECK(merged_into!=id),
     FOREIGN KEY(merged_into,kind) REFERENCES node(id,kind)
 ) STRICT;
-CREATE INDEX node_live ON node(kind,id) WHERE merged_into IS NULL;
+CREATE INDEX node_live ON node(kind) WHERE merged_into IS NULL;
 CREATE INDEX node_merged ON node(merged_into) WHERE merged_into IS NOT NULL;
 
 -- The nodes an event of `kind` names, each with the strongest way it bears on it, directly or by
@@ -156,6 +156,21 @@ CREATE TABLE component_interface(
     event INTEGER NOT NULL REFERENCES event(id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX component_interface_component ON component_interface(component,event,interface);
+-- Transfers remain in both components' histories as the current owner changes.
+CREATE TABLE file_transfer(
+    event INTEGER NOT NULL REFERENCES event(id),
+    file TEXT NOT NULL REFERENCES component_file(file),
+    previous INTEGER NOT NULL REFERENCES component(node),
+    recipient INTEGER NOT NULL REFERENCES component(node),
+    PRIMARY KEY(event,file)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE interface_transfer(
+    event INTEGER NOT NULL REFERENCES event(id),
+    interface TEXT NOT NULL REFERENCES component_interface(interface),
+    previous INTEGER NOT NULL REFERENCES component(node),
+    recipient INTEGER NOT NULL REFERENCES component(node),
+    PRIMARY KEY(event,interface)
+) STRICT, WITHOUT ROWID;
 -- The event that last recorded a component's inventory look done.
 CREATE TABLE component_inventory(
     component INTEGER PRIMARY KEY REFERENCES component(node),
@@ -168,10 +183,9 @@ CREATE TABLE state(
     kind TEXT NOT NULL DEFAULT 'state' CHECK(kind='state'),
     scope TEXT NOT NULL REFERENCES state_scope(name),
     status TEXT NOT NULL DEFAULT 'recorded' REFERENCES record_status(name),
-    UNIQUE(node,scope),
+    UNIQUE(scope,node),
     FOREIGN KEY(node,kind) REFERENCES node(id,kind)
 ) STRICT;
-CREATE INDEX state_scope_node ON state(scope,node);
 -- An input state's trust and the read defining it, one input state per location. A merged one
 -- keeps its node but not this row, so its location is free for a live one.
 CREATE TABLE input_state(
@@ -188,7 +202,7 @@ CREATE TABLE state_check(
     event INTEGER NOT NULL REFERENCES event(id),
     FOREIGN KEY(state,scope) REFERENCES state(node,scope)
 ) STRICT;
--- The premises a state's checks cleared it on: general claims its recorded accesses do not show.
+-- The latest check's premises. Each earlier check still names its premises in event_node.
 CREATE TABLE state_premise(
     state INTEGER NOT NULL REFERENCES state_check(state),
     premise INTEGER NOT NULL REFERENCES premise(node),
@@ -203,9 +217,8 @@ CREATE TABLE path(
     status TEXT NOT NULL DEFAULT 'unswept' REFERENCES path_status(name),
     FOREIGN KEY(node,kind) REFERENCES node(id,kind)
 ) STRICT;
--- Unswept paths first, as the Research page lists them.
-CREATE INDEX path_unswept_first ON path(status!='unswept',node);
-CREATE INDEX path_status_node ON path(status,node);
+CREATE INDEX path_unswept_first ON path(status!='unswept');
+CREATE INDEX path_status_node ON path(status);
 -- Positions run 0..n-1; the writes that move steps keep them so.
 CREATE TABLE path_step(
     path INTEGER NOT NULL REFERENCES path(node),
@@ -252,7 +265,7 @@ CREATE TABLE premise_decision(
     status TEXT NOT NULL REFERENCES premise_status(name),
     owned INTEGER NOT NULL CHECK(owned IN (0,1))
 ) STRICT;
-CREATE INDEX premise_decision_premise ON premise_decision(premise,event);
+CREATE INDEX premise_decision_premise ON premise_decision(premise);
 -- A premise that holds only if `rests_on` does: a general claim its settling relied on.
 CREATE TABLE premise_basis(
     premise INTEGER NOT NULL REFERENCES premise(node),
@@ -270,8 +283,8 @@ CREATE TABLE flaw(
     cwe INTEGER CHECK(cwe BETWEEN 1 AND 4294967295),
     FOREIGN KEY(node,kind) REFERENCES node(id,kind)
 ) STRICT;
-CREATE INDEX flaw_component ON flaw(component,node);
-CREATE INDEX flaw_location ON flaw(location,node);
+CREATE INDEX flaw_component ON flaw(component);
+CREATE INDEX flaw_location ON flaw(location);
 -- Every status set on a flaw, by the event setting it, a restatement included.
 CREATE TABLE flaw_judgement(
     event INTEGER PRIMARY KEY REFERENCES event(id),
@@ -279,7 +292,7 @@ CREATE TABLE flaw_judgement(
     status TEXT NOT NULL REFERENCES flaw_status(name),
     owned INTEGER NOT NULL CHECK(owned IN (0,1))
 ) STRICT;
-CREATE INDEX flaw_judgement_flaw ON flaw_judgement(flaw,event);
+CREATE INDEX flaw_judgement_flaw ON flaw_judgement(flaw);
 CREATE TABLE flaw_premise(
     flaw INTEGER NOT NULL REFERENCES flaw(node),
     premise INTEGER NOT NULL REFERENCES premise(node),
@@ -309,14 +322,14 @@ CREATE TABLE candidate_assessment(
     severity TEXT NOT NULL REFERENCES severity_kind(name),
     owned INTEGER NOT NULL CHECK(owned IN (0,1))
 ) STRICT;
-CREATE INDEX candidate_assessment_candidate ON candidate_assessment(candidate,event);
+CREATE INDEX candidate_assessment_candidate ON candidate_assessment(candidate);
 CREATE TABLE candidate_verdict(
     event INTEGER PRIMARY KEY REFERENCES event(id),
     candidate INTEGER NOT NULL REFERENCES candidate(node),
     verdict TEXT NOT NULL REFERENCES verdict_kind(name),
     owned INTEGER NOT NULL CHECK(owned IN (0,1))
 ) STRICT;
-CREATE INDEX candidate_verdict_candidate ON candidate_verdict(candidate,event);
+CREATE INDEX candidate_verdict_candidate ON candidate_verdict(candidate);
 -- The paths a candidate's scenario performs, in order, at least one: the first is where the
 -- attacker starts. A path may repeat, as in a race with itself.
 CREATE TABLE candidate_action(
@@ -364,7 +377,7 @@ CREATE TABLE evidence(
     note TEXT NOT NULL,
     event INTEGER NOT NULL REFERENCES event(id)
 ) STRICT;
-CREATE INDEX evidence_node ON evidence(node,id);
+CREATE INDEX evidence_node ON evidence(node);
 CREATE INDEX evidence_disputes ON evidence(node,event) WHERE stance='contradicts';
 
 -- Prepared for one candidate or for any.
@@ -393,7 +406,7 @@ CREATE TABLE test(
     result TEXT NOT NULL REFERENCES test_result(name),
     event INTEGER NOT NULL UNIQUE REFERENCES event(id)
 ) STRICT;
-CREATE INDEX test_candidate ON test(candidate,id);
+CREATE INDEX test_candidate ON test(candidate);
 -- A file below the run's artifacts directory, its digest taken when the test was recorded.
 CREATE TABLE test_artifact(
     test INTEGER NOT NULL REFERENCES test(id),
@@ -411,7 +424,7 @@ CREATE TABLE task(
     began INTEGER NOT NULL UNIQUE REFERENCES event(id),
     UNIQUE(id,phase)
 ) STRICT;
-CREATE INDEX task_job ON task(job,id);
+CREATE INDEX task_job ON task(job);
 -- Each subject a task works, with the basis it began on: the latest event of its phase's
 -- `bearing`. The keys pin the subject's kind to the phase's.
 CREATE TABLE task_node(

@@ -45,6 +45,17 @@ pub trait LoginStore: Send + Sync + 'static {
         provider: &'a ProviderName,
     ) -> LoginFuture<'a, (Box<dyn LoginTurn>, Option<SavedLogin>)>;
 
+    /// `provider`'s saved login as it is now, read with no turn taken, by a reader that
+    /// changes nothing; none where nothing is saved, which creates nothing.
+    fn peek<'a>(&'a self, provider: &'a ProviderName) -> LoginFuture<'a, Option<SavedLogin>>;
+
+    /// Whether its host follows what it keeps, telling its front ends as a login is kept
+    /// or forgotten, so that what they are offered may follow which providers are signed
+    /// in.
+    fn followed(&self) -> bool {
+        false
+    }
+
     /// What a person does about `provider`'s missing login, following "is not logged
     /// in; ".
     fn remedy(&self, _provider: &ProviderName) -> String {
@@ -143,6 +154,13 @@ impl LoginStore for Directory {
             let held: Box<dyn LoginTurn> = Box::new(Held { files, _lock: lock });
             Ok((held, login))
         }))
+    }
+
+    /// A save replaces the file whole (`write`), so a read without the lock reads one of
+    /// them.
+    fn peek<'a>(&'a self, provider: &'a ProviderName) -> LoginFuture<'a, Option<SavedLogin>> {
+        let files = Files::new(self.0.clone(), provider);
+        Box::pin(blocking(move || read(&files?)))
     }
 }
 

@@ -33,12 +33,19 @@ impl App {
     }
     /// Pin the view's top at `row` of the rows laid out, or follow the newest entries.
     pub(crate) fn scroll_to(&mut self, row: Option<usize>) {
-        let top = row.and_then(|row| crate::tui::render::anchor(self, row));
-        self.render.top = match (&top, row) {
-            (Some(_), Some(row)) => crate::tui::render::Top::Row(row),
-            _ => crate::tui::render::Top::Latest,
-        };
-        self.view().top = top;
+        use crate::tui::render::{Top, anchor};
+        if let Some(row) = row {
+            if let Some(found) = anchor(self, row) {
+                self.view().top = Some(found);
+                self.render.top = Top::Row(row);
+            } else if self.view().top.is_some() {
+                // Pinning a loading row cannot replace a pending jump.
+                self.render.top = Top::Pending;
+            }
+        } else {
+            self.view().top = None;
+            self.render.top = Top::Latest;
+        }
     }
     /// Pin the view's top at `at` along the whole history's span, read there when it is
     /// not loaded, or follow the newest entries.

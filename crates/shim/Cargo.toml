@@ -15,6 +15,7 @@ bench = false
 doc = false
 
 [dependencies]
+skyhook-base.workspace = true
 skyhook-worker.workspace = true
 tokio = { workspace = true, features = ["fs", "rt-multi-thread"] }
 

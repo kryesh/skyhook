@@ -7,8 +7,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _, stream};
+use futures_util::{FutureExt as _, StreamExt as _, stream};
 use serde::{Deserialize, Serialize};
+use skyhook_base::host::HostTotals;
 use skyhook_worker::origin::transport::Transport;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -34,19 +35,33 @@ pub(crate) enum Request {
     Held,
     /// Dial a stream, present `ticket` on it, and serve `root` there.
     Open { ticket: Ticket, root: String },
-    /// What a handshake answers this peer from now on. The connection closes after it.
+    /// The server closes the connection after this.
+    Part(Parting),
+}
+
+/// What the server tells a peer that should not dial again.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum Parting {
+    /// What a handshake answers this peer from now on.
     Refused(Refusal),
+    /// The machine's orderly stop is complete.
+    Stopped,
 }
 
 /// What a peer sends on its control connection.
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Notice {
     /// The peer is stopping: the server ends what runs on its streams, ends them, and
-    /// then closes the connection, which the peer awaits before it exits.
+    /// then acknowledges the stop, which the peer awaits before it exits.
     Stopping,
     /// The peer serves no stream under `ticket`: the server refused it, or the stream it
-    /// served has ended. A stream the server still awaits under the ticket never arrives.
+    /// served has ended. A stream the server still awaits under the ticket never arrives:
+    /// one the server dropped before reading its ticket ends its serving, and this alone
+    /// ends the server's wait for it.
     Unserved(Ticket),
+    /// The peer's host's totals, as it read them last: told as the connection begins, and
+    /// then as they change.
+    Totals(HostTotals),
 }
 
 /// The streams a server has asked its peers for that have not arrived, each under the
@@ -97,13 +112,15 @@ impl Tickets {
         socket: S,
     ) -> (Control, impl Future<Output = ()> + Send + use<S>) {
         let (requests, asked) = mpsc::channel(1);
-        let (refusal, refused) = watch::channel(None);
+        let (parting, parted) = watch::channel(None);
         let (stopping, told) = watch::channel(false);
+        let (totals, reported) = watch::channel(None);
         let (challenge, challenged) = mpsc::channel(1);
         let closed = CancellationToken::new();
         let (sink, heard) = listen(socket);
         let notices = Notices {
             stopping,
+            totals,
             tickets: self.clone(),
             key,
         };
@@ -111,13 +128,14 @@ impl Tickets {
             key,
             tickets: self.clone(),
             requests,
-            refusal,
+            parting,
             told,
+            reported,
             challenge,
             alive: heard.alive(),
             closed: closed.clone(),
         };
-        let connection = connection(sink, heard, asked, challenged, refused, notices, closed);
+        let connection = connection(sink, heard, asked, challenged, parted, notices, closed);
         (control, connection)
     }
 
@@ -137,6 +155,8 @@ impl Tickets {
 struct Notices {
     /// Whether it said it is stopping.
     stopping: watch::Sender<bool>,
+    /// The totals it told last: only the latest is kept.
+    totals: watch::Sender<Option<HostTotals>>,
     /// The streams awaited of `key`, the peer's, none of which it serves once it says so.
     tickets: Tickets,
     key: PublicKey,
@@ -147,19 +167,20 @@ impl Notices {
         match notice {
             Notice::Stopping => drop(self.stopping.send_replace(true)),
             Notice::Unserved(ticket) => drop(self.tickets.awaited().remove(&(self.key, ticket))),
+            Notice::Totals(totals) => drop(self.totals.send_replace(Some(totals))),
         }
     }
 }
 
 /// Send what the server asks on a control connection, pinging between, until the peer
-/// is gone, nothing is left to ask, the peer is refused, or the connection is `closed`;
+/// is gone, nothing is left to ask, the server parts with it, or it is `closed`;
 /// the peer's `notices` are heeded meanwhile.
 async fn connection<S: Socket>(
     mut sink: futures_util::stream::SplitSink<S, Sent>,
     mut heard: crate::socket::Listening<futures_util::stream::SplitStream<S>>,
     mut asked: mpsc::Receiver<Request>,
     mut challenged: mpsc::Receiver<()>,
-    mut refused: watch::Receiver<Option<Refusal>>,
+    mut parted: watch::Receiver<Option<Parting>>,
     notices: Notices,
     closed: CancellationToken,
 ) {
@@ -167,7 +188,7 @@ async fn connection<S: Socket>(
     let requests = requests.map(|request| encode(&request).map(Sent::Binary));
     let pings = stream::poll_fn(|cx| challenged.poll_recv(cx)).map(|()| Ok(Sent::Ping));
     let outgoing = stream::select(requests, pings);
-    let refusal = async { *refused.wait_for(Option::is_some).await.ok()? };
+    let parting = async { *parted.wait_for(Option::is_some).await.ok()? };
     // What is heard but a notice is the peer's close, its loss or its silence.
     let hearing = async {
         while let Some(Ok(message)) = heard.next().await {
@@ -177,20 +198,25 @@ async fn connection<S: Socket>(
             }
         }
     };
-    let refused = tokio::select! {
+    let parted = tokio::select! {
         // Told before whatever else ended the connection with it: the handle that
         // refuses is dropped at once, and a terminal closes this connection once its
         // display connection ends, and reads on to hear why.
         biased;
-        Some(refusal) = refusal => Some(refusal),
+        Some(parting) = parting => Some(parting),
         () = closed.cancelled() => None,
         _ = sent(&mut sink, outgoing) => None,
         () = hearing => None,
     };
     // Those waiting for streams learn of the end first, whatever the socket still takes.
     drop(asked);
-    if let Some(told) = refused.and_then(|refusal| encode(&Request::Refused(refusal)).ok()) {
-        let _ = sink.send(Sent::Binary(told)).now_or_never();
+    if let Some(parting) = parted {
+        let request = Request::Part(parting);
+        let telling = crate::socket::send(&mut sink, &request);
+        match parting {
+            Parting::Stopped => drop(telling.await),
+            Parting::Refused(_) => drop(telling.now_or_never()),
+        }
     }
 }
 
@@ -198,9 +224,10 @@ pub struct Control {
     key: PublicKey,
     tickets: Tickets,
     requests: mpsc::Sender<Request>,
-    refusal: watch::Sender<Option<Refusal>>,
+    parting: watch::Sender<Option<Parting>>,
     /// Whether the peer said it is stopping.
     told: watch::Receiver<bool>,
+    reported: watch::Receiver<Option<HostTotals>>,
     /// Asks the peer, out of turn, for a ping's answer.
     challenge: mpsc::Sender<()>,
     /// Told whenever anything is heard from the peer.
@@ -228,13 +255,26 @@ impl Control {
     }
 
     /// Completes once the peer says it is stopping, and never if it does not: it then
-    /// waits for the server to close the connection.
+    /// waits for the server to acknowledge the stop.
     pub fn stopping(&self) -> impl Future<Output = ()> + Send + use<> {
         let mut told = self.told.clone();
         async move {
             if told.wait_for(|told| *told).await.is_err() {
                 std::future::pending::<()>().await;
             }
+        }
+    }
+
+    /// The totals the peer told last of its host, none before it has.
+    pub fn told(&self) -> Option<HostTotals> {
+        self.reported.borrow().clone()
+    }
+
+    /// The changes of the totals the peer tells, from now on.
+    pub fn reports(&self) -> Reports {
+        Reports {
+            totals: self.reported.clone(),
+            next: tokio::time::Instant::now(),
         }
     }
 
@@ -251,12 +291,11 @@ impl Control {
         let _ = self.requests.try_send(Request::Held);
     }
 
-    /// Tell the peer what a handshake answers it from now on, and close the connection,
-    /// failing as lost the streams awaited on it. The peer is told only if its socket
-    /// takes the message at once: it is a courtesy, and nothing the peer does keeps the
-    /// connection.
-    pub fn refuse(&self, refusal: Refusal) {
-        self.refusal.send_replace(Some(refusal));
+    /// Tell the peer why it need not dial again, and close the connection. A refusal
+    /// is a courtesy sent only if the socket takes it at once: unlike a stop, the next
+    /// handshake gives the same answer.
+    pub fn part(&self, parting: Parting) {
+        self.parting.send_replace(Some(parting));
     }
 
     /// Ask the peer for a stream serving `root`, a directory of its machine: the byte
@@ -284,6 +323,31 @@ impl Control {
     }
 }
 
+/// How often a peer reads its host's totals, and the most often a server follows a change
+/// of them.
+pub const SAMPLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The changes of the totals a peer tells, followed at most once each [`SAMPLE`]: however
+/// often the peer tells them, whoever follows them is woken no more often, and never for
+/// less than the latest, which alone is kept.
+pub struct Reports {
+    totals: watch::Receiver<Option<HostTotals>>,
+    /// No sooner than when the next change is followed.
+    next: tokio::time::Instant,
+}
+
+impl Reports {
+    /// Once the totals have changed since this last completed, and no sooner than
+    /// [`SAMPLE`] after that; false once the connection has ended, after which they change
+    /// no more.
+    pub async fn changed(&mut self) -> bool {
+        tokio::time::sleep_until(self.next).await;
+        let changed = self.totals.changed().await.is_ok();
+        self.next = tokio::time::Instant::now() + SAMPLE;
+        changed
+    }
+}
+
 struct Withdraw<'a>(&'a Tickets, (PublicKey, Ticket));
 
 impl Drop for Withdraw<'_> {
@@ -294,6 +358,7 @@ impl Drop for Withdraw<'_> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::SinkExt as _;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio_util::task::AbortOnDropHandle;
 
@@ -384,6 +449,43 @@ mod tests {
             .await
             .0
             .unwrap();
+    }
+
+    /// However often a peer tells its totals, whoever follows them is woken at most once
+    /// each [`SAMPLE`], and then holds the latest.
+    #[tokio::test(start_paused = true)]
+    async fn a_peers_totals_are_followed_at_most_once_each_sample() {
+        use skyhook_base::host::{Cpu, Memory, Permille};
+        let (near, mut far) = pair();
+        let key = Identity::generate().public_key();
+        let (control, connection) = Tickets::default().control(key, near);
+        let _connection = AbortOnDropHandle::new(tokio::spawn(connection));
+        let reading = |used| HostTotals {
+            cpu: Cpu {
+                share: Permille::WHOLE,
+                cores: 1,
+                load: None,
+            },
+            memory: Memory {
+                used,
+                total: 1000,
+                swap: None,
+            },
+            storage: None,
+        };
+        let mut reports = control.reports();
+        send(&mut far, &Notice::Totals(reading(1))).await.unwrap();
+        assert!(bounded(reports.changed()).await);
+        assert_eq!(control.told(), Some(reading(1)));
+        let woken = tokio::time::Instant::now();
+        for used in 2..=100 {
+            send(&mut far, &Notice::Totals(reading(used)))
+                .await
+                .unwrap();
+        }
+        assert!(bounded(reports.changed()).await);
+        assert!(woken.elapsed() >= SAMPLE, "{:?}", woken.elapsed());
+        assert_eq!(control.told(), Some(reading(100)));
     }
 
     /// A ticket is redeemed once, and only by the peer it was issued to.

@@ -4,16 +4,17 @@ use crate::text::brief;
 use crate::tui::commands::Command;
 use crate::tui::editor::{Editor, TextField};
 use crate::tui::format;
-use crate::tui::model;
+use crate::tui::model::Ticket;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
+use skyhook_base::job::JobId;
 use skyhook_display::CancelJob;
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::identity::AgentId;
 use skyhook_display::interaction::ApprovalMode;
-use skyhook_display::provider::model::ModelRef;
 use skyhook_display::session::SessionTitle;
-use skyhook_worker::job::JobId;
 use std::path::PathBuf;
+use tokio_util::task::AbortOnDropHandle;
 
 mod draft;
 mod files;
@@ -144,14 +145,14 @@ impl<T> Item<T> {
 #[derive(Clone)]
 pub enum MenuKind {
     Commands(Vec<Item<Command>>),
-    Models(Vec<Item<ModelRef>>),
+    Models(Vec<Item<ModelChoice>>),
     Modes(Vec<Item<ModeName>>),
     Approvals(Vec<Item<ApprovalMode>>),
     Agents(Vec<Item<AgentId>>),
     Sessions(Vec<Item<SessionRef>>),
-    /// Workspace files, plus the composer offset just after the `@` that opened
+    /// Workspace files, the originating draft, and the composer offset just after the `@` that opened
     /// the picker. A chosen file replaces that `@`; cancelling keeps it.
-    Files(Vec<Item<PathBuf>>, Option<usize>),
+    Files(Vec<Item<PathBuf>>, Ticket, Option<usize>),
     Attachments(Vec<Item<DraftItem>>),
     Queue(Vec<Item<QueuedInputId>>),
     Confirm(Vec<Item<ConfirmChoice>>),
@@ -167,45 +168,53 @@ pub struct ItemRef<'a> {
     pub search: &'a str,
 }
 impl MenuKind {
-    pub fn items(&self) -> Vec<ItemRef<'_>> {
-        fn rows<T>(items: &[Item<T>]) -> Vec<ItemRef<'_>> {
-            items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| ItemRef {
-                    index,
-                    label: &item.label,
-                    detail: &item.detail,
-                    columns: &item.columns,
-                    emphasis: item.emphasis,
-                    search: &item.search,
-                })
-                .collect()
+    fn row(&self, index: usize) -> Option<ItemRef<'_>> {
+        fn at<T>(items: &[Item<T>], index: usize) -> Option<ItemRef<'_>> {
+            let item = items.get(index)?;
+            Some(ItemRef {
+                index,
+                label: &item.label,
+                detail: &item.detail,
+                columns: &item.columns,
+                emphasis: item.emphasis,
+                search: &item.search,
+            })
         }
         match self {
-            Self::Commands(items) => rows(items),
-            Self::Models(items) => rows(items),
-            Self::Modes(items) => rows(items),
-            Self::Approvals(items) => rows(items),
-            Self::Agents(items) => rows(items),
-            Self::Sessions(items) => rows(items),
-            Self::Files(items, _) => rows(items),
-            Self::Attachments(items) => rows(items),
-            Self::Queue(items) => rows(items),
-            Self::Confirm(items) => rows(items),
-            Self::Info(items) => rows(items),
+            Self::Commands(items) => at(items, index),
+            Self::Models(items) => at(items, index),
+            Self::Modes(items) => at(items, index),
+            Self::Approvals(items) => at(items, index),
+            Self::Agents(items) => at(items, index),
+            Self::Sessions(items) => at(items, index),
+            Self::Files(items, ..) => at(items, index),
+            Self::Attachments(items) => at(items, index),
+            Self::Queue(items) => at(items, index),
+            Self::Confirm(items) => at(items, index),
+            Self::Info(items) => at(items, index),
         }
     }
-    /// Where the row at `index` of `previous` sits among these rows of the same kind.
-    fn find(&self, previous: &Self, index: usize) -> Option<usize> {
-        fn find<T: PartialEq>(items: &[Item<T>], row: &Item<T>) -> Option<usize> {
-            items.iter().position(|item| item.value == row.value)
-        }
+
+    fn rows(&self) -> impl Iterator<Item = ItemRef<'_>> {
+        (0..).map_while(|index| self.row(index))
+    }
+
+    pub fn items(&self) -> Vec<ItemRef<'_>> {
+        self.rows().collect()
+    }
+
+    /// Only menus whose rows change while open need a selection key.
+    fn same(&self, i: usize, previous: &Self, j: usize) -> bool {
         match (self, previous) {
-            (Self::Agents(items), Self::Agents(previous)) => find(items, &previous[index]),
-            (Self::Attachments(items), Self::Attachments(rows)) => find(items, &rows[index]),
-            (Self::Queue(items), Self::Queue(previous)) => find(items, &previous[index]),
-            _ => None,
+            (Self::Agents(a), Self::Agents(b)) => a[i].value == b[j].value,
+            (Self::Attachments(a), Self::Attachments(b)) => a[i].value == b[j].value,
+            (Self::Queue(a), Self::Queue(b)) => a[i].value == b[j].value,
+            (Self::Sessions(a), Self::Sessions(b)) => match (a[i].value, b[j].value) {
+                (SessionRef::Saved(id, _), SessionRef::Saved(old, _)) => id == old,
+                (SessionRef::Live(key), SessionRef::Live(old)) => key == old,
+                _ => false,
+            },
+            _ => false,
         }
     }
 }
@@ -215,22 +224,28 @@ pub struct Menu {
     pub kind: MenuKind,
     /// What filters the rows, while the kind is filtered.
     filter: Editor,
+    /// Indices in display order, updated when the rows or the query change.
+    matches: Vec<usize>,
     /// The highlighted row among the filtered ones.
     selected: usize,
     /// The filtered rows in view. Each draw moves them only as far as it must
     /// to show the selection, so a pointer, which only selects rows in view,
     /// never moves them, while the keyboard, filtering and a shorter viewport do.
     view: Viewport,
+    /// What hands it its rows again as what they show changes, while it is open.
+    following: Option<AbortOnDropHandle<()>>,
 }
 impl Menu {
     fn new(id: MenuId, title: String, kind: MenuKind) -> Self {
         Self {
             id,
             title,
+            matches: kind.rows().map(|row| row.index).collect(),
             kind,
             filter: Editor::default(),
             selected: 0,
             view: Viewport::default(),
+            following: None,
         }
     }
 
@@ -238,10 +253,14 @@ impl Menu {
     fn replace_items(&mut self, kind: MenuKind) {
         let index = self.selected_index();
         let previous = std::mem::replace(&mut self.kind, kind);
-        let index = index.and_then(|index| self.kind.find(&previous, index));
-        let selected =
-            index.and_then(|index| self.filtered().iter().position(|row| row.index == index));
-        self.select(selected.unwrap_or(0));
+        self.refilter();
+        if let Some(j) = index {
+            self.selected = self
+                .matches
+                .iter()
+                .position(|&i| self.kind.same(i, &previous, j))
+                .unwrap_or(0);
+        }
     }
 
     pub fn selected(&self) -> usize {
@@ -256,8 +275,7 @@ impl Menu {
     /// Select the filtered row under the pointer, leaving the rows in view where
     /// they are. Returns whether the selection changed.
     pub fn point(&mut self, index: usize) -> bool {
-        let changed =
-            !self.is_text_page() && index < self.filtered().len() && self.selected != index;
+        let changed = !self.is_text_page() && index < self.matches.len() && self.selected != index;
         if changed {
             self.selected = index;
         }
@@ -271,7 +289,7 @@ impl Menu {
 
     /// The first filtered row in view when `rows` fit, showing the selection.
     pub fn viewport(&mut self, rows: usize) -> usize {
-        let len = self.filtered().len();
+        let len = self.matches.len();
         let page = self.is_text_page();
         if page {
             self.view.top = self.selected;
@@ -291,43 +309,46 @@ impl Menu {
     }
 
     pub fn filtered(&self) -> Vec<ItemRef<'_>> {
+        self.matches
+            .iter()
+            .map(|&i| self.kind.row(i).unwrap())
+            .collect()
+    }
+
+    fn refilter(&mut self) {
+        self.selected = 0;
+        self.matches.clear();
         let query = self.layout().query().to_lowercase();
-        let commands = if let MenuKind::Commands(items) = &self.kind {
-            Some(items)
-        } else {
-            None
+        let MenuKind::Commands(commands) = &self.kind else {
+            let matches = self.kind.rows().filter(|row| row.search.contains(&query));
+            self.matches.extend(matches.map(|row| row.index));
+            return;
         };
-        let query = if commands.is_some() {
-            query.trim_start_matches('/')
-        } else {
-            &query
-        };
-        let typed = commands.and_then(|_| query.parse::<Command>().ok());
-        let query = typed.and_then(|command| command.spec().id).unwrap_or(query);
-        let mut items: Vec<_> = self
-            .kind
-            .items()
-            .into_iter()
-            .filter(|item| {
-                let id = commands.and_then(|commands| commands[item.index].value.spec().id);
-                id.is_some_and(|id| id.contains(query)) || item.search.contains(query)
-            })
-            .collect();
-        if let Some(commands) = commands {
+        let query = query.trim_start_matches('/');
+        let typed = query
+            .parse::<Command>()
+            .ok()
+            .and_then(|command| command.spec().id);
+        let query = typed.unwrap_or(query);
+        for (i, item) in commands.iter().enumerate() {
+            let id = item.value.spec().id;
             // A typed command id selects that command ahead of label matches.
-            items.sort_by_key(|item| commands[item.index].value.spec().id != Some(query));
+            if id == Some(query) {
+                self.matches.insert(0, i);
+            } else if id.is_some_and(|id| id.contains(query)) || item.search.contains(query) {
+                self.matches.push(i);
+            }
         }
-        items
     }
     /// Edit the filter, which selects its first match. Compact menus have none.
     pub(crate) fn filter<R>(&mut self, edit: impl FnOnce(&mut Editor) -> R) {
         if matches!(self.layout(), MenuLayout::Filtered(_)) {
             edit(&mut self.filter);
-            self.select(0);
+            self.refilter();
         }
     }
     pub(super) fn selected_index(&self) -> Option<usize> {
-        self.filtered().get(self.selected).map(|item| item.index)
+        self.matches.get(self.selected).copied()
     }
 }
 
@@ -337,11 +358,8 @@ impl App {
     pub(super) fn agent_items(&self) -> Vec<Item<AgentId>> {
         let agents = self.projection.agents.iter();
         let items = agents.map(|agent| {
-            let label = format!(
-                "{}{}",
-                agent.name,
-                model::target_suffix(&agent.outline.target)
-            );
+            let suffix = self.projection.target_suffix(&agent.id);
+            let label = format!("{}{suffix}", agent.name);
             Item::new(agent.id.clone(), label, self.agent_status(agent).label())
         });
         items.collect()
@@ -369,8 +387,8 @@ impl App {
             (MenuLoaded::Sessions(id, result), MenuKind::Sessions(_)) => {
                 (id, result.map(MenuKind::Sessions))
             }
-            (MenuLoaded::Files(id, items), &MenuKind::Files(_, at)) => {
-                (id, Ok(MenuKind::Files(items, at)))
+            (MenuLoaded::Files(id, items), MenuKind::Files(_, draft, at)) => {
+                (id, Ok(MenuKind::Files(items, draft.clone(), *at)))
             }
             _ => return false,
         };
@@ -378,7 +396,7 @@ impl App {
             return false;
         }
         match result {
-            Ok(kind) => menu.kind = kind,
+            Ok(kind) => menu.replace_items(kind),
             Err(error) => self.toast(error),
         }
         true
@@ -413,7 +431,7 @@ impl App {
         let Some(menu) = self.menu.as_mut() else {
             return;
         };
-        let len = menu.filtered().len();
+        let len = menu.matches.len();
         let last = len.saturating_sub(1);
         let selected = match key.code {
             KeyCode::Home => Some(0),
@@ -462,7 +480,9 @@ impl App {
                 // which knows its own closing sessions, decides.
                 SessionRef::Saved(id, _) => self.host = Some(HostRequest::Open(id)),
             },
-            (MenuKind::Files(items, at), Some(index)) => self.attach_file(&items[index].value, at),
+            (MenuKind::Files(items, draft, at), Some(index)) => {
+                self.attach_file(&items[index].value, draft, at)
+            }
             (MenuKind::Attachments(items), Some(index)) => {
                 self.inspect_draft_item(items[index].value)
             }
@@ -474,7 +494,7 @@ impl App {
                 ConfirmChoice::Yes(ConfirmAction::CancelJob(id)) => {
                     self.call(CancelJob { job: id }, move |cancelled| {
                         Some(Work::Toast(match cancelled {
-                            Ok(state) => format!("Job {id}: {}", model::state_name(state)),
+                            Ok(state) => format!("Job {id}: {}", state.word()),
                             Err(e) => e.to_string(),
                         }))
                     });
@@ -517,7 +537,10 @@ mod tests {
         let (_root, mut app) = draft_fixture().await;
         for (kind, fallible) in [
             (MenuKind::Sessions(vec![]), true),
-            (MenuKind::Files(vec![], None), false),
+            (
+                MenuKind::Files(vec![], app.reads.ticket.clone(), None),
+                false,
+            ),
         ] {
             app.open("Loading", kind.clone());
             let complete = |app: &App, error| menu_completion(app.menu.as_ref().unwrap(), error);
@@ -557,13 +580,49 @@ mod tests {
         }
     }
 
+    /// The model picker lists the delegations, each marked with the model it starts on,
+    /// then the models, selecting what the next message runs on; choosing a row chooses
+    /// what it names.
+    #[tokio::test]
+    async fn the_model_picker_lists_delegations_then_models() {
+        let (_root, mut app) = draft_fixture().await;
+        let delegations = "delegations:\n  deep:\n    model: test/second\n    children: \
+                           {test/first: Quick}\n  wide:\n    model: test/first\n    children: {}\n";
+        app.reconfigure(&format!("{delegations}{}", models(&["second"])))
+            .await;
+        app.choice = ModelChoice::Delegation("wide".parse().unwrap());
+        app.command(Command::Model);
+        let menu = app.menu.as_ref().unwrap();
+        let rows = menu.kind.items();
+        let rows = Vec::from_iter(rows.iter().map(|row| (row.label, row.detail)));
+        assert_eq!(
+            rows,
+            [
+                ("deep", "delegation · test/second"),
+                ("wide", "delegation · test/first"),
+                ("test/first", "fixture"),
+                ("test/second", "fixture"),
+            ]
+        );
+        assert_eq!(menu.selected(), 1);
+        key(&mut app, KeyCode::Up, M::NONE);
+        key(&mut app, KeyCode::Enter, M::NONE);
+        assert_eq!(app.choice, ModelChoice::Delegation("deep".parse().unwrap()));
+        app.command(Command::Model);
+        key(&mut app, KeyCode::End, M::NONE);
+        key(&mut app, KeyCode::Enter, M::NONE);
+        assert_eq!(app.choice.to_string(), "test/second");
+    }
+
     #[tokio::test]
     async fn palette_hover_owns_selection_without_background_or_stationary_updates() {
         let (_root, mut app) = fixture().await;
         // The palette's selected value must belong to the admitted catalog.
         app.reconfigure(&models(&["second", "third"])).await;
         let models = |labels: [(&str, &str); 3]| {
-            let items = labels.map(|(value, label)| Item::new(value.parse().unwrap(), label, ""));
+            let items = labels.map(|(value, label)| {
+                Item::new(ModelChoice::Model(value.parse().unwrap()), label, "")
+            });
             MenuKind::Models(items.into())
         };
         let row = |app: &mut App, index| {
@@ -602,7 +661,7 @@ mod tests {
         assert_eq!(app.selected, selected_agent);
         key(&mut app, KeyCode::Enter, M::NONE);
         assert!(app.menu.is_none());
-        assert_eq!(app.model, "test/second".parse().unwrap());
+        assert_eq!(app.choice.to_string(), "test/second");
         let filtered = [
             ("test/hidden", "Hidden"),
             ("test/first", "Visible first"),
@@ -616,7 +675,7 @@ mod tests {
         let visible_second = row(&mut app, 1);
         mouse(&mut app, visible_second, MouseEventKind::Moved);
         key(&mut app, KeyCode::Enter, M::NONE);
-        assert_eq!(app.model, "test/second".parse().unwrap());
+        assert_eq!(app.choice.to_string(), "test/second");
     }
 
     /// The pointer picks among the rows shown without moving them, in a palette
@@ -653,7 +712,7 @@ mod tests {
 
         let models = (0..30).map(|index| {
             let name = format!("test/model-{index}");
-            Item::new(name.parse().unwrap(), name, "")
+            Item::new(ModelChoice::Model(name.parse().unwrap()), name, "")
         });
         app.open("Models", MenuKind::Models(models.collect()));
         key(&mut app, KeyCode::End, M::NONE);
@@ -687,7 +746,7 @@ mod tests {
         let shown = rows(&mut app);
         click(&mut app, shown[2].1);
         assert!(app.menu.is_none());
-        assert_eq!(app.model.to_string(), format!("test/model-{}", first + 2));
+        assert_eq!(app.choice.to_string(), format!("test/model-{}", first + 2));
 
         let lines: Vec<_> = (0..60).map(|line| format!("line {line}")).collect();
         app.info("Page", lines.join("\n"));
@@ -761,7 +820,7 @@ mod tests {
         let (_root, mut app) = fixture().await;
         let models = (0..30).map(|index| {
             let name = format!("test/model-{index}");
-            Item::new(name.parse().unwrap(), name, "")
+            Item::new(ModelChoice::Model(name.parse().unwrap()), name, "")
         });
         app.open("Models", MenuKind::Models(models.collect()));
         key(&mut app, KeyCode::End, M::NONE);
@@ -780,6 +839,6 @@ mod tests {
         assert_eq!(app.menu.as_ref().unwrap().selected(), 29);
         assert_eq!(short.last(), Some(&29));
         key(&mut app, KeyCode::Enter, M::NONE);
-        assert_eq!(app.model.to_string(), "test/model-29");
+        assert_eq!(app.choice.to_string(), "test/model-29");
     }
 }

@@ -2,7 +2,6 @@
 
 use super::painting::{focus_cursor, r, render_line, render_row_line, text};
 use crate::tui::app::{App, Hit};
-use crate::tui::editor::TextField;
 use crate::tui::theme::theme;
 use crate::tui::tool_view::Document;
 use crate::tui::wrapping::wrap_plain;
@@ -50,12 +49,13 @@ struct PromptAreas {
 
 impl PromptLayout {
     pub(super) fn new(app: &App, width: u16) -> Self {
-        let mut layout = Self::page(app, app.question_page(), &app.prompt_text(), width);
-        if let Some(header) = app.question_header() {
-            let pages = app.question_pages().into_iter();
-            let heights = pages.map(|page| Self::page(app, Some(page), &header, width).height());
-            layout.floor = heights.max().unwrap_or_default();
-        }
+        let header = app.prompt_text();
+        let mut layout = Self::page(app, app.question_page(), &header, width);
+        layout.floor = app
+            .other_questions()
+            .map(|page| Self::page(app, Some(page), &header, width).height())
+            .max()
+            .unwrap_or_default();
         layout
     }
 
@@ -281,6 +281,9 @@ pub(super) fn draw_prompt(frame: &mut Frame, app: &mut App, layout: &PromptLayou
     let reveal = (!input.options_scrolled).then_some(selected_start);
     input.options_scrolled = true;
     let options_top = (input.options).fit(option_height.into(), option_rows, reveal);
+    let tickable = app.tickable();
+    let separate_focus = app.multiple_pages() || tickable;
+    let editing = separate_focus && app.page_editing();
     let mut cursor_drawn = false;
     let option_width = (layout.side.as_ref()).map_or(areas.options.width, |side| side.options);
     for (offset, line) in option_lines
@@ -303,7 +306,7 @@ pub(super) fn draw_prompt(frame: &mut Frame, app: &mut App, layout: &PromptLayou
         if line.index == app.prompt_input().choice
             && !cursor_drawn
             && app.menu.is_none()
-            && !(app.multiple_pages() && app.page_editing())
+            && !editing
         {
             focus_cursor(frame, row.x - 1, row.y, theme().ui.input);
             cursor_drawn = true;
@@ -365,42 +368,35 @@ pub(super) fn draw_prompt(frame: &mut Frame, app: &mut App, layout: &PromptLayou
                 theme().ui.input,
             );
         }
-        if visible > 0 && (!app.multiple_pages() || app.page_editing()) && app.menu.is_none() {
+        if visible > 0 && (!separate_focus || editing) && app.menu.is_none() {
             frame.set_cursor_position((
                 2 + (cursor_column as u16).min(rect.width.saturating_sub(4)),
                 input_y + label_height + (cursor_row - input_top) as u16,
             ));
         }
     }
-    use skyhook_display::interaction::Asked;
-    let (hint, color) = match app.prompts.front().and_then(|prompt| prompt.asked()) {
-        Some(Asked::Questions { .. })
-            if app.multiple_pages() && app.page_index() < app.question_count() =>
-        {
-            let (page, pages) = ("Question", "questions");
-            let keys = if app.page_editing() {
-                format!("←→ cursor · Tab switch {pages}")
-            } else {
-                "←→ switch · Tab edit".to_owned()
-            };
-            let (index, count) = (app.page_index() + 1, app.question_count());
-            let tick = tick_hint(app);
-            let hint = format!(
-                "{page} {index}/{count} · {keys} · ↑↓ choose{tick} · Enter answer · Esc cancel"
-            );
-            (hint, theme().ui.warning)
-        }
-        asked => {
-            let escape = match asked {
-                Some(Asked::Approval(_)) => "dismiss",
-                _ => "cancel",
-            };
-            let tick = tick_hint(app);
-            let hint = format!(
-                "↑↓ choose{tick} · PgUp/PgDn text · Ctrl+PgUp/PgDn choices · Enter submit · Esc {escape}"
-            );
-            (hint, theme().ui.muted)
-        }
+    let escape = if app.prompts.front().is_some_and(|prompt| prompt.dismisses()) {
+        "dismiss"
+    } else {
+        "cancel"
+    };
+    let (checkbox_keys, page_keys) = match (tickable, editing) {
+        (true, true) => ("Tab options · ", "←→ cursor"),
+        (true, false) => ("Space tick · Tab edit · ", "←→ switch"),
+        (false, true) => ("", "←→ cursor · Tab switch questions"),
+        (false, false) => ("", "←→ switch · Tab edit"),
+    };
+    let (hint, color) = if app.multiple_pages() && app.page_index() < app.question_count() {
+        let (index, count) = (app.page_index() + 1, app.question_count());
+        let hint = format!(
+            "Question {index}/{count} · {checkbox_keys}{page_keys} · ↑↓ choose · Enter answer · Esc {escape}"
+        );
+        (hint, theme().ui.warning)
+    } else {
+        let hint = format!(
+            "{checkbox_keys}↑↓ choose · PgUp/PgDn text · Ctrl+PgUp/PgDn choices · Enter submit · Esc {escape}"
+        );
+        (hint, theme().ui.muted)
     };
     text(frame, areas.help, hint, color, theme().ui.input);
 }
@@ -487,16 +483,6 @@ fn tab_lines(
         ..markdown::LayoutLine::default()
     };
     lines.into_iter().map(line).collect()
-}
-
-/// Space ticks the focused suggestion of a question taking several, until text is typed.
-fn tick_hint(app: &App) -> &'static str {
-    let tickable = app.question_page().is_some_and(|page| page.tickable());
-    if tickable && app.prompt_input().editor.text().is_empty() {
-        " · Space tick"
-    } else {
-        ""
-    }
 }
 
 /// Each suggestion's label and description, laid out after its marker within `width`, the
@@ -751,7 +737,9 @@ mod tests {
         let _asked = asking(&mut app, &asks, false, batch).await;
         let heights: Vec<_> = (0..3)
             .map(|page| {
-                app.select_page(page);
+                if page != 0 {
+                    app.switch_page(1);
+                }
                 PromptLayout::new(&app, 80).height()
             })
             .collect();

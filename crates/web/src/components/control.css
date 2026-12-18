@@ -1,0 +1,13 @@
+/* The frame Input and Select share: the input ground, an edge that marks a setting needed or
+   a value refused, and a control step's height and text, which a narrow screen turns into
+   the touch step's. A field's text is a step smaller than a button's at form size. */
+.control-row, .control-toolbar, .control-form, .control-touch {
+  box-sizing: border-box; width: 100%; min-width: 0; background: var(--sk-input); border: 1px solid var(--sk-edge);
+  border-radius: var(--sk-radius-control); font-family: var(--sk-font-body); color: var(--sk-ink);
+}
+.control-row { height: var(--sk-h-row); font-size: var(--sk-text-row); }
+.control-toolbar { height: var(--sk-h-toolbar); font-size: var(--sk-text-toolbar); }
+.control-form { height: var(--sk-h-form); font-size: var(--sk-text-toolbar); }
+.control-touch { height: var(--sk-h-touch); font-size: var(--sk-text-touch); }
+.control-needed { border-color: var(--sk-warn-edge); }
+.control-refused { border-color: var(--sk-bad-mark); }

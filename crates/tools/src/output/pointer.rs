@@ -2,8 +2,8 @@
 
 use std::io;
 
+use skyhook_base::failure::escape_pointer_segment;
 use skyhook_base::string_newtype;
-use skyhook_worker::diagnostic::escape_pointer_segment;
 
 string_newtype! {
     /// A JSON Pointer into a job's saved output: the whole output (`""`) or `/`-led

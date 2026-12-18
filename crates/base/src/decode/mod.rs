@@ -3,20 +3,28 @@
 //!
 //! A struct derives [`Decode`] and [`Fields`] with [`derive@Decode`]. A type spelled as a
 //! string decodes through its `FromStr` with [`decode_from_str!`]; `NamedEnum` and
-//! `string_newtype!` types decode that way already.
+//! `string_newtype!` types decode that way already. Each type that decodes a value also
+//! describes it as a [`Shape`].
 
 use std::fmt;
 
+mod describe;
 mod node;
 mod std_impls;
 
+pub use describe::{
+    Applies, Choice, Field, Group, LeftOut, Named, Names, Record, SecretSource, Shape,
+    SourceChoice, Sources, Tagged, Variant, Writing, kept_place, kept_secret, moved_secret,
+};
 pub use node::{Entry, Map, Node, Number, Source, Value};
 pub use skyhook_macros::Decode;
 
-use crate::enums::NamedEnum;
+use crate::{enums::NamedEnum, machine::MachineId};
 
-/// One step from a value to one within it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// One step from a value to one within it: a key, written as text, or an index, as a
+/// number.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
 pub enum Segment {
     Key(String),
     Index(usize),
@@ -116,23 +124,42 @@ pub struct Context {
     path: Vec<Segment>,
     diagnostics: Vec<Diagnostic>,
     reach: Reach,
+    bound: Vec<Bound>,
+}
+
+/// The values within the one `path` leads to, each read on the machine `machine` alone,
+/// which its writer owns: that machine reads what they name as it reads its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bound {
+    pub path: Path,
+    pub machine: MachineId,
 }
 
 impl Context {
     /// A walk of a document that may have the process consult what `reach` allows for
-    /// a value its user writes.
-    pub fn reaching(reach: Reach) -> Self {
+    /// a value its user writes, but within each of `bound`.
+    pub fn reaching(reach: Reach, bound: Vec<Bound>) -> Self {
         Self {
             reach,
+            bound,
             ..Self::default()
         }
     }
 
+    /// The machine the value at the walk's place is read on alone, where it is
+    /// [bound](Bound) to one.
+    pub fn bound(&self) -> Option<MachineId> {
+        let within = |bound: &&Bound| self.path.starts_with(&bound.path.0);
+        self.bound.iter().find(within).map(|bound| bound.machine)
+    }
+
     /// What the process may consult for `node`: anything for a value the system's layer
-    /// writes, and what the walk allows for one its user writes.
+    /// writes, and for one its user writes what the walk allows, or anything where the
+    /// value is [bound](Bound) to a machine, which consults it for itself.
     pub fn reach(&self, node: &Node) -> Reach {
         match node.at.layer {
             Layer::System => Reach::Process,
+            Layer::User if self.bound().is_some() => Reach::Process,
             Layer::User => self.reach,
         }
     }
@@ -209,6 +236,9 @@ pub trait Decode: Sized {
     /// document replaces one entry at a time.
     const NAMED: bool = false;
 
+    /// What null decodes as.
+    const NULL: Null = Null::Refused;
+
     /// The value, or `None` once the context holds why not.
     fn decode(node: &Node, cx: &mut Context) -> Option<Self>;
 
@@ -216,6 +246,21 @@ pub trait Decode: Sized {
     fn absent() -> Option<Self> {
         None
     }
+
+    /// What a document whose user's values the process may consult as `reach` allows
+    /// may write for the type, null aside.
+    fn describe(reach: Reach) -> Shape;
+}
+
+/// What null decodes as, for a type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Null {
+    /// Nothing: null is refused.
+    Refused,
+    /// What leaving the value out decodes as.
+    LeftOut,
+    /// A value of its own, apart from leaving the value out.
+    Distinct,
 }
 
 /// A type read from some of a mapping's keys, which a containing type may share.
@@ -226,6 +271,10 @@ pub trait Fields: Sized {
     /// The keys this type always reads whose values are named entries
     /// ([`Decode::NAMED`]).
     fn named(_names: &mut Vec<&'static str>) {}
+
+    /// Add the fields this type reads, as [`Decode::describe`] describes them, to
+    /// `record`.
+    fn describe_fields(reach: Reach, record: &mut Record);
 
     /// The value from `map`, the mapping `node` holds. A key this type requires and
     /// `map` lacks is added to `missing`, for the containing mapping to report.
@@ -245,6 +294,21 @@ impl<T: Fields> Fields for Option<T> {
 
     fn named(names: &mut Vec<&'static str>) {
         T::named(names);
+    }
+
+    /// The group may be left out whole: a field it requires is refused only beside
+    /// another of the group's.
+    fn describe_fields(reach: Reach, record: &mut Record) {
+        let mut group = Record::default();
+        T::describe_fields(reach, &mut group);
+        let keys = Vec::from_iter(group.fields.iter().map(|field| field.key.clone()));
+        for field in &mut group.fields {
+            if field.left_out == LeftOut::Refused {
+                let others = keys.iter().filter(|key| **key != field.key).cloned();
+                field.left_out = LeftOut::RefusedWith(others.collect());
+            }
+        }
+        record.append(group, None);
     }
 
     fn decode_fields(
@@ -417,6 +481,10 @@ macro_rules! decode_from_str {
             ) -> ::std::option::Option<Self> {
                 $crate::decode::parse(node, cx)
             }
+
+            fn describe(_: $crate::decode::Reach) -> $crate::decode::Shape {
+                $crate::decode::Shape::Text
+            }
         }
     )+};
 }
@@ -445,11 +513,17 @@ pub fn json(node: &Node) -> serde_json::Value {
 macro_rules! decode_via {
     ($type:ty => $written:ty) => {
         impl $crate::decode::Decode for $type {
+            const NULL: $crate::decode::Null = <$written as $crate::decode::Decode>::NULL;
+
             fn decode(
                 node: &$crate::decode::Node,
                 cx: &mut $crate::decode::Context,
             ) -> ::std::option::Option<Self> {
                 $crate::decode::via::<$written, Self>(node, cx)
+            }
+
+            fn describe(reach: $crate::decode::Reach) -> $crate::decode::Shape {
+                <$written as $crate::decode::Decode>::describe(reach)
             }
         }
     };
@@ -457,7 +531,7 @@ macro_rules! decode_via {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::Path, sync::Arc};
+    use std::{collections::BTreeMap, path::Path, sync::Arc};
 
     use super::*;
 
@@ -531,7 +605,7 @@ mod tests {
     #[derive(Debug, PartialEq, Decode)]
     #[decode(tag = "kind")]
     #[serde(rename_all = "snake_case")]
-    enum Shape {
+    enum Figure {
         Square(Side),
         Circle { radius: u8 },
     }
@@ -557,12 +631,15 @@ mod tests {
         assert_eq!(model.limits.max_output.get(), 2);
         assert_eq!((model.tags.len(), model.hint), (0, None));
         assert_eq!(model.at.to_string(), "f.yaml:1:1");
-        let shapes = decode::<Vec<Shape>>(serde_json::json!([
+        let figures = decode::<Vec<Figure>>(serde_json::json!([
             {"kind": "square", "side": 2}, {"kind": "circle", "radius": 3},
         ]));
         assert_eq!(
-            shapes.unwrap(),
-            [Shape::Square(Side { side: 2 }), Shape::Circle { radius: 3 }]
+            figures.unwrap(),
+            [
+                Figure::Square(Side { side: 2 }),
+                Figure::Circle { radius: 3 }
+            ]
         );
     }
 
@@ -598,19 +675,227 @@ mod tests {
     #[test]
     fn a_tag_chooses_the_keys_its_variant_takes() {
         assert_eq!(
-            decode::<Shape>(serde_json::json!({"kind": "circle", "side": 1})).unwrap_err(),
+            decode::<Figure>(serde_json::json!({"kind": "circle", "side": 1})).unwrap_err(),
             [
                 "f.yaml:1:1: missing required field `radius`",
                 "f.yaml:3:1: `side`: unknown field `side`, expected one of `kind`, `radius`",
             ]
         );
         assert_eq!(
-            decode::<Shape>(serde_json::json!({"kind": "oval"})).unwrap_err(),
+            decode::<Figure>(serde_json::json!({"kind": "oval"})).unwrap_err(),
             ["f.yaml:2:1: `kind`: unknown variant `oval`, expected one of `square`, `circle`"]
         );
         assert_eq!(
-            decode::<Shape>(serde_json::json!({"side": 1})).unwrap_err(),
+            decode::<Figure>(serde_json::json!({"side": 1})).unwrap_err(),
             ["f.yaml:1:1: missing required field `kind`"]
         );
+    }
+
+    #[derive(Debug, Decode)]
+    #[expect(dead_code, reason = "only its description is read")]
+    struct Drawing {
+        #[decode(label = "Title")]
+        title: String,
+        #[decode(flatten, group = "Size")]
+        limits: Limits,
+        #[serde(default)]
+        #[decode(label = "Tags")]
+        tags: Vec<String>,
+        hint: Option<String>,
+        #[decode(label = "Layer")]
+        layer: Layer,
+        #[decode(applies = users())]
+        owner: Option<String>,
+        #[decode(key_label = "Name")]
+        sizes: BTreeMap<String, u8>,
+        #[decode(flatten, group = "Frame")]
+        frame: Option<Frame>,
+        #[decode(flatten)]
+        figure: Figure,
+    }
+
+    #[derive(Debug, Decode)]
+    #[expect(dead_code, reason = "only its description is read")]
+    struct Frame {
+        width: u8,
+        #[serde(default)]
+        border: bool,
+    }
+
+    fn users() -> Applies {
+        let values = vec!["user".into()];
+        Applies {
+            key: "layer".into(),
+            values,
+            null: None,
+        }
+    }
+
+    /// A record describes each field it reads with what leaving it out does, where null
+    /// is no choice of its own as leaving it out, a flattened group in its group, one the
+    /// record may leave out whole with what it requires once any of it is written, and a
+    /// flattened tag by its variants. Narrowed to some values of a key, it keeps what
+    /// applies under them, and the key offers them alone.
+    #[test]
+    fn a_described_record_gives_each_fields_states_default_and_variants() {
+        let Shape::Record(mut drawing) = Drawing::describe(Reach::Process) else {
+            panic!("a struct is described as a record");
+        };
+        let field = |key: &str, label: Option<&str>, group: Option<&str>, left_out, shape| {
+            let (label, group) = (label.map(Into::into), group.map(Into::into));
+            let (key, null, applies) = (String::from(key), false, None);
+            Field {
+                key,
+                label,
+                group,
+                left_out,
+                null,
+                applies,
+                shape,
+                text: Writing::Machine,
+            }
+        };
+        let limit = Shape::Integer {
+            min: 1,
+            max: u64::MAX,
+        };
+        let byte = Shape::Integer { min: 0, max: 255 };
+        let layers = Shape::Enum(vec![Named::new("system"), Named::new("user")]);
+        let text = || Shape::Text;
+        let (size, frame, title) = (Some("Size"), Some("Frame"), Some("Title"));
+        let tags = Shape::List {
+            item: Box::new(text()),
+            empty: true,
+        };
+        let sizes = Shape::Map {
+            key: Some("Name".into()),
+            names: None,
+            value: Box::new(byte.clone()),
+            ordered: false,
+            called: None,
+        };
+        let empty = |value| LeftOut::Default(value);
+        assert_eq!(
+            drawing.fields,
+            [
+                field("title", title, None, LeftOut::Refused, text()),
+                field("max_context", None, size, LeftOut::Refused, limit.clone()),
+                field("max_output", None, size, LeftOut::Refused, limit),
+                field(
+                    "tags",
+                    Some("Tags"),
+                    None,
+                    empty(serde_json::json!([])),
+                    tags
+                ),
+                field("hint", None, None, LeftOut::Allowed, text()),
+                field("layer", Some("Layer"), None, LeftOut::Refused, layers),
+                Field {
+                    applies: Some(users()),
+                    ..field("owner", None, None, LeftOut::Allowed, text())
+                },
+                field("sizes", None, None, LeftOut::Refused, sizes),
+                field(
+                    "width",
+                    None,
+                    frame,
+                    LeftOut::RefusedWith(vec!["border".into()]),
+                    byte
+                ),
+                field("border", None, frame, empty(false.into()), Shape::Bool),
+            ]
+        );
+        let tag = drawing.tag.as_ref().unwrap();
+        let variants = tag.variants.iter().map(|variant| {
+            let keys = variant.record.fields.iter().map(|field| field.key.as_str());
+            (variant.name.as_str(), Vec::from_iter(keys))
+        });
+        assert_eq!(tag.key, "kind");
+        assert_eq!(
+            Vec::from_iter(variants),
+            [("square", vec!["side"]), ("circle", vec!["radius"])]
+        );
+        drawing.narrow("layer", &["system"], &[]);
+        assert!(drawing.fields.iter().all(|field| field.key != "owner"));
+        let layer = drawing.field_mut("layer");
+        assert_eq!(layer.left_out, LeftOut::Default("system".into()));
+        assert_eq!(layer.shape, Shape::Enum(vec![Named::new("system")]));
+    }
+
+    /// A secret a value writes as its value reads as no more than that it is there, one
+    /// written as its source as that source, or with its sources concealed too as that
+    /// source's kind alone; a write of what was read is given back the value held in its
+    /// place, or at the place it names as a pair holding it is renamed, and one keeping a
+    /// secret where none is held is refused there.
+    #[test]
+    fn a_secret_reads_back_kept_and_a_write_of_that_keeps_the_value_held() {
+        let field = |key: &str, shape| Field {
+            key: key.into(),
+            label: None,
+            group: None,
+            left_out: LeftOut::Allowed,
+            null: false,
+            applies: None,
+            shape,
+            text: Writing::Machine,
+        };
+        let sources = || {
+            vec![SourceChoice::new(
+                SecretSource::Env,
+                "Environment",
+                Shape::Text,
+            )]
+        };
+        let secret = || Shape::Secret(Sources::Any(sources()));
+        let headers = Shape::Map {
+            key: None,
+            names: None,
+            value: Box::new(secret()),
+            ordered: false,
+            called: None,
+        };
+        let shape = Shape::Record(Record {
+            fields: vec![field("key", secret()), field("headers", headers)],
+            ..Record::default()
+        });
+        let held = serde_json::json!({
+            "key": "sk-held",
+            "headers": {"a": "x-held", "b": {"env": "B"}},
+            "note": "plain",
+        });
+        let mut read = held.clone();
+        shape.conceal(&mut read);
+        let kept = kept_secret();
+        let concealed = serde_json::json!({
+            "key": kept,
+            "headers": {"a": kept, "b": {"env": "B"}},
+            "note": "plain",
+        });
+        assert_eq!(read, concealed);
+        let mut kinds = held.clone();
+        shape.conceal_sources(&mut kinds);
+        let kinds_only = serde_json::json!({
+            "key": kept,
+            "headers": {"a": kept, "b": {"env": true}},
+            "note": "plain",
+        });
+        assert_eq!(kinds, kinds_only);
+        shape.reveal(&mut read, Some(&held)).unwrap();
+        assert_eq!(read, held);
+        let mut unheld = concealed.clone();
+        unheld["headers"]["c"] = kept;
+        let refused = shape.reveal(&mut unheld, Some(&held)).unwrap_err();
+        let at = Path(vec![
+            Segment::Key("headers".into()),
+            Segment::Key("c".into()),
+        ]);
+        assert_eq!(refused, std::slice::from_ref(&at));
+        let mut renamed = concealed.clone();
+        let from = |name: &str| [Segment::Key("headers".into()), Segment::Key(name.into())];
+        renamed["headers"] = serde_json::json!({"c": moved_secret(&from("a")), "b": {"env": "B"}});
+        shape.reveal(&mut renamed, Some(&held)).unwrap();
+        assert_eq!(renamed["headers"]["c"], "x-held");
+        renamed["headers"]["c"] = moved_secret(&from("gone"));
+        assert_eq!(shape.reveal(&mut renamed, Some(&held)).unwrap_err(), [at]);
     }
 }

@@ -1,7 +1,7 @@
 //! Standards-following servers, which need only an endpoint. Each placement
 //! dimension may still be selected in the entry, and any codec is admitted.
 
-use super::{Dialect, DialectConfig, DialectError, Scheme, Wire};
+use super::{Dialect, DialectConfig, Scheme, Wire};
 use crate::provider::{
     codec::{Codec, SchemaConstraint, StateRole, chat_completions, messages, responses},
     http::Transport,
@@ -21,19 +21,21 @@ crate::provider::settings::settings! {
         /// The role runtime state takes: `user` (default) sends it as user content;
         /// `system` needs a server that accepts system messages mid-conversation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub state_role: Option<StateRole> => optional(StateRole),
+        pub state_role: Option<StateRole> => optional(StateRole), label = "State role",
     }
 }
 
 impl DialectConfig for Config {
+    const CODECS: &'static [CodecName] = &CodecName::ALL;
+
     /// A key travels as the codec's own.
-    fn admit(&self, codec: CodecName) -> Result<Wire, DialectError> {
+    fn admit(&self, codec: CodecName) -> Wire {
         let mut wire = Wire {
             key: Scheme::standard(codec),
             ..Wire::new(base(codec), Transport::plain(), Dialect::Compatible, IMAGES)
         };
         wire.state_role(self.state_role, StateRole::User);
-        Ok(wire)
+        wire
     }
 }
 

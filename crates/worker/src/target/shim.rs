@@ -1,13 +1,11 @@
-//! The file a shim installs as: its SHA-256, with its platform's executable suffix.
+//! Names in the shim cache, during upload and once installed.
 use std::fmt;
 
-use skyhook_base::hex::Sha256;
+use skyhook_base::hex::{Digest, Sha256};
+use skyhook_base::host::Os;
 
-use super::Os;
-
-/// What the name of a shim's upload starts with, beside the installed shims, until it
-/// is checked and installed.
-pub const UPLOAD_PREFIX: &str = ".upload-";
+const UPLOAD_PREFIX: &str = ".upload-";
+type UploadId = Digest<8>;
 
 /// The name a shim built for `os` installs as.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,10 +21,22 @@ impl ShimName {
         Self { digest, os }
     }
 
-    /// `name`, when it names a shim built for `os`.
-    pub fn parse(name: &str, os: Os) -> Option<Self> {
-        let digest = Sha256::from_lowercase_hex(name.strip_suffix(os.executable_suffix())?)?;
-        Some(Self { digest, os })
+    /// The temporary name beside the installed shim. Windows needs the executable
+    /// suffix to run the upload's self-check.
+    pub fn upload(&self, random: [u8; 8]) -> String {
+        let id = UploadId::from_bytes(random);
+        format!("{UPLOAD_PREFIX}{id}{}", self.os.executable_suffix())
+    }
+
+    /// Whether `name` names an installed shim or an upload for `os`.
+    pub fn is_cache_name(name: &str, os: Os) -> bool {
+        let Some(stem) = name.strip_suffix(os.executable_suffix()) else {
+            return false;
+        };
+        match stem.strip_prefix(UPLOAD_PREFIX) {
+            Some(id) => UploadId::from_lowercase_hex(id).is_some(),
+            None => Sha256::from_lowercase_hex(stem).is_some(),
+        }
     }
 
     /// The SHA-256 of the shim's contents.

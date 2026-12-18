@@ -8,14 +8,18 @@ use std::{
 
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
+use skyhook_base::failure::IoKind;
 use skyhook_base::hex::Digest;
+#[cfg(unix)]
+use skyhook_worker::secret::private_file_of;
 use skyhook_worker::{
     fs::{CommitMode, PermissionPolicy, StagedFile},
-    op::{FsError, IoKind},
+    op::FsError,
     secret::{FileProblem, private_file},
 };
 use zeroize::Zeroizing;
 
+#[derive(Clone)]
 pub struct Identity(Ed25519KeyPair);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -52,8 +56,22 @@ impl Identity {
     /// The key pair kept in `file`, as [`Self::keep`] wrote it. A file that others than
     /// its user could read or replace is refused.
     pub async fn kept(file: &Path) -> Result<Self, KeyError> {
+        Self::read(file, private_file(file).await)
+    }
+
+    /// [`Self::kept`], kept by the user `owner` for itself alone, as the user whose daemon
+    /// names the file: one that user does not own is refused, whoever reads it.
+    #[cfg(unix)]
+    pub(crate) async fn kept_by(file: &Path, owner: u32) -> Result<Self, KeyError> {
+        match private_file_of(file, owner).await {
+            Err(FileProblem::NotOwned) => Err(KeyError::Foreign(file.to_owned())),
+            read => Self::read(file, read),
+        }
+    }
+
+    fn read(file: &Path, read: Result<Zeroizing<Vec<u8>>, FileProblem>) -> Result<Self, KeyError> {
         let path = file.to_owned();
-        match private_file(file).await {
+        match read {
             Ok(document) => {
                 Self::from_pkcs8(&document).map_err(|problem| KeyError::Invalid { path, problem })
             }
@@ -82,6 +100,11 @@ pub enum KeyError {
     Invalid { path: PathBuf, problem: InvalidKey },
     #[error("the key file {} could not be written: {error}", path.display())]
     Write { path: PathBuf, error: io::Error },
+    #[error(
+        "the key file {} cannot be used: not owned by the user whose daemon names it",
+        .0.display()
+    )]
+    Foreign(PathBuf),
 }
 
 impl KeyError {
@@ -114,7 +137,7 @@ impl fmt::Debug for Identity {
 /// hexadecimal.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct PublicKey(#[serde(with = "serde_bytes")] [u8; 32]);
+pub struct PublicKey(#[serde(with = "serde_bytes")] pub(crate) [u8; 32]);
 
 impl PublicKey {
     pub const fn as_bytes(&self) -> &[u8; 32] {
@@ -141,7 +164,7 @@ impl fmt::Debug for PublicKey {
 
 #[derive(Deserialize, Serialize)]
 #[serde(transparent)]
-pub(crate) struct Signature(#[serde(with = "serde_bytes")] [u8; 64]);
+pub(crate) struct Signature(#[serde(with = "serde_bytes")] pub(crate) [u8; 64]);
 
 /// `N` bytes nobody can guess.
 pub(crate) fn random<const N: usize>() -> [u8; N] {
@@ -172,8 +195,8 @@ mod tests {
 
     /// A kept key is written where only its user reads it, in a directory made as
     /// private, and read back as the same identity; it is written over only when it is
-    /// replaced, and a file that other users can read is refused, as is a directory
-    /// they can enter.
+    /// replaced; named by another user's daemon, it is refused as not that user's, and so
+    /// is a file that other users can read, and a directory they can enter.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_key_is_kept_private_and_a_shared_one_is_refused() {
@@ -198,6 +221,11 @@ mod tests {
         let kept = Identity::kept(&file).await.unwrap();
         assert_eq!(kept.public_key(), replacing.public_key());
         assert_eq!(mode(&file), 0o600);
+        // Named by another user's daemon, it is not that user's.
+        // SAFETY: geteuid has no preconditions and does not mutate process state.
+        let another = unsafe { libc::geteuid() } + 1;
+        let foreign = Identity::kept_by(&file, another).await;
+        assert!(matches!(foreign, Err(KeyError::Foreign(_))), "{foreign:?}");
 
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
         let shared = Identity::kept(&file).await;

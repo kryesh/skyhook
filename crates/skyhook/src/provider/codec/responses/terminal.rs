@@ -2,12 +2,13 @@
 //! accounting, and safe tool discard.
 use super::decoder::Item;
 use super::events::Event;
-use super::native::{self, ItemStatus, NativeItem, is_foreign};
+use super::native::{self, ItemStatus};
 use super::*;
 use crate::provider::codec::{
     common::{StopReason, position},
     usage::{Counters, InputAccounting, Observed, Spelling},
 };
+use std::collections::btree_map::Entry;
 
 const USAGE: Spelling = Spelling {
     input: &["/input_tokens"],
@@ -16,16 +17,44 @@ const USAGE: Spelling = Spelling {
     output: &["/output_tokens"],
 };
 
+impl Item {
+    fn complete(&self) -> bool {
+        self.statement.is_some() && matches!(self.status, None | Some(ItemStatus::Completed))
+    }
+
+    fn finish_parts(&mut self) -> Result<(), ProviderError> {
+        if self.kind == ItemKind::ToolCall {
+            return Ok(());
+        }
+        let mut stated = match &self.statement {
+            Some(raw) => final_parts(raw, self.kind)?,
+            None => BTreeMap::new(),
+        };
+        stated.retain(|part, text| !text.is_empty() || !self.parts.contains_key(part));
+        if self.kind == ItemKind::Reasoning {
+            reasoning::merge(&mut self.parts, stated);
+        } else {
+            self.parts.extend(stated);
+        }
+        Ok(())
+    }
+
+    fn readable(&self) -> Option<(bool, String)> {
+        let text = self.parts.values().map(String::as_str).collect::<String>();
+        (!text.is_empty()).then_some((self.kind == ItemKind::Reasoning, text))
+    }
+}
+
 impl Decoder {
     /// Complete the response from its terminal event.
     pub(super) fn terminal(
         &mut self,
-        event: &Value,
+        event: &mut Value,
         kind: Event,
         events: &mut Vec<ResponseEvent>,
     ) -> Result<(), ProviderError> {
         let response = event
-            .get("response")
+            .get_mut("response")
             .ok_or_else(|| NATIVE.error("missing final response"))?;
         let reason = response
             .pointer("/incomplete_details/reason")
@@ -50,60 +79,14 @@ impl Decoder {
         if let Finish::Error(_) = finish {
             return finish.complete(Vec::new()).map(drop);
         }
-        // An output that holds items is the response, in its order, whatever IDs it
-        // regenerated and however few of its items are represented; some services
-        // leave the output empty, and the items as streamed stand.
-        let output = match response.get("output") {
-            None => &[][..],
-            Some(_) => array(response, "output")?.as_slice(),
+        // A nonempty list names the executable calls, even if it consists
+        // entirely of hosted tools. Some services leave the list empty.
+        let output = match response.get_mut("output").map(Value::take) {
+            None => Vec::new(),
+            Some(Value::Array(output)) => output,
+            Some(_) => return Err(NATIVE.error("missing or invalid output")),
         };
-        let mut named = Vec::new();
-        for raw in output.iter().filter(|raw| !is_foreign(raw)) {
-            let native = NativeItem::parse(raw)?;
-            let at = self.item(Some(native.id), None, native.kind)?;
-            let item = self.items.get_mut(&at).expect("resolved item");
-            item.state(raw, native.status);
-            named.push(at);
-        }
-        if !output.is_empty() {
-            // Each item keeps its position unless that would put it before one the
-            // output names earlier. Positions move only here, after the last lookup
-            // by ID or output index, which the end of the response leaves behind.
-            let mut items = BTreeMap::new();
-            let mut next = 0;
-            for at in named {
-                if let Some(item) = self.items.remove(&at) {
-                    let at = at.max(next);
-                    next = at
-                        .checked_add(1)
-                        .ok_or_else(|| NATIVE.error("output index overflow"))?;
-                    items.insert(at, item);
-                }
-            }
-            self.items = items;
-        }
-        // Even syntactically complete tools are unsafe on an abnormal stop; they
-        // never become executable calls.
-        let truncated = finish != Finish::Normal;
-        let mut items = Vec::new();
-        for (at, item) in &self.items {
-            if truncated && item.kind == ItemKind::ToolCall {
-                continue;
-            }
-            // An item the server never stated did not provably finish, and tolerating
-            // omitted fields never overrides an item's own word that it stopped short.
-            match (&item.statement, item.status) {
-                _ if truncated => {}
-                (None, _) => {
-                    return Err(NATIVE.error("terminal response omitted a streamed output item"));
-                }
-                (Some(_), Some(ItemStatus::InProgress | ItemStatus::Incomplete)) => {
-                    return Err(NATIVE.error("normal response holds an unfinished output item"));
-                }
-                (Some(_), None | Some(ItemStatus::Completed)) => {}
-            }
-            items.push(self.build(*at, item)?);
-        }
+        let items = self.reconcile(output, finish)?;
         // The one report is final; the prompt total includes its cached part.
         if let Some(usage) = response
             .get("usage")
@@ -117,61 +100,125 @@ impl Decoder {
         Ok(())
     }
 
-    /// An item as its latest statement says, with the text it leaves out as streamed.
-    fn build(&self, at: usize, item: &Item) -> Result<AssistantItem, ProviderError> {
-        let (id, position) = (item.id.clone(), position(at)?);
-        let stated = match (&item.statement, item.kind) {
-            (statement, ItemKind::ToolCall) => {
-                let raw = statement
-                    .as_ref()
-                    .expect("calls are built only once stated");
-                let call = native::function_call(raw)?;
-                // Placeholder final arguments must not erase streamed ones.
-                let call = if call.arguments().is_empty() && !item.arguments.trim().is_empty() {
-                    let arguments = Value::Object(arguments(&item.arguments)?);
-                    ToolCall::new(call.id(), call.name(), arguments)
-                        .map_err(|error| NATIVE.error(error.to_string()))?
-                } else {
-                    call
-                };
-                return Ok(AssistantItem::ToolCall { id, position, call });
+    fn reconcile(
+        &mut self,
+        output: Vec<Value>,
+        finish: Finish,
+    ) -> Result<Vec<AssistantItem>, ProviderError> {
+        let last_streamed = self.items.keys().next_back().copied();
+        let named: Vec<_> = if output.is_empty() {
+            std::mem::take(&mut self.items).into_iter().collect()
+        } else {
+            // Resolve all statements before taking each item in first mention order.
+            let mut order = Vec::new();
+            for raw in output {
+                if let Some(at) = self.output_item(raw, None, true)? {
+                    order.push(at);
+                }
             }
-            (None, _) => BTreeMap::new(),
-            (Some(raw), kind) => final_parts(raw, kind)?,
+            order
+                .into_iter()
+                .filter_map(|at| self.items.remove_entry(&at))
+                .collect()
         };
-        let mut parts = item.parts.clone();
-        parts.extend(stated.clone());
-        if item.kind == ItemKind::Reasoning {
-            let received: Vec<_> = item.parts.keys().copied().collect();
-            if let Some(content) = reasoning::restated(&parts, &stated, &received) {
-                parts.retain(|part, _| reasoning::in_content(*part) != content);
+        let mut items = BTreeMap::new();
+        let mut omitted = BTreeMap::<_, Vec<usize>>::new();
+        for (at, mut item) in std::mem::take(&mut self.items).into_iter().rev() {
+            if item.kind == ItemKind::ToolCall || !item.complete() {
+                continue;
+            }
+            item.finish_parts()?;
+            if let Some(text) = item.readable() {
+                omitted.entry(text).or_default().push(at);
+                items.insert(at, item);
             }
         }
+        let mut next = 0;
+        for (mut at, mut item) in named {
+            if finish == Finish::Normal {
+                if item.statement.is_none() {
+                    return Err(NATIVE.error("terminal response omitted a streamed output item"));
+                }
+                if !item.complete() {
+                    return Err(NATIVE.error("normal response holds an unfinished output item"));
+                }
+            } else if item.kind == ItemKind::ToolCall {
+                // Even syntactically complete calls are discarded on a cut.
+                continue;
+            }
+            item.finish_parts()?;
+            // A new ID restating the same readable text takes the place of
+            // one omitted occurrence, earliest first.
+            if !omitted.is_empty()
+                && last_streamed.is_some_and(|last| at > last)
+                && let Some(text) = item.readable()
+                && let Some(previous) = omitted.get_mut(&text).and_then(Vec::pop)
+            {
+                items.remove(&previous);
+                at = previous;
+            }
+            // Respect terminal order without displacing omitted readable items.
+            next = next.max(at);
+            loop {
+                let slot = items.entry(next);
+                next = next
+                    .checked_add(1)
+                    .ok_or_else(|| NATIVE.error("output index overflow"))?;
+                if let Entry::Vacant(slot) = slot {
+                    slot.insert(item);
+                    break;
+                }
+            }
+        }
+        items
+            .into_iter()
+            .map(|(at, item)| self.build(at, item))
+            .collect()
+    }
+
+    fn build(&self, at: usize, item: Item) -> Result<AssistantItem, ProviderError> {
+        let Item {
+            id,
+            kind,
+            parts,
+            statement,
+            function,
+            ..
+        } = item;
+        let position = position(at)?;
+        if let (Some(raw), ItemKind::ToolCall) = (&statement, kind) {
+            let call = function.finish(raw)?;
+            return Ok(AssistantItem::ToolCall { id, position, call });
+        }
+        let replay = if kind == ItemKind::Reasoning {
+            statement.map(|raw| {
+                replay(
+                    ReplayFormat::Responses,
+                    &self.model,
+                    &self.scope,
+                    reasoning::replayed(raw, &parts),
+                    Binding::Free,
+                )
+            })
+        } else {
+            None
+        };
         let blocks = parts
-            .iter()
+            .into_iter()
             .map(|(part, text)| {
                 Ok(TextBlock {
-                    id: item.block_ref(*part).block,
-                    position: crate::provider::codec::common::position(*part)?,
-                    text: text.clone(),
+                    id: native::part_id(kind, part),
+                    position: crate::provider::codec::common::position(part)?,
+                    text,
                 })
             })
-            .collect::<Result<Vec<_>, ProviderError>>()?;
-        Ok(match item.kind {
+            .collect::<Result<_, ProviderError>>()?;
+        Ok(match kind {
             ItemKind::Reasoning => AssistantItem::Reasoning {
                 id,
                 position,
                 blocks,
-                replay: item.statement.as_ref().map(|raw| {
-                    let payload = reasoning::replayed(raw, &parts);
-                    replay(
-                        ReplayFormat::Responses,
-                        &self.model,
-                        &self.scope,
-                        payload,
-                        Binding::Free,
-                    )
-                }),
+                replay,
             },
             _ => AssistantItem::Text {
                 id,
@@ -189,65 +236,102 @@ mod tests {
     use skyhook_display::provider::ProviderErrorKind;
 
     #[test]
-    fn abnormal_terminal_discards_tools_but_preserves_reasoning_and_usage() {
-        let (partial, whole) = ("{\"query\":", "{\"query\":\"rust\"}");
-        let (max_tokens, refusal) = (
-            ("max_output_tokens", CutReason::MaxTokens),
-            ("content_filter", CutReason::Refusal),
-        );
-        for (tag, restated, output_done, (detail, reason), args) in [
-            ("response.incomplete", true, false, max_tokens, partial),
-            ("response.incomplete", false, true, refusal, partial),
-            ("response.completed", false, true, refusal, whole),
-            ("response.completed", true, false, max_tokens, whole),
+    fn only_normal_terminal_output_authorizes_complete_calls() {
+        let incomplete = Outcome::Cut(CutReason::Incomplete);
+        for (event, status, implicit) in [
+            ("response.completed", "completed", Outcome::ToolUse),
+            ("response.completed", "incomplete", incomplete),
+            ("response.incomplete", "incomplete", incomplete),
         ] {
-            let native = reasoning_item();
-            let text = message("text", "partial answer");
-            let mut call = call_item();
-            call["arguments"] = json!(args);
-            let mut initial_call = call.clone();
-            initial_call["arguments"] = json!("");
-            let mut frames = vec![
-                added(0, native.clone()),
-                done(0, native.clone()),
-                added(1, initial_call),
-                added(2, text.clone()),
-                done(2, text.clone()),
-                json!({"type":"response.function_call_arguments.delta", "output_index":1,
-                    "item_id":"fc_1", "delta":args}),
-                json!({"type":"response.function_call_arguments.done", "output_index":1,
-                    "item_id":"fc_1", "arguments":args}),
-            ];
-            if output_done {
-                frames.push(done(1, call.clone()));
+            for (reason, outcome) in [
+                (None, implicit),
+                (
+                    Some("max_output_tokens"),
+                    Outcome::Cut(CutReason::MaxTokens),
+                ),
+                (Some("content_filter"), Outcome::Cut(CutReason::Refusal)),
+            ] {
+                assert_terminal(event, status, reason, outcome);
             }
-            // Cached tokens are clamped to the prompt, and an unusable counter is absent.
-            let (reported, cached) = if tag == "response.completed" {
-                (json!(30), Some(20))
-            } else {
-                (json!("garbage"), None)
-            };
-            let usage = json!({"input_tokens":20,"output_tokens":11,
-                "input_tokens_details":{"cached_tokens":reported}});
-            frames.push(json!({"type":tag, "response":{
-                "status":"incomplete", "incomplete_details":{"reason":detail},
-                "output":if restated { vec![native.clone(), call, text] } else { vec![] },
-                "usage":usage}}));
-            let case = format!("{tag} {restated} {output_done} {detail}");
-            let reduced = assemble_with(decoder(), frames).unwrap();
-            assert_eq!(reduced.completion.outcome(), Outcome::Cut(reason), "{case}");
-            let usage = reduced.usage;
-            assert_eq!(usage.output_tokens.unwrap(), 11);
-            let input = 20 - cached.unwrap_or_default();
-            assert_eq!(usage.input_tokens, Some(input), "{case}");
-            assert_eq!(usage.cached_input_tokens, cached, "{case}");
+        }
+    }
+
+    fn assert_terminal(event: &str, status: &str, reason: Option<&str>, outcome: Outcome) {
+        for (args, complete) in [(r#"{"n":1}"#, true), ("{", false)] {
+            let call = function("f", "call", args);
+            let malformed = function("f", "call", "{");
+            let mut silent = call.clone();
+            silent.as_object_mut().unwrap().remove("arguments");
+            // The same input can come solely from the item, the terminal,
+            // or the stream. Silence cannot turn malformed input into {}.
+            for (stream, done_item, output, valid) in [
+                (Some(args), Some(&call), None, complete),
+                (Some(args), None, Some(&call), complete),
+                (None, Some(&malformed), Some(&call), complete),
+                (Some(args), Some(&silent), Some(&silent), complete),
+                (None, Some(&call), Some(&silent), complete),
+                (Some("{"), Some(&call), Some(&silent), complete),
+                (Some(r#"{"old":1}"#), Some(&call), Some(&silent), false),
+            ] {
+                let mut frames = vec![added(0, function("f", "call", ""))];
+                if let Some(text) = stream {
+                    frames.push(json!({"type":"response.function_call_arguments.delta", "item_id":"f", "delta":text}));
+                    frames.push(json!({"type":"response.function_call_arguments.done", "item_id":"f", "arguments":text}));
+                }
+                if let Some(item) = done_item {
+                    frames.push(done(0, item.clone()));
+                }
+                frames.push(json!({"type":event, "response":{"status":status,
+                        "incomplete_details":{"reason":reason}, "output":output.as_slice()}}));
+                let result = assemble(frames);
+                if outcome == Outcome::ToolUse && !valid {
+                    assert_eq!(result.err().unwrap().kind(), ProviderErrorKind::Protocol);
+                    continue;
+                }
+                let reduced = result.unwrap();
+                assert_eq!(reduced.streamed(ItemKind::ToolCall), stream.as_slice());
+                assert_eq!(
+                    reduced.completion.outcome(),
+                    outcome,
+                    "{event} {status} {reason:?}"
+                );
+                let expected = (outcome == Outcome::ToolUse).then(|| {
+                    AssistantItem::tool_call(
+                        "f",
+                        0,
+                        ToolCall::new("call", "lookup", json!({"n":1})).unwrap(),
+                    )
+                });
+                assert_eq!(reduced.items(), expected.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_preserves_text_reasoning_replay_and_usage() {
+        let native = reasoning_item();
+        let text = message("text", "partial answer");
+        for (reported, cached) in [(json!(30), Some(20)), (json!("garbage"), None)] {
+            let reduced = assemble(vec![
+                done(0, native.clone()),
+                done(1, call_item()),
+                done(2, text.clone()),
+                json!({"type":"response.incomplete", "response":{"status":"incomplete",
+                    "incomplete_details":{"reason":"max_output_tokens"},"output":[],
+                    "usage":{"input_tokens":20,"output_tokens":11,
+                        "input_tokens_details":{"cached_tokens":reported}}}}),
+            ])
+            .unwrap();
+            assert_eq!(reduced.usage.output_tokens, Some(11));
+            assert_eq!(
+                reduced.usage.input_tokens,
+                Some(20 - cached.unwrap_or_default())
+            );
+            assert_eq!(reduced.usage.cached_input_tokens, cached);
             let items = reduced.items();
-            assert_eq!(items.len(), 2, "{case}");
-            assert!(items.iter().all(|item| item.call().is_none()));
+            assert_eq!(items.len(), 2);
             assert_eq!(items[1].text_content().as_deref(), Some("partial answer"));
             assert_eq!(items[0].replay().unwrap().payload, native);
-            // The call streamed for display before it was cut.
-            assert_eq!(reduced.streamed(ItemKind::ToolCall), [args], "{case}");
         }
     }
 
@@ -266,7 +350,7 @@ mod tests {
     /// An output of items this codec does not represent is still the response: a call
     /// it leaves out never runs.
     #[test]
-    fn an_output_of_unrepresented_items_replaces_the_streamed_ones() {
+    fn an_output_of_unrepresented_items_preserves_text_but_not_calls() {
         let hosted = json!({"type":"web_search_call", "id":"ws_1", "status":"completed"});
         let text = message("msg", "hello");
         let frames = vec![
@@ -278,7 +362,123 @@ mod tests {
         ];
         let reduced = assemble(frames).unwrap();
         assert_eq!(reduced.completion.outcome(), Outcome::Answer);
-        assert!(reduced.items().is_empty());
+        assert_eq!(reduced.items().len(), 1);
+        assert_eq!(reduced.items()[0].text_content().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn terminal_messages_only_replace_the_items_they_restate() {
+        let hosted = json!({"type":"web_search_call", "id":"ws_1"});
+        for (terminal, expected) in [
+            (message("b", "second"), vec!["first", "second"]),
+            (message("fresh", "first"), vec!["first", "second"]),
+            (message("fresh", "second"), vec!["first", "second"]),
+            (message("fresh", "third"), vec!["first", "second", "third"]),
+        ] {
+            let reduced = assemble(vec![
+                done(0, message("a", "first")),
+                done(1, message("b", "second")),
+                done(2, call_item()),
+                completed(vec![hosted.clone(), terminal]),
+            ])
+            .unwrap();
+            let texts: Vec<_> = reduced
+                .items()
+                .iter()
+                .map(|item| item.text_content().unwrap())
+                .collect();
+            assert_eq!(texts, expected);
+        }
+        // A regenerated ID replaces the first matching omission. The next
+        // terminal item must cross any remaining omissions to stay in order.
+        let reduced = assemble(vec![
+            done(0, message("a", "first")),
+            done(1, message("b", "same")),
+            done(2, message("c", "same")),
+            completed(vec![message("fresh", "same"), message("a", "first")]),
+        ])
+        .unwrap();
+        let ids: Vec<_> = reduced
+            .items()
+            .iter()
+            .map(|item| item.id().as_str())
+            .collect();
+        assert_eq!(ids, ["fresh", "c", "a"]);
+    }
+
+    #[test]
+    fn empty_terminal_parts_leave_completed_text_in_place() {
+        let reduced = assemble(vec![
+            done(0, message("m", "hello")),
+            completed(vec![message("m", "")]),
+        ])
+        .unwrap();
+        assert_eq!(reduced.items()[0].text_content().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn a_restated_call_must_agree_even_if_its_item_id_changes() {
+        let call = function("streamed", "call", r#"{"x":1}"#);
+        let other = function("other", "new", "{}");
+        for id in ["streamed", "fresh"] {
+            let repeated = function(id, "call", r#"{ "x": 1 }"#);
+            let frames = |item| vec![done(0, call.clone()), completed(vec![other.clone(), item])];
+            let reduced = assemble(frames(repeated.clone())).unwrap();
+            let ids: Vec<_> = reduced.completion.calls().map(ToolCall::id).collect();
+            assert_eq!(ids, ["new", "call"]);
+            for (key, value) in [("name", "different"), ("arguments", r#"{"x":2}"#)] {
+                let mut changed = repeated.clone();
+                changed[key] = json!(value);
+                let error = assemble(frames(changed)).err().unwrap();
+                assert_eq!(error.kind(), ProviderErrorKind::Protocol);
+                assert!(error.message.contains("conflict"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_complete_call_must_agree_with_its_added_header() {
+        let initial = added(0, function("f", "call", ""));
+        let arguments = json!({"type":"response.function_call_arguments.done", "item_id":"f", "arguments":r#"{"n":1}"#});
+        for (key, value) in [("name", "search"), ("call_id", "other")] {
+            let mut terminal = function("f", "call", r#"{"n":1}"#);
+            terminal[key] = json!(value);
+            let error = assemble(vec![
+                initial.clone(),
+                arguments.clone(),
+                completed(vec![call_item(), terminal]),
+            ])
+            .err()
+            .unwrap();
+            assert_eq!(error.kind(), ProviderErrorKind::Protocol);
+            assert!(error.message.contains("conflict"));
+        }
+    }
+
+    #[test]
+    fn complete_arguments_must_agree_across_statements() {
+        let initial = added(0, function("f", "call", ""));
+        let delta = json!({"type":"response.function_call_arguments.delta", "item_id":"f", "delta":r#"{"n":1}"#});
+        let stated = |n| json!({"type":"response.function_call_arguments.done", "item_id":"f", "arguments":json!({"n":n}).to_string()});
+        for (stream, args) in [
+            (vec![delta.clone()], r#"{"n":2}"#),
+            (vec![stated(1)], r#"{"n":2}"#),
+            (vec![stated(1), delta.clone()], r#"{"n":2}"#),
+            (
+                vec![stated(1), done(0, function("f", "call", "{"))],
+                r#"{"n":2}"#,
+            ),
+            (vec![delta, stated(2)], ""),
+        ] {
+            for id in ["f", "fresh"] {
+                let mut frames = vec![initial.clone()];
+                frames.extend(stream.clone());
+                frames.push(completed(vec![call_item(), function(id, "call", args)]));
+                let error = assemble(frames).err().unwrap();
+                assert_eq!(error.kind(), ProviderErrorKind::Protocol);
+                assert!(error.message.contains("conflict"));
+            }
+        }
     }
 
     /// An item's own word that it stopped short contradicts a normal finish, so it
@@ -320,35 +520,6 @@ mod tests {
         let mut unknown = call_item();
         unknown["status"] = json!("paused");
         assert!(assemble(vec![added(0, unknown)]).is_err());
-    }
-
-    /// A completed status that still says why the response stopped is a cut; a null
-    /// reason says nothing.
-    #[test]
-    fn a_completed_status_with_a_reason_to_stop_is_a_cut() {
-        for (details, outcome, calls) in [
-            (
-                json!({"reason":"max_output_tokens"}),
-                Outcome::Cut(CutReason::MaxTokens),
-                0,
-            ),
-            (json!({"reason":null}), Outcome::ToolUse, 1),
-            (Value::Null, Outcome::ToolUse, 1),
-        ] {
-            let frames = vec![
-                added(0, call_item()),
-                done(0, call_item()),
-                json!({"type":"response.completed", "response":{"status":"completed",
-                "incomplete_details":details, "output":[call_item()]}}),
-            ];
-            let reduced = assemble(frames).unwrap();
-            assert_eq!(reduced.completion.outcome(), outcome);
-            let items = reduced.items();
-            assert_eq!(
-                items.iter().filter(|item| item.call().is_some()).count(),
-                calls
-            );
-        }
     }
 
     #[test]

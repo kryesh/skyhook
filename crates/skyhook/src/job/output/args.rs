@@ -1,22 +1,19 @@
 //! Output queries: what a page selects, and the bounds every query is admitted within.
 use super::*;
 use grep_regex::RegexMatcher;
-use skyhook_base::bounded::Bounded;
-use skyhook_worker::diagnostic::{Operation, Subject};
+use skyhook_base::failure::{Operation, Subject};
 use std::sync::Arc;
+
+pub use skyhook_display::job::output::PageLimit;
 
 /// What a page returns unless the query sets `limit`.
 pub(crate) const DEFAULT_LIMIT: PageLimit = PageLimit::new::<100>();
-/// The most lines, values or matches one page returns.
-pub(crate) const MAX_LIMIT: usize = 1000;
 /// The most context lines a match carries.
 pub(crate) const MAX_CONTEXT: usize = 20;
 /// Why a query did not parse, with the filter syntax models most often mistake.
 const QUERY_SYNTAX: &str = "query is not a JSONPath (RFC 9535) query. Filters are written \
     $[?search(@.title, '[Ee]ncoder')]: match() tests a whole string and search() any part of it, \
     and comparisons read @.count > 2 or @.state == 'open', joined with && and ||.";
-/// How many lines, values, matches or listed jobs one page returns.
-pub type PageLimit = Bounded<1, { MAX_LIMIT as u64 }>;
 
 /// How many `limit` is.
 pub(crate) fn count(limit: PageLimit) -> usize {
@@ -68,6 +65,36 @@ pub struct OutputArgs {
     pub offset: Option<usize>,
     /// JSONPath (RFC 9535) query over a JSON field, rooted at it.
     pub query: Option<String>,
+    /// Where in the field's bytes a page of lines starts, as the page before said: a
+    /// viewer's, which a field its root keeps is read from.
+    pub byte: Option<u64>,
+}
+
+/// A viewer's selection: what a model's read selects but a pattern's context and a
+/// query.
+impl From<skyhook_display::Output> for OutputArgs {
+    fn from(output: skyhook_display::Output) -> Self {
+        let skyhook_display::Output {
+            job,
+            field,
+            start,
+            unit,
+            offset,
+            byte,
+            limit,
+            pattern,
+        } = output;
+        Self {
+            field,
+            start,
+            unit,
+            offset,
+            byte,
+            limit,
+            pattern,
+            ..Self::new(job)
+        }
+    }
 }
 
 impl OutputArgs {
@@ -82,6 +109,7 @@ impl OutputArgs {
             context: None,
             offset: None,
             query: None,
+            byte: None,
         }
     }
 
@@ -154,6 +182,7 @@ impl OutputArgs {
             limit: count(self.limit.unwrap_or(DEFAULT_LIMIT)),
             position,
             unit: self.unit,
+            byte: self.byte,
         })
     }
 }
@@ -165,6 +194,7 @@ pub(super) struct Query {
     pub(super) limit: usize,
     pub(super) position: Position,
     pub(super) unit: Option<PageUnit>,
+    pub(super) byte: Option<u64>,
 }
 
 #[derive(Clone)]

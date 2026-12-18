@@ -1,0 +1,25 @@
+/* NavItem */
+.nav-item {
+  box-sizing: border-box; flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; min-height: var(--sk-h-toolbar);
+  padding: 0 5px; border-radius: var(--sk-radius-control); font-family: var(--sk-font-body); font-size: var(--sk-text-small);
+  font-weight: 500; line-height: 1.4; text-decoration: none; background: transparent; color: var(--sk-ink);
+}
+.nav-item:hover { color: var(--sk-ink); }
+.nav-item-current, .nav-item-current:hover { background: var(--sk-current); color: var(--sk-ink-strong); }
+.nav-item-icon { position: relative; display: flex; }
+.nav-item-alert { display: none; }
+/* A tab of a phone's bar: the current tab told by the accent alone. */
+@container sk-screen (max-width: 600px) {
+  .nav-item {
+    flex-direction: column; justify-content: center; gap: 3px; min-height: var(--sk-h-touch);
+    font-size: var(--sk-text-caption); color: var(--sk-ink-2);
+  }
+  .nav-item:hover { color: var(--sk-ink-2); }
+  .nav-item-current, .nav-item-current:hover { background: transparent; color: var(--sk-accent); }
+  .nav-item-icon .icon > svg { width: 18px; height: 18px; }
+  .nav-item-alert {
+    position: absolute; top: -5px; left: 12px; display: block; box-sizing: border-box; min-width: 14px; padding: 0 3px;
+    border-radius: var(--sk-radius-tag); background: var(--sk-warn-dim); font-family: var(--sk-font-mono);
+    font-size: var(--sk-text-label); font-weight: 500; line-height: 14px; text-align: center; color: var(--sk-warn);
+  }
+}

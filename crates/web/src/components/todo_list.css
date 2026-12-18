@@ -1,0 +1,10 @@
+/* TodoList */
+.todo-list {
+  box-sizing: border-box; width: 100%; min-width: 0; margin: 0; padding: 0; list-style: none; display: flex;
+  flex-direction: column; font-family: var(--sk-font-body); font-size: var(--sk-text-small);
+  line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.todo-list-item { display: flex; gap: 5px; padding-bottom: 4px; }
+.todo-list-done { color: var(--sk-ink-muted); }
+.todo-list-live { font-weight: 500; color: var(--sk-ink-strong); }
+.todo-list-mark { flex: none; display: flex; align-items: center; height: 1.5em; }

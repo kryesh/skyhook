@@ -5,8 +5,6 @@ mod message;
 mod request;
 mod response;
 
-#[cfg(test)]
-pub use context::state;
 pub use context::{Entry, State, StateLifetime, sent};
 pub use message::{
     AssistantItem, Binding, BlockId, ItemId, ItemKind, Message, Position, PositionOverflow,
@@ -19,5 +17,5 @@ pub use request::{
 };
 pub use response::{
     BlockRef, Completion, CompletionError, CutReason, LiveBlock, LiveResponse, Outcome,
-    ResponseEvent, Step, Usage, UsageError, UsageTotals,
+    ReasoningSpan, ResponseEvent, Step, Usage, UsageError, UsageTotals,
 };

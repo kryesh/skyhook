@@ -3,7 +3,9 @@
 pub mod form;
 pub mod page;
 
+use crate::config::delegation::DelegationName;
 use crate::config::mode::ModeName;
+use crate::config::row::Name;
 use crate::identity::HostName;
 use crate::tool::policy::{Capability, HostCapabilityDeclaration, ModeCapabilities, Requires};
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,45 @@ pub struct Profile {
     pub capabilities: Vec<HostCapabilityDeclaration>,
     /// What its root cannot run without, which no session of it may block.
     pub required: Requires,
+    /// What tags it, and each of its sessions, beside its name: none for a product shown
+    /// as no other's.
+    pub badge: Option<Badge>,
+    pub presentation: Presentation,
+    /// The delegation its sessions start on, where it makes one of its own settings.
+    pub delegation: Option<OwnDelegation>,
+}
+
+/// A product's own delegation: what it is called, and the section of its settings whose
+/// entries, by the model each names, are the models it offers. Which model it starts on
+/// the product works out, and its settings' subscription serves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnDelegation {
+    pub name: DelegationName,
+    pub section: Name,
+}
+
+/// A product's short tag, in its tone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Badge {
+    pub label: Cow<'static, str>,
+    pub tone: BadgeTone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgeTone {
+    Neutral,
+    Pink,
+}
+
+/// How a front end shows a product's sessions: as work, with its agents, jobs and
+/// files beside the conversation, or as a chat, the conversation alone, which its list
+/// row shows the start of its newest answer beside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, skyhook_base::enums::NamedEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Presentation {
+    Workbench,
+    Chat,
 }
 
 impl Profile {

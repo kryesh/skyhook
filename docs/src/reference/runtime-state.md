@@ -96,11 +96,14 @@ Child-agent `turns` and `tool_calls` counters describe that agent alone, not its
   owned by its descendants.
 - Counters remain cumulative across retained-child follow-ups and session resume.
 
-Todos retain their original order, including completed items. For example:
+The snapshot shows all todos, including completed items, in the same order as `todo()`. A
+`status` update takes one status for each of those items. For example:
 
 ```text
 <state>
 time:2026-09-05T09:41:22Z
+completed:
+  Inspect the implementation
 in_progress:
   Make the change
 pending:
@@ -112,7 +115,6 @@ job parent tool name state age_s turns tool_calls
 </state>
 ```
 
-Here, job 9 uses the snapshot's current location, not job 8's workspace override. Only
-unfinished todos appear; `todo` reads the whole list. With no active jobs or unfinished todos,
-only the time remains. A todo's text is shown as written unless it would break a line or read as
-a heading or the job table's column line, when it is quoted as a JSON string.
+Here, job 9 uses the snapshot's current location, not job 8's workspace override. A todo's text
+is shown as written unless it would break a line or read as a heading or the job table's column
+line, when it is quoted as a JSON string.

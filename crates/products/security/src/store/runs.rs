@@ -14,14 +14,16 @@ use skyhook_display::tool::policy::Capability;
 use super::*;
 use crate::cvss::Severity;
 
-/// The research tables every security session keeps beside its journal.
+/// The research tables every security session keeps beside its journal. Changes to
+/// derived views also need a step here: existing sessions store their definitions.
 pub(crate) const SCHEMA: Schema = Schema::extended(
     ProductImage::layered(
+        "research",
         concat!(
             include_str!("schema.sql"),
             crate::store::ledger::views::derived_views!()
         ),
-        NonZeroU16::new(31).unwrap(),
+        &[],
     ),
     seed,
 );

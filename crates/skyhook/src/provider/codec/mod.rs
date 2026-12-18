@@ -177,14 +177,13 @@ impl Codec {
         }
     }
 
-    /// The prompt-cache mode, where the conventions have a choice.
+    /// The prompt-cache mode, where the family has one.
     pub(crate) fn cache_mut(&mut self) -> Option<&mut Cache> {
-        let cache = match self {
-            Self::ChatCompletions(dialect) => &mut dialect.cache,
-            Self::Responses(dialect) => &mut dialect.cache,
-            Self::Messages(_) => return None,
-        };
-        (*cache != Cache::Server).then_some(cache)
+        match self {
+            Self::ChatCompletions(dialect) => Some(&mut dialect.cache),
+            Self::Responses(dialect) => Some(&mut dialect.cache),
+            Self::Messages(_) => None,
+        }
     }
 
     /// The prompt-cache breakpoint lifetime, where these conventions mark breakpoints.

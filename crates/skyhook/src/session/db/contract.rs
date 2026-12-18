@@ -1,27 +1,31 @@
-//! Targets and the journaled contract: agent starts, modes, profiles and model contexts.
+//! Targets and the journaled contract: agent starts, modes, delegations, profiles and
+//! model contexts.
 
 use std::collections::HashMap;
 
 use super::{decode::*, encode::*, *};
 use crate::target::TargetDefinition;
+use skyhook_base::machine::MachineId;
+use skyhook_base::path::TargetPath;
 use skyhook_config::target::Revisions;
 use skyhook_config::target::{
-    Connection, Endpoint, MachineId, Origin, Password, Remote, SshAuth, SshAuthKind, SshOptions,
-    TargetName, TargetType, WinrmOptions,
+    Connection, Endpoint, Origin, Password, Remote, SshAuth, SshAuthKind, SshOptions, TargetName,
+    TargetType, WinrmOptions,
 };
 use skyhook_display::tool::ToolDefinition;
 use skyhook_display::tool::policy::CapabilitySet;
 use skyhook_display::{
-    config::mode::Edition,
+    config::{delegation::Delegates, mode::Edition},
     provider::{
-        model::ModelProfile,
+        model::{ModelProfile, ModelRef},
         protocol::{ResponseSchema, SystemSegment},
     },
-    session::{ModeSelection, ModelContext, ProfileSnapshot, SessionEvent},
+    session::{
+        DelegationSelection, Edited, ModeSelection, ModelContext, ProfileSnapshot, SessionEvent,
+    },
     tool::policy::InteractiveListed,
 };
 use skyhook_worker::{
-    op::TargetPath,
     origin::{
         ssh::SshUser,
         winrm::{Auth, AuthKind, Fingerprint, Tls, TlsKind},
@@ -54,6 +58,7 @@ impl Encoder {
             SessionEvent::AgentStarted {
                 profile,
                 mode,
+                delegation,
                 capabilities,
                 location,
                 ..
@@ -68,19 +73,28 @@ impl Encoder {
                 if let Some(mode) = mode {
                     self::mode(db, seq, mode)?;
                 }
+                if let Some(delegation) = delegation {
+                    self::delegation(db, seq, delegation)?;
+                }
                 self::capabilities(db, seq, capabilities)
             }
             SessionEvent::ModeChanged { mode, capabilities } => {
                 self::mode(db, seq, mode)?;
                 self::capabilities(db, seq, capabilities)
             }
-            SessionEvent::ModelChanged { profile } => {
+            SessionEvent::ModelChanged {
+                profile,
+                delegation,
+            } => {
                 let profile = self::profile(db, profile)?;
                 db.execute(
                     "INSERT INTO model_selection (entry, profile) VALUES (?1, ?2)",
                     params![seq, profile],
-                )
-                .map(drop)
+                )?;
+                match delegation {
+                    Some(delegation) => self::delegation(db, seq, delegation),
+                    None => Ok(()),
+                }
             }
             SessionEvent::ModelContext { context } => self.context(db, seq, context),
             _ => unreachable!("{} is not a contract event", event.kind()),
@@ -92,24 +106,24 @@ impl Encoder {
         db: &Db,
         entry: u64,
         pins: &[(TargetName, u64)],
-        defined: &[TargetDefinition],
+        defined: &mut std::slice::Iter<'_, TargetDefinition>,
     ) -> DbResult<()> {
-        for pin in pins {
-            let definition = crate::target::pinned(defined, pin)
-                .ok_or_else(|| rejected(format!("{} revision {} is not defined", pin.0, pin.1)))?;
+        for (name, revision) in pins {
+            let definition = defined
+                .next()
+                .filter(|target| target.name == *name && target.revision == *revision)
+                .ok_or_else(|| rejected(format!("{name} revision {revision} is not defined")))?;
             let target = self.target(db, &definition.name.clone().into())?;
-            let mut named = |name: &Option<TargetName>| {
-                (name.as_ref())
-                    .map(|name| self.target(db, &name.clone().into()))
+            let mut named = |name: Option<&TargetName>| {
+                name.map(|name| self.target(db, &name.clone().into()))
                     .transpose()
             };
-            let (via, origin) = (definition.via().cloned(), definition.origin().cloned());
-            let (via, origin) = (named(&via)?, named(&origin)?);
+            let (via, origin) = (named(definition.via())?, named(definition.origin())?);
             let remote = definition.remote();
             let revision = db.insert(
                 "INSERT INTO target_revision (target, entry, revision, source, host, os, \
-                 workspace, transport, via, origin) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 workspace, transport, via, origin, origin_machine) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     target,
                     entry,
@@ -121,6 +135,7 @@ impl Encoder {
                     definition.kind(),
                     via,
                     origin,
+                    definition.origin_machine().map(|id| id.0),
                 ],
             )?;
             match &definition.endpoint {
@@ -212,41 +227,100 @@ fn password(db: &Db, revision: i64, password: &Password) -> DbResult<()> {
     Ok(())
 }
 
-/// Apply a mode: an entry with a definition records the name's next edition, and
-/// every entry names the latest one.
-fn mode(db: &Db, entry: u64, mode: &ModeSelection) -> DbResult<()> {
-    let name = &mode.name;
-    if let Some(definition) = &mode.definition {
+/// Apply `edited`, whose editions `table` keeps and whose applications `agent_{table}`
+/// does: an entry with a definition records the name's next edition, first applied by
+/// the entry, its `columns` given beside it; every entry names the latest edition.
+fn edited<N: std::fmt::Debug + std::borrow::Borrow<str>, E>(
+    db: &Db,
+    table: &str,
+    entry: u64,
+    edited: &Edited<N, E>,
+    columns: impl FnOnce(&E) -> Vec<(&'static str, Value)>,
+) -> DbResult<()> {
+    let name: &str = edited.name.borrow();
+    if let Some(definition) = &edited.definition {
+        let (columns, values): (Vec<_>, Vec<_>) = columns(definition).into_iter().unzip();
+        let columns: String = columns.iter().map(|column| format!(", {column}")).collect();
+        let slots: String = (3..3 + values.len())
+            .map(|slot| format!(", ?{slot}"))
+            .collect();
         db.execute(
-            "INSERT INTO mode (name, version, entry, instructions, hint) \
-             SELECT ?1, coalesce(max(version), 0) + 1, ?2, ?3, ?4 FROM mode WHERE name = ?1",
-            params![
-                name,
-                entry,
-                definition.instructions.as_ref(),
-                definition.hint.as_ref()
-            ],
+            format!(
+                "INSERT INTO {table} (name, version, entry{columns}) \
+                 SELECT ?1, coalesce(max(version), 0) + 1, ?2{slots} FROM {table} WHERE name = ?1"
+            ),
+            [params![name, entry], values].concat(),
         )?;
-        for capability in definition.capabilities.iter() {
-            codes::record_capability(db, capability)?;
-            db.execute(
-                "INSERT INTO mode_capability (mode_name, mode_version, capability) \
-                 SELECT name, version, ?2 FROM mode WHERE entry = ?1",
-                params![entry, capability],
-            )?;
-        }
     }
     let inserted = db.execute(
-        "INSERT INTO agent_mode (entry, mode_name, mode_version) \
-         SELECT ?1, name, max(version) FROM mode WHERE name = ?2 GROUP BY name",
+        format!(
+            "INSERT INTO agent_{table} (entry, {table}_name, {table}_version) \
+             SELECT ?1, name, max(version) FROM {table} WHERE name = ?2 GROUP BY name"
+        ),
         params![entry, name],
     )?;
     if inserted == 0 {
         return Err(rejected(format!(
-            "mode {name:?} has no edition recorded in the session"
+            "{table} {:?} has no edition recorded in the session",
+            edited.name
         )));
     }
     Ok(())
+}
+
+/// Apply a mode, its capabilities listed with a new edition.
+fn mode(db: &Db, entry: u64, mode: &ModeSelection) -> DbResult<()> {
+    edited(db, "mode", entry, mode, |definition| {
+        let instructions = Sql::sql(definition.instructions.as_ref());
+        vec![
+            ("instructions", instructions),
+            ("hint", Sql::sql(definition.hint.as_ref())),
+        ]
+    })?;
+    for capability in (mode.definition.iter()).flat_map(|definition| definition.capabilities.iter())
+    {
+        codes::record_capability(db, capability)?;
+        db.execute(
+            "INSERT INTO mode_capability (mode_name, mode_version, capability) \
+             SELECT name, version, ?2 FROM mode WHERE entry = ?1",
+            params![entry, capability],
+        )?;
+    }
+    Ok(())
+}
+
+/// Offer a delegation, its children listed with a new edition.
+fn delegation(db: &Db, entry: u64, delegation: &DelegationSelection) -> DbResult<()> {
+    edited(db, "delegation", entry, delegation, |_| Vec::new())?;
+    for (position, (model, hint)) in delegation
+        .definition
+        .iter()
+        .flat_map(Delegates::iter)
+        .enumerate()
+    {
+        let model = self::model(db, model)?;
+        db.execute(
+            "INSERT INTO delegation_child (delegation_name, delegation_version, position, \
+             model, hint) SELECT name, version, ?2, ?3, ?4 FROM delegation WHERE entry = ?1",
+            params![entry, position, model, hint],
+        )?;
+    }
+    Ok(())
+}
+
+/// The row of `model`, inserted unless an entry recorded it before.
+fn model(db: &Db, model: &ModelRef) -> DbResult<i64> {
+    let named = || params![&model.provider, &model.model];
+    db.execute(
+        "INSERT INTO model (provider, name) VALUES (?1, ?2) ON CONFLICT (provider, name) DO NOTHING",
+        named(),
+    )?;
+    let row = db.query_row(
+        "SELECT id FROM model WHERE provider = ?1 AND name = ?2",
+        named(),
+        |row| Ok(row.get::<i64>(0)?),
+    )?;
+    row.ok_or_else(|| corrupt("model row is missing"))
 }
 
 fn capabilities(db: &Db, entry: u64, capabilities: &CapabilitySet) -> DbResult<()> {
@@ -260,27 +334,28 @@ fn capabilities(db: &Db, entry: u64, capabilities: &CapabilitySet) -> DbResult<(
     Ok(())
 }
 
+/// The row of `snapshot`, inserted unless an entry recorded it before.
 fn profile(db: &Db, snapshot: &ProfileSnapshot) -> DbResult<i64> {
     let digest = digest(snapshot)?;
+    if let Some(profile) = known(db, "model_profile", digest.clone())? {
+        return Ok(profile);
+    }
+    let model = self::model(db, &snapshot.name)?;
     let profile = &snapshot.profile;
-    db.execute(
-        "INSERT INTO model_profile (name, provider, model, reasoning, \
-         max_context, max_output, supports_images, state_mode, hint, digest) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT (digest) DO NOTHING",
+    db.insert(
+        "INSERT INTO model_profile (model, served, reasoning, max_context, max_output, \
+         supports_images, state_mode, digest) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
-            &snapshot.name.model,
-            &snapshot.name.provider,
+            model,
             &profile.model,
             profile.reasoning,
             profile.max_context.get(),
             profile.max_output.get(),
             profile.supports_images,
             profile.state_mode,
-            profile.hint.as_ref(),
-            digest.clone(),
+            digest,
         ],
-    )?;
-    by_digest(db, "model_profile", digest)
+    )
 }
 
 /// A tool definition by its allocation, which it keeps: the surface that generated it
@@ -377,15 +452,27 @@ fn context(db: &Db, seq: u64, context: &ModelContext) -> DbResult<()> {
 }
 
 pub(super) fn profiles(db: &Db) -> DbResult<HashMap<i64, ProfileSnapshot>> {
+    profiles_for(db, &Scope::All, message::Owner::Column("p.id"))
+}
+
+pub(super) fn profiles_for(
+    db: &Db,
+    scope: &Scope<String>,
+    selected: message::Owner,
+) -> DbResult<HashMap<i64, ProfileSnapshot>> {
     let limit =
         |tokens: u64| std::num::NonZeroU64::new(tokens).ok_or_else(|| corrupt("zero model limit"));
     keyed(
         db,
-        "SELECT id, name, provider, model, reasoning, max_context, max_output, \
-         supports_images, state_mode, hint FROM model_profile",
+        scope.query(
+            "SELECT p.id, m.provider, m.name, p.served, p.reasoning, p.max_context, \
+             p.max_output, p.supports_images, p.state_mode \
+             FROM model_profile p JOIN model m ON m.id = p.model {scope}",
+            selected,
+        ),
         |row| {
             Ok(ProfileSnapshot {
-                name: model_ref(&row.get::<String>(2)?, &row.get::<String>(1)?)?,
+                name: model_ref(&row.get::<String>(1)?, &row.get::<String>(2)?)?,
                 profile: ModelProfile {
                     model: parsed(row.get(3)?)?,
                     reasoning: optional_enum_column(row, 4)?,
@@ -393,7 +480,6 @@ pub(super) fn profiles(db: &Db) -> DbResult<HashMap<i64, ProfileSnapshot>> {
                     max_output: limit(row.get(6)?)?,
                     supports_images: row.get(7)?,
                     state_mode: enum_column(row, 8)?,
-                    hint: parsed_at(row, 9)?,
                 },
             })
         },
@@ -406,7 +492,7 @@ pub(super) fn pins(events: &Events) -> DbResult<HashMap<i64, Revisions>> {
         "SELECT r.entry, t.name, r.revision FROM target_revision r \
          JOIN target t ON t.id = r.target {scope} ORDER BY r.entry, r.id",
         "r.entry",
-    )?;
+    );
     grouped(events.db, pins, |row| {
         Ok((parsed(row.get(1)?)?, u64_of(row.get(2)?)))
     })
@@ -524,7 +610,7 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
         |row| Ok(MachineId(row.get(1)?)),
     )?;
     let latest = "SELECT r.id, t.name, r.revision, r.source, r.host, r.workspace, v.name, \
-         o.name, r.os, r.transport \
+         o.name, r.os, r.transport, r.origin_machine \
          FROM target_revision r JOIN target t ON t.id = r.target \
          LEFT JOIN target v ON v.id = r.via LEFT JOIN target o ON o.id = r.origin \
          WHERE r.id IN (SELECT max(id) FROM target_revision GROUP BY target)";
@@ -533,7 +619,15 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
         let (ssh, winrm) = (ssh.remove(&revision), winrm.remove(&revision));
         let (machine, host) = (daemon.remove(&revision), row.get::<Option<String>>(4)?);
         let remote = |connection| -> DbResult<_> {
-            let origin = parsed_at(row, 7)?.map_or(Origin::Root, Origin::Target);
+            let origin = match (parsed_at(row, 7)?, row.get::<Option<i64>>(10)?) {
+                (Some(name), Some(id)) => Origin::Machine {
+                    name,
+                    id: MachineId(id),
+                },
+                (Some(name), None) => Origin::Target(name),
+                (None, None) => Origin::Root,
+                (None, Some(_)) => return Err(corrupt("a machine origin has no name")),
+            };
             let host = host.ok_or_else(|| corrupt("a remote target has no host"))?;
             let via = parsed_at(row, 6)?;
             let remote = Remote {
@@ -561,88 +655,123 @@ pub(in crate::session) fn definitions(db: &Db) -> DbResult<Vec<TargetDefinition>
     })
 }
 
-/// Agent starts, mode and model changes, and model contexts.
-pub(super) fn events(events: &mut Events) -> DbResult<()> {
+/// Agent starts, mode and model changes, the delegations they offer, and model contexts.
+pub(super) fn events(
+    events: &mut Events,
+    [starts, modes, models, contexts]: [bool; 4],
+) -> DbResult<()> {
     let db = events.db;
-    let profiles = profiles(db)?;
+    let selects = starts || models;
+    let profiles = if selects || contexts {
+        let selected = message::Owner::Related(
+            "WHERE p.id IN (SELECT profile FROM agent_start WHERE entry {keys} \
+              UNION ALL SELECT profile FROM model_selection WHERE entry {keys} \
+              UNION ALL SELECT profile FROM model_context WHERE entry {keys})",
+        );
+        profiles_for(db, &events.scope, selected)?
+    } else {
+        HashMap::new()
+    };
     let profile = |id: i64| {
         profiles
             .get(&id)
             .cloned()
             .ok_or_else(|| corrupt("model profile is missing"))
     };
-    let mut capabilities = grouped(
-        db,
-        events.scoped(
-            "SELECT entry, capability FROM agent_capability {scope}",
+    let mut offers = if selects {
+        offers(events)?
+    } else {
+        HashMap::new()
+    };
+    if starts || modes {
+        let mut capabilities = grouped(
+            db,
+            events.scoped(
+                "SELECT entry, capability FROM agent_capability {scope}",
+                "entry",
+            ),
+            |row| parsed(row.get(1)?),
+        )?;
+        // Mode editions by the entry that recorded them.
+        let mut mode_capabilities = grouped(
+            db,
+            events.scoped(
+                "SELECT m.entry, c.capability FROM mode_capability c \
+                 JOIN mode m ON m.name = c.mode_name AND m.version = c.mode_version {scope}",
+                "m.entry",
+            ),
+            |row| parsed(row.get(1)?),
+        )?;
+        let editions = events.scoped(
+            "SELECT entry, instructions, hint FROM mode {scope}",
             "entry",
-        )?,
-        |row| parsed(row.get(1)?),
-    )?;
-    // Mode editions by the entry that recorded them.
-    let mode_capabilities = grouped(
-        db,
-        events.scoped(
-            "SELECT m.entry, c.capability FROM mode_capability c \
-             JOIN mode m ON m.name = c.mode_name AND m.version = c.mode_version {scope}",
-            "m.entry",
-        )?,
-        |row| parsed(row.get(1)?),
-    )?;
-    let editions = events.scoped(
-        "SELECT entry, instructions, hint FROM mode {scope}",
-        "entry",
-    )?;
-    let mut editions = keyed(db, editions, |row| {
-        let capabilities = mode_capabilities.get(&row.get::<i64>(0)?);
-        Ok(Edition {
-            capabilities: (capabilities.into_iter().flatten().cloned())
-                .collect::<CapabilitySet>()
-                .try_into()
-                .map_err(|error: InteractiveListed| corrupt(error.to_string()))?,
-            instructions: parsed_at(row, 1)?,
-            hint: parsed_at(row, 2)?,
-        })
-    })?;
-    let modes = events.scoped("SELECT entry, mode_name FROM agent_mode {scope}", "entry")?;
-    let mut modes = keyed(db, modes, |row| parsed(row.get(1)?))?;
-    events.load(
-        "SELECT s.entry, a.owner_job, a.available_depth, t.name, s.location_workspace, \
-         s.profile FROM agent_start s \
-         JOIN entry e ON e.seq = s.entry JOIN agent a ON a.id = e.agent \
-         JOIN target t ON t.id = s.location_target {scope}",
-        "s.entry",
-        |row| {
-            let entry = row.get(0)?;
-            Ok(SessionEvent::AgentStarted {
-                owner_job: job_at(row, 1)?,
-                profile: profile(row.get(5)?)?,
-                available_depth: row.get(2)?,
-                mode: (modes.remove(&entry)).map(|name| ModeSelection {
-                    name,
-                    definition: editions.remove(&entry),
-                }),
-                capabilities: take(&mut capabilities, entry).into_iter().collect(),
-                location: location(row.get(3)?, row.get(4)?)?,
+        );
+        let mut editions = keyed(db, editions, |row| {
+            let capabilities = take(&mut mode_capabilities, row.get(0)?);
+            Ok(Edition {
+                capabilities: capabilities
+                    .into_iter()
+                    .collect::<CapabilitySet>()
+                    .try_into()
+                    .map_err(|error: InteractiveListed| corrupt(error.to_string()))?,
+                instructions: parsed_at(row, 1)?,
+                hint: parsed_at(row, 2)?,
             })
-        },
-    )?;
-    // Every other entry that applied a mode changed it.
-    for (entry, name) in modes {
-        let definition = editions.remove(&entry);
-        let mode = ModeSelection { name, definition };
-        let capabilities = take(&mut capabilities, entry).into_iter().collect();
-        events.insert(entry, SessionEvent::ModeChanged { mode, capabilities })?;
+        })?;
+        let modes = events.scoped("SELECT entry, mode_name FROM agent_mode {scope}", "entry");
+        let mut modes = keyed(db, modes, |row| {
+            Ok(ModeSelection {
+                name: parsed(row.get(1)?)?,
+                definition: editions.remove(&row.get(0)?),
+            })
+        })?;
+        if starts {
+            events.load(
+                "SELECT s.entry, a.owner_job, a.available_depth, t.name, s.location_workspace, \
+                 s.profile FROM agent_start s \
+                 JOIN entry e ON e.seq = s.entry JOIN agent a ON a.id = e.agent \
+                 JOIN target t ON t.id = s.location_target {scope}",
+                "s.entry",
+                |row| {
+                    let entry = row.get(0)?;
+                    Ok(SessionEvent::AgentStarted {
+                        owner_job: job_at(row, 1)?,
+                        profile: profile(row.get(5)?)?,
+                        available_depth: row.get(2)?,
+                        mode: modes.remove(&entry),
+                        delegation: offers.remove(&entry),
+                        capabilities: take(&mut capabilities, entry).into_iter().collect(),
+                        location: location(row.get(3)?, row.get(4)?)?,
+                    })
+                },
+            )?;
+        }
+        // Every other entry that applied a mode changed it.
+        for (entry, mode) in modes {
+            let capabilities = take(&mut capabilities, entry).into_iter().collect();
+            events.insert(entry, SessionEvent::ModeChanged { mode, capabilities })?;
+        }
+        if !editions.is_empty() || !capabilities.is_empty() {
+            return Err(corrupt("mode rows belong to an entry that applied no mode"));
+        }
     }
-    if !editions.is_empty() || !capabilities.is_empty() {
-        return Err(corrupt("mode rows belong to an entry that applied no mode"));
+    if models {
+        let selections = "SELECT entry, profile FROM model_selection {scope}";
+        events.load(selections, "entry", |row| {
+            Ok(SessionEvent::ModelChanged {
+                profile: profile(row.get(1)?)?,
+                delegation: offers.remove(&row.get(0)?),
+            })
+        })?;
     }
-    let selections = "SELECT entry, profile FROM model_selection {scope}";
-    events.load(selections, "entry", |row| {
-        Ok(SessionEvent::ModelChanged {
-            profile: profile(row.get(1)?)?,
-        })
-    })?;
+    if !offers.is_empty() {
+        return Err(corrupt(
+            "delegation rows belong to an entry that offered no delegation",
+        ));
+    }
+    if !contexts {
+        return Ok(());
+    }
     let prompts = grouped(
         db,
         events.scoped(
@@ -650,7 +779,7 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
              WHERE prompt IN (SELECT c.system_prompt FROM model_context c {scope}) \
              ORDER BY prompt, position",
             "c.entry",
-        )?,
+        ),
         |row| {
             Ok(SystemSegment {
                 text: row.get(1)?,
@@ -660,7 +789,7 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
     )?;
     // Each definition is decoded once, and shared by the contexts this decode reads.
     let mut decoded = HashMap::new();
-    let tools = grouped(
+    let mut tools = grouped(
         db,
         events.scoped(
             "SELECT t.context, t.tool, d.name, d.description, d.input_schema \
@@ -668,9 +797,10 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
              WHERE t.context IN (SELECT c.entry FROM model_context c {scope}) \
              ORDER BY t.context, t.position",
             "c.entry",
-        )?,
+        ),
         |row| {
-            if let Some(tool) = decoded.get(&row.get::<i64>(1)?) {
+            let id = row.get::<i64>(1)?;
+            if let Some(tool) = decoded.get(&id) {
                 return Ok(std::sync::Arc::clone(tool));
             }
             let tool = std::sync::Arc::new(ToolDefinition {
@@ -678,7 +808,7 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
                 description: row.get(3)?,
                 input_schema: parse_json(&row.get::<String>(4)?)?,
             });
-            decoded.insert(row.get::<i64>(1)?, tool.clone());
+            decoded.insert(id, tool.clone());
             Ok(tool)
         },
     )?;
@@ -700,10 +830,45 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
                     purpose: enum_column(row, 1)?,
                     profile: profile(row.get(2)?)?,
                     system: (prompts.get(&row.get::<i64>(3)?).cloned()).unwrap_or_default(),
-                    tools: tools.get(&row.get::<i64>(0)?).cloned().unwrap_or_default(),
+                    tools: take(&mut tools, row.get(0)?),
                     response_schema,
                 },
             })
         },
     )
+}
+
+fn offers(events: &Events) -> DbResult<HashMap<i64, DelegationSelection>> {
+    let db = events.db;
+    // Delegation editions by the entry that recorded them; an edition may offer none.
+    let mut children = grouped(
+        db,
+        events.scoped(
+            "SELECT d.entry, m.provider, m.name, c.hint FROM delegation_child c \
+             JOIN delegation d ON d.name = c.delegation_name AND d.version = c.delegation_version \
+             JOIN model m ON m.id = c.model {scope} ORDER BY d.entry, c.position",
+            "d.entry",
+        ),
+        |row| {
+            let model = model_ref(&row.get::<String>(1)?, &row.get::<String>(2)?)?;
+            Ok((model, parsed(row.get(3)?)?))
+        },
+    )?;
+    let delegations = events.scoped("SELECT entry FROM delegation {scope}", "entry");
+    let mut delegations: HashMap<_, Delegates> = keyed(db, delegations, |row| {
+        Ok(take(&mut children, row.get(0)?).into_iter().collect())
+    })?;
+    let offers = "SELECT entry, delegation_name FROM agent_delegation {scope}";
+    let offers = keyed(db, events.scoped(offers, "entry"), |row| {
+        Ok(Edited {
+            name: parsed(row.get(1)?)?,
+            definition: delegations.remove(&row.get(0)?),
+        })
+    })?;
+    if !delegations.is_empty() || !children.is_empty() {
+        return Err(corrupt(
+            "delegation rows belong to an entry that offered no delegation",
+        ));
+    }
+    Ok(offers)
 }

@@ -89,8 +89,9 @@ impl Growth {
 /// Why a stream yields nothing more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Missed {
-    /// The viewer fell further behind than the session keeps for it: observe the
-    /// session again, and read again what is shown of its history.
+    /// The viewer fell further behind than the session keeps for it, or what it holds
+    /// was replaced, as a failed journal replaces it: observe the session again, and
+    /// read again what is shown of its history.
     Lagged,
     /// What the viewer viewed of the session closed, for this reason: open the session
     /// again to view it as it is.

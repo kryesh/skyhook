@@ -2,8 +2,8 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use skyhook_base::path::TargetPath;
 use skyhook_config::target::{TargetName, TargetRef};
-use skyhook_worker::op::TargetPath;
 
 /// Canonical execution target and workspace.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]

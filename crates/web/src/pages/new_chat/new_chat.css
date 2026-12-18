@@ -1,0 +1,11 @@
+/* The new chat screen */
+.new-chat { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; padding: 27px 16px; }
+.new-chat-mark { flex: 1 1 0; display: flex; align-items: center; justify-content: center; color: var(--sk-ink-strong); }
+.new-chat-column { width: 100%; max-width: 720px; display: flex; flex-direction: column; gap: 19px; }
+.new-chat-start { display: flex; flex-direction: column; gap: 9px; }
+.new-chat-end { flex: 1 1 0; }
+/* On a phone the chat starts under the wordmark, with nothing above it. */
+@container sk-screen (max-width: 600px) {
+  .new-chat { padding: 0 8px 12px; }
+  .new-chat-mark, .new-chat-end { display: none; }
+}

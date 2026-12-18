@@ -58,7 +58,9 @@ pub(in crate::store) use current_finding;
 
 /// Owed while some scenario of the root's group starting within the scope is reportable and its
 /// finding does not report them as they stand; ready once no member owes finding work that is
-/// not exhausted.
+/// not exhausted, and none stands unproven while a premise of its chain is [`settling`], whose
+/// decision sends it back to review. The premise is read first: a member's currency costs far
+/// more.
 pub(super) const REPORT: Sql = phase_sql!(
     "report",
     "flaw",
@@ -70,20 +72,30 @@ pub(super) const REPORT: Sql = phase_sql!(
     ),
     concat!(
         "NOT EXISTS (SELECT 1 FROM candidate_root rr JOIN node rn ON rn.id=rr.candidate WHERE \
-         rr.root=n.id AND rn.merged_into IS NULL AND ",
+         rr.root=n.id AND rn.merged_into IS NULL AND (",
         finding_pending!("rr.candidate"),
-        ")"
+        " OR (",
+        settling!("rr.candidate"),
+        " AND EXISTS (SELECT 1 FROM candidate_core rk WHERE rk.candidate=rr.candidate AND ",
+        unproven!("rk"),
+        "))))"
     ),
     "NULL",
-    "NULL"
+    "NULL",
+    // The whole listing checks the same membership for eligibility, publication and task bases.
+    // Only an owned verdict of one of these kinds can put a candidate in the view. Let the
+    // view decide whether it still stands, without computing states for every candidate.
+    "finding_scenario AS MATERIALIZED (SELECT root,candidate FROM main.finding_scenario \
+     WHERE candidate IN (SELECT candidate FROM candidate_verdict WHERE owned AND \
+     verdict IN ('validated','unproven')))"
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::tests::{
-        HIGH, assess, begun, candidate, end_job, fixture, flaw, revalidate, reword, test, text,
-        validated, verdict,
+        HIGH, assess, begun, candidate, end_job, fixture, flaw, premise, revalidate, reword,
+        scenario, sweep, test, text, validated, verdict,
     };
     use crate::store::work::queues::tests::{exhaust, queued};
 
@@ -196,6 +208,34 @@ mod tests {
         verdict(&store, member, Verdict::Validated);
         assert!(!current(&store, finding));
         assert!(offered(), "a member reportable again gives it fresh tries");
+    }
+
+    /// A root whose one scenario stands unproven is reported once no settle of a premise it
+    /// waits on is pending, and its report is no finding.
+    #[test]
+    fn an_unproven_scenario_is_reported_once_no_settle_it_waits_on_is_pending() {
+        let (_session, store, actor) = fixture();
+        let scenario = scenario(&store, &actor, "decoder");
+        let (id, root) = (scenario.candidate, scenario.flaw);
+        sweep(&store, scenario.path);
+        let code = premise(&store, &actor, PremiseScope::Code);
+        let rests = Edge::FlawPremise {
+            flaw: root,
+            premise: code,
+        };
+        store.relink(&actor, &[rests], &[]).unwrap();
+        assess(&store, id, HIGH);
+        verdict(&store, id, Verdict::Unproven);
+        let owed = || queued(&store, Phase::Report) == [NodeId::from(root)];
+        assert!(!owed(), "its premise's settle comes first");
+        exhaust(&store, &Begin::Settle(Listed::of([code])));
+        test(&store, &actor, id, TestResult::Unavailable);
+        assert!(owed());
+        store
+            .report(&actor, root, &text("overflow"), &text("report"))
+            .unwrap();
+        let coverage = store.coverage().unwrap();
+        assert_eq!((coverage.findings, coverage.unproven), (0, 1));
     }
 
     /// A root's report goes stale when a chain takes the root role from it, by a flaw put

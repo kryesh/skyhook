@@ -70,16 +70,15 @@ pub(super) fn in_content(position: usize) -> bool {
 /// The item that replays: its latest statement, with readable text it lacks filled
 /// from the decoded parts of that namespace. The statement's own text takes precedence,
 /// and an encrypted item replays exactly as received.
-pub(super) fn replayed(snapshot: &Value, parts: &BTreeMap<usize, String>) -> Value {
-    let mut native = snapshot.clone();
-    let Some(object) = native.as_object_mut().filter(|_| !is_sealed(snapshot)) else {
+pub(super) fn replayed(mut native: Value, parts: &BTreeMap<usize, String>) -> Value {
+    if is_sealed(&native) {
         return native;
-    };
+    }
     for (field, content, kind) in [
         ("summary", false, "summary_text"),
         ("content", true, "reasoning_text"),
     ] {
-        if object
+        if native
             .get(field)
             .and_then(Value::as_array)
             .is_some_and(|carried| !carried.is_empty())
@@ -92,40 +91,31 @@ pub(super) fn replayed(snapshot: &Value, parts: &BTreeMap<usize, String>) -> Val
             .map(|(_, text)| json!({"type": kind, "text": text}))
             .collect();
         if !decoded.is_empty() {
-            object.insert(field.into(), Value::Array(decoded));
+            native[field] = Value::Array(decoded);
         }
     }
     native
 }
 
-/// The namespace that only restates the other, if the two say the same text however
-/// split into parts or spaced. The one the final item supplies stands, then the one
-/// received live, then the summary.
-pub(super) fn restated(
-    parts: &BTreeMap<usize, String>,
-    supplied: &BTreeMap<usize, String>,
-    received: &[usize],
-) -> Option<bool> {
-    let text = |content: bool| -> String {
-        let parts = parts
-            .iter()
-            .filter(|(position, _)| in_content(**position) == content);
-        let text = parts.flat_map(|(_, text)| text.chars());
-        text.filter(|c| !c.is_whitespace()).collect()
-    };
-    let summary = text(false);
-    if summary.is_empty() || summary != text(true) {
-        return None;
-    }
+/// Where the namespaces restate one another, keep only one copy. Prefer the
+/// one the final item supplies, then the one received live, then the summary.
+pub(super) fn merge(parts: &mut BTreeMap<usize, String>, supplied: BTreeMap<usize, String>) {
     let rank = |content: bool| {
         let ours = |position: &usize| in_content(*position) == content;
-        (
-            supplied.keys().any(ours),
-            received.iter().any(ours),
-            !content,
-        )
+        (supplied.keys().any(ours), parts.keys().any(ours), !content)
     };
-    Some(rank(false) > rank(true))
+    let keep_content = rank(true) > rank(false);
+    parts.extend(supplied);
+    let text = |content| {
+        parts
+            .iter()
+            .filter(move |(position, _)| in_content(**position) == content)
+            .flat_map(|(_, text)| text.chars())
+            .filter(|c| !c.is_whitespace())
+    };
+    if text(false).next().is_some() && text(false).eq(text(true)) {
+        parts.retain(|part, _| in_content(*part) == keep_content);
+    }
 }
 
 #[cfg(test)]

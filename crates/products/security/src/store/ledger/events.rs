@@ -246,6 +246,21 @@ pub(crate) struct Mark {
     pub(crate) effect: EventEffect,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema, skyhook_base::enums::NamedEnum)]
+#[serde(rename_all = "snake_case")]
+enum TransferKind {
+    File,
+    Interface,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+struct Transfer {
+    kind: TransferKind,
+    name: String,
+    from: ComponentId,
+    to: ComponentId,
+}
+
 /// `note` is the actor's own words.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub(crate) struct Event {
@@ -256,6 +271,8 @@ pub(crate) struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<String>,
     pub(crate) nodes: Vec<Mark>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    transfers: Vec<Transfer>,
 }
 
 impl Keyed for Event {
@@ -292,13 +309,13 @@ fn event_row(row: &Row) -> Result<Logged> {
 
 /// `events` with their agents and the nodes each names.
 fn completed(db: &Db, session: SessionId, events: Vec<Logged>) -> Result<Vec<Event>> {
-    let ids: Vec<i64> = events.iter().map(|event| event.id.0).collect();
+    let ids = json_list(&events.iter().map(|event| event.id).collect::<Vec<_>>())?;
     let mut nodes = BTreeMap::<i64, Vec<Mark>>::new();
     for (event, mark) in rows(
         db,
         "SELECT en.event,en.node,en.effect FROM json_each(?1) j JOIN event_node en ON \
          en.event=j.value ORDER BY en.event,en.node",
-        params![json_list(&ids)?],
+        params![&ids],
         |row| {
             let mark = Mark {
                 node: NodeId(row.get(1)?),
@@ -308,6 +325,26 @@ fn completed(db: &Db, session: SessionId, events: Vec<Logged>) -> Result<Vec<Eve
         },
     )? {
         nodes.entry(event).or_default().push(mark);
+    }
+    let mut transfers = BTreeMap::<i64, Vec<Transfer>>::new();
+    for (event, transfer) in rows(
+        db,
+        "SELECT t.event,'file',t.file,t.previous,t.recipient FROM json_each(?1) j \
+         JOIN file_transfer t ON t.event=j.value UNION ALL \
+         SELECT t.event,'interface',t.interface,t.previous,t.recipient FROM json_each(?1) j \
+         JOIN interface_transfer t ON t.event=j.value ORDER BY 1,2,3",
+        params![ids],
+        |row| {
+            let transfer = Transfer {
+                kind: enum_column(row, 1)?,
+                name: row.get(2)?,
+                from: ComponentId(row.get(3)?),
+                to: ComponentId(row.get(4)?),
+            };
+            Ok((row.get::<i64>(0)?, transfer))
+        },
+    )? {
+        transfers.entry(event).or_default().push(transfer);
     }
     let mut agents = HashMap::new();
     (events.into_iter())
@@ -327,6 +364,7 @@ fn completed(db: &Db, session: SessionId, events: Vec<Logged>) -> Result<Vec<Eve
                 at: event.at,
                 note: event.note,
                 nodes: nodes.remove(&event.id.0).unwrap_or_default(),
+                transfers: transfers.remove(&event.id.0).unwrap_or_default(),
             })
         })
         .collect()

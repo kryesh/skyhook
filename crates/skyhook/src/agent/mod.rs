@@ -22,6 +22,8 @@ use crate::{
     session::{Command, CoreState, Plan, SessionStore},
     tool::{ToolRegistryBuilder, builtins::register_coding_tools, executor::ToolExecutor},
 };
+use skyhook_base::job::JobId;
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::identity::AgentId;
 use skyhook_display::session::{TodoItem, TurnFailure};
@@ -30,33 +32,6 @@ use skyhook_display::{
     provider::model::ModelRef,
     session::{EventRecord, Message, RecordSeq, SessionEvent},
 };
-use skyhook_worker::job::JobId;
-
-// What the tests of this module's children read through it.
-#[cfg(test)]
-use crate::{
-    provider::Provider,
-    session::{Key, SessionError, Wait},
-};
-#[cfg(test)]
-use futures_util::StreamExt as _;
-#[cfg(test)]
-use serde_json::json;
-#[cfg(test)]
-use skyhook_display::{
-    identity::SessionId,
-    provider::{
-        ProviderError,
-        model::{ModelProfile, ProviderName},
-        protocol::{CutReason, ModelRequest, ToolCall, ToolResult, Usage},
-    },
-    session::{Failure, MessageSeq, RuntimeEvent, Settlement},
-    tool::policy::{Capability, HostCapability, HostCapabilityDeclaration},
-};
-#[cfg(test)]
-use std::sync::atomic::Ordering;
-#[cfg(test)]
-use tokio::fs;
 
 mod activation;
 mod agents;
@@ -68,7 +43,7 @@ mod instructions;
 mod interrupt;
 mod launch;
 mod selection;
-use crate::session::AppliedMode;
+use crate::session::{AppliedDelegation, AppliedMode};
 use agents::{Activation, Flow, Invocation, Turn, Was};
 pub(crate) use agents::{Agents, activities, activity, observed_agents};
 mod compact;
@@ -76,7 +51,8 @@ mod context;
 use context::AgentContext;
 mod questions;
 mod queue;
-pub(crate) use queue::QueuedPrompt;
+pub(crate) use handle::FirstTurn;
+pub(crate) use queue::QueueEditor;
 mod config;
 mod tools;
 pub(crate) use child::Brief;
@@ -103,6 +79,19 @@ pub(crate) struct ImageBudget {
 impl ImageBudget {
     pub(crate) const MAX_IMAGES: usize = 8;
     pub(crate) const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+    /// Check one message before storing any of its attachments.
+    fn admit(attachments: &[skyhook_media::Attachment]) -> Result<(), HarnessError> {
+        let mut budget = Self::default();
+        for attachment in attachments {
+            if let skyhook_media::Attachment::Image { image, .. } = attachment
+                && !budget.take(image.bytes().len() as u64)
+            {
+                return Err(HarnessError::ImageLimit);
+            }
+        }
+        Ok(())
+    }
 
     /// Whether it takes no further image, whatever its size.
     pub(crate) fn full(&self) -> bool {
@@ -151,12 +140,14 @@ type Answer = oneshot::Receiver<Result<String, HarnessError>>;
 /// What a continue attempt actually did. A child-only continue leaves a live or
 /// waiting root untouched, so a caller cannot assume the root turn ran.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ContinueOutcome<A = String> {
+pub(crate) struct ContinueOutcome<A> {
     /// Where the root turn itself was continued, its answer, or as the continuation is
-    /// taken the [`Answer`] to come: only that turn adopts a requested model or mode
-    /// change. Resumed children keep their own, unless theirs is gone and they move to
-    /// the root's.
+    /// taken the [`Answer`] to come. Resumed children keep their own model, unless
+    /// it is gone and they move to the root's.
     pub answer: Option<A>,
+    /// The root was held on a child. Its wait can resume without restarting
+    /// any job or taking a selection, even with nothing queued.
+    wait_resumed: bool,
     /// Retained child agents restarted by this call.
     pub children_resumed: usize,
     /// Whether the requested model and mode apply: to the root's turn that went on,
@@ -167,54 +158,27 @@ pub(crate) struct ContinueOutcome<A = String> {
 impl<A> ContinueOutcome<A> {
     /// True when there was nothing to continue.
     pub fn is_empty(&self) -> bool {
-        self.answer.is_none() && self.children_resumed == 0
+        !self.wait_resumed && !self.applied && self.children_resumed == 0
     }
 }
 
-/// Model and mode selections carried by a submitted or queued message, or by a
-/// continued turn. Issued by [`SessionHandle::selection`], so it only ever names a
-/// `provider/model` and a mode the issuing runtime instance has.
-#[derive(Clone, Debug, Default)]
+/// What a message or continuation names, admitted by the receiving session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Selection {
-    /// Model when this input is consumed. Omitted retains the agent's
-    /// active model, which for a refusal would deterministically refuse again;
-    /// later explicit queued selections can change it.
-    pub(crate) model: Option<SessionModel>,
-    /// Mode when this input is consumed: the root agent's capabilities, tools and
-    /// mode instructions from then on. Omitted retains the active mode.
-    pub(crate) mode: Option<SessionMode>,
+    pub(crate) model: Option<ModelChoice>,
+    pub(crate) mode: Option<ModeName>,
 }
 
-/// A model one runtime instance admitted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SessionModel {
-    runtime: RuntimeInstance,
-    name: ModelRef,
-}
-
-/// A mode one runtime instance admitted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SessionMode {
-    runtime: RuntimeInstance,
-    name: ModeName,
-}
-
-/// Process-local identity of one runtime instance and its immutable catalog. A
-/// resumed or reloaded session is a new instance, whatever its durable id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RuntimeInstance(u64);
-
-impl RuntimeInstance {
-    fn next() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-    }
+/// What an agent runs on: its model, and the delegation it is offered for its children.
+#[derive(Clone)]
+struct Runs {
+    model: ModelRef,
+    delegation: Option<AppliedDelegation>,
 }
 
 struct SessionRuntime {
     /// This runtime, for the tools that reach it without keeping it.
     this: Weak<Self>,
-    instance: RuntimeInstance,
     harness: Arc<HarnessConfig>,
     /// The most any agent can hold: the harness's, whatever the session held when it
     /// last ran.
@@ -270,10 +234,16 @@ enum AgentCommand {
         input: queue::Input,
         done: Option<RequestCompletion>,
     },
-    /// Begin the child's invocation whose prompt the change that opened it
-    /// committed: its first request, whose answer `done` hears. Not input, so it
-    /// opens no coalescing window.
-    Begin(ChildCompletion),
+    /// The root's direct input has a place in its queue until this command
+    /// takes it with the preceding rows.
+    Prompt {
+        id: skyhook_display::agent::RowId,
+        done: Option<RequestCompletion>,
+    },
+    /// Begin the invocation whose prompt the change that opened it committed: its
+    /// first request, whose answer a child's `done` hears. Not input, so it opens no
+    /// coalescing window.
+    Begin(Option<ChildCompletion>),
     /// Adopt `options` without input or a turn, as a root between turns does a model
     /// it is activated on, and as work that runs the root but commits no message,
     /// such as a host script, must before it starts.
@@ -282,10 +252,9 @@ enum AgentCommand {
         done: oneshot::Sender<Result<(), HarnessError>>,
     },
     /// Continue the root's turn, made busy from `resting` as it claimed this,
-    /// under `selection`, as `continue` asks: `taken` hears once the turn goes on,
+    /// taking the selection with its queue: `taken` hears once the turn goes on,
     /// with its answer to come, or why it does not.
     Continue {
-        selection: Selection,
         resting: Box<agents::Resting>,
         taken: oneshot::Sender<Result<Answer, HarnessError>>,
     },
@@ -294,7 +263,12 @@ enum AgentCommand {
 /// What is submitted to the root: a direct prompt, or input for its queue from a
 /// caller that had folded the session's observation through revision `seen`.
 enum Submitted {
-    Prompt(AgentCommand),
+    Prompt {
+        input: queue::Input,
+        done: RequestCompletion,
+    },
+    /// Input already queued behind an edit that has since ended.
+    Released,
     Queued {
         inputs: Vec<queue::Input>,
         seen: skyhook_display::agent::Seen,
@@ -307,18 +281,19 @@ impl AgentCommand {
         match self {
             Self::Input { input, .. } => Some(&input.options),
             Self::Select { options, .. } => Some(options),
-            Self::Continue { selection, .. } => Some(selection),
-            Self::Begin(_) => None,
+            Self::Prompt { .. } | Self::Continue { .. } | Self::Begin(_) => None,
         }
     }
 
     fn refuse(self, error: impl Fn() -> HarnessError) {
         match self {
-            Self::Input {
-                done: Some(done), ..
-            } => done.settle(Err(error())),
-            Self::Input { done: None, .. } => {}
-            Self::Begin(done) => RequestCompletion::Child(done).settle(Err(error())),
+            Self::Input { done, .. } | Self::Prompt { done, .. } => {
+                if let Some(done) = done {
+                    done.settle(Err(error()));
+                }
+            }
+            Self::Begin(Some(done)) => RequestCompletion::Child(done).settle(Err(error())),
+            Self::Begin(None) => {}
             Self::Select { done, .. } => {
                 let _ = done.send(Err(error()));
             }
@@ -334,10 +309,12 @@ enum AgentLaunch {
     /// An agent journaled as it starts.
     New {
         model: ModelRef,
+        /// What it is offered for its children: a child is offered its parent's.
+        delegation: Option<AppliedDelegation>,
         todos: Option<Vec<TodoItem>>,
         available_depth: usize,
         location: skyhook_tools::target::ExecutionLocation,
-        /// The agent's mode; a child has one only when its parent chose it.
+        /// The agent's mode, inherited unless the parent chose another.
         mode: Option<AppliedMode>,
         /// The most this agent may hold: its mode's set, or its parent's current set.
         capabilities: CapabilitySet,
@@ -345,8 +322,8 @@ enum AgentLaunch {
         facts: Option<Box<skyhook_worker::target::Facts>>,
     },
     /// An agent that started before, under its journaled contract narrowed to the
-    /// live configuration, on model `on` where named.
-    Resume { on: Option<ModelRef> },
+    /// live configuration, on what `on` names where it names something.
+    Resume { on: Option<Runs> },
 }
 
 /// The turn state an agent resumes in.
@@ -362,13 +339,6 @@ struct AgentLoop {
     owner_job: Option<JobId>,
     context: AgentContext,
     location: skyhook_tools::target::ExecutionLocation,
-    settings: AgentSettings,
-}
-
-/// What an agent currently runs under; a consumed input may change any of it.
-struct AgentSettings {
-    /// The agent's mode, when it runs in one. Only the root's can change.
-    mode: Option<AppliedMode>,
     capabilities: CapabilitySet,
 }
 
@@ -376,15 +346,16 @@ struct TurnContext<'a> {
     agent: &'a AgentId,
     owner_job: Option<JobId>,
     cancellation: &'a CancellationToken,
+    streaming: Option<recovery::Attempt>,
     location: &'a skyhook_tools::target::ExecutionLocation,
     /// What the agent runs under as of this request; a consumed input may change it.
-    settings: &'a mut AgentSettings,
+    capabilities: &'a mut CapabilitySet,
 }
 
 impl TurnContext<'_> {
     fn diagnostic_viewer(&self) -> skyhook_tools::diagnostic::DiagnosticViewer<'_> {
         skyhook_tools::diagnostic::DiagnosticViewer::new(
-            self.settings.capabilities.target_view(),
+            self.capabilities.target_view(),
             self.location,
         )
     }
@@ -411,13 +382,14 @@ impl SessionRuntime {
     /// Journal the `events` of `agent`'s turn as `command`, given the state they
     /// commit to: a model request, an attempt at one, or the state it carries.
     /// Only a busy turn does: one an interrupt stopped, held or cancelled is
-    /// refused, and ends interrupted. The last event's record.
+    /// refused, and ends interrupted. The last event's record, or none when
+    /// steering displaced a retry before it started.
     pub(super) async fn journal_turn(
         &self,
         agent: &AgentId,
         command: Command,
         events: impl FnOnce(&CoreState) -> Vec<SessionEvent> + Send + 'static,
-    ) -> Result<RecordSeq, HarnessError> {
+    ) -> Result<Option<RecordSeq>, HarnessError> {
         let agent = agent.clone();
         let journal = move |state: &CoreState| {
             if !state.agents.busy(&agent) {
@@ -427,7 +399,7 @@ impl SessionRuntime {
                 .into_iter()
                 .map(|event| (agent.clone(), event));
             let journaled = |_: &mut CoreState, records: &[Arc<EventRecord>]| {
-                records.last().expect("a turn journals events").sequence
+                records.last().map(|record| record.sequence)
             };
             Ok(Plan::new(entries.collect(), journaled))
         };
@@ -446,7 +418,7 @@ impl SessionRuntime {
         let author = agent.clone();
         let events = move |state: &CoreState| {
             let latest = (state.contracts.get(&author))
-                .and_then(|contract| contract.context.as_ref())
+                .and_then(|contract| contract.context.as_deref())
                 .filter(|(_, latest)| *latest == context);
             match latest {
                 Some((recorded, _)) => vec![requested(*recorded)],
@@ -457,7 +429,9 @@ impl SessionRuntime {
             }
         };
         let requested = self.journal_turn(agent, Command::Start, events).await?;
-        Ok(requested.request())
+        Ok(requested
+            .expect("the request is always journaled")
+            .request())
     }
 
     /// Commit a call's result with the acknowledgement of the delivery it
@@ -510,15 +484,21 @@ impl SessionRuntime {
         let passwords = crate::target::ConfiguredPasswords::default();
         let (catalog, shutdown) = (harness.shims.clone(), store.root().child_token());
         let machines = harness.machines.clone();
+        // A root in this process serves a directory of the host's, or its scratch place,
+        // which reads no repository.
+        type Serving = fn(skyhook_worker::local::Local) -> skyhook_root::Root;
         let root = match &harness.root {
-            Root::Local(workspace) => Ok(workspace.clone()),
-            Root::Scratch => Ok(scratch(&harness.sessions, &store).await?),
+            Root::Local(workspace) => Ok((workspace.clone(), skyhook_root::Root::from as Serving)),
+            Root::Scratch => {
+                let scratch = scratch(&harness.sessions, &store).await?;
+                Ok((scratch, skyhook_root::Root::scratch as Serving))
+            }
             Root::Remote(connector) => Err(connector.clone()),
             Root::Gone(gone) => Err(Arc::new(crate::remote::backend::Gone(gone.clone())) as _),
         };
         let (remote, root) = match root {
             // A root in this process keeps its jobs' spills where the session's go.
-            Ok(workspace) => {
+            Ok((workspace, served)) => {
                 let root = skyhook_worker::local::Local::new(workspace)
                     .spilling_in(jobs.spill().root.clone());
                 let agents = root.authentication().clone();
@@ -531,7 +511,7 @@ impl SessionRuntime {
                     machines,
                     jobs.clone(),
                 );
-                (remote, crate::target::RootMachine::from(root))
+                (remote, crate::target::RootMachine::Here(served(root)))
             }
             Err(connector) => {
                 let passwords = passwords.clone();
@@ -555,7 +535,6 @@ impl SessionRuntime {
         let runtime = Arc::new_cyclic(|this| {
             let mut runtime = Self {
                 this: this.clone(),
-                instance: RuntimeInstance::next(),
                 harness,
                 capabilities,
                 store,
@@ -600,7 +579,8 @@ impl SessionRuntime {
     /// What viewers are told of the session's MCP servers on its root, and its
     /// host-only diagnostics of the configuration, instructions, skills, MCP connections
     /// and the session's drift from them, which never reach agent context: until its
-    /// tools are prepared, each server it will start unstarted and the host's warnings.
+    /// tools are prepared, each of its host's servers it will start unstarted and the
+    /// host's warnings.
     fn prepared(&self) -> skyhook_display::session::RuntimeEvent {
         let (mcp, warnings) = match self.tools.get() {
             Some(tools) => (tools.mcp.servers(), &tools.warnings),
@@ -630,8 +610,12 @@ impl SessionRuntime {
         };
         warnings.extend(skills.warnings().iter().map(ToString::to_string));
         warnings.extend_from_slice(&harness.warnings);
-        let (targets, root) = router.configure(harness.targets.definitions()?).await?;
-        self.configure_targets(targets, root).await?;
+        let file = router.root_file().await?;
+        let host = harness.targets.definitions()?;
+        let workspace = harness.workspace.clone();
+        let files = [file.targets, workspace.targets];
+        let targets = router.configure(host, files).await?;
+        self.configure_targets(targets).await?;
         let script = Arc::new(OnceLock::new());
         let mut builder = ToolRegistryBuilder::default();
         register_coding_tools(
@@ -640,16 +624,14 @@ impl SessionRuntime {
             self.jobs.clone(),
             skills,
             router.clone(),
+            facts.platform.os,
         )?;
         crate::tool::builtins::install_script_tool(&mut builder, Arc::downgrade(&script))?;
-        tools::register(
-            &mut builder,
-            self.this.clone(),
-            &harness.models,
-            &harness.modes,
-        )?;
+        tools::register(&mut builder, self.this.clone(), &harness.modes)?;
         builder.extend(&harness.tools)?;
-        let (mcp, connection) = self.connect_mcp(&mut builder).await?;
+        // The workspace's servers replace the root's own of their names whole.
+        let mcp = file.mcp.into_iter().chain(workspace.mcp).collect();
+        let (mcp, connection) = self.connect_mcp(&mut builder, mcp).await?;
         warnings.extend(connection);
         let executor = ToolExecutor::new(builder.build(), self.jobs.clone(), router.clone(), facts);
         // The slot is new, so the set cannot find a value.
@@ -670,14 +652,6 @@ pub(crate) mod tests {
     use skyhook_display::agent::RowId;
     use skyhook_display::agent::Seen;
 
-    /// A committed conversation message as the provider receives it.
-    pub(crate) fn sent(message: &Message) -> Sent {
-        use skyhook_display::provider::protocol::{Entry, StateLifetime};
-        let Entry::Message(sent) = message.entry(StateLifetime::Persisted) else {
-            panic!("a conversation message")
-        };
-        sent
-    }
     pub(super) use std::{
         path::Path,
         sync::{
@@ -689,16 +663,24 @@ pub(crate) mod tests {
 
     pub(super) use futures_util::{TryStreamExt, stream};
 
+    pub(super) use super::handle::tests::{continue_turn, continue_turn_with};
     pub(super) use super::*;
+    pub(super) use crate::{
+        provider::Provider,
+        session::{Key, SessionError, Wait},
+    };
     pub(super) use crate::{
         provider::{ProviderContext, ResponseStream, codec::common::tests::envelope},
         session::tests::{on_commit, usage},
         tests::bounded,
     };
+    pub(super) use futures_util::StreamExt as _;
+    pub(super) use serde_json::json;
     pub(crate) use skyhook_display::provider::protocol::{
         Message as Sent, UserContent as SentPart,
     };
     pub(super) use skyhook_display::{
+        Queued,
         agent::Question,
         provider::protocol::{
             AssistantItem, Binding, BlockRef, ContextId, ItemKind, ReplayFormat, ResponseEvent,
@@ -706,6 +688,25 @@ pub(crate) mod tests {
         },
         session::UserPart,
     };
+    pub(super) use skyhook_display::{
+        provider::{
+            ProviderError,
+            model::{ModelProfile, ProviderName},
+            protocol::{CutReason, ModelRequest, ToolResult, Usage},
+        },
+        session::{Failure, MessageSeq, RuntimeEvent, Settlement},
+        tool::policy::Capability,
+    };
+    pub(super) use tokio::fs;
+
+    /// A committed conversation message as the provider receives it.
+    pub(crate) fn sent(message: &Message) -> Sent {
+        use skyhook_display::provider::protocol::{Entry, StateLifetime};
+        let Entry::Message(sent) = message.entry(StateLifetime::Persisted) else {
+            panic!("a conversation message")
+        };
+        sent
+    }
 
     /// A request as the scripted context that received it saw it.
     #[derive(Debug, PartialEq)]
@@ -1016,25 +1017,24 @@ pub(crate) mod tests {
     pub(super) async fn scripted_session(
         responses: impl IntoIterator<Item = Vec<ResponseEvent>>,
     ) -> (tempfile::TempDir, Requests, SessionHandle) {
-        let root = tempfile::tempdir().unwrap();
-        let requests = Requests::default();
-        let provider = scripted_provider(&requests, responses);
-        let harness = test_harness(root.path(), &root.path().join("sessions"), provider).await;
-        (root, requests, ephemeral_session(&harness).await)
+        let (root, script, session) = stepped_session(responses.into_iter().map(Step::new)).await;
+        (root, script.requests.clone(), session)
     }
 
-    /// A session whose journal is never reopened, so it skips durability.
-    pub(crate) async fn ephemeral_session(harness: &Harness) -> SessionHandle {
-        let store = SessionStore::create_ephemeral(&harness.inner.sessions, harness.inner.schema);
-        let store = store.await.unwrap();
-        let jobs = JobManager::new(store.clone());
-        let open = Arc::new(Open(store.clone(), jobs.supervisor().clone()));
-        let runtime = SessionRuntime::build(harness.inner.clone(), store, jobs);
-        let runtime = runtime.await.unwrap();
-        runtime
-            .start_root(runtime.new_root().await.unwrap(), open)
-            .await
-            .unwrap()
+    /// A session whose provider can pause or fail at each requested step.
+    pub(super) async fn stepped_session(
+        steps: impl IntoIterator<Item = Step>,
+    ) -> (tempfile::TempDir, Arc<Script>, SessionHandle) {
+        let root = tempfile::tempdir().unwrap();
+        let script = Script::new(steps, &Requests::default());
+        let harness =
+            test_harness(root.path(), &root.path().join("sessions"), script.clone()).await;
+        (root, script, open_session(&harness).await)
+    }
+
+    /// A new session of `harness`, as a host creates one.
+    pub(crate) async fn open_session(harness: &Harness) -> SessionHandle {
+        harness.new_session(new_id()).await.unwrap()
     }
 
     impl SessionRuntime {
@@ -1105,7 +1105,8 @@ pub(crate) mod tests {
         todos: Option<Vec<TodoItem>>,
     ) -> AgentLaunch {
         AgentLaunch::New {
-            model: session.runtime.harness.default_model.clone(),
+            model: session.runtime.root_model(),
+            delegation: None,
             todos,
             available_depth: 0,
             location: session.runtime.executor().root_location().clone(),
@@ -1161,7 +1162,7 @@ pub(crate) mod tests {
     /// Begin child `agent`'s invocation, as a launch whose prompt is committed does.
     pub(super) async fn begin(session: &SessionHandle, agent: &AgentId, done: ChildCompletion) {
         let agent = agent.clone();
-        let begin = move |state: &mut CoreState| state.agents.begin(&agent, done);
+        let begin = move |state: &mut CoreState| state.agents.begin(&agent, Some(done));
         session.runtime.store.live(begin).await;
     }
 
@@ -1299,39 +1300,28 @@ pub(crate) mod tests {
         config
     }
 
-    /// A session whose root is held on a child it interrupted mid-response, and
-    /// the root's prompt; `after` scripts the requests that follow. Only a
-    /// `durable` session can be reopened.
+    /// A root held on a child it interrupted mid-response, and the root's
+    /// prompt; `after` scripts the requests that follow.
     pub(super) async fn held_on_interrupted_child(
-        root: &Path,
-        durable: bool,
         after: impl IntoIterator<Item = Step>,
     ) -> (
-        Harness,
-        SessionHandle,
+        tempfile::TempDir,
         Arc<Script>,
-        Requests,
+        SessionHandle,
         tokio::task::JoinHandle<Result<String, HarnessError>>,
         JobId,
     ) {
         let child = json!({"prompt": "child task", "depth": 0});
         let delegate = Step::new(response(vec![tool_call(0, "agent-0", "agent", child)]));
         let steps = [delegate, Step::new(Vec::new()).midstream()];
-        let requests = Requests::default();
-        let provider = Script::new(steps.into_iter().chain(after), &requests);
-        let harness = test_harness(root, &root.join("sessions"), provider.clone()).await;
-        let session = if durable {
-            harness.new_session(new_id()).await.unwrap()
-        } else {
-            ephemeral_session(&harness).await
-        };
+        let (root, provider, session) = stepped_session(steps.into_iter().chain(after)).await;
         let parent = spawn_prompt(&session, "delegate");
         provider.request(1).await;
         root_waiting(&session).await;
         assert_eq!(session.interrupt().await, 2);
         assert_eq!(turn(&session, &session.root), Turn::Held);
         let job = session.runtime.jobs.list(&session.root).await.unwrap()[0].id;
-        (harness, session, provider, requests, parent, job)
+        (root, provider, session, parent, job)
     }
 
     /// Interrupt right behind the commit of the first record of `agent` from
@@ -1352,12 +1342,17 @@ pub(crate) mod tests {
     pub(super) async fn spawned_child(session: &SessionHandle) -> (AgentId, JobId) {
         let child = session.root.child(1);
         let owner = owner(session, false).await;
-        let launch = child_launch(session, None);
-        let spawned = session
-            .runtime
-            .spawn_agent(child.clone(), Some(owner), launch);
-        spawned.await.unwrap();
+        spawn_child(session, &child, owner).await;
         (child, owner)
+    }
+
+    /// Start `child` under `owner`, on its parent's model and prompted with nothing.
+    pub(super) async fn spawn_child(session: &SessionHandle, child: &AgentId, owner: JobId) {
+        let launch = child_launch(session, None);
+        let runtime = session.runtime.clone();
+        let prepared =
+            launch::PreparedAgentLaunch::prepare(runtime, child.clone(), Some(owner), launch);
+        prepared.await.unwrap().install(None).await.unwrap();
     }
 
     pub(super) fn input(
@@ -1365,13 +1360,8 @@ pub(crate) mod tests {
         options: Selection,
         done: Option<ChildCompletion>,
     ) -> AgentCommand {
-        let content = vec![UserPart::Text { text: text.into() }];
         AgentCommand::Input {
-            input: queue::Input {
-                content,
-                attachments: Vec::new(),
-                options,
-            },
+            input: queue::Input::prompt(text.into(), Vec::new(), options).unwrap(),
             done: done.map(RequestCompletion::Child),
         }
     }
@@ -1569,6 +1559,7 @@ pub(crate) mod tests {
             capabilities: listed(capabilities),
             instructions: instructions.map(|text| text.parse().unwrap()),
             hint: None,
+            description: None,
         }
     }
 
@@ -1592,6 +1583,72 @@ pub(crate) mod tests {
     /// A model under the `test` provider.
     pub(super) fn model_ref(name: &str) -> ModelRef {
         format!("test/{name}").parse().unwrap()
+    }
+
+    /// [`model_ref`], chosen alone.
+    pub(super) fn model_choice(name: &str) -> ModelChoice {
+        model_ref(name).into()
+    }
+
+    /// Sessions served by `provider` as `test`'s `large`, `small`, `coder` and `mini`,
+    /// started in `alpha`, which starts on `large` and offers it and `small`, beside
+    /// `beta`, which starts on `coder` and offers it and `mini`.
+    pub(in crate::agent) fn two_delegations(
+        workspace: &Path,
+        provider: Arc<dyn Provider>,
+    ) -> HarnessConfig {
+        use skyhook_display::config::delegation::Delegation;
+        let served = ["large", "small", "coder", "mini"];
+        let served = served.map(|name| (name, crate::tests::profile(name, false)));
+        let delegation = |name: &str, model: &str, children: [(&str, &str); 2]| {
+            let children = children.map(|(name, hint)| (model_ref(name), hint.parse().unwrap()));
+            let delegation = Delegation {
+                model: model_ref(model),
+                children: children.into_iter().collect(),
+            };
+            (name.parse().unwrap(), delegation)
+        };
+        let delegations = [
+            delegation("alpha", "large", [("large", "Deep"), ("small", "Quick")]),
+            delegation("beta", "coder", [("coder", "Edits"), ("mini", "Bulk")]),
+        ];
+        HarnessConfig {
+            delegations: delegations.into(),
+            starts: ModelChoice::Delegation("alpha".parse().unwrap()),
+            ..serving(workspace, provider, served)
+        }
+    }
+
+    /// The models `request`'s agent tool offers for a child.
+    pub(in crate::agent) fn offered_models(request: &ModelRequest) -> serde_json::Value {
+        let agent = request.tools.iter().find(|tool| tool.name == "agent");
+        agent.unwrap().input_schema["properties"]["model"]["enum"].clone()
+    }
+
+    /// Sessions on `provider`'s `root` and `child` models, both served by `served`, whose
+    /// roots start on `root` in a delegation offering both, each hinted by its own name.
+    pub(in crate::agent) fn delegating(
+        workspace: &Path,
+        provider: &str,
+        served: Arc<dyn Provider>,
+        supports_images: bool,
+    ) -> HarnessConfig {
+        let names = ["root", "child"];
+        let profiles = names.map(|model| (model, crate::tests::profile(model, supports_images)));
+        let models = models(provider, served, profiles);
+        let model = |model: &str| format!("{provider}/{model}").parse::<ModelRef>().unwrap();
+        let children = names.map(|name| (model(name), name.parse().unwrap()));
+        let delegation = skyhook_display::config::delegation::Delegation {
+            model: model("root"),
+            children: children.into_iter().collect(),
+        };
+        let name: skyhook_display::config::delegation::DelegationName = "both".parse().unwrap();
+        let (host, root) = ("test".parse().unwrap(), Root::Local(workspace.into()));
+        let sessions = workspace.join("sessions");
+        HarnessConfig {
+            delegations: [(name.clone(), delegation)].into(),
+            ..HarnessConfig::new(root, sessions, host, models, ModelChoice::Delegation(name))
+        }
     }
 
     /// `entries`, served by `provider` as the provider `name`, each named `name/model`.
@@ -1684,11 +1741,18 @@ pub(crate) mod tests {
     /// Enqueue one batch, as a caller that has seen everything so far.
     pub(crate) async fn enqueue_prompts(
         session: &SessionHandle,
-        prompts: Vec<QueuedPrompt>,
+        prompts: Vec<Queued>,
     ) -> Result<Vec<RowId>, HarnessError> {
-        session
-            .enqueue_prompts(prompts, Seen::At(session.store().revision()))
-            .await
+        enqueue_at(session, prompts, Seen::At(session.store().revision())).await
+    }
+
+    /// Admit one batch and enqueue it, as a caller that had `seen` what it did.
+    pub(crate) async fn enqueue_at(
+        session: &SessionHandle,
+        prompts: Vec<Queued>,
+        seen: Seen,
+    ) -> Result<Vec<RowId>, HarnessError> {
+        session.enqueue(prompts, seen).await
     }
 
     pub(super) fn recoverable() -> ProviderError {
@@ -1764,7 +1828,7 @@ pub(crate) mod tests {
     pub(super) struct ServedRoot {
         _scratch: tempfile::TempDir,
         pub(super) directory: PathBuf,
-        pub(super) connector: Arc<crate::remote::ServingConnector>,
+        pub(super) connector: Arc<crate::remote::tests::ServingConnector>,
         pub(super) requests: Requests,
         pub(super) harness: Harness,
     }
@@ -1784,14 +1848,20 @@ pub(crate) mod tests {
     pub(super) async fn served_root(
         responses: impl IntoIterator<Item = Vec<ResponseEvent>>,
     ) -> ServedRoot {
-        served_root_with(responses, "", |config, _| config).await
+        served_root_with(responses, Default::default(), |config, _| config).await
     }
 
-    /// [`served_root`], its root given a configuration file that writes `file`, its
-    /// harness as `configured` for the directory served.
+    /// What a root keeps of a configuration file that writes `text`.
+    pub(super) fn root_file(text: &str) -> skyhook_config::file::RootFile {
+        let file = skyhook_config::yaml::read(text, None).unwrap();
+        crate::config::workspace::root_file(&file, None).unwrap()
+    }
+
+    /// [`served_root`], its root keeping `file` of its configuration file, its harness
+    /// as `configured` for the directory served.
     pub(super) async fn served_root_with(
         responses: impl IntoIterator<Item = Vec<ResponseEvent>>,
-        file: &str,
+        file: skyhook_config::file::RootFile,
         configured: impl FnOnce(HarnessConfig, &Path) -> HarnessConfig,
     ) -> ServedRoot {
         let scratch = tempfile::tempdir().unwrap();
@@ -1802,9 +1872,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&skill).unwrap();
         std::fs::write(skill.join("SKILL.md"), "Demo instructions.").unwrap();
         std::fs::write(directory.join("AGENTS.md"), "served rules").unwrap();
-        let file = skyhook_config::yaml::read(file, None).unwrap();
-        let targets = skyhook_config::target::FileTargets::of(&file).unwrap();
-        let connector = crate::remote::ServingConnector::configured(&directory, targets, None);
+        let connector = crate::remote::tests::ServingConnector::configured(&directory, file, None);
         let requests = Requests::default();
         let provider = scripted_provider(&requests, responses);
         let (host, root) = ("test".parse().unwrap(), Root::Remote(connector.clone()));
@@ -1832,14 +1900,87 @@ pub(crate) mod tests {
         let (host, sessions) = ("test".parse().unwrap(), above.path().join("sessions"));
         let config = test_config_as(host, Root::Scratch, &sessions, provider, false);
         let harness = Harness::new(config).await.unwrap();
-        let session = ephemeral_session(&harness).await;
+        let session = open_session(&harness).await;
         let capabilities = skyhook_display::tool::policy::Capability::ALL
             .into_iter()
             .collect();
         let registry = session.runtime.executor().registry();
-        let surface = registry.surface_for_agent(&capabilities, &session.root);
+        let surface = registry.surface_for_agent(&capabilities, None, &session.root);
         let offered: Vec<_> = surface.every().map(|(tool, _)| tool).collect();
         assert!(!offered.contains(&"skill"), "{offered:?}");
+        shutdown_session(session).await;
+    }
+
+    /// The scratch place reads no repository: whatever `.git` a session writes in its
+    /// scratch directory, naming another directory as its git directory, its common
+    /// directory or its objects' alternates, the directory is diffed as in no repository,
+    /// listed with no marks, `.git` an ordinary entry, and searched with no ignore rules,
+    /// so the host's process reads nothing the redirect names.
+    #[tokio::test]
+    async fn a_scratch_place_reads_no_repository() {
+        use skyhook_root::{Base, Diffed, Node};
+        let above = tempfile::tempdir().unwrap();
+        let provider = scripted_provider(&Requests::default(), []);
+        let (host, sessions) = ("test".parse().unwrap(), above.path().join("sessions"));
+        let config = test_config_as(host, Root::Scratch, &sessions, provider, false);
+        let harness = Harness::new(config).await.unwrap();
+        let session = open_session(&harness).await;
+        let files = session.runtime.router.root_files(&session.root);
+        let facts = session.runtime.router.root().known_facts().unwrap();
+        let scratch = std::path::PathBuf::from(facts.authorization_root.as_str());
+        let elsewhere = above.path().join("elsewhere");
+        let skeleton = |dir: &std::path::Path| {
+            std::fs::create_dir_all(dir.join("objects/info")).unwrap();
+            std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        };
+        skeleton(&elsewhere);
+        let dot = scratch.join(".git");
+        let gitdir = |dot: &std::path::Path| {
+            std::fs::write(dot, format!("gitdir: {}\n", elsewhere.display())).unwrap();
+        };
+        let common = |dot: &std::path::Path| {
+            std::fs::create_dir(dot).unwrap();
+            std::fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(dot.join("commondir"), elsewhere.to_str().unwrap()).unwrap();
+        };
+        let alternates = |dot: &std::path::Path| {
+            skeleton(dot);
+            let objects = elsewhere.join("objects");
+            std::fs::write(
+                dot.join("objects/info/alternates"),
+                objects.to_str().unwrap(),
+            )
+            .unwrap();
+        };
+        let dir = skyhook_base::path::TargetPath::new(scratch.to_str().unwrap());
+        std::fs::write(scratch.join(".gitignore"), "*\n").unwrap();
+        let redirects: [&dyn Fn(&std::path::Path); 3] = [&gitdir, &common, &alternates];
+        for redirect in redirects {
+            redirect(&dot);
+            let diffed = files.diff(Base::Head, Default::default()).await.unwrap();
+            assert!(matches!(diffed, Ok(Diffed::NotARepository)), "{diffed:?}");
+            let listing = files.tree(dir.clone(), false).await.unwrap().unwrap();
+            assert_eq!(listing.changed, None);
+            let mut names: Vec<_> = (listing.nodes.iter())
+                .map(|node| match node {
+                    Node::Held {
+                        entry, mark: None, ..
+                    } => entry.name.as_str(),
+                    marked => panic!("{marked:?}"),
+                })
+                .collect();
+            names.sort();
+            assert_eq!(names, [".git", ".gitignore"]);
+            let found = files
+                .find(dir.clone(), ".gitignore".to_owned())
+                .await
+                .unwrap();
+            assert_eq!(found.unwrap().paths, [".gitignore"]);
+            match dot.is_dir() {
+                true => std::fs::remove_dir_all(&dot).unwrap(),
+                false => std::fs::remove_file(&dot).unwrap(),
+            }
+        }
         shutdown_session(session).await;
     }
 
@@ -1859,11 +2000,14 @@ pub(crate) mod tests {
                 '_,
                 Result<crate::remote::Machines, crate::remote::ConnectorError>,
             > {
-                let targets = vec![
+                let mut targets = vec![
                     crate::target::tests::daemon("gpu", 1),
                     crate::target::tests::daemon("build", 2),
                 ];
-                let root = self.0.map(|root| crate::target::tests::daemon(root, 3));
+                let root = self.0.map(|name| {
+                    targets.push(crate::target::tests::daemon(name, 3));
+                    skyhook_base::machine::MachineId(3)
+                });
                 Box::pin(async move { Ok(crate::remote::Machines { targets, root }) })
             }
 
@@ -1874,7 +2018,7 @@ pub(crate) mod tests {
                 '_,
                 Result<crate::remote::Lent, crate::remote::ConnectorError>,
             > {
-                Box::pin(async { Err(crate::remote::Said("never connected".into()).into()) })
+                Box::pin(async { Err(crate::remote::tests::Said("never connected".into()).into()) })
             }
         }
         let host = "build:\n  host: host.example\n  transport: {ssh: {}}\nlab:\n  host: lab.example\n  transport: {ssh: {}}\n  origin: gpu\nhomed:\n  host: homed.example\n  transport: {ssh: {}}\n  origin: home\n";
@@ -1884,7 +2028,7 @@ pub(crate) mod tests {
             (None, &["build", "gpu", "lab"]),
         ] {
             let host: crate::target::TargetsConfig = skyhook_config::yaml::parse(host).unwrap();
-            let served = served_root_with([], file, |config, _| HarnessConfig {
+            let served = served_root_with([], root_file(file), |config, _| HarnessConfig {
                 targets: host,
                 machines: Some(Arc::new(Linked(rooted))),
                 ..config
@@ -1907,8 +2051,7 @@ pub(crate) mod tests {
                 matches!(build, skyhook_config::target::Endpoint::Remote(_)),
                 "{build:?}"
             );
-            let gpu =
-                skyhook_config::target::Endpoint::Daemon(skyhook_config::target::MachineId(1));
+            let gpu = skyhook_config::target::Endpoint::Daemon(skyhook_base::machine::MachineId(1));
             assert_eq!(reached("gpu"), (gpu, None));
             assert_eq!(reached("lab").1.as_deref(), Some("gpu"));
             if rooted.is_some() {
@@ -1916,6 +2059,66 @@ pub(crate) mod tests {
             }
             shutdown_session(session).await;
         }
+    }
+
+    /// What a session's workspace's file gives it is laid over its root's own file: a
+    /// target or an MCP server of a name both define is the workspace's whole, and every
+    /// other of either is kept.
+    #[tokio::test]
+    async fn a_workspaces_targets_and_servers_are_laid_over_the_roots_own() {
+        let target = |name: &str, host: &str| {
+            format!("  {name}:\n    host: {host}\n    transport: {{ssh: {{}}}}\n")
+        };
+        let server = |name: &str, url: &str| {
+            format!("  {name}: {{transport: streamable_http, url: '{url}'}}\n")
+        };
+        let own = format!(
+            "targets:\n{}{}mcp:\n{}{}",
+            target("db", "db.example"),
+            target("jump", "jump.example"),
+            server("docs", "http://127.0.0.1:1/own"),
+            server("own", "http://127.0.0.1:1/own")
+        );
+        let workspace = format!(
+            "targets:\n{}{}mcp:\n{}",
+            target("db", "db.internal"),
+            target("web", "web.internal"),
+            "  docs: {transport: stdio, start_command: [skyhook-workspace-docs]}\n"
+        );
+        let workspace = root_file(&workspace);
+        let given = |config, _: &Path| HarnessConfig {
+            workspace,
+            ..config
+        };
+        let served = served_root_with([], root_file(&own), given).await;
+        let session = bounded(served.harness.new_session(new_id())).await.unwrap();
+        bounded(session.runtime.tools()).await.unwrap();
+        let targets = (session.runtime.router).targets(crate::target::TargetRegistry::list);
+        let hosts = targets.iter().map(|target| {
+            let host = target.remote().map(|remote| remote.host.to_string());
+            (target.name.to_string(), host.unwrap_or_default())
+        });
+        let hosts = Vec::from_iter(hosts);
+        let expected = [
+            ("db", "db.internal"),
+            ("jump", "jump.example"),
+            ("web", "web.internal"),
+        ];
+        let expected = expected.map(|(name, host)| (name.to_owned(), host.to_owned()));
+        assert_eq!(hosts, expected);
+        // The workspace's `docs` starts a command where the root's reached an address.
+        let servers = session.store().observe().snapshot.mcp;
+        let failed = |name: &str| match &servers[name] {
+            skyhook_display::mcp::McpServerStatus::Failed(why) => why.to_string(),
+            status => panic!("{name} failed to start: {status:?}"),
+        };
+        assert_eq!(
+            Vec::from_iter(servers.keys().map(String::as_str)),
+            ["docs", "own"]
+        );
+        assert!(failed("docs").contains("not found"), "{servers:?}");
+        assert!(failed("own").contains("connection refused"), "{servers:?}");
+        shutdown_session(session).await;
     }
 
     /// A target of the system's layer routed through one the root's own file redefines is
@@ -1933,19 +2136,26 @@ pub(crate) mod tests {
             targets: host,
             ..config
         };
-        let served = served_root_with([], file, targets).await;
+        let served = served_root_with([], root_file(file), targets).await;
         let session = bounded(served.harness.new_session(new_id())).await.unwrap();
         let targets = (session.runtime.router).targets(crate::target::TargetRegistry::list);
         let targets = Vec::from_iter(targets.into_iter().map(|target| target.name.to_string()));
         assert_eq!(targets, ["bastion", "kept"]);
+        let warnings = session.store().observe().snapshot.warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("`prod`") && warning.contains("system")),
+            "{warnings:?}"
+        );
         shutdown_session(session).await;
     }
 
     /// A reopened session's configured targets are what its configuration now gives it,
     /// judged as a new session's are: one the configuration no longer defines is gone,
     /// one it now leaves out is left out, and one the session added itself stays unless
-    /// its route passes through one of those. A call naming any of them fails as one naming an
-    /// unknown target does. One defined otherwise is taken at its next revision, one defined
+    /// its route passes through one of those. A displaced route is distinguished from a
+    /// removed target. One defined otherwise is taken at its next revision, one defined
     /// alike stays at its own, and each reads the password the configuration now gives.
     #[tokio::test]
     async fn a_reopened_session_has_the_configured_targets_its_configuration_now_gives() {
@@ -2027,16 +2237,27 @@ pub(crate) mod tests {
             |text: &str| Some(Ok(skyhook_worker::secret::Credential::Literal(text.into())));
         assert_eq!(held("bastion"), (2, literal("new")));
         assert_eq!(held("steady"), (1, literal("second")));
+        let mut granted = CapabilitySet::default();
+        granted.insert(Capability::Targets);
+        let executor = resumed
+            .runtime
+            .executor()
+            .clone()
+            .with_capabilities(granted);
         let failure = async |target: &str| {
-            let executor = resumed.runtime.executor().clone();
             let read = json!({"path": "file", "target": target});
             let failed = executor.execute(resumed.root.clone(), "read", read, None);
             let failed = bounded(failed).await.unwrap_err().diagnostic();
             failed.render(CapabilitySet::default().target_view())
         };
         let unknown = failure("unknown").await;
-        for dropped in ["prod", "gone", "behind"] {
-            assert_eq!(failure(dropped).await, unknown, "{dropped}");
+        assert_eq!(failure("gone").await, unknown);
+        for (target, cause) in [("prod", "system"), ("behind", "origin")] {
+            let failed = failure(target).await;
+            assert!(
+                failed.contains("unavailable") && failed.contains(cause),
+                "{failed}"
+            );
         }
         shutdown_session(resumed).await;
     }

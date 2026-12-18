@@ -8,15 +8,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-schemars.workspace = true
-serde.workspace = true
-serde_bytes.workspace = true
-serde_json.workspace = true
-skyhook-base.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
-
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
 base64.workspace = true
 bytes.workspace = true
 chrono = { workspace = true, features = ["clock"] }
@@ -35,9 +26,15 @@ reqwest.workspace = true
 rmp-serde.workspace = true
 rustls.workspace = true
 rustls-native-certs = "0.8"
+schemars.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
+skyhook-base.workspace = true
 sspi = { version = "0.23.1", default-features = false }
 tempfile.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "net", "process"] }
 tokio-util.workspace = true
 url.workspace = true

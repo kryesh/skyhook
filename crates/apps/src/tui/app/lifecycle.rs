@@ -1,34 +1,34 @@
 use super::events::Work;
 use super::line::{Ask, Offer, TakenBack};
-use super::observation::PreparedObservation;
-use super::queue::{Paused, QueuedInput};
-use super::{App, Phase, Stage};
+use super::observation::ActiveObservation;
+use super::queue::QueuedInput;
+use super::{App, Phase, Stage, Stop};
 use crate::OperationError;
 use crate::tui::composer::Submission;
 use crate::tui::{model, shell};
 use skyhook::display::Viewer;
+use skyhook_base::job::JobId;
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::job::{Ended, JobEnd};
-use skyhook_display::provider::model::ModelRef;
-use skyhook_display::{Entry, Opening, Outcome, Place, Refusal, Scripted, Shutdown};
-use skyhook_worker::job::JobId;
+use skyhook_display::{Begin, FirstMessage, Outcome, Picked, Refusal, Scripted, Shutdown};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
-/// What a new session is created for, and the model and mode it starts with.
+/// What a new session is created for, and what it starts on and in.
 pub(super) enum PendingStart {
     Input(Box<QueuedInput>),
     Script {
         path: PathBuf,
-        model: ModelRef,
+        choice: ModelChoice,
         mode: ModeName,
     },
 }
 impl PendingStart {
-    fn selection(&self) -> (&ModelRef, &ModeName) {
+    fn selection(&self) -> (&ModelChoice, &ModeName) {
         match self {
-            Self::Input(input) => (&input.model, &input.mode),
-            Self::Script { model, mode, .. } => (model, mode),
+            Self::Input(input) => (&input.choice, &input.mode),
+            Self::Script { choice, mode, .. } => (choice, mode),
         }
     }
 }
@@ -38,16 +38,17 @@ pub(super) enum Creation {
     Idle,
     /// For the action that starts once it exists.
     For(PendingStart),
-    /// For what the queue holds once it exists, an interrupt having taken its action
-    /// back.
-    Queue,
+    /// For an action an interrupt stopped meanwhile: the first input its opening carries,
+    /// whose turn is stopped once the session exists, or none, its script dropped.
+    Interrupted(Option<Box<QueuedInput>>),
 }
 impl Creation {
-    /// The action the session was created for, if it stands, the creation over.
+    /// Take the input the opening carried, interrupted or not, or the script not yet run.
     fn end(&mut self) -> Option<PendingStart> {
         match std::mem::replace(self, Self::Idle) {
             Self::For(action) => Some(action),
-            Self::Idle | Self::Queue => None,
+            Self::Interrupted(input) => input.map(PendingStart::Input),
+            Self::Idle => None,
         }
     }
 }
@@ -62,6 +63,8 @@ pub(super) enum Claim {
     Running {
         job: JobId,
     },
+    /// The opening began a turn; until observed, it is still work to interrupt.
+    First,
     /// A continuation the session was asked for.
     Asked,
 }
@@ -78,15 +81,26 @@ impl Claim {
 }
 
 impl App {
-    /// Create the session `action` waits for, from a draft with nothing starting.
+    /// Create the session `action` waits for, from a draft with nothing starting: one
+    /// opened with an input as its first message, whose first turn runs as it opens.
     pub(super) fn begin_session(&mut self, action: PendingStart) {
-        let (model, mode) = action.selection();
-        if !self.catalog().models.contains_key(model) {
-            self.notice(crate::tui::format::unknown_model(model));
-            self.pause(Paused::Stopped);
+        let (choice, mode) = action.selection();
+        let catalog = self.catalog();
+        let unavailable = if !catalog.offers(choice) {
+            Some(crate::tui::format::unknown(choice))
+        } else if !catalog.modes.contains_key(mode) {
+            Some(crate::tui::format::refusal(&Refusal::UnknownMode(
+                mode.clone(),
+            )))
+        } else {
+            None
+        };
+        if let Some(reason) = unavailable {
+            self.notice(reason);
+            self.queue_stopped = true;
             return self.park_action(action);
         }
-        let (model, mode) = (model.clone(), mode.clone());
+        let (choice, mode) = (choice.clone(), mode.clone());
         let scope = match self.scope.as_mut().map(super::scope::ScopePanel::freeze) {
             None => None,
             Some(Ok(reply)) => Some(reply),
@@ -94,7 +108,7 @@ impl App {
                 // Delivery waits for an explicit retry once the field is corrected,
                 // never the first value that happens to parse mid-edit.
                 self.scope_invalid(invalid);
-                self.pause(Paused::Stopped);
+                self.queue_stopped = true;
                 return self.park_action(action);
             }
         };
@@ -105,66 +119,74 @@ impl App {
         else {
             return self.park_action(action);
         };
+        let message = match &action {
+            PendingStart::Input(input) => Some(FirstMessage {
+                text: input.submission.text.clone(),
+                attachments: input.submission.attachments.clone(),
+            }),
+            PendingStart::Script { .. } => None,
+        };
+        // Submission commits to the settings shown, even if the opening is refused.
+        self.choice_picked = true;
+        self.mode_picked = true;
         *creation = Creation::For(action);
         let (tx, sessions) = (self.tx.clone(), self.sessions.clone());
-        let catalog = self.drafts.catalog().catalog.clone();
-        let opening = Opening::New {
-            product: catalog.profile.host.clone(),
-            place: Place::Own,
+        let drafted = self.drafts.catalog();
+        let picked = Picked {
+            choice,
+            mode,
+            approvals: self.approvals(),
+            mcp: drafted.catalog.default_mcp(),
             scope,
-            model,
-            mode: Some(mode),
-            approvals: self.approvals.get(),
-            mcp: catalog.default_mcp(),
-            attendance: skyhook_display::Attendance::Attended,
-            blocked: self.drafts.blocked.clone(),
         };
+        let place = self.drafts.rooting.place(&self.workspace);
+        let blocked = self.drafts.blocked.clone();
+        let attended = skyhook_display::Attendance::Attended;
+        let script = message.is_none();
+        let opening = drafted.opening(attended, place, blocked, picked, message);
         let (asked, drafted) = (self.drafts.asked_again(&self.sessions), tx.clone());
         let open = async move {
-            let opened = PreparedObservation::open(&sessions, opening, None).await;
-            // The configuration changed since the drafts' catalog was asked: they take
-            // what it offers now, ahead of the refusal.
-            if let Err(Refusal::UnknownModel(_) | Refusal::UnknownMode(_)) = &opened {
+            let opened = sessions.open(opening).await;
+            // Refresh the pickers ahead of the refusal, without changing the draft.
+            if let Err(
+                Refusal::UnknownModel(_) | Refusal::UnknownDelegation(_) | Refusal::UnknownMode(_),
+            ) = &opened
+            {
                 drop(drafted.send(Work::Drafted(Box::new(asked.await))));
             }
-            opened
+            let viewer = opened?;
+            // A first message begins the session as it opens. Only a script still
+            // needs the product set up; the draft already holds its scope.
+            if script {
+                viewer.call(Begin { choice: None }).await?;
+            }
+            Ok(viewer)
         };
-        shell::open_in_background(open, move |result| {
+        let rooting = self.drafts.rooting.clone();
+        shell::open_in_background(open, rooting, move |result| {
             let result = result.map(Box::new);
             match tx.send(Work::Started { result }) {
-                Err(mpsc::error::SendError(Work::Started {
-                    result: Ok(prepared),
-                })) => Some(*prepared),
+                Err(mpsc::error::SendError(Work::Started { result: Ok(viewer) })) => Some(*viewer),
                 _ => None,
             }
         });
         self.dirty = true;
     }
-    pub(super) fn session_started(&mut self, prepared: PreparedObservation) {
-        let draft = self.root_agent().clone();
-        let pending = match &mut self.phase {
-            Phase::Draft { creation, .. } => creation.end(),
-            Phase::Open { .. } => None,
+    /// The session owns its first input now. Attach its viewer before any read,
+    /// so a failed read cannot return the input to the draft.
+    pub(super) fn session_started(&mut self, viewer: Viewer) {
+        self.selected = viewer.facts().root.clone();
+        // Until observed, show the approval mode the session opened in.
+        self.snapshot.views.approvals = viewer.facts().catalog.approvals;
+        let opened = Phase::open(ActiveObservation::new(viewer), self.tx.clone());
+        let Phase::Draft {
+            root: draft,
+            approvals,
+            creation,
+        } = std::mem::replace(&mut self.phase, opened)
+        else {
+            unreachable!("only a draft creates a session");
         };
-        // A new session keeps the panel its draft was sent with.
-        let PreparedObservation {
-            active,
-            scope: _,
-            budget,
-            shown:
-                super::observation::Shown {
-                    snapshot,
-                    projection,
-                    window,
-                    ..
-                },
-        } = prepared;
-        self.phase = Phase::open(active, self.tx.clone());
-        self.snapshot = *snapshot;
-        self.projection = *projection;
-        self.window = window.map(|window| *window);
-        self.budget = budget;
-        self.selected = self.root_agent().clone();
         self.views.transfer(&draft, self.selected.clone());
         for status in &mut self.unsaved_status {
             if status.agent == draft {
@@ -173,29 +195,42 @@ impl App {
         }
         self.content_cache = model::ContentCache::default();
         self.render.reset_session();
-        self.refresh();
-        self.sync_prompts();
-        self.show_warnings(&[]);
-        self.load_title();
-        if self.stage == Stage::Stopping {
-            self.finish_shutdown(self.viewer().cloned());
-            return;
+        if let Stage::Stopping(stop) = self.stage {
+            return self.finish_shutdown(stop);
         }
-        // A choice made since the opening was sent holds for the session too, ahead of
-        // its first input on the line.
-        if let Some(mode) = self.approvals.get()
+        // Keep showing the draft's empty history until the first observation brings
+        // the root's page with it, rather than asking for the same page on redraw.
+        let id = super::pages::window_id();
+        self.window = Some(model::Window::empty(
+            self.selected.clone(),
+            self.tab,
+            id,
+            self.budget,
+        ));
+        self.content_dirty = true;
+        self.resubscribe();
+        // A choice made since the opening was sent holds for the session too, from here:
+        // after the first turn its first input began.
+        if let Some(mode) = approvals
             && self.snapshot.views.approvals != Some(mode)
         {
             self.ask(super::line::Ask::Approvals(mode));
         }
-        match pending {
-            Some(PendingStart::Input(input)) => {
-                self.queue.push_front(*input);
-                self.deliver_queue();
+        let interrupted = matches!(creation, Creation::Interrupted(_));
+        match creation {
+            Creation::For(PendingStart::Input(input)) | Creation::Interrupted(Some(input)) => {
+                self.claim_root(Claim::First);
+                self.history.push(input.submission.text);
+                self.history_browse = None;
+                self.remember_selection(&input.choice, &input.mode);
+                if interrupted {
+                    return self.ask(Ask::Interrupt(TakenBack::Start));
+                }
             }
-            Some(PendingStart::Script { path, .. }) => self.start_script(path),
-            None => self.deliver_queue(),
+            Creation::For(PendingStart::Script { path, .. }) => return self.start_script(path),
+            Creation::Interrupted(None) | Creation::Idle => {}
         }
+        self.deliver_queue();
     }
     /// Settle an action that does not start: input returns to the head of the
     /// queue, and a script is dropped.
@@ -209,9 +244,9 @@ impl App {
         self.notice(format!("Script {} was not run", path.display()));
     }
     /// Take back what this app waits to start, which its session has nothing of yet:
-    /// what a session is being created for, or a script the line has not sent. A
-    /// session being created opens to a stopped queue, the input it was created for
-    /// at its head, and a script is dropped.
+    /// a script a session is being created for, or one the line has not sent. A session
+    /// being created opens to a stopped queue, its first input's turn stopped as soon as
+    /// it exists, and a script is dropped.
     pub(super) fn withdraw_start(&mut self) -> TakenBack {
         match &mut self.phase {
             Phase::Draft {
@@ -219,10 +254,15 @@ impl App {
                 ..
             } => return TakenBack::Nothing,
             Phase::Draft { creation, .. } => {
-                let created = std::mem::replace(creation, Creation::Queue);
-                self.pause(Paused::Stopped);
-                if let Creation::For(action) = created {
-                    self.park_action(action);
+                let (input, dropped) = match creation.end() {
+                    Some(PendingStart::Input(input)) => (Some(input), None),
+                    Some(PendingStart::Script { path, .. }) => (None, Some(path)),
+                    None => (None, None),
+                };
+                *creation = Creation::Interrupted(input);
+                self.queue_stopped = true;
+                if let Some(path) = dropped {
+                    self.script_dropped(&path);
                 }
             }
             Phase::Open { claim, .. } => {
@@ -234,64 +274,19 @@ impl App {
         }
         TakenBack::Start
     }
-    /// The drafts' catalog asked again of this app's sessions, as they are configured now.
-    pub fn ask_drafts(
-        &self,
-    ) -> impl Future<Output = Result<skyhook_display::DraftCatalog, Refusal>> + Send + 'static {
-        self.drafts.asked_again(&self.sessions)
-    }
-
-    /// The drafts' catalog `asked` again, which this draft reads.
+    /// The drafts' catalog as it is now, or why a draft is refused, which this draft
+    /// reads.
     pub fn drafted(&mut self, asked: Result<skyhook_display::DraftCatalog, Refusal>) {
         match asked {
             Ok(catalog) => *self.drafts.catalog.borrow_mut() = std::sync::Arc::new(catalog),
             Err(refusal) => return self.notice(crate::tui::format::refusal(&refusal)),
         }
-        self.redrafted();
-    }
-
-    /// The drafts' catalog was asked again: a draft whose model or mode it no longer
-    /// offers, and what the draft queued on them, take its defaults.
-    pub fn redrafted(&mut self) {
-        let drafted = self.drafts.catalog();
-        let catalog = &drafted.catalog;
-        if let Phase::Draft { .. } = self.phase {
-            self.model = drafted.model_of(Some(&self.model)).clone();
-            if !catalog.modes.contains_key(&self.mode) {
-                self.mode = drafted.default_mode.clone();
-            }
-            for row in &mut self.queue {
-                if !catalog.models.contains_key(&row.model) {
-                    row.model.clone_from(&self.model);
-                }
-                if !catalog.modes.contains_key(&row.mode) {
-                    row.mode.clone_from(&self.mode);
-                }
-            }
-        }
         self.dirty = true;
     }
 
     pub(super) fn start_failed(&mut self, error: Refusal) {
-        self.pause(Paused::Stopped);
-        // The drafts' catalog was asked again ahead of a refusal of what it no longer has.
-        let gone = matches!(error, Refusal::UnknownModel(_) | Refusal::UnknownMode(_));
-        let notice = match &error {
-            Refusal::UnknownModel(model) if *model != self.model => {
-                format!(
-                    "model `{model}` is not configured; the draft takes `{}`",
-                    self.model
-                )
-            }
-            Refusal::UnknownMode(mode) if *mode != self.mode => {
-                format!(
-                    "mode `{mode}` is not configured; the draft takes `{}`",
-                    self.mode
-                )
-            }
-            _ => crate::tui::format::refusal(&error),
-        };
-        self.notice(notice);
+        self.queue_stopped = true;
+        self.notice(crate::tui::format::refusal(&error));
         if let Some(panel) = self.scope.as_mut() {
             panel.reopen();
             self.scope_changed();
@@ -300,12 +295,9 @@ impl App {
             && let Some(action) = creation.end()
         {
             self.park_action(action);
-            if gone {
-                self.redrafted();
-            }
         }
-        if self.stage == Stage::Stopping {
-            self.finish_shutdown(None);
+        if let Stage::Stopping(stop) = self.stage {
+            self.finish_shutdown(stop);
         }
     }
     /// Submit the command-line prompt. When an image cannot be read, keep the
@@ -330,8 +322,8 @@ impl App {
         }
         let title = path.display().to_string();
         let Phase::Open { line, claim, .. } = &mut self.phase else {
-            let (model, mode) = (self.model.clone(), self.mode.clone());
-            return self.begin_session(PendingStart::Script { path, model, mode });
+            let (choice, mode) = (self.choice.clone(), self.mode.clone());
+            return self.begin_session(PendingStart::Script { path, choice, mode });
         };
         let script = Offer::new(path);
         let _ = line.send(Ask::Script(script.clone()));
@@ -370,26 +362,20 @@ impl App {
         }
     }
     pub fn shutdown(&mut self) {
-        let viewer = self.viewer().cloned();
-        self.stop(viewer);
+        self.stop(Stop::Shutdown);
     }
-    /// Leave the session as the terminal quits: one this app's opening launched is
-    /// rooted here and stops; one it joined runs on where it is rooted.
     pub fn quit(&mut self) {
-        let launched = self
-            .viewer()
-            .filter(|viewer| viewer.entry() == Entry::Launched);
-        self.stop(launched.cloned());
+        self.stop(Stop::Quit);
     }
-    fn stop(&mut self, stopped: Option<Viewer>) {
-        if self.stage != Stage::Running {
+    fn stop(&mut self, stop: Stop) {
+        if self.stopping() {
             return;
         }
-        self.pause(Paused::Stopped);
-        self.stage = Stage::Stopping;
-        // A creation task owns a handle which must arrive before teardown.
+        self.queue_stopped = true;
+        self.stage = Stage::Stopping(stop);
+        // A creation task owns a viewer which must arrive before teardown.
         if !self.creating() {
-            self.finish_shutdown(stopped);
+            self.finish_shutdown(stop);
         }
         self.dirty = true;
     }
@@ -399,20 +385,14 @@ impl App {
         matches!(
             self.phase,
             Phase::Draft {
-                creation: Creation::For(_) | Creation::Queue,
+                creation: Creation::For(_) | Creation::Interrupted(_),
                 ..
             }
         )
     }
-    /// Whether a script or continuation this app ran owns the root.
+    /// Whether this app has work on the root not accounted for by its observation.
     pub(super) fn owns_root(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Open {
-                claim: Claim::Offered(_) | Claim::Running { .. } | Claim::Asked,
-                ..
-            }
-        )
+        matches!(&self.phase, Phase::Open { claim, .. } if !matches!(claim, Claim::Free))
     }
     /// Hold the root as `claim` says, or release it.
     pub(super) fn claim_root(&mut self, held: Claim) {
@@ -424,7 +404,11 @@ impl App {
     pub fn stopping(&self) -> bool {
         self.stage != Stage::Running
     }
-    pub(super) fn finish_shutdown(&mut self, viewer: Option<Viewer>) {
+    fn finish_shutdown(&mut self, stop: Stop) {
+        let viewer = self
+            .viewer()
+            .filter(|viewer| stop == Stop::Shutdown || crate::stops(viewer, &self.drafts.rooting))
+            .cloned();
         let (tx, agent) = (self.tx.clone(), self.root_agent().clone());
         let flushed = self.flushed();
         tokio::spawn(async move {
@@ -451,14 +435,13 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::super::played::observe_record;
     use super::super::tests::*;
     use super::*;
     use crate::tui::commands::Command;
     use crate::tui::editor::TextField;
     use crate::tui::format;
     use crossterm::event::{KeyCode, KeyModifiers as M};
-    use skyhook_display::session::SessionEvent;
+    use skyhook_display::session::{AgentActivity, SessionEvent, TurnFailure};
     use skyhook_media::Attachment;
     use std::assert_matches;
     use tokio::sync::mpsc;
@@ -487,10 +470,7 @@ mod tests {
         assert!(!modes.any(|mode| mode.capabilities.contains(&Exec)));
         let mut work = capture_work(&mut app);
         app.submit("first".into());
-        let Work::Started { result } = next_lifecycle(&mut work).await else {
-            panic!("the session is created");
-        };
-        app.session_started(*result.unwrap());
+        app.work(next_lifecycle(&mut work).await);
         let viewer = app.viewer().unwrap().clone();
         let agent = viewer.facts().root.clone();
         let grants = bounded(viewer.call(Grants { agent })).await.unwrap();
@@ -505,7 +485,7 @@ mod tests {
 
     /// A draft refused for a model the configuration no longer has, as once it changed
     /// since the drafts' catalog was asked, asks the catalog again ahead of the refusal,
-    /// is told it takes a model the catalog offers, and opens on it as it is retried.
+    /// keeping the draft and its queued input on that model until another is chosen.
     #[tokio::test]
     async fn a_draft_refused_a_gone_model_asks_its_catalog_again() {
         let (_root, mut app) = draft_fixture().await;
@@ -514,34 +494,15 @@ mod tests {
         app.sessions = super::tests::sessions_of(&skyhook, &app.workspace, &changed).await;
         let mut rx = capture_work(&mut app);
         app.submit("first".into());
-        let mut drafted = Vec::new();
-        let refused = bounded(async {
-            loop {
-                match rx.recv().await.unwrap() {
-                    work @ Work::Started { .. } => return work,
-                    work @ Work::Drafted(_) => drafted.push(work),
-                    _ => {}
-                }
-            }
-        });
-        let refused = refused.await;
-        assert_eq!(drafted.len(), 1);
-        drafted.into_iter().for_each(|work| app.work(work));
-        assert!(matches!(refused, Work::Started { result: Err(_), .. }));
-        app.work(refused);
+        worked(&mut app, &mut rx, |app| !app.creating()).await;
+        assert!(app.viewer().is_none());
         let other: skyhook_display::provider::model::ModelRef = "test/other".parse().unwrap();
-        assert!(app.catalog().models.keys().eq([&other]));
-        assert_eq!(app.model, other);
-        let shown = "model `test/first` is not configured; the draft takes `test/other`";
-        let notices = app.unsaved_status.iter().map(|status| &status.message);
-        assert!(
-            notices.clone().any(|notice| notice == shown),
-            "{:?}",
-            Vec::from_iter(notices)
-        );
+        assert!(app.catalog().offered_models().eq([&other]));
+        assert_eq!(app.choice.to_string(), "test/first");
+        assert_eq!(app.queue[0].choice, app.choice);
+        app.choose_model(other.into());
         app.command(crate::tui::commands::Command::Retry);
-        let opened = started(&mut rx).await;
-        app.session_started(opened);
+        app.work(next_lifecycle(&mut rx).await);
         shut_down(&app).await;
     }
 
@@ -554,22 +515,6 @@ mod tests {
         assert!(app.editor.attachments().is_empty());
         assert!(app.history.is_empty() && app.queue.is_empty());
         assert!(!app.creating() && app.viewer().is_none());
-    }
-
-    async fn started(rx: &mut mpsc::UnboundedReceiver<Work>) -> PreparedObservation {
-        let Work::Started {
-            result: Ok(prepared),
-        } = next_lifecycle(rx).await
-        else {
-            panic!("session creation should succeed");
-        };
-        *prepared
-    }
-
-    async fn fail_creation(app: &mut App, rx: &mut mpsc::UnboundedReceiver<Work>) {
-        let work = next_lifecycle(rx).await;
-        assert!(matches!(work, Work::Started { result: Err(_), .. }));
-        app.work(work);
     }
 
     /// Model proofs cannot be invalidated after selection, so fail creation at
@@ -585,20 +530,26 @@ mod tests {
         rows.map(|row| {
             (
                 &*row.submission.text,
-                row.model.to_string(),
+                row.choice.to_string(),
                 &row.submission.attachments[..],
             )
         })
         .collect()
     }
 
+    /// The first input opens the session as its first message, once, and what is queued
+    /// behind it is sent once the session exists, on its own model: a row the session
+    /// cannot take waits here, and the draft being written stays.
     #[tokio::test]
     async fn first_submit_creates_once_and_preserves_queue_models_and_draft() {
         let (_root, mut app) = draft_fixture().await;
         let mut rx = capture_work(&mut app);
         app.submit("first input".into());
         assert!(app.creating() && app.viewer().is_none());
-        app.model = "test/second".parse().unwrap();
+        app.choice = "test/second"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
         let attachments = vec![png_attachment("queued.png").await];
         app.submit(Submission {
             text: "second input".into(),
@@ -606,43 +557,20 @@ mod tests {
         });
         app.editor.set("still composing".into());
         app.editor.insert_paste("unsent attachment".into());
-        let prepared = started(&mut rx).await;
+        app.work(next_lifecycle(&mut rx).await);
         assert_eq!(
             std::fs::read_dir(sessions_directory(&app)).unwrap().count(),
             1
         );
-        app.session_started(prepared);
-        // The session cannot take the second row's model, so it refuses the batch,
-        // which stays queued whole.
-        bounded(async {
-            while app.paused.is_none() {
-                let work = recv(&mut rx).await;
-                app.work(work);
-            }
-        })
-        .await;
+        assert_eq!(app.history, ["first input"]);
+        let records = journal(app.viewer().unwrap()).await;
+        assert_eq!(count(&records, committed(user)), 1);
+        // The session has no model `test/second`: the row waits here.
+        worked(&mut app, &mut rx, |app| app.queue_stopped).await;
         assert!(!app.creating());
         let image = [png_attachment("queued.png").await];
-        assert_eq!(
-            queued(&app),
-            [
-                ("first input", "test/first".to_owned(), &[][..]),
-                ("second input", "test/second".to_owned(), &image[..])
-            ]
-        );
-        app.remove_queued(crate::tui::app::QueuedInputId::Unsent(app.queue[1].id));
-        app.command(Command::Resume);
-        app.tick();
-        assert!(app.busy());
-        bounded(async {
-            while app.history.is_empty() {
-                let work = recv(&mut rx).await;
-                app.work(work);
-            }
-        })
-        .await;
-        assert_eq!(app.history, ["first input"]);
-        assert_eq!(app.model, "test/second".parse().unwrap());
+        let waiting = [("second input", "test/second".to_owned(), &image[..])];
+        assert_eq!(queued(&app), waiting);
         assert_eq!(
             app.editor.expanded_text(),
             "still composingunsent attachment"
@@ -657,22 +585,25 @@ mod tests {
         let (_root, mut app) = draft_fixture().await;
         let mut rx = capture_work(&mut app);
         block_sessions(&app);
-        let attachments = vec![png_attachment("first.png").await];
+        app.submit("first".into());
+        app.choice = "test/second"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
+        let attachments = vec![png_attachment("second.png").await];
         app.submit(Submission {
-            text: "first".into(),
+            text: "second".into(),
             attachments,
         });
-        app.model = "test/second".parse().unwrap();
-        app.submit("second".into());
         app.editor.set("new draft".into());
-        fail_creation(&mut app, &mut rx).await;
-        assert!(!app.busy() && app.paused.is_some() && app.viewer().is_none());
-        let image = [png_attachment("first.png").await];
+        app.work(next_lifecycle(&mut rx).await);
+        assert!(!app.busy() && app.queue_stopped && app.viewer().is_none());
+        let image = [png_attachment("second.png").await];
         assert_eq!(
             queued(&app),
             [
-                ("first", "test/first".to_owned(), &image[..]),
-                ("second", "test/second".to_owned(), &[])
+                ("first", "test/first".to_owned(), &[][..]),
+                ("second", "test/second".to_owned(), &image[..])
             ]
         );
         assert_eq!(app.editor.text(), "new draft");
@@ -682,40 +613,84 @@ mod tests {
         assert!(app.creating());
         app.tick();
         assert_eq!(app.queue.len(), 1);
-        let prepared = started(&mut rx).await;
         app.shutdown();
-        app.session_started(prepared);
-        app.work(next_lifecycle(&mut rx).await);
-        assert_eq!(app.stage, Stage::Stopped);
+        worked(&mut app, &mut rx, |app| app.stage == Stage::Stopped).await;
+        assert!(app.viewer().is_some());
         assert!(!app.sending(), "shutdown must suppress the pending prompt");
     }
 
-    /// An interrupt while the first session is created takes its prompt back: the
-    /// session opens with the prompt at the head of a stopped queue, which a resume
-    /// sends.
+    /// Every interrupt holds the queue, even one resumed since the last. Only the
+    /// first input opens the session and is stopped there, not returned to the draft.
     #[tokio::test]
-    async fn an_interrupt_during_creation_holds_the_first_prompt() {
+    async fn an_interrupt_during_creation_stops_the_first_turn() {
+        for resumed in [false, true] {
+            let (_root, mut app) = draft_fixture().await;
+            let (_model, _kept) = play(
+                &mut app,
+                crate::tests::CONFIG,
+                None,
+                std::sync::Arc::new(()),
+            )
+            .await;
+            let mut rx = capture_work(&mut app);
+            app.submit("first input".into());
+            key(&mut app, KeyCode::Esc, M::NONE);
+            if resumed {
+                app.editor.set("second".into());
+                key(&mut app, KeyCode::Enter, M::NONE);
+                assert!(!app.queue_stopped);
+                key(&mut app, KeyCode::Esc, M::NONE);
+            }
+            assert!(app.creating());
+            app.work(next_lifecycle(&mut rx).await);
+            reobserved(&mut app, &mut rx).await;
+            observe_until(&mut app, |app| {
+                let activity = app.snapshot.activity.get(app.root_agent());
+                activity.is_some_and(|activity| {
+                    activity.state == AgentActivity::Stopped(TurnFailure::Interrupted)
+                })
+            })
+            .await;
+            app.tick();
+            assert!(app.queue_stopped);
+            let waiting = app.queue.iter().map(|row| row.submission.text.as_str());
+            assert!(waiting.eq(resumed.then_some("second")));
+            assert_eq!(app.history, ["first input"]);
+            shut_down(&app).await;
+        }
+    }
+
+    /// An opening its first input's message is refused for leaves no session, and the
+    /// input waits here, its attachment with it, for `/retry`, with why.
+    #[tokio::test]
+    async fn a_refused_opening_leaves_no_session_and_keeps_the_input() {
         let (_root, mut app) = draft_fixture().await;
         let mut rx = capture_work(&mut app);
-        app.submit("first input".into());
-        key(&mut app, KeyCode::Esc, M::NONE);
-        assert!(app.creating());
-        let prepared = started(&mut rx).await;
-        app.session_started(prepared);
-        app.tick();
-        assert!(!app.busy() && app.paused == Some(Paused::Stopped));
-        let held = [("first input", "test/first".to_owned(), &[][..])];
-        assert_eq!(queued(&app), held);
-        key(&mut app, KeyCode::Enter, M::NONE);
-        bounded(async {
-            while app.history.is_empty() {
-                let work = recv(&mut rx).await;
-                app.work(work);
-            }
-        })
-        .await;
-        assert_eq!(app.history, ["first input"]);
-        shut_down(&app).await;
+        let attachments = vec![png_attachment("look.png").await];
+        app.submit(Submission {
+            text: "look".into(),
+            attachments,
+        });
+        // Even a stop in the meantime waits for the opening's verdict.
+        app.shutdown();
+        worked(&mut app, &mut rx, |app| app.stage == Stage::Stopped).await;
+        assert!(!app.creating() && app.viewer().is_none());
+        assert!(app.queue_stopped);
+        let image = [png_attachment("look.png").await];
+        assert_eq!(
+            queued(&app),
+            [("look", "test/first".to_owned(), &image[..])]
+        );
+        let sessions = sessions_directory(&app);
+        let kept = std::fs::read_dir(&sessions).map_or(0, |kept| kept.count());
+        assert_eq!(kept, 0);
+        let notices = unsaved(&app, app.root_agent());
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.ends_with("does not support image inputs")),
+            "{notices:?}"
+        );
     }
 
     /// Once a Ctrl+C has taken back what a draft's session is being created for, the
@@ -726,7 +701,7 @@ mod tests {
         let _rx = capture_work(&mut app);
         app.submit("first input".into());
         key(&mut app, KeyCode::Char('c'), M::CONTROL);
-        assert_eq!(app.paused, Some(Paused::Stopped));
+        assert!(app.queue_stopped);
         key(&mut app, KeyCode::Char('c'), M::CONTROL);
         assert!(app.menu.is_some() || app.host.is_some());
     }
@@ -749,9 +724,8 @@ mod tests {
         assert!(app.creating() && app.stage == Stage::Running);
         let dropped = format!("Script {} was not run", path.display());
         assert_eq!(unsaved(&app, app.root_agent()), [dropped]);
-        let prepared = started(&mut rx).await;
-        app.session_started(prepared);
-        assert!(!app.busy());
+        app.work(next_lifecycle(&mut rx).await);
+        assert!(app.viewer().is_some() && !app.busy());
         shut_down(&app).await;
     }
 
@@ -815,7 +789,7 @@ mod tests {
         app.work(Work::Interrupted { count: stopped });
         worked(&mut app, &mut rx, |app| !app.owns_root()).await;
         assert_eq!(ended(&app, job).await, JobEnd::Cancelled);
-        assert_eq!(app.paused, None);
+        assert!(!app.queue_stopped);
         let noted = |event: &SessionEvent| matches!(event, SessionEvent::Status { message } if message == "Interrupted");
         observe_record(&mut app, noted).await;
         shut_down(&app).await;
@@ -833,7 +807,7 @@ mod tests {
         let job = started_script(&mut app, &mut rx).await;
         worked(&mut app, &mut rx, |app| !app.owns_root()).await;
         assert_eq!(ended(&app, job).await, JobEnd::Failed);
-        assert_eq!(app.paused, Some(Paused::Stopped));
+        assert!(app.queue_stopped);
         let outcome = app.viewer().unwrap().call(Outcome { job }).await.unwrap();
         let why = OperationError::Script(Box::new(outcome)).to_string();
         assert!(why.contains("failed at line 1"), "{why}");
@@ -846,7 +820,7 @@ mod tests {
     /// as its reopen reads it: the root is released, and Ctrl+C asks to exit.
     #[tokio::test]
     async fn a_failed_journal_under_a_script_releases_the_root() {
-        use super::super::played::{fail_journal, played_fixture};
+        use super::super::tests::{fail_journal, played_fixture};
         let (root, mut app, _model, session) = played_fixture().await;
         let mut rx = capture_work(&mut app);
         let sleeping = root.path().join("sleeping.js");
@@ -867,87 +841,78 @@ mod tests {
         let (_root, mut app) = fixture().await;
         let mut rx = capture_work(&mut app);
         let job = JobId::new(999_999).unwrap();
-        let viewer = app.viewer().unwrap().clone();
         if let Phase::Open { claim, .. } = &mut app.phase {
             *claim = Claim::Offered(Offer::new("x.js".into()));
         }
         app.script_started(Scripted { job });
-        assert!(viewer.call(Outcome { job }).await.is_err());
-        for _ in 0..50 {
-            tokio::task::yield_now().await;
-        }
-        while let Ok(work) = rx.try_recv() {
-            app.work(work);
-        }
+        // Redirect new work: once the pending call returns, its sender goes too.
+        let _new = capture_work(&mut app);
+        bounded(async {
+            while let Some(work) = rx.recv().await {
+                app.work(work);
+            }
+        })
+        .await;
         assert!(app.owns_root() && app.busy());
-        shut_down(&app).await;
-    }
-
-    /// Apply the work `app` is sent until `done`.
-    async fn worked(
-        app: &mut App,
-        rx: &mut mpsc::UnboundedReceiver<Work>,
-        done: impl Fn(&App) -> bool,
-    ) {
-        while !done(app) {
-            let work = recv(rx).await;
-            app.work(work);
-        }
-    }
-
-    /// An interrupt while a session is created stops what waits here from being
-    /// sent once it opens, whatever an earlier interrupt took back and a resume let
-    /// go again since.
-    #[tokio::test]
-    async fn an_interrupt_during_creation_holds_what_was_resumed_since_the_last() {
-        let (_root, mut app) = draft_fixture().await;
-        let mut rx = capture_work(&mut app);
-        app.submit("first".into());
-        key(&mut app, KeyCode::Esc, M::NONE);
-        app.editor.set("second".into());
-        key(&mut app, KeyCode::Enter, M::NONE);
-        assert_eq!(app.paused, None);
-        key(&mut app, KeyCode::Esc, M::NONE);
-        let prepared = started(&mut rx).await;
-        app.session_started(prepared);
-        app.tick();
-        assert!(!app.busy() && app.paused == Some(Paused::Stopped));
-        let held = ["first", "second"].map(|text| (text, "test/first".to_owned(), &[][..]));
-        assert_eq!(queued(&app), held);
         shut_down(&app).await;
     }
 
     #[tokio::test]
     async fn an_unconfigured_model_keeps_the_input_queued_and_pauses() {
         let (_root, mut app) = draft_fixture().await;
-        app.model = "test/removed".parse().unwrap();
+        app.choice = "test/removed"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
         app.submit("input".into());
         assert_eq!(
             unsaved(&app, app.root_agent()),
             ["model `test/removed` is not configured; choose another with /model"]
         );
-        assert!(app.paused.is_some() && !app.creating());
+        assert!(app.queue_stopped && !app.creating());
         assert_eq!(app.queue.len(), 1);
     }
 
+    /// The stop requested before the viewer arrives still decides its fate. Quitting
+    /// leaves a session on a machine running; an explicit close always stops it.
     #[tokio::test]
-    async fn shutdown_waits_for_failed_creation() {
-        let (_root, mut app) = draft_fixture().await;
-        let mut rx = capture_work(&mut app);
-        block_sessions(&app);
-        app.submit("unsent".into());
-        app.shutdown();
-        assert_ne!(app.stage, Stage::Stopped);
-        fail_creation(&mut app, &mut rx).await;
-        app.work(next_lifecycle(&mut rx).await);
-        assert!(app.stage == Stage::Stopped && sessions_directory(&app).is_file());
+    async fn stopping_during_creation_honours_quit_and_shutdown() {
+        use crate::tether::Rooting;
+        use skyhook_display::{Closure, MachineId, Title};
+        for stop in [Stop::Quit, Stop::Shutdown] {
+            for attached in [false, true] {
+                let (_root, mut app) = draft_fixture().await;
+                let mut rx = capture_work(&mut app);
+                app.submit("first".into());
+                // A local viewer stands in for one launched on the machine.
+                if attached {
+                    std::rc::Rc::get_mut(&mut app.drafts).unwrap().rooting = Rooting::Machine {
+                        machine: MachineId(1),
+                        name: "bench".parse().unwrap(),
+                    };
+                }
+                match stop {
+                    Stop::Quit => app.quit(),
+                    Stop::Shutdown => app.shutdown(),
+                }
+                worked(&mut app, &mut rx, |app| app.stage == Stage::Stopped).await;
+                let viewer = app.viewer().unwrap();
+                let title = bounded(viewer.call(Title)).await;
+                if attached && stop == Stop::Quit {
+                    title.unwrap();
+                    shut_down(&app).await;
+                } else {
+                    assert_eq!(title.err(), Some(Refusal::Closed(Closure::Stopped)));
+                }
+            }
+        }
     }
 
     /// A failed journal stops the session as a crash would: its queued rows go,
     /// its conversation shows why once, and it stays open until it is closed.
     #[tokio::test]
     async fn a_failed_journal_stops_the_session_and_shows_why_in_its_conversation() {
-        use super::super::played::{fail_journal, observe_until, played_fixture};
+        use super::super::tests::{fail_journal, observe_to_end, observe_until, played_fixture};
         let (_root, mut app, mut model, session) = played_fixture().await;
         let mut rx = capture_work(&mut app);
         app.submit("first".into());
@@ -955,21 +920,24 @@ mod tests {
         app.submit("queued".into());
         let queued = |app: &App| app.root_rows().iter().any(|row| row.text == "queued");
         observe_until(&mut app, queued).await;
+        app.queue_stopped = true;
+        app.submit("unsent".into());
         fail_journal(&app, &session).await;
-        observe_until(&mut app, |app| app.snapshot.phase.failure().is_some()).await;
+        observe_to_end(&mut app, &mut rx).await;
+        assert!(app.snapshot.phase.failure().is_some());
         app.flushed().await;
         while let Ok(work) = rx.try_recv() {
             app.work(work);
         }
         assert!(app.stage != Stage::Stopped, "stopped");
-        assert!(app.root_rows().is_empty() && app.queue.is_empty());
+        assert!(app.root_rows().is_empty());
+        assert_eq!(app.queue[0].submission.text, "unsent");
         app.rebuild_content();
         let shown = (app.entries().iter())
             .filter(|entry| entry.text().contains("could not write the session journal"));
         assert_eq!(shown.count(), 1);
         app.command(Command::Close);
-        app.work(next_lifecycle(&mut rx).await);
-        assert_eq!(app.stage, Stage::Stopped);
+        worked(&mut app, &mut rx, |app| app.stage == Stage::Stopped).await;
     }
 
     /// What a failed journal cut short reads as stopped: a job's card on the Jobs tab
@@ -978,8 +946,8 @@ mod tests {
     /// as interrupted, out of the live tree.
     #[tokio::test]
     async fn a_failed_journal_stops_the_calls_it_cut_short() {
-        use super::super::played::{
-            answered, ask, call, children, count, fail_journal, observe_until, played_fixture,
+        use super::super::tests::{
+            answered, ask, call, children, count, fail_journal, observe_to_end, played_fixture,
         };
         use crate::tui::model::AgentDisplayState;
         use serde_json::json;
@@ -1012,23 +980,25 @@ mod tests {
             })
         };
         // Folded as the host folds, so only what the update changed rebuilds.
-        observe_until(&mut app, |app| {
-            matches!(shown(app), Some(format::Timing::Since(_)))
-                && count(&app.journal, answered) == 1
+        observe_seen_until(&mut app, |app, seen| {
+            matches!(shown(app), Some(format::Timing::Since(_))) && count(seen, answered) == 1
         })
         .await;
         assert!(app.projection.has_active_children());
+        let child = children(&seen(&app).await).remove(0);
+        let mut rx = capture_work(&mut app);
         fail_journal(&app, &session).await;
-        observe_until(&mut app, |app| app.snapshot.phase.failure().is_some()).await;
+        observe_to_end(&mut app, &mut rx).await;
+        assert!(app.snapshot.phase.failure().is_some());
+        super::super::tests::settled(&mut app).await;
         assert_matches!(shown(&app), Some(format::Timing::Took { .. }));
         app.set_tab(model::Tab::Requests);
         super::super::tests::settled(&mut app).await;
         assert_matches!(shown(&app), Some(format::Timing::Took { .. }));
-        let child = children(&app.journal).remove(0);
         let mut agents = app.projection.agents.iter();
         let child = agents.find(|info| info.id == child).unwrap();
         let interrupted = AgentDisplayState::Job(JobState::Interrupted);
-        assert_eq!(app.projection.status(child, &app.snapshot), interrupted);
+        assert_eq!(app.agent_status(child), interrupted);
         assert!(!app.projection.has_active_children());
     }
 }

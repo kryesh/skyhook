@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Map, Number, Value};
 
 use super::{AdminRole, Error, OidcSettings, fetch::Discovered};
-use crate::account::{AccountName, Claimed, Identity, Nickname, Role};
+use crate::account::{Claimed, Identity, Nickname, Role};
 
 /// How far the provider's clock may be from the server's.
 const LEEWAY: u64 = 60;
@@ -223,8 +223,9 @@ impl Verified {
     pub(super) fn account(self, admin: Option<&AdminRole>) -> (Identity, Claimed) {
         let Self { claims, all } = self;
         let email = claims.email.filter(|_| claims.email_verified.is_some());
-        let name = (email.as_deref().and_then(AccountName::claimed))
-            .or_else(|| (claims.preferred_username.as_deref()).and_then(AccountName::claimed));
+        let name = (email.as_deref().and_then(crate::account::claimed_name)).or_else(|| {
+            (claims.preferred_username.as_deref()).and_then(crate::account::claimed_name)
+        });
         let nickname = (claims.nickname.as_deref().and_then(Nickname::reported))
             .or_else(|| claims.name.as_deref().and_then(Nickname::reported));
         let role = admin.map(|admin| match admin.holds(&all) {

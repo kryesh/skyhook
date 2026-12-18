@@ -1,0 +1,6 @@
+/* DaemonDownload */
+.daemon-download {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 7px;
+  font-family: var(--sk-font-body); font-size: var(--sk-text-body); line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.daemon-download-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 7px; }

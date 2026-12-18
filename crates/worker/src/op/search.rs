@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::TargetPath;
+use skyhook_base::path::TargetPath;
 
 /// Search the files under a resolved `root`, naming them relative to `workspace`.
 #[derive(Debug, Deserialize, Serialize)]
@@ -70,6 +70,8 @@ pub enum SkipReason {
     Unopened,
     /// Reading stopped partway, including at a line beyond the memory guard
     Unread,
+    /// File excluded as binary
+    Binary,
 }
 
 /// List the files under a resolved directory `root` matching `pattern`, relative

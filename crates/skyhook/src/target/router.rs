@@ -2,19 +2,22 @@ use crate::job::CancellationToken;
 use crate::tool::authorization::AuthorizationError;
 use crate::tool::target_tools::ExecutionTarget;
 use crate::{
-    remote::{ConnectedRoot, PreparedConnection, RemoteError, RemoteManager},
+    remote::{Caller, ConnectedRoot, PreparedConnection, RemoteError, RemoteManager},
     session::{Command, CoreState, Plan, SessionError, SessionStore},
     tool::{
         ToolError,
         authorization::{AuthorizationCoordinator, AuthorizationSubject},
     },
 };
+use skyhook_base::failure::{Effects, Operation, Subject};
+use skyhook_display::identity::AgentId;
 use skyhook_display::session::SessionEvent;
 use skyhook_tools::diagnostic::{FailureSite, PartialContext};
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
 
 use crate::target::TargetError;
-use crate::target::{ConfiguredPasswords, ConfiguredTargets, Reach, Route, TargetDefinition};
+use crate::target::{
+    ConfiguredPasswords, ConfiguredTargets, Reach, Reader, Route, TargetDefinition,
+};
 use skyhook_config::target::TargetName;
 use skyhook_worker::{
     local::Local,
@@ -39,6 +42,7 @@ pub(crate) struct TargetRouter {
 /// the machine its host's connector reaches.
 #[derive(Clone)]
 pub(crate) enum RootMachine {
+    /// The root in this process.
     Here(skyhook_root::Root),
     Connected(ConnectedRoot),
 }
@@ -51,16 +55,18 @@ impl RootMachine {
         }
     }
 
-    /// Start `operation`, which only a root serves, on the root. Each operation
-    /// reaches the root anew, so one whose connection failed runs over the next, and
-    /// only dropping it stops its wait for a connection.
+    /// Start `operation`, which only a root serves, on the root, for `caller`. Each
+    /// operation reaches the root anew, so one whose connection failed runs over the
+    /// next; one for the session that waits for an offline root stops waiting only once it
+    /// is dropped.
     pub(crate) async fn run<O: skyhook_root::Wire>(
         &self,
         operation: O,
+        caller: Caller,
     ) -> Result<Running<O, RemoteError>, RemoteError> {
         match self {
             Self::Here(root) => Ok(root.run(operation).widen()),
-            Self::Connected(root) => root.run(operation, &CancellationToken::new()).await,
+            Self::Connected(root) => root.run(operation, &CancellationToken::new(), caller).await,
         }
     }
 }
@@ -81,14 +87,18 @@ pub(crate) enum Machine {
 
 impl Machine {
     /// The machine, reached: a root over a connection is connected as a call on it
-    /// would connect it, unless `cancellation` stops the wait.
+    /// would connect it, for `caller`, waiting for it while it is offline as `caller` says, unless
+    /// `cancellation` stops the wait.
     pub(crate) async fn reached(
         &self,
         cancellation: &CancellationToken,
+        caller: Caller,
     ) -> Result<ExecutionTarget, RemoteError> {
         Ok(match self {
             Self::Here(local) => ExecutionTarget::Local(local.clone()),
-            Self::Root(root) => ExecutionTarget::Remote(root.connection(cancellation).await?),
+            Self::Root(root) => {
+                ExecutionTarget::Remote(root.connection(cancellation, caller).await?)
+            }
         })
     }
 
@@ -96,7 +106,8 @@ impl Machine {
         &self,
         cancellation: &CancellationToken,
     ) -> Result<Facts, RemoteError> {
-        Ok(self.reached(cancellation).await?.facts())
+        let reached = self.reached(cancellation, Caller::Session).await?;
+        Ok(reached.facts())
     }
 
     /// What the machine is known to report without reaching it: a root over a
@@ -122,7 +133,9 @@ impl Target for Machine {
     type Unreachable = RemoteError;
 
     async fn run<O: Wire>(&self, operation: O) -> Result<Running<O, RemoteError>, RemoteError> {
-        let reached = self.reached(&CancellationToken::new()).await?;
+        let reached = self
+            .reached(&CancellationToken::new(), Caller::Session)
+            .await?;
         reached.run(operation).await
     }
 }
@@ -169,8 +182,16 @@ impl TargetRouter {
         &self.root
     }
 
-    pub(crate) fn root_files(&self) -> crate::tool::RootFiles {
-        crate::tool::RootFiles::new(self.root.clone())
+    /// How a viewer reaches what the root holds of its jobs' output.
+    pub(crate) fn viewer_reach(&self) -> crate::job::output::ViewerReach {
+        crate::job::output::ViewerReach::new(self.root.clone())
+    }
+
+    /// The root's files, handed for `agent`.
+    pub(crate) fn root_files(&self, agent: &AgentId) -> crate::tool::RootFiles {
+        let (root, store) = (self.root.clone(), self.store.clone());
+        let policy = self.authorization.policy().clone();
+        crate::tool::RootFiles::new(root, store, agent.clone(), policy)
     }
 
     /// The coordinator whose grants and decisions this router's redefinitions revoke.
@@ -183,36 +204,49 @@ impl TargetRouter {
     pub(crate) async fn agent_environment(
         &self,
     ) -> Result<skyhook_worker::origin::ProcessEnvironment, RemoteError> {
-        let asked = self.root.run(skyhook_root::Agent).await?;
+        let asked = self.root.run(skyhook_root::Agent, Caller::Session).await?;
         let root = skyhook_config::target::TargetRef::Root;
         (asked.end().await?).map_err(|error| crate::remote::Unnamed::from(error).reaching(&root))
     }
 
+    /// What the session's root keeps of the configuration files it reads.
+    pub(crate) async fn root_file(&self) -> Result<skyhook_config::file::RootFile, RemoteError> {
+        let Ok(file) = self
+            .root
+            .run(skyhook_root::RootFile, Caller::Session)
+            .await?
+            .end()
+            .await?;
+        Ok(file)
+    }
+
     /// What configures the session's targets: the machines its host links, `host`, its
-    /// host's configured targets, over them, and those of the configuration file its root
-    /// was given over both, handed over by the root, each later one replacing a target of
-    /// its name whole. A target that is [rerouted](super::registry::rerouted) or refused
-    /// beside the others is no part of the session, nor is one whose route passes through
-    /// one that is not: the machine the session is rooted on is judged among them as the
-    /// machine it is, and only then left out, with the name it is the root by, unless a
-    /// target of its name stands in its place. The session's configured passwords are
-    /// read from what this answers.
+    /// host's configured targets, over them, and `files`, the targets of its root's own
+    /// configuration file and of its workspace's, over both in that order, each later one
+    /// replacing a target of its name whole, each of `host` beside what may read its
+    /// password. Judge routes with the journal's origin bindings and leave out targets
+    /// whose passwords those origins cannot read, with everything routed through them.
+    /// The root machine participates in this judgment but is not a second target.
     pub(crate) async fn configure(
         &self,
-        host: Vec<TargetDefinition>,
-    ) -> Result<(Vec<TargetDefinition>, Option<TargetName>), RemoteError> {
-        let Ok(file) = self.root.run(skyhook_root::Targets).await?.end().await?;
+        host: Vec<(TargetDefinition, Reader)>,
+        files: [skyhook_config::target::FileTargets; 2],
+    ) -> Result<super::Configuration, RemoteError> {
         let machines = self.remote.machines().await?;
-        let linked = machines.targets.into_iter().chain(machines.root.clone());
-        let targets = ConfiguredTargets::of(linked.collect()).overlaid(host);
-        let targets = targets.overlaid(file.into_iter().collect());
-        let left_out = super::judged(targets.definitions(), Vec::new());
-        let targets = targets.without(&left_out);
-        self.passwords.read(&targets);
-        let mut definitions = targets.definitions();
         let root = machines.root;
-        definitions.retain(|target| Some(target) != root.as_ref());
-        Ok((definitions, root.map(|root| root.name)))
+        let files = files
+            .into_iter()
+            .flatten()
+            .map(|target| (target, Reader::Origin));
+        let targets = ConfiguredTargets::of(machines.targets)
+            .overlaid(host)
+            .overlaid(files);
+        let (targets, excluded) = self.targets(|registry| targets.readable(registry, root));
+        Ok(super::Configuration {
+            entries: self.passwords.read(targets, root),
+            excluded,
+            root,
+        })
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -242,9 +276,8 @@ impl TargetRouter {
                 return Err(Unsaved(error));
             }
             let defined = [destination.clone()];
-            let targets = super::pins(&defined);
             let upserted = SessionEvent::TargetsUpserted {
-                targets: targets.clone(),
+                targets: super::pins(&defined),
             };
             let plan = Plan::new(vec![(agent, upserted)], move |state, _| {
                 state.defer(move || router.retire());
@@ -282,26 +315,25 @@ impl TargetRouter {
     pub async fn prepare(
         &self,
         reach: Reach,
-        workspace: Vec<skyhook_worker::op::TargetPath>,
+        workspace: Vec<skyhook_base::path::TargetPath>,
         subject: &AuthorizationSubject,
     ) -> Result<PreparedConnection, RemoteError> {
         let redefined = || RemoteError::from(AuthorizationError::TargetRedefined);
         // A route that no longer resolves changed too; planning again reports why.
-        let current = || match &reach {
-            Reach::Root(_) => Ok(()),
-            Reach::Route(route) => (self.targets(|targets| targets.stands(&route.identity())))
+        let current = |revisions: &[(TargetName, u64)]| {
+            (revisions.is_empty() || self.targets(|targets| targets.stands(revisions)))
                 .then_some(())
-                .ok_or_else(redefined),
+                .ok_or_else(redefined)
         };
         let connecting = (self.remote).connection(
-            reach.clone(),
+            reach,
             workspace,
             subject.job,
             &subject.cancellation,
             &current,
         );
         let prepared = connecting.await?;
-        match current() {
+        match current(prepared.admitted()) {
             // Admitted: later redefinition does not revoke this snapshot.
             Ok(()) if self.remote.is_current(&prepared) => Ok(prepared),
             refused => {
@@ -323,93 +355,6 @@ fn registration_error(error: ToolError, operation: Operation, effects: Effects) 
 }
 
 #[cfg(test)]
-impl TargetRouter {
-    /// A router over the targets of `jobs`' session, approving with `policy`, whose
-    /// connections use the default factory and whose root is in `workspace`, spilling
-    /// where the session does.
-    pub(crate) fn over(
-        jobs: &crate::job::JobManager,
-        workspace: &std::path::Path,
-        policy: std::sync::Arc<dyn crate::tool::policy::Policy>,
-    ) -> Self {
-        let store = jobs.store().clone();
-        let root = Local::new(workspace.into()).spilling_in(jobs.spill().root.clone());
-        let (catalog, passwords, shutdown) = Default::default();
-        let agents = root.authentication().clone();
-        let remote = RemoteManager::new(catalog, passwords, shutdown, agents, None, jobs.clone());
-        let authorization = AuthorizationCoordinator::new(policy, store.clone());
-        Self::new(
-            store,
-            remote,
-            authorization,
-            Default::default(),
-            root.into(),
-        )
-    }
-
-    /// [`over`](Self::over), whose root `connector` reaches.
-    pub(crate) fn connected(
-        jobs: &crate::job::JobManager,
-        connector: std::sync::Arc<dyn crate::remote::RootConnector>,
-        policy: std::sync::Arc<dyn crate::tool::policy::Policy>,
-    ) -> Self {
-        let store = jobs.store().clone();
-        let (catalog, passwords, shutdown) = Default::default();
-        let (remote, root) =
-            RemoteManager::connected(catalog, passwords, shutdown, connector, None, jobs.clone());
-        let authorization = AuthorizationCoordinator::new(policy, store.clone());
-        Self::new(
-            store,
-            remote,
-            authorization,
-            Default::default(),
-            RootMachine::Connected(root),
-        )
-    }
-
-    /// [`over`](Self::over) `runtime`'s targets, with `definitions` added, rooted in
-    /// its directory.
-    pub(crate) async fn test(
-        runtime: &crate::tests::TestRuntime,
-        definitions: impl IntoIterator<Item = TargetDefinition>,
-        policy: std::sync::Arc<dyn crate::tool::policy::Policy>,
-    ) -> Self {
-        let targets = definitions.into_iter().collect();
-        crate::session::tests::define(&runtime.store, runtime.agent.clone(), targets).await;
-        Self::over(&runtime.jobs, runtime.root.path(), policy)
-    }
-
-    /// The credential `target`'s password is, if it reads one.
-    pub(crate) fn password(
-        &self,
-        target: &TargetName,
-    ) -> Option<Result<skyhook_worker::secret::Credential, crate::target::PasswordUnconfigured>>
-    {
-        let target = self.resolve(target).ok()?.destination;
-        let password = target.remote()?.connection.password()?;
-        Some(self.passwords.credential(&target.name, password))
-    }
-
-    /// Connect with `factory` instead.
-    pub(crate) fn with_connection_factory(
-        mut self,
-        factory: std::sync::Arc<dyn crate::remote::ConnectionFactory>,
-    ) -> Self {
-        self.remote = self.remote.with_connection_factory(factory);
-        self
-    }
-
-    /// Reach machines as `machines` says.
-    pub(crate) fn with_machines(
-        mut self,
-        machines: std::sync::Arc<dyn crate::remote::MachineHost>,
-    ) -> Self {
-        self.remote = self.remote.with_machines(machines);
-        self
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use skyhook_display::tool::policy::{Capability, PermissionUse, ResourceId};
     use std::assert_matches;
@@ -419,20 +364,117 @@ mod tests {
     use crate::tool::authorization::Asking;
     use crate::{
         job::CancellationToken,
-        remote::{ConnectionFactory, ShimFactory},
+        remote::tests::{ConnectionFactory, ShimFactory},
         tests::RecordingPolicy,
         tool::policy::PolicyDecision,
     };
+    use skyhook_base::job::JobId;
     use skyhook_display::identity::{AgentId, SessionId};
     use skyhook_tools::diagnostic::{Cause, PartialDiagnostic};
-    use skyhook_worker::job::JobId;
+
+    impl TargetRouter {
+        /// A router over the targets of `jobs`' session, approving with `policy`, whose
+        /// connections use the default factory and whose root is in `workspace`, spilling
+        /// where the session does.
+        pub(crate) fn over(
+            jobs: &crate::job::JobManager,
+            workspace: &std::path::Path,
+            policy: std::sync::Arc<dyn crate::tool::policy::Policy>,
+        ) -> Self {
+            let store = jobs.store().clone();
+            let root = Local::new(workspace.into()).spilling_in(jobs.spill().root.clone());
+            let (catalog, passwords, shutdown) = Default::default();
+            let agents = root.authentication().clone();
+            let remote =
+                RemoteManager::new(catalog, passwords, shutdown, agents, None, jobs.clone());
+            let authorization = AuthorizationCoordinator::new(policy, store.clone());
+            Self::new(
+                store,
+                remote,
+                authorization,
+                Default::default(),
+                root.into(),
+            )
+        }
+
+        /// [`over`](Self::over), whose root `connector` reaches.
+        pub(crate) fn connected(
+            jobs: &crate::job::JobManager,
+            connector: std::sync::Arc<dyn crate::remote::RootConnector>,
+            policy: std::sync::Arc<dyn crate::tool::policy::Policy>,
+        ) -> Self {
+            let store = jobs.store().clone();
+            let (catalog, passwords, shutdown) = Default::default();
+            let (remote, root) = RemoteManager::connected(
+                catalog,
+                passwords,
+                shutdown,
+                connector,
+                None,
+                jobs.clone(),
+            );
+            let authorization = AuthorizationCoordinator::new(policy, store.clone());
+            Self::new(
+                store,
+                remote,
+                authorization,
+                Default::default(),
+                RootMachine::Connected(root),
+            )
+        }
+
+        /// [`over`](Self::over) `runtime`'s targets, with `definitions` added, rooted in
+        /// its directory.
+        pub(crate) async fn test(
+            runtime: &crate::tests::TestRuntime,
+            definitions: impl IntoIterator<Item = TargetDefinition>,
+            policy: std::sync::Arc<dyn crate::tool::policy::Policy>,
+        ) -> Self {
+            let targets = TargetRegistry::from_definitions(definitions)
+                .unwrap()
+                .list();
+            crate::session::tests::define(&runtime.store, runtime.agent.clone(), targets).await;
+            Self::over(&runtime.jobs, runtime.root.path(), policy)
+        }
+
+        /// The credential `target`'s password is, if it reads one.
+        pub(crate) fn password(
+            &self,
+            target: &TargetName,
+        ) -> Option<Result<skyhook_worker::secret::Credential, crate::target::PasswordUnconfigured>>
+        {
+            let route = self.resolve(target).ok()?;
+            let target = &route.destination;
+            let password = target.remote()?.connection.password()?;
+            Some(
+                self.passwords
+                    .credential(&target.name, password, &route.origin),
+            )
+        }
+
+        /// Connect with `factory` instead.
+        pub(crate) fn with_connection_factory(
+            mut self,
+            factory: std::sync::Arc<dyn crate::remote::tests::ConnectionFactory>,
+        ) -> Self {
+            self.remote = self.remote.with_connection_factory(factory);
+            self
+        }
+
+        /// Reach machines as `machines` says.
+        pub(crate) fn with_machines(
+            mut self,
+            machines: std::sync::Arc<dyn crate::remote::MachineHost>,
+        ) -> Self {
+            self.remote = self.remote.with_machines(machines);
+            self
+        }
+    }
 
     /// Allows, adopting the proposed grants.
     fn recording() -> Arc<RecordingPolicy> {
         RecordingPolicy::deciding(|request| PolicyDecision::Allow {
-            grants: (request.permissions.iter())
-                .filter_map(PermissionUse::proposed_grant)
-                .collect(),
+            grants: request.proposed_grants().collect(),
         })
     }
 
@@ -648,6 +690,45 @@ mod tests {
         }
     }
 
+    /// A committed replacement warns both existing and new viewers. Restoring
+    /// the route clears only its warning, not the session's other diagnostics.
+    #[tokio::test]
+    async fn replacing_a_dependency_updates_route_warnings() {
+        use skyhook_display::session::RuntimeEvent;
+        let mut targets = definitions(&[("jump", None), ("prod", Some("jump"))]);
+        for target in &mut targets {
+            target.source = crate::target::Source::Host(skyhook_base::decode::Layer::System);
+        }
+        let (_root, router) = router(targets, recording(), None).await;
+        router.store.post(RuntimeEvent::Prepared {
+            mcp: Default::default(),
+            warnings: vec!["other".into()],
+        });
+        let mut updates = router.store.published();
+        for (replacement, displaced) in [("jump", true), ("prod", false)] {
+            replace_target(&router, target(replacement, None)).await;
+            let warnings = crate::tests::bounded(async {
+                loop {
+                    if let RuntimeEvent::Prepared { warnings, .. } =
+                        updates.recv().await.unwrap().event
+                    {
+                        return warnings;
+                    }
+                }
+            })
+            .await;
+            assert_eq!(warnings, router.store.observe().snapshot.warnings);
+            assert_eq!(warnings[0], "other");
+            assert_eq!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains("`prod`") && warning.contains("system")),
+                displaced
+            );
+        }
+        router.shutdown().await;
+    }
+
     #[tokio::test]
     async fn cancelled_registration_changes_nothing() {
         let (_root, router) = router([], recording(), None).await;
@@ -775,14 +856,95 @@ mod tests {
     #[tokio::test]
     async fn a_second_reading_of_the_configured_targets_holds_the_passwords_it_gives() {
         let (_root, router) = router([], recording(), None).await;
-        let first = vec![crate::target::tests::winrm("edge", None)];
-        router.configure(first).await.unwrap();
-        let mut second = vec![crate::target::tests::winrm("edge", None)];
-        second.push(crate::target::tests::winrm("added", None));
-        router.configure(second).await.unwrap();
+        let winrm = |name| (crate::target::tests::winrm(name, None), Reader::Origin);
+        let first = vec![winrm("edge")];
+        router.configure(first, Default::default()).await.unwrap();
+        let second = vec![winrm("edge"), winrm("added")];
+        router.configure(second, Default::default()).await.unwrap();
         let configured = skyhook_config::target::Password::Configured;
-        let held = router.passwords.credential(&name("added"), &configured);
+        let held =
+            (router.passwords).credential(&name("added"), &configured, &crate::target::Start::Root);
         let literal = skyhook_worker::secret::Credential::Literal("pw".into());
         assert_eq!(held, Ok(literal));
+    }
+
+    /// A target whose password one machine alone may read, written as where it is read
+    /// from, is part of a session only while its origin is that machine, as the host's
+    /// machines are now: not while the name means another, as a system machine of the
+    /// name the host gives in place of the account's own one it no longer gives as a
+    /// target, hidden or out of date, nor while a target of the session's root's file
+    /// has the name.
+    #[tokio::test]
+    async fn a_password_bound_to_a_machine_is_configured_only_from_that_machine() {
+        use crate::remote::{Lent, MachineHost, MachineRequest, Machines};
+        use crate::target::tests::daemon;
+        use skyhook_base::machine::MachineId;
+        /// Gives a session these machines, and connects none.
+        struct Linking(Machines);
+        impl MachineHost for Linking {
+            fn machines(
+                &self,
+            ) -> futures_util::future::BoxFuture<'_, Result<Machines, crate::remote::ConnectorError>>
+            {
+                Box::pin(async { Ok(self.0.clone()) })
+            }
+
+            fn connect(
+                &self,
+                _: MachineRequest,
+            ) -> futures_util::future::BoxFuture<'_, Result<Lent, crate::remote::ConnectorError>>
+            {
+                unreachable!("configuring connects nothing")
+            }
+        }
+        let systems = |machine| TargetDefinition {
+            source: skyhook_config::target::Source::Host(skyhook_base::decode::Layer::System),
+            ..daemon("mine", machine)
+        };
+        let lab: TargetDefinition = {
+            let config = serde_json::json!({
+                "host": "h", "origin": "mine",
+                "transport": {"ssh": {"user": "u", "password": {"env": "PW"}}},
+            });
+            let config: skyhook_config::target::TargetConfig =
+                serde_json::from_value(config).unwrap();
+            config
+                .check("lab".into(), crate::target::tests::CONFIGURED)
+                .unwrap()
+        };
+        let filed = || {
+            let file = serde_json::json!({"mine": {"host": "h", "transport": {"ssh": {}}}});
+            serde_json::from_value::<skyhook_config::target::FileTargets>(file).unwrap()
+        };
+        let machines = |targets, root| Machines { targets, root };
+        let cases = [
+            (
+                machines(vec![daemon("mine", 1)], None),
+                Default::default(),
+                true,
+            ),
+            (machines(vec![systems(2)], None), Default::default(), false),
+            (
+                machines(vec![daemon("mine", 1)], Some(MachineId(1))),
+                Default::default(),
+                true,
+            ),
+            (
+                machines(vec![systems(2)], Some(MachineId(2))),
+                Default::default(),
+                false,
+            ),
+            (machines(vec![daemon("mine", 1)], None), filed(), false),
+        ];
+        for (linked, file, kept) in cases {
+            let (_root, router) = router([], recording(), None).await;
+            let held = format!("{linked:?}");
+            let router = router.with_machines(Arc::new(Linking(linked)));
+            let host = vec![(lab.clone(), Reader::Machine(MachineId(1)))];
+            let files = [file, Default::default()];
+            let configured = router.configure(host, files).await.unwrap();
+            let configured = configured.entries.contains_key(&name("lab"));
+            assert_eq!(configured, kept, "{held}");
+        }
     }
 }

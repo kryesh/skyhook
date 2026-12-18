@@ -16,7 +16,7 @@ mod shelf;
 mod views;
 
 pub(crate) use list::*;
-use neighbours::left_open_premises;
+use neighbours::left_open;
 pub(super) use neighbours::{decided_premises, proposed, undecided_premises};
 pub(crate) use page::*;
 pub(crate) use reporting::*;

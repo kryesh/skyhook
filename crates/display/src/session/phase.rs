@@ -14,8 +14,9 @@ pub enum SessionPhase {
     ShuttingDown,
     /// Stopped by a write its journal could not take, as a crash stops it:
     /// nothing more is journaled, and every later write reports the failure. Its
-    /// state is replaced by what reopening shows, so an observation that folds
-    /// this phase no longer follows the session: observe it again.
+    /// state is replaced by what reopening shows, which no update carries: a
+    /// viewer's stream ends as lagged in its place, and an observation of the
+    /// session's own that folds it no longer follows the session.
     Failed(JournalFailure),
     /// Its writer is closed and its lock released.
     Closed,

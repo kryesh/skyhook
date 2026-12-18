@@ -1,0 +1,23 @@
+/* Tabs: on a narrow screen the strip keeps one line and scrolls sideways. */
+.tabs {
+  box-sizing: border-box; width: 100%; min-width: 0; border-bottom: 1px solid var(--sk-hairline);
+  font-family: var(--sk-font-body); font-size: var(--sk-text-tab); line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.tabs-panel { background: var(--sk-panel); }
+.tabs-sub { border-bottom: 0; }
+.tabs-strip { display: flex; flex-wrap: var(--sk-wrap); overflow-x: var(--sk-scroll); align-items: center; gap: 0 2px; }
+.tabs-sub .tabs-strip { gap: 3px; }
+.tabs-tab {
+  flex: none; display: inline-flex; align-items: center; gap: 4px; height: var(--sk-h-tab); padding: 0 8px;
+  border: 0; border-radius: 0; background: transparent; font-family: inherit; font-size: inherit; font-weight: 400;
+  line-height: inherit; white-space: nowrap; color: var(--sk-ink-2); text-decoration: none; cursor: pointer;
+}
+.tabs-on { box-shadow: inset 0 -2px 0 var(--sk-accent); font-weight: 600; color: var(--sk-accent); }
+.tabs-sub .tabs-tab { height: var(--sk-h-row); padding: 0 7px; border-radius: var(--sk-radius-control); color: var(--sk-ink-muted); }
+.tabs-sub .tabs-on { box-shadow: none; background: var(--sk-panel); color: var(--sk-ink); font-weight: var(--sk-weight-selected); }
+.tabs-count { font-family: var(--sk-font-mono); font-size: var(--sk-text-caption); font-weight: 400; color: var(--sk-ink-muted); }
+.tabs-sub .tabs-count { padding: 0 3px; border-radius: var(--sk-radius-tag); background: var(--sk-chip); font-size: var(--sk-text-label); color: var(--sk-ink-2); }
+.tabs-count.tabs-live { color: var(--sk-accent); }
+.tabs-note { font-size: var(--sk-text-caption); font-weight: 400; color: var(--sk-ink-muted); }
+.tabs-divider { flex: none; width: 1px; height: 18px; margin: 0 4px; background: var(--sk-edge); }
+.tabs-close { flex: none; display: flex; margin-left: -5px; }

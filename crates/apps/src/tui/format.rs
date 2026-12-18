@@ -1,56 +1,55 @@
 use super::commands::Command;
-use crate::text::duration;
-use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, TimeZone};
+use chrono::{DateTime, NaiveDate};
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::provider::{
     model::ModelRef,
     protocol::{UsageTotals, WireModel},
 };
-pub fn number(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}m", n as f64 / 1_000_000.)
-    } else if n >= 1000 {
-        let value = format!("{:.1}", n as f64 / 1000.);
-        format!("{}k", value.trim_end_matches(".0"))
-    } else {
-        n.to_string()
-    }
-}
-pub fn footer(usage: UsageTotals, context: Option<(u64, u64)>) -> String {
+use skyhook_display::session::ContextUsage;
+use skyhook_display::words::{count, duration, input};
+pub fn footer(usage: UsageTotals, context: Option<&ContextUsage>) -> String {
     footer_stats(usage, context).join(" · ")
 }
 
-pub fn footer_stats(usage: UsageTotals, context: Option<(u64, u64)>) -> [String; 3] {
-    let context =
-        context
-            .filter(|(_, capacity)| *capacity > 0)
-            .map_or("—".into(), |(current, total)| {
-                format!(
-                    "{:.0}% ({}/{})",
-                    current as f64 / total as f64 * 100.,
-                    number(current),
-                    number(total)
-                )
-            });
+pub fn footer_stats(usage: UsageTotals, context: Option<&ContextUsage>) -> [String; 3] {
+    let context = context.and_then(|context| {
+        let share = context.share()?;
+        Some(format!(
+            "{share} ({}/{})",
+            count(context.tokens),
+            count(context.capacity)
+        ))
+    });
     [
-        number(usage.output_tokens),
-        format!(
-            "{}({})",
-            number(usage.input_tokens.saturating_add(usage.cached_input_tokens)),
-            number(usage.input_tokens)
-        ),
-        context,
+        count(usage.output_tokens),
+        input(&usage),
+        context.unwrap_or_else(|| "—".into()),
     ]
 }
 
-/// What a model the configuration does not have reads as: it points at /model.
-pub fn unknown_model(model: &skyhook_display::provider::model::ModelRef) -> String {
+/// What a model or delegation the configuration does not offer reads as: it points at
+/// /model.
+pub fn unknown(choice: &ModelChoice) -> String {
     let choose = Command::Model;
-    format!("model `{model}` is not configured; choose another with {choose}")
+    match choice {
+        ModelChoice::Model(model) => {
+            format!("model `{model}` is not configured; choose another with {choose}")
+        }
+        ModelChoice::Delegation(name) => {
+            format!("delegation `{name}` is not offered; choose another with {choose}")
+        }
+    }
 }
 
 pub fn refusal(refusal: &skyhook_display::Refusal) -> String {
     match refusal {
-        skyhook_display::Refusal::UnknownModel(model) => unknown_model(model),
+        skyhook_display::Refusal::UnknownModel(model) => unknown(&model.clone().into()),
+        skyhook_display::Refusal::UnknownDelegation(name) => {
+            unknown(&ModelChoice::Delegation(name.clone()))
+        }
+        skyhook_display::Refusal::UnknownMode(name) => {
+            format!("mode `{name}` is not configured; choose another with /mode")
+        }
         _ => refusal.to_string(),
     }
 }
@@ -105,9 +104,9 @@ impl Clock {
         Self(chrono::Utc::now().timestamp_millis())
     }
 
-    #[cfg(test)]
-    pub fn at(millis: i64) -> Self {
-        Self(millis)
+    /// The time it reads, in epoch milliseconds.
+    pub fn millis(self) -> i64 {
+        self.0
     }
 
     /// The local day, which decides whether a time shows its date.
@@ -176,41 +175,7 @@ impl From<skyhook_display::job::RunTiming> for Timing {
 
 /// How long from `since` to `until` (epoch milliseconds).
 pub fn span(since: i64, until: i64) -> String {
-    duration(TimeDelta::milliseconds(until.saturating_sub(since)))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Precision {
-    Minutes,
-    Seconds,
-}
-
-/// `at` (epoch milliseconds) on `zone`'s wall clock: the time alone on `today`,
-/// `zone`'s current day, with the date on another, and with the year in another year.
-pub fn local_time<Tz: TimeZone>(
-    at: i64,
-    today: NaiveDate,
-    zone: &Tz,
-    precision: Precision,
-) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let at = DateTime::from_timestamp_millis(at)
-        .unwrap_or_default()
-        .with_timezone(zone);
-    let time = match precision {
-        Precision::Minutes => "%H:%M",
-        Precision::Seconds => "%H:%M:%S",
-    };
-    let date = if at.date_naive() == today {
-        ""
-    } else if at.year() == today.year() {
-        "%b %-d "
-    } else {
-        "%b %-d %Y "
-    };
-    at.format(&format!("{date}{time}")).to_string()
+    duration(until.saturating_sub(since))
 }
 
 pub fn pretty(value: &impl serde::Serialize) -> String {
@@ -226,9 +191,29 @@ pub fn model_label(name: &ModelRef, wire: Option<&WireModel>) -> String {
     }
 }
 
+/// What `choice` runs on as `catalog` offers it: a delegation by its name before its
+/// model's label, a model alone by its label.
+pub fn choice_label(catalog: &skyhook_display::Catalog, choice: &ModelChoice) -> String {
+    let label = |model: &ModelRef| {
+        let served = catalog.model(model).map(|model| &model.served);
+        model_label(model, served)
+    };
+    match (choice, catalog.runs_on(choice)) {
+        (ModelChoice::Delegation(name), Some(model)) => format!("{name} · {}", label(model)),
+        (ModelChoice::Delegation(name), None) => name.to_string(),
+        (ModelChoice::Model(model), _) => label(model),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Clock {
+        pub(crate) fn at(millis: i64) -> Self {
+            Self(millis)
+        }
+    }
 
     #[test]
     fn terminal_cleaning_preserves_unicode_lines_and_expands_tabs() {
@@ -271,33 +256,5 @@ mod tests {
         assert_eq!(Timing::Since(0).took(), None);
         assert_eq!(took.since(), Some(1_000));
         assert!(Timing::Since(0).live() && Timing::Until(0).live() && !took.live());
-    }
-
-    #[test]
-    fn local_times_name_the_date_only_off_today() {
-        let zone = chrono::FixedOffset::east_opt(10 * 3600).unwrap();
-        let millis = |text: &str| {
-            let at = DateTime::parse_from_rfc3339(text).unwrap();
-            at.timestamp_millis()
-        };
-        let today = NaiveDate::from_ymd_opt(2026, 9, 29).unwrap();
-        for (at, precision, expected) in [
-            ("2026-09-29T00:05:09+10:00", Precision::Minutes, "00:05"),
-            ("2026-09-29T14:02:31+10:00", Precision::Seconds, "14:02:31"),
-            // The zone's day, not UTC's: this is still the 28th in UTC.
-            ("2026-09-29T05:00:00+10:00", Precision::Minutes, "05:00"),
-            (
-                "2026-09-28T23:59:00+10:00",
-                Precision::Minutes,
-                "Sep 28 23:59",
-            ),
-            (
-                "2025-12-31T08:00:00+10:00",
-                Precision::Minutes,
-                "Dec 31 2025 08:00",
-            ),
-        ] {
-            assert_eq!(local_time(millis(at), today, &zone, precision), expected);
-        }
     }
 }

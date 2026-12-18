@@ -65,7 +65,7 @@ mod tests {
     use super::*;
     use crate::{
         capabilities::SecurityCapability,
-        store::{NodeId, NodeView, PathId, Store},
+        store::{NodeId, NodeView, PathId, Store, Verdict},
         tools::tests::{Fixture, bounded, capabilities},
     };
 
@@ -145,15 +145,6 @@ mod tests {
             Self::built(capabilities, harness).await
         }
 
-        /// Score and validate `candidate` through a reviewing child, [`scripted`] within its
-        /// work.
-        async fn validate(&self, candidate: &Value) {
-            self.script(format!(
-                r#"await tool.agent({{mode: "validate", depth: 1, name: "validate-{candidate}", prompt: "Review candidate {candidate}."}});"#
-            ))
-            .await;
-        }
-
         async fn discover(&self) -> Value {
             self.script(format!(
                 "{DISCOVER}\nreturn {{input, path, component, flaw, candidate}};"
@@ -170,30 +161,52 @@ mod tests {
         )
     }
 
-    /// The report script reads a root's reportable scenarios with the test each stands on and the
-    /// previous report, before and after a report.
+    /// Before and after the first report, the script reads both the validated scenario with its
+    /// settling test and its unproven sibling still waiting on a deployment answer.
     #[tokio::test]
     async fn the_report_script_reads_the_group_and_its_previous_report() {
-        let fixture = Fixture::with_children(scripted).await;
-        let ids = fixture.discover().await;
-        let candidate = ids["candidate"].clone();
-        let test = json!({"candidate":candidate,"result":"failed","note":"no crash"});
-        fixture.validate(&candidate).await;
-        fixture.success("research_test", test.clone()).await;
-        fixture.validate(&candidate).await;
-        let settling = fixture.success("research_test", test).await;
+        let fixture = Fixture::with_children(|brief| {
+            if brief.ends_with("unproven") {
+                Then::Record(|id| review_calls(id, Verdict::Unproven))
+            } else {
+                scripted(brief)
+            }
+        })
+        .await;
+        let group = r#"
+            const deployment = await research('upsert', {record:{kind:'premise',scope:'deployment',title:'profile',body:'the profile is enabled'}});
+            const other = await research('upsert', {record:{kind:'path',title:'profile',body:'optional profile',steps:[{component,note:'parse'}]}});
+            await research('link', {add:[{path_premise:{path:other,premise:deployment}}]});
+            const sibling = await research('upsert', {record:{kind:'candidate',title:'optional',body:'optional input',paths:[other],flaws:[flaw]}});
+            const review = (id, verdict) => tool.agent({mode:'validate',depth:1,name:`validate-${id}`,prompt:`Review candidate ${id}. ${verdict}`});
+            await review(sibling, 'unproven');
+            const test = {candidate,result:'failed',note:'no crash'};
+            await review(candidate, 'validated');
+            await research('test', test);
+            await review(candidate, 'validated');
+            const settling = await research('test', test);
+            return {flaw, candidate, sibling, settling, deployment};
+        "#;
+        let ids = fixture.script(format!("{DISCOVER}\n{group}")).await;
+        let synthesis = fixture.success("research_synthesis", json!({})).await;
+        assert_eq!(synthesis["asked"][0]["premise"], ids["deployment"]);
         let body = script("report-scenarios.js");
         let script = format!("const root = {};\n{body}", ids["flaw"]);
         let first = fixture.script(script.clone()).await;
-        assert_eq!(first["scenarios"][0]["id"], candidate, "{first}");
+        let scenarios = &first["scenarios"];
+        assert_eq!(scenarios[0]["id"], ids["candidate"]);
+        assert_eq!(scenarios[0]["status"], "validated");
+        assert_eq!(scenarios[1]["id"], ids["sibling"]);
+        assert_eq!(scenarios[1]["status"], "unproven");
         assert_eq!(
-            first["scenarios"][0]["test"]["id"], settling,
+            scenarios[0]["test"]["id"], ids["settling"],
             "the test the report states: {first}"
         );
         assert_eq!(first["previous"], Value::Null, "{first}");
         let report = json!({"root":ids["flaw"],"title":"Unchecked copy","body":"## Summary\n\nAny request overflows."});
         let finding = fixture.success("research_report", report).await;
         let again = fixture.script(script).await;
+        assert_eq!(again["scenarios"], first["scenarios"]);
         assert_eq!(
             (&again["previous"]["id"], &again["previous"]["current"]),
             (&finding, &json!(true)),
@@ -364,8 +377,8 @@ mod tests {
         )]
     });
 
-    /// Scores the candidate it began, then validates it.
-    const VALIDATE: Then = Then::Record(|candidate| {
+    /// Score the candidate a review began, then record its verdict.
+    fn review_calls(candidate: &Value, verdict: Verdict) -> Vec<(&'static str, Value)> {
         vec![
             (
                 "research_assess",
@@ -373,10 +386,10 @@ mod tests {
             ),
             (
                 "research_verdict",
-                json!({"candidate": candidate, "verdict": "validated", "note": "reviewed the path"}),
+                json!({"candidate": candidate, "verdict": verdict, "note": "reviewed the path"}),
             ),
         ]
-    });
+    }
 
     type Decide = Arc<dyn Fn(&str) -> Then + Send + Sync>;
 
@@ -628,7 +641,7 @@ mod tests {
         match brief.split(' ').next() {
             Some("Sweep") => SWEEP,
             Some("Chain") => CONFIRM,
-            Some("Review") => VALIDATE,
+            Some("Review") => Then::Record(|id| review_calls(id, Verdict::Validated)),
             _ => Then::Fail,
         }
     }

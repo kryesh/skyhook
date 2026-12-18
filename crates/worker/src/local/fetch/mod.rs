@@ -12,12 +12,10 @@ use std::time::Instant;
 
 use reqwest::{Method, header::HeaderMap};
 
-use crate::diagnostic::{Failure, Fault};
-use crate::op::{
-    Events, Fetch, FetchEvent, FetchOutput, FetchStep, Fetched, HttpRequestUrl, Redirect,
-};
+use crate::op::{Events, Fetch, FetchEvent, FetchStep, Fetched, HttpRequestUrl, Redirect};
 use redirects::{FollowableRedirectStatus, redirect_headers};
 use request::{Upload, prepare_body};
+use skyhook_base::failure::{Failure, Fault};
 
 fn os(error: std::io::Error) -> Fault {
     error.into()
@@ -94,8 +92,8 @@ async fn exchange(
     events: &Events<FetchEvent>,
     started: Instant,
 ) -> Result<Fetched, Failure> {
-    if let FetchOutput::Save { path, overwrite } = &fetch.output {
-        response::check_destination(path, *overwrite, events).await?;
+    if let Some(save) = &fetch.save_to {
+        response::check_destination(save, events).await?;
     }
     step(events, FetchStep::Client).await;
     let client = client::client(&fetch.client).await?;
@@ -150,8 +148,8 @@ async fn exchange(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let limits = (fetch.max_bytes, &state.method);
-    let (size, spilled) =
-        response::read_body(response, fetch.output, limits, local, events).await?;
+    let (size, body) =
+        response::read_body(response, fetch.save_to, fetch.output, limits, local, events).await?;
     Ok(Fetched {
         status,
         headers,
@@ -159,7 +157,7 @@ async fn exchange(
         content_type,
         url: state.url,
         size,
-        spilled,
+        body,
         duration: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
     })
 }

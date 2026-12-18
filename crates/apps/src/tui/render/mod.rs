@@ -17,8 +17,6 @@ mod track;
 mod tree;
 
 pub use cache::RenderState;
-#[cfg(test)]
-pub(crate) use cache::visible_entries as visible;
 pub(crate) use cache::{Top, anchor};
 pub use frame::draw;
 pub(super) use page::PageView;
@@ -29,6 +27,7 @@ pub(crate) use track::{Spot, Track};
 #[cfg(test)]
 pub(crate) mod tests {
     pub(crate) use super::cache::tests::statuses;
+    pub(crate) use super::cache::visible_entries as visible;
     use super::*;
     use crate::tui::markdown;
     use crate::tui::model;

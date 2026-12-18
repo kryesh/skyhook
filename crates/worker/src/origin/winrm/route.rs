@@ -5,13 +5,13 @@ use tokio::io::AsyncReadExt as _;
 
 use super::{Auth, Client, Endpoint, Process, Tls, WinrmError};
 use crate::{
-    op::ExitStatus,
     origin::{
         error::{TransportError, WinrmStreamError},
         transport::{ReportingReader, Transport},
     },
     secret::Credential,
 };
+use skyhook_base::process::ExitStatus;
 
 /// The most of a command's error output kept to explain its failure.
 const DIAGNOSTIC_BYTES: u64 = 8192;

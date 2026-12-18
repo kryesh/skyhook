@@ -33,11 +33,7 @@ impl Policy for HostApprovalPolicy {
         }
         let mut mode = self.mode.clone();
         Approval::Ask(Box::pin(async move {
-            let grants = request
-                .permissions
-                .iter()
-                .filter_map(PermissionUse::proposed_grant)
-                .collect();
+            let grants = request.proposed_grants().collect();
             let asked = Asked::Approval(request);
             let allowed = async {
                 // A mode nobody switches any more is never switched to allow.
@@ -50,10 +46,12 @@ impl Policy for HostApprovalPolicy {
                 }
             };
             tokio::select! {
+                // A viewer's answer already accepted precedes a later mode switch.
+                biased;
                 answer = self.ui.request(asked, PromptReply::Approval) => match answer {
                     Ok(ApprovalReply::Allow) => PolicyDecision::allow(),
                     Ok(ApprovalReply::Grant) => PolicyDecision::Allow { grants },
-                    Ok(ApprovalReply::Deny) => PolicyDecision::refused(),
+                    Ok(ApprovalReply::Deny { reason }) => PolicyDecision::refused(reason),
                     Err(why) => PolicyDecision::Deny {
                         reason: why.to_string(),
                     },
@@ -75,10 +73,10 @@ mod tests {
         let session = skyhook_display::identity::SessionId::from_bytes([1; 16]);
         AuthorizationRequest {
             agent: skyhook_display::identity::AgentId::root(session),
-            job: skyhook_worker::job::JobId::new(1).unwrap(),
+            job: skyhook_base::job::JobId::new(1).unwrap(),
             parent: None,
             tool: "exec".into(),
-            permissions: vec![PermissionUse::exact(Exec, workspace("root"))],
+            permissions: vec![PermissionUse::new(Exec, workspace("root"))],
             arguments: serde_json::json!({"tool": {"command": ["true"]}}),
         }
     }
@@ -128,6 +126,7 @@ mod tests {
         let approvals = [
             PermissionUse::new(Exec, workspace("root")),
             PermissionUse::new(Targets, mcp_item("root")),
+            PermissionUse::new(Host("test.access".parse().unwrap()), mcp_item("root")),
             PermissionUse::new(
                 Network,
                 ResourceId::network(
@@ -160,8 +159,10 @@ mod tests {
     async fn approval_replies_preserve_decisions_and_only_proposed_grants() {
         use skyhook_display::tool::policy::ApprovalGrant;
         let mut request = approval_request();
-        let grant = ApprovalGrant::exact(Exec, workspace("root"));
-        request.permissions = vec![PermissionUse::exact(Exec, workspace("root"))];
+        let grant = ApprovalGrant::exact(Read, workspace("root"));
+        request
+            .permissions
+            .push(PermissionUse::exact(Read, workspace("root")));
         let deny = |reason: &str| PolicyDecision::Deny {
             reason: reason.into(),
         };
@@ -171,8 +172,15 @@ mod tests {
                 PolicyDecision::allow(),
             ),
             (
-                PromptAnswer::Approval(ApprovalReply::Deny),
-                PolicyDecision::refused(),
+                PromptAnswer::Approval(ApprovalReply::Deny { reason: None }),
+                deny("operation not approved"),
+            ),
+            // The agent that asked reads the reason a person gave.
+            (
+                PromptAnswer::Approval(ApprovalReply::Deny {
+                    reason: Some("not on the shared host".parse().unwrap()),
+                }),
+                deny("denied by user: not on the shared host"),
             ),
             (
                 PromptAnswer::Approval(ApprovalReply::Grant),

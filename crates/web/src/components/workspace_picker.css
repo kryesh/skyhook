@@ -1,0 +1,8 @@
+/* WorkspacePicker */
+.workspace-picker {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 5px;
+  font-family: var(--sk-font-body); font-size: var(--sk-text-body); line-height: var(--sk-leading-body);
+  color: var(--sk-ink); background: var(--sk-base);
+}
+.workspace-picker-used { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: var(--sk-text-caption); }
+.workspace-picker-path { position: relative; min-width: 0; }

@@ -10,7 +10,7 @@ use std::{
 use serde::Serialize;
 use serde_json::Value;
 use skyhook_media::{BlobRef, Image, ImageRef};
-use skyhook_worker::op::CHUNK_BYTES;
+use skyhook_worker::op::{CHUNK_BYTES, SpilledStream};
 
 use super::{CaptureKind, FieldPointer, Presented, StreamEnd, TextCaptureField};
 
@@ -18,7 +18,7 @@ use super::{CaptureKind, FieldPointer, Presented, StreamEnd, TextCaptureField};
 #[derive(Clone, Debug)]
 pub struct FinishedOutput {
     id: CaptureId,
-    file: Option<CaptureFile>,
+    file: Option<SpilledStream>,
 }
 
 impl FinishedOutput {
@@ -27,47 +27,19 @@ impl FinishedOutput {
     }
 
     /// The file that holds all of the capture's bytes, when it holds only their first.
-    pub fn file(&self) -> Option<&CaptureFile> {
+    pub fn file(&self) -> Option<&SpilledStream> {
         self.file.as_ref()
+    }
+
+    pub fn into_file(self) -> Option<SpilledStream> {
+        self.file
     }
 
     /// This capture as the first bytes of `file`.
     #[must_use]
-    pub fn in_file(mut self, file: CaptureFile) -> Self {
+    pub fn in_file(mut self, file: SpilledStream) -> Self {
         self.file = Some(file);
         self
-    }
-}
-
-/// A file on the target a call ran on that holds all of a field's bytes, of which
-/// the field's capture holds only the first.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CaptureFile {
-    /// A whole stream, as the target wrote it in its spill directory.
-    Written(skyhook_worker::op::SpilledStream),
-    /// A file the call named, holding `extent` when it read it, and read as it is
-    /// whenever it is read again.
-    Named {
-        path: skyhook_worker::op::TargetPath,
-        extent: skyhook_worker::op::Extent,
-    },
-}
-
-impl CaptureFile {
-    pub fn path(&self) -> &skyhook_worker::op::TargetPath {
-        match self {
-            Self::Written(stream) => &stream.path,
-            Self::Named { path, .. } => path,
-        }
-    }
-
-    /// What the file held as its target counted it: as it wrote it, or as the call
-    /// read it.
-    pub fn extent(&self) -> skyhook_worker::op::Extent {
-        match self {
-            Self::Written(stream) => stream.extent,
-            Self::Named { extent, .. } => *extent,
-        }
     }
 }
 
@@ -192,6 +164,18 @@ pub enum Abandonment {
 pub trait OutputSink: Send + Sync {
     fn send(&self, event: OutputEvent) -> io::Result<()>;
 
+    /// Return the reference the sink stores. Event-only sinks leave computing
+    /// it to the producer.
+    fn store_image(&self, file: Option<String>, image: Image) -> io::Result<ImageRef> {
+        let reference = ImageRef {
+            file: file.clone(),
+            format: image.format(),
+            blob: BlobRef::of(image.bytes()),
+        };
+        self.send(OutputEvent::Image { file, image })?;
+        Ok(reference)
+    }
+
     /// Handle cleanup once, or return ownership for the settlement barrier.
     fn abandon(self: Arc<Self>, event: OutputEvent) -> Abandonment {
         Abandonment::Deferred(event)
@@ -208,6 +192,12 @@ struct Emitter {
     state: Mutex<EmitterState>,
     changed: tokio::sync::Notify,
     settling: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Emitter {
+    fn state(&self) -> std::sync::MutexGuard<'_, EmitterState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 struct EmitterState {
@@ -254,30 +244,36 @@ impl OutputContext {
         kind: CaptureKind,
         abandon: Abandon,
     ) -> io::Result<PendingOutput> {
-        let inner = self.inner.clone();
-        let id = {
-            let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (activity, id) = {
+            let mut state = self.inner.state();
             let id = state.next;
             state.next = id.next();
-            state.active += 1;
-            id
-        };
-        let target = EventCapture {
-            activity: Activity { inner },
-            id,
+            (self.activity(&mut state), id)
         };
         tokio::task::spawn_blocking(move || {
-            target
-                .activity
-                .inner
-                .sink
-                .send(OutputEvent::Capture(CaptureEvent::Open { id, field, kind }))?;
+            activity.send(CaptureEvent::Open { id, field, kind })?;
             Ok(PendingOutput {
-                writer: OutputWriter::new(target, abandon),
+                writer: OutputWriter {
+                    activity,
+                    id,
+                    abandon,
+                    written: false,
+                    buffer: Vec::new(),
+                    state: ProducerState::Writing,
+                },
             })
         })
         .await
         .map_err(io::Error::other)?
+    }
+
+    /// Register before handing work off, so settlement includes it even if
+    /// the caller stops waiting for the blocking pool.
+    fn activity(&self, state: &mut EmitterState) -> Activity {
+        state.active += 1;
+        Activity {
+            inner: self.inner.clone(),
+        }
     }
 
     /// Drain accepted operations and abandoned output before publishing a terminal result.
@@ -288,11 +284,7 @@ impl OutputContext {
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
-                let mut state = self
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut state = self.inner.state();
                 if state.active == 0 {
                     let writing = std::mem::take(&mut state.writing);
                     break (writing, std::mem::take(&mut state.abandoned));
@@ -319,76 +311,27 @@ impl OutputContext {
     }
 
     pub async fn store_image(&self, file: Option<String>, image: &Image) -> io::Result<ImageRef> {
-        let reference = ImageRef {
-            file: file.clone(),
-            format: image.format(),
-            blob: BlobRef::of(image.bytes()),
-        };
+        let activity = self.activity(&mut self.inner.state());
         let image = image.clone();
-        let inner = self.inner.clone();
-        inner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active += 1;
-        let activity = Activity { inner };
-        tokio::task::spawn_blocking(move || {
-            let result = activity.inner.sink.send(OutputEvent::Image { file, image });
-            drop(activity);
-            result
-        })
-        .await
-        .map_err(io::Error::other)??;
-        Ok(reference)
+        tokio::task::spawn_blocking(move || activity.inner.sink.store_image(file, image))
+            .await
+            .map_err(io::Error::other)?
     }
 }
 
-pub(crate) struct EventCapture {
-    activity: Activity,
-    id: CaptureId,
+struct Activity {
+    inner: Arc<Emitter>,
 }
 
-impl EventCapture {
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.activity
-            .inner
-            .sink
-            .send(OutputEvent::Capture(CaptureEvent::Write {
-                id: self.id,
-                data: bytes.to_vec(),
-            }))
+impl Activity {
+    fn send(&self, event: CaptureEvent) -> io::Result<()> {
+        self.inner.sink.send(OutputEvent::Capture(event))
     }
 
-    fn finish(&mut self) -> io::Result<FinishedOutput> {
-        self.activity
-            .inner
-            .sink
-            .send(OutputEvent::Capture(CaptureEvent::Finish { id: self.id }))?;
-        Ok(FinishedOutput {
-            id: self.id,
-            file: None,
-        })
-    }
-
-    fn discard(&mut self) -> io::Result<()> {
-        self.activity
-            .inner
-            .sink
-            .send(OutputEvent::Capture(CaptureEvent::Discard { id: self.id }))
-    }
-
-    fn abandon(&mut self, buffer: Vec<u8>, abandon: Abandon) {
-        let event = match abandon {
-            Abandon::Discard => CaptureEvent::Discard { id: self.id },
-            Abandon::Retain if !buffer.is_empty() => CaptureEvent::Write {
-                id: self.id,
-                data: buffer,
-            },
-            Abandon::Retain => return,
-        };
-        let inner = &self.activity.inner;
+    fn abandon(&self, event: CaptureEvent) {
+        let inner = &self.inner;
         let abandonment = Arc::clone(&inner.sink).abandon(OutputEvent::Capture(event));
-        let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = inner.state();
         match abandonment {
             Abandonment::Writing(written) => {
                 state.writing.retain(|written| !written.is_finished());
@@ -399,17 +342,9 @@ impl EventCapture {
     }
 }
 
-struct Activity {
-    inner: Arc<Emitter>,
-}
-
 impl Drop for Activity {
     fn drop(&mut self) {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active -= 1;
+        self.inner.state().active -= 1;
         self.inner.changed.notify_waiters();
     }
 }
@@ -425,8 +360,7 @@ impl PendingOutput {
 
     pub fn open_async(self) -> AsyncOutput {
         AsyncOutput {
-            writer: Arc::new(Mutex::new(self.writer)),
-            pending: None,
+            writer: Arc::new(tokio::sync::Mutex::new(self.writer)),
         }
     }
 }
@@ -439,24 +373,15 @@ enum ProducerState {
 
 /// Buffered append-only output with consuming finalization.
 pub struct OutputWriter {
-    target: EventCapture,
+    activity: Activity,
+    id: CaptureId,
     abandon: Abandon,
-    position: u64,
+    written: bool,
     buffer: Vec<u8>,
     state: ProducerState,
 }
 
 impl OutputWriter {
-    fn new(target: EventCapture, abandon: Abandon) -> Self {
-        Self {
-            target,
-            abandon,
-            position: 0,
-            buffer: Vec::new(),
-            state: ProducerState::Writing,
-        }
-    }
-
     fn healthy(&self) -> io::Result<()> {
         match self.state {
             ProducerState::Writing => Ok(()),
@@ -471,11 +396,10 @@ impl OutputWriter {
         }
     }
 
-    fn track<R>(&mut self, result: io::Result<R>) -> io::Result<R> {
-        if let Err(error) = &result {
+    fn send(&mut self, event: CaptureEvent) -> io::Result<()> {
+        self.activity.send(event).inspect_err(|error| {
             self.state = ProducerState::Failed(error.kind());
-        }
-        result
+        })
     }
 
     pub fn write_text(&mut self, text: &str) -> io::Result<()> {
@@ -485,10 +409,10 @@ impl OutputWriter {
 
     fn close(&mut self) -> io::Result<FinishedOutput> {
         self.flush()?;
-        let result = self.target.finish();
-        let finished = self.track(result)?;
+        let id = self.id;
+        self.send(CaptureEvent::Finish { id })?;
         self.state = ProducerState::Closed;
-        Ok(finished)
+        Ok(FinishedOutput { id, file: None })
     }
 
     pub fn finish(mut self) -> io::Result<FinishedOutput> {
@@ -496,34 +420,31 @@ impl OutputWriter {
     }
 
     pub fn close_nonempty(&mut self) -> io::Result<Option<FinishedOutput>> {
-        self.flush()?;
-        if self.position == 0 {
-            self.close_discard()?;
-            Ok(None)
-        } else {
-            self.close().map(Some)
+        if self.written || !self.buffer.is_empty() {
+            return self.close().map(Some);
         }
-    }
-
-    fn close_discard(&mut self) -> io::Result<()> {
-        let result = self.target.discard();
-        self.buffer.clear();
+        self.healthy()?;
         self.state = ProducerState::Closed;
-        result
+        self.activity.send(CaptureEvent::Discard { id: self.id })?;
+        Ok(None)
     }
 }
 
 impl Drop for OutputWriter {
     fn drop(&mut self) {
-        if matches!(self.state, ProducerState::Closed) {
-            return;
-        }
-        let buffer = if matches!(self.state, ProducerState::Writing) {
-            std::mem::take(&mut self.buffer)
-        } else {
-            Vec::new()
+        let id = self.id;
+        let event = match (&self.state, self.abandon) {
+            (ProducerState::Closed, _) => return,
+            (_, Abandon::Discard) => CaptureEvent::Discard { id },
+            (ProducerState::Writing, Abandon::Retain) if !self.buffer.is_empty() => {
+                CaptureEvent::Write {
+                    id,
+                    data: std::mem::take(&mut self.buffer),
+                }
+            }
+            _ => return,
         };
-        self.target.abandon(buffer, self.abandon);
+        self.activity.abandon(event);
     }
 }
 
@@ -543,18 +464,16 @@ impl Write for OutputWriter {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        let result = self.target.append(&self.buffer);
-        self.track(result)?;
-        self.position += self.buffer.len() as u64;
-        self.buffer.clear();
+        let data = std::mem::take(&mut self.buffer);
+        self.send(CaptureEvent::Write { id: self.id, data })?;
+        self.written = true;
         Ok(())
     }
 }
 
 /// Accepted writes complete in order even when their awaiting future is dropped.
 pub struct AsyncOutput {
-    writer: Arc<Mutex<OutputWriter>>,
-    pending: Option<tokio::task::JoinHandle<()>>,
+    writer: Arc<tokio::sync::Mutex<OutputWriter>>,
 }
 
 impl AsyncOutput {
@@ -562,18 +481,12 @@ impl AsyncOutput {
         &mut self,
         operation: impl FnOnce(&mut OutputWriter) -> io::Result<R> + Send + 'static,
     ) -> io::Result<R> {
-        if let Some(pending) = &mut self.pending {
-            let _ = pending.await;
-        }
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let writer = self.writer.clone();
-        self.pending = Some(tokio::task::spawn_blocking(move || {
-            let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = sender.send(operation(&mut writer));
-        }));
-        let result = receiver.await.map_err(io::Error::other)?;
-        self.pending = None;
-        result
+        // The blocking worker owns the turn. A cancelled waiter cannot let a
+        // later write pass it or drop the writer while its sink is blocked.
+        let mut writer = self.writer.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || operation(&mut writer))
+            .await
+            .map_err(io::Error::other)?
     }
 
     /// Tell the sink the latest of the stream this capture holds the first bytes of,
@@ -585,13 +498,11 @@ impl AsyncOutput {
     ) -> io::Result<()> {
         self.run(move |writer| {
             writer.healthy()?;
-            let (sink, id) = (&writer.target.activity.inner.sink, writer.target.id);
-            let told = sink.send(OutputEvent::Capture(CaptureEvent::Latest {
-                id,
+            writer.send(CaptureEvent::Latest {
+                id: writer.id,
                 extent,
                 text,
-            }));
-            writer.track(told)
+            })
         })
         .await
     }

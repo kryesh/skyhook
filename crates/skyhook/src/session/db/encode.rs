@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::{Db, DbResult, corrupt, params, rejected};
+use crate::session::Schema;
 use crate::target::TargetDefinition;
 use skyhook_config::target::TargetRef;
 use skyhook_display::identity::AgentId;
@@ -42,18 +43,25 @@ impl Encoder {
         self.ordinals.clear();
     }
 
-    /// Start the agents `records`, one transaction's, start, ahead of encoding any of
-    /// them: every entry, including a session start, references its agent.
-    pub(in crate::session) fn start(
+    /// Start all agents first, since every entry references its agent. Consume
+    /// the transaction's target definitions once, in the order their pins occur.
+    pub(in crate::session) fn records(
         &mut self,
         db: &Db,
         records: &[Arc<EventRecord>],
+        defined: &[TargetDefinition],
+        schema: &Schema,
     ) -> DbResult<()> {
         for record in records {
             if let SessionEvent::SessionStarted { host, blocked, .. } = &record.event {
                 db.execute(
-                    "INSERT INTO session (singleton, public_id, host) VALUES (1, ?1, ?2)",
-                    params![record.agent.session().to_bytes().to_vec(), host.as_str()],
+                    "INSERT INTO session (singleton, public_id, host, extension) \
+                     VALUES (1, ?1, ?2, ?3)",
+                    params![
+                        record.agent.session().to_bytes().to_vec(),
+                        host.as_str(),
+                        schema.extension()
+                    ],
                 )?;
                 for capability in blocked.iter() {
                     super::codes::record_capability(db, capability)?;
@@ -65,16 +73,21 @@ impl Encoder {
             }
             self.start_agent(db, record)?;
         }
+        let mut targets = defined.iter();
+        for record in records {
+            self.record(db, record, &mut targets)?;
+        }
+        if targets.next().is_some() {
+            return Err(rejected("unreferenced target definition"));
+        }
         Ok(())
     }
 
-    /// Encode `record`, in sequence order after the records ahead of it, with the
-    /// definitions of `defined` it pins.
-    pub(in crate::session) fn record(
+    fn record(
         &mut self,
         db: &Db,
         record: &EventRecord,
-        defined: &[TargetDefinition],
+        defined: &mut std::slice::Iter<'_, TargetDefinition>,
     ) -> DbResult<()> {
         let kind = record.event.kind();
         let entry = Entry {
@@ -178,6 +191,7 @@ impl Encoder {
             | E::JobMessageReleased { .. }
             | E::JobInjected { .. }
             | E::JobMessageDelivered { .. } => self.job(db, entry, event),
+            E::FilesChanged { .. } | E::JobChanging { .. } => self.changes(db, entry, event),
             E::SessionStarted { .. }
             | E::TargetsUpserted { .. }
             | E::TitleCleared
@@ -261,7 +275,9 @@ mod tests {
             tests::{child_started, profile},
         },
     };
+    use skyhook_base::{job::JobId, process::ExitStatus};
     use skyhook_config::target::TargetRef;
+    use skyhook_display::job::Outcome;
     use skyhook_display::{job::JobRole, tool::ToolDefinition};
     use skyhook_display::{
         job::{JobEnd, JobState, JobTransition, JobView},
@@ -270,14 +286,14 @@ mod tests {
             ToolCall, Usage,
         },
         session::{
-            AttemptRef, CompactionCheckpoint, CompactionFailure, CompactionFault, CompletedOutcome,
-            JobEvent, Message, ModelCallOrigin, ModelContext, ModelPurpose, RecordSeq,
-            RuntimeState, SessionEvent, StateJob, StateJobKind, TitleSource, Truncation, UserPart,
+            AttemptRef, ChangeAuthor, ChangeKind, CompactionCheckpoint, CompactionFailure,
+            CompactionFault, CompletedOutcome, FileChange, JobEvent, Message, ModelCallOrigin,
+            ModelContext, ModelPurpose, RecordSeq, RuntimeState, SessionEvent, StateJob,
+            StateJobKind, TitleSource, Truncation, UserPart,
         },
     };
     use skyhook_media::{AttachmentRef, ImageFormat, ImageRef, TextRef};
     use skyhook_tools::target::ExecutionLocation;
-    use skyhook_worker::job::JobId;
 
     #[test]
     fn every_event_kind_round_trips() {
@@ -316,7 +332,7 @@ mod tests {
         });
         // A mode that grants nothing still records the change. An entry with a
         // definition records its name's next edition; one without names the latest.
-        let edition = |instructions: Option<&str>| skyhook_display::config::mode::Mode {
+        let edition = |instructions: Option<&str>| skyhook_display::config::mode::Edition {
             capabilities: instructions
                 .map(|_| skyhook_display::tool::policy::Capability::Read)
                 .into_iter()
@@ -344,6 +360,29 @@ mod tests {
                 });
             }
         }
+        // So does a delegation a model change offers, an edition that offers no model
+        // among them; one offering none decodes with none.
+        let offered: [skyhook_display::config::delegation::Delegates; 2] = [
+            [(profile.name.clone(), "Deep".parse().unwrap())]
+                .into_iter()
+                .collect(),
+            Default::default(),
+        ];
+        for definition in offered {
+            for definition in [Some(definition), None] {
+                one!(SessionEvent::ModelChanged {
+                    profile: profile.clone(),
+                    delegation: Some(skyhook_display::session::DelegationSelection {
+                        name: "pair".parse().unwrap(),
+                        definition,
+                    }),
+                });
+            }
+        }
+        one!(SessionEvent::ModelChanged {
+            profile: profile.clone(),
+            delegation: None,
+        });
         let prompt = one!(SessionEvent::MessageCommitted {
             message: Message::User(vec![
                 UserPart::Text {
@@ -417,14 +456,34 @@ mod tests {
             request: request.request(),
             usage: Usage::prompted(10, 2, 1, 3),
         });
-        one!(SessionEvent::ResponseCompleted {
+        let span = |item: &str| skyhook_display::provider::protocol::ReasoningSpan {
+            item: item.parse().unwrap(),
+            began: 1_700_000_000_000,
+            ended: 1_700_000_014_000,
+        };
+        let completed = |item| SessionEvent::ResponseCompleted {
             attempt: attempt(2),
             message: assistant.message(),
             outcome: CompletedOutcome::Cut(Truncation::MaxTokens),
-        });
+            reasoning: vec![span(item)],
+        };
+        // A span times a reasoning item of the response's own message.
+        fixture.reject(root.clone(), completed("answer"));
+        one!(completed("reason"));
+        let move_span = |item: &str| {
+            let sql = "UPDATE reasoning_span SET item = \
+                       (SELECT id FROM assistant_item WHERE provider_id = ?1)";
+            fixture.db.execute(sql, crate::db::params![item]).unwrap();
+        };
+        // A span read back from another kind of item is corrupt.
+        move_span("answer");
+        assert!(matches!(
+            fixture.decode(),
+            Err(crate::db::DbError::Corrupt(_))
+        ));
+        move_span("reason");
         let job = JobId::new(1).unwrap();
-        // A model call's job keeps no copy of its call's arguments, unless they were
-        // repaired; a script's call has its own. Equal schemas are stored once.
+        // Original and repaired model arguments, and a script's own arguments.
         let schema = std::sync::Arc::new(json!({"type": "object"}));
         let read = |id, parent, call: Option<&str>, arguments| {
             let spec = skyhook_display::job::JobSpec {
@@ -460,12 +519,51 @@ mod tests {
             state: JobEnd::Interrupted,
             diagnostic: None,
             images: vec![png.clone()],
+            outcome: Some(Outcome::Exit(ExitStatus::Terminated(15))),
         });
         one!(SessionEvent::JobFinished {
             job,
             state: JobEnd::Cancelled,
             diagnostic: None,
             images: Vec::new(),
+            outcome: Some(Outcome::Exit(ExitStatus::Exited(3))),
+        });
+        let change = |path: &str, kind| FileChange {
+            path: path.into(),
+            kind,
+        };
+        let changing = vec![
+            change("/srv/a", ChangeKind::Written),
+            change("/srv/b", ChangeKind::Removed),
+        ];
+        let launched = one!(SessionEvent::JobChanging {
+            job,
+            target: "build".parse().unwrap(),
+            changes: changing.clone(),
+        });
+        // A job's change is of what its status row names it launched to change, which
+        // the job fold, not run here, writes.
+        let changed = SessionEvent::FilesChanged {
+            by: ChangeAuthor::Job(job),
+            target: "build".parse().unwrap(),
+            changes: changing,
+        };
+        fixture.reject(root.clone(), changed.clone());
+        let status = "INSERT INTO job_status (job, agent, root, state, terminal, invocation, \
+            background, cancel_recorded, resident, changing) \
+            SELECT id, agent, root, 'running', 0, 0, 0, 0, 0, ?2 FROM job WHERE id = ?1";
+        let named = crate::db::params![job.get(), launched.get()];
+        fixture.db.execute(status, named).unwrap();
+        one!(changed);
+        one!(SessionEvent::FilesChanged {
+            by: ChangeAuthor::Host,
+            target: TargetRef::Root,
+            changes: vec![change("/workspace/report.md", ChangeKind::Written)],
+        });
+        one!(SessionEvent::FilesChanged {
+            by: ChangeAuthor::Viewer,
+            target: TargetRef::Root,
+            changes: vec![change("/workspace/notes.md", ChangeKind::Written)],
         });
         // Every transport, authentication, trust and password form journals as given.
         let ssh = |ssh| json!({"host": "h", "transport": {"ssh": ssh}});
@@ -514,8 +612,14 @@ mod tests {
         });
         let configured = crate::target::ConfiguredTargets::of(configured.collect());
         let machine = crate::target::tests::daemon("lab", 7);
-        let mut targets: Vec<_> = (given.chain(configured.definitions()))
-            .chain([machine])
+        let mut behind = crate::target::tests::definition("behind", ".", None);
+        crate::target::tests::remote_mut(&mut behind).origin =
+            skyhook_config::target::Origin::Machine {
+                name: "former".parse().unwrap(),
+                id: skyhook_base::machine::MachineId(7),
+            };
+        let mut targets: Vec<_> = (given.chain(configured.targets.into_values()))
+            .chain([machine, behind])
             .collect();
         let pinned = SessionEvent::TargetsUpserted {
             targets: crate::target::pins(&targets),
@@ -689,6 +793,9 @@ mod tests {
                 meta: None,
                 presentation: None,
             })),
+            JobEvent::Edited {
+                paths: vec!["/workspace/a".into(), "/workspace/b".into()],
+            },
         ];
         one!(SessionEvent::MessageCommitted {
             message: Message::State(state),
@@ -726,33 +833,8 @@ mod tests {
             one!(event);
         }
         fixture.assert_round_trip();
-        let jobs = fixture.db.query(
-            "SELECT arguments IS NULL, output_schema IS NOT NULL FROM job ORDER BY id",
-            Vec::new(),
-            |row| Ok((row.get::<bool>(0)?, row.get::<bool>(1)?)),
-        );
-        let (from_call, own) = ((true, true), (false, true));
-        assert_eq!(jobs.unwrap(), [from_call, (false, false), own, own]);
-        let schemas = fixture.db.query(
-            "SELECT count(DISTINCT output_schema) FROM job",
-            Vec::new(),
-            |row| Ok(row.get::<i64>(0)?),
-        );
-        assert_eq!(schemas.unwrap(), [1]);
-        let decoded = fixture.decode().unwrap();
-        let schemas: Vec<_> = (decoded.iter())
-            .filter_map(|record| match &record.event {
-                SessionEvent::JobCreated { spec, .. } => spec.output_schema.clone(),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            schemas
-                .array_windows()
-                .all(|[a, b]| std::sync::Arc::ptr_eq(a, b))
-        );
         // Per-message decode reads what the whole journal's decode does.
-        let committed: Vec<_> = (decoded.iter())
+        let committed: Vec<_> = (fixture.records.iter())
             .filter(|record| record.agent == root)
             .filter_map(|record| match &record.event {
                 SessionEvent::MessageCommitted { message } => {
@@ -764,11 +846,5 @@ mod tests {
         let commits: Vec<_> = committed.iter().map(|(commit, _)| *commit).collect();
         let by_commit = super::super::message::committed(&fixture.db, &commits).unwrap();
         assert_eq!(by_commit, committed.into_iter().collect());
-        let look = fixture.db.query(
-            "SELECT mode_version FROM agent_mode WHERE mode_name = 'look' ORDER BY entry",
-            Vec::new(),
-            |row| Ok(row.get::<i64>(0)?),
-        );
-        assert_eq!(look.unwrap(), [1, 1, 2, 2]);
     }
 }

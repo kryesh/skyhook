@@ -6,7 +6,7 @@ use std::{fmt, str::FromStr};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-/// A server's URL, as its peers are configured with it and as the server knows itself:
+/// A server's URL, as its peers are configured with it:
 /// `http` or `https`, a host, and optionally a port and a path the server is deployed
 /// under. Two spellings of one URL, such as with and without a trailing slash, are
 /// equal.
@@ -48,6 +48,10 @@ impl fmt::Display for ServerUrl {
 }
 
 impl ServerUrl {
+    pub fn as_url(&self) -> &Url {
+        &self.0
+    }
+
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }

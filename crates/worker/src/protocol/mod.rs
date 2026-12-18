@@ -14,6 +14,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::op;
+use skyhook_base::path::Resolved;
 
 pub(crate) use frame::encoded_bytes;
 pub use frame::{Calls, FrameReader, FrameWriter, Outbox, write_frame};
@@ -27,10 +28,9 @@ pub const PREAMBLE: &[u8] = b"SKYHOOK\0";
 /// The version of the wire a shim serves, [`Operations`]: bumped on every breaking
 /// change to the frames or the handshake, or to an operation of the worker's or
 /// anything one carries.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
-/// The flag by which a shim, or a daemon's process for one stream, serves one
-/// connection over its standard streams.
+/// The flag by which a shim serves one connection over its standard streams.
 pub const SERVE: &str = "--serve";
 /// The shim's flag to check its own hash before it is trusted.
 pub const SELF_CHECK: &str = "--self-check";
@@ -128,16 +128,10 @@ pub enum WorkerFrame<S: Set = Operations> {
     InputAck { id: CallId },
     /// A contained call's paths all resolved inside the root: its operation performs
     /// on these resolutions, its frames following as a call's.
-    Performing {
-        id: CallId,
-        resolved: Vec<op::Resolved>,
-    },
+    Performing { id: CallId, resolved: Vec<Resolved> },
     /// A contained call's paths did not all resolve inside the root: it performs
     /// nothing until it is resumed.
-    Held {
-        id: CallId,
-        resolved: Vec<op::Resolved>,
-    },
+    Held { id: CallId, resolved: Vec<Resolved> },
     /// How a call ended; its last frame.
     Done { id: CallId, outcome: S::Outcome },
     /// The worker ended the connection the client ended.

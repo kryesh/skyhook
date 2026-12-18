@@ -1,14 +1,17 @@
 //! Bounded response streaming and atomic downloads.
 use futures_util::StreamExt;
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 
 use super::{os, request::transport_error, step};
-use crate::diagnostic::{Failure, Fault, Operation, Subject};
 use crate::fs::spill::{SpillFile, SpillName};
 use crate::fs::{CommitMode, PermissionPolicy, StagedWriter};
 use crate::op::{
-    CHUNK_BYTES, Directories, DownloadStep, Events, FetchEvent, FetchOutput, FetchStep, OsError,
-    TargetPath,
+    CHUNK_BYTES, DownloadStep, Events, FetchEvent, FetchOutput, FetchStep, FetchedBody, SaveTo,
+};
+use skyhook_base::{
+    failure::{Failure, Fault, Operation, OsError, Subject},
+    files::Directories,
+    path::TargetPath,
 };
 
 async fn download_step(events: &Events<FetchEvent>, download: DownloadStep, path: &TargetPath) {
@@ -25,16 +28,15 @@ async fn download_step(events: &Events<FetchEvent>, download: DownloadStep, path
 
 /// A destination exists only as a regular file it may replace.
 pub(super) async fn check_destination(
-    destination: &TargetPath,
-    overwrite: bool,
+    save: &SaveTo,
     events: &Events<FetchEvent>,
 ) -> Result<(), Fault> {
-    download_step(events, DownloadStep::Inspect, destination).await;
-    let path = destination.native().to_owned();
+    download_step(events, DownloadStep::Inspect, &save.path).await;
+    let path = save.path.native().to_owned();
     match skyhook_base::blocking(move || std::fs::metadata(path)).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(os(error)),
-        Ok(_) if !overwrite => Err(Fault::SaveExists),
+        Ok(_) if !save.overwrite => Err(Fault::SaveExists),
         Ok(found) if !found.is_file() => Err(Fault::SaveNotFile),
         Ok(_) => Ok(()),
     }
@@ -71,8 +73,10 @@ fn unkept(error: impl Into<OsError>) -> Failure {
 impl PendingDownload {
     /// A download to `destination`, whose missing parents it creates.
     async fn save(
-        destination: TargetPath,
-        overwrite: bool,
+        SaveTo {
+            path: destination,
+            overwrite,
+        }: SaveTo,
         events: &Events<FetchEvent>,
     ) -> Result<Self, Failure> {
         if let Some(parent) = destination.native().parent() {
@@ -147,9 +151,9 @@ impl PendingDownload {
         written.map_err(|error| self.failed(Operation::WriteCapture, error))
     }
 
-    /// Sync before publishing; the spill file a returned body was kept in. Once the
+    /// Sync before publishing and report the file actually committed. Once the
     /// commit starts it runs to the end, so cancellation cannot undo a rename.
-    async fn finish(mut self, events: &Events<FetchEvent>) -> Result<Option<SpillFile>, Failure> {
+    async fn finish(mut self, events: &Events<FetchEvent>) -> Result<FetchedBody, Failure> {
         self.step(events, DownloadStep::Sync).await;
         let synced = self.staged.sync().await;
         synced.map_err(|error| self.failed(Operation::SyncFile, error))?;
@@ -162,11 +166,9 @@ impl PendingDownload {
             step(events, FetchStep::Commit(destination.clone())).await;
         }
         match (place, staged.commit(commit).await) {
-            (Place::Named { .. }, Ok(())) => Ok(None),
-            (Place::Named { destination, .. }, Err(error)) => {
-                Err(Failure::atomic(&destination, error))
-            }
-            (Place::Spill(file), Ok(())) => Ok(Some(file)),
+            (Place::Named { destination, .. }, Ok(())) => Ok(FetchedBody::Saved(destination)),
+            (Place::Named { destination, .. }, Err(error)) => Err(error.failure(&destination)),
+            (Place::Spill(file), Ok(())) => Ok(FetchedBody::Spilled(file)),
             (Place::Spill(_), Err(error)) => Err(unkept(error.error)),
         }
     }
@@ -185,33 +187,39 @@ enum Body {
 }
 
 /// Stream the body to its output, failing past `max_bytes` decoded bytes of it when
-/// that is given: the bytes it had, and the file a returned body was kept in when
-/// it was longer than may be sent back.
+/// that is given. Return the number of bytes received and where they went.
 pub(super) async fn read_body(
     response: reqwest::Response,
+    save_to: Option<SaveTo>,
     output: FetchOutput,
     (max_bytes, method): (Option<u64>, &Method),
     local: &crate::local::Local,
     events: &Events<FetchEvent>,
-) -> Result<(u64, Option<SpillFile>), Failure> {
+) -> Result<(u64, FetchedBody), Failure> {
     step(events, FetchStep::Receive).await;
     let exceeds = |bytes: u64| max_bytes.is_some_and(|limit| bytes > limit);
     if *method != Method::HEAD && response.content_length().is_some_and(exceeds) {
         return Err(Fault::ResponseTooLarge.into());
     }
-    let mut body = match output {
-        FetchOutput::Return { inline, spill } => Body::Held {
+    // An empty representation is still a download. Decide from the final exchange,
+    // not the length or whether a first chunk arrives.
+    let status = response.status();
+    let mut body = if let Some(save) = save_to
+        && status.is_success()
+        && !matches!(status, StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT)
+        && *method != Method::HEAD
+        && *method != Method::CONNECT
+    {
+        let download = PendingDownload::save(save, events).await?;
+        download.step(events, DownloadStep::Receive).await;
+        Body::File(download)
+    } else {
+        Body::Held {
             bytes: Vec::new(),
-            inline,
-            spill,
-        },
-        FetchOutput::Save { path, overwrite } => {
-            Body::File(PendingDownload::save(path, overwrite, events).await?)
+            inline: output.inline,
+            spill: output.spill,
         }
     };
-    if let Body::File(download) = &body {
-        download.step(events, DownloadStep::Receive).await;
-    }
     let mut stream = response.bytes_stream();
     let mut received = 0;
     loop {
@@ -246,7 +254,7 @@ pub(super) async fn read_body(
             for chunk in bytes.chunks(CHUNK_BYTES) {
                 let _ = events.send(FetchEvent::Body(chunk.to_vec())).await;
             }
-            Ok((received, None))
+            Ok((received, FetchedBody::Inline))
         }
         Body::File(download) => Ok((received, download.finish(events).await?)),
     }

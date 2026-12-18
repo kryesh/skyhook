@@ -138,7 +138,7 @@ impl Connector {
     fn http(&self) -> Result<reqwest::Client, WinrmError> {
         // A forward proxy may relay requests over connections other than the one a
         // handshake authenticated, and a redirect would send them to another listener.
-        let builder = reqwest::Client::builder()
+        let builder = crate::tls::named_builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .http1_only()

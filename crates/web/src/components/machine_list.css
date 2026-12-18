@@ -1,0 +1,9 @@
+/* MachineList */
+.machine-list {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 7px;
+  font-family: var(--sk-font-body); font-size: var(--sk-text-body); line-height: var(--sk-leading-body);
+  color: var(--sk-ink); background: var(--sk-panel);
+}
+.machine-list-pick { background: var(--sk-base); }
+.machine-list-hosts { display: flex; flex-direction: column; max-height: 480px; overflow-y: auto; }
+.machine-list-pick .machine-list-hosts { max-height: 244px; }

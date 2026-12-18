@@ -1,7 +1,7 @@
 # Cargo build output, including generated embedded SSH shims.
 /target/
 
-# Release applications left by the container build.
+# Release applications and server left by the container build.
 /bin/
 
 # Local Skyhook configuration, session data, and credentials.
@@ -21,3 +21,6 @@ codex-oauth.json
 __pycache__/
 *.pyc
 *.pyo
+
+# The editor's packages, which npm installs from its lockfile.
+node_modules/

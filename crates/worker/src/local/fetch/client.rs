@@ -5,8 +5,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use reqwest::Client;
 
-use crate::diagnostic::Fault;
 use crate::op::ClientIdentity;
+use skyhook_base::failure::Fault;
 
 /// HTTP clients by the settings `K` they are built from, each shared by every call with
 /// the same settings, with the connections it keeps open.
@@ -62,11 +62,10 @@ pub(super) async fn client(identity: &ClientIdentity) -> Result<Client, Fault> {
 fn build(identity: &ClientIdentity) -> Result<Client, Fault> {
     // Insecure verifies nothing, so it needs no trusted roots.
     let builder = match identity.insecure {
-        true => Client::builder().danger_accept_invalid_certs(true),
+        true => crate::tls::named_builder().danger_accept_invalid_certs(true),
         false => crate::tls::client_builder(),
     };
     let mut builder = builder
-        .user_agent(concat!("Skyhook/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         // The fetch's outer deadline is the only total limit: an equal client

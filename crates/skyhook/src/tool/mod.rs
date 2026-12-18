@@ -14,4 +14,4 @@ pub(crate) mod target_tools;
 
 pub use catalog::{RegisteredTool, ToolRegistry, ToolRegistryBuilder};
 pub use context::{ToolContext, ToolError, ToolOutput};
-pub use root::{RootFiles, Sought};
+pub use root::{RootFiles, Sought, Unviewed};

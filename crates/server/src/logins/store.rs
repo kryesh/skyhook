@@ -1,10 +1,7 @@
 //! Provider logins in the layers: each kept by the layer whose entry defines its
 //! provider, with that entry, and gone with it.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, Weak},
-};
+use std::sync::Arc;
 
 use skyhook::{
     db::{Db, DbError, DbResult, params},
@@ -23,27 +20,10 @@ use crate::{
     layer::Layer,
 };
 
-/// Whose turn each layer's login of each provider is: the server's one process is
-/// every holder of its stores. A turn is held here only while someone holds or awaits it.
-#[derive(Default)]
-pub(super) struct Turns(Mutex<HashMap<Entry, Weak<tokio::sync::Mutex<()>>>>);
-
-impl Turns {
-    /// The turn of `entry`'s login, held while it is read, refreshed, kept or forgotten.
-    pub(super) async fn turn(&self, entry: &Entry) -> OwnedMutexGuard<()> {
-        let turn = {
-            let mut turns = self.0.lock().unwrap();
-            turns.retain(|_, turn| turn.strong_count() > 0);
-            let held = turns.get(entry).and_then(Weak::upgrade);
-            held.unwrap_or_else(|| {
-                let turn = Arc::default();
-                turns.insert(entry.clone(), Arc::downgrade(&turn));
-                turn
-            })
-        };
-        turn.lock_owned().await
-    }
-}
+/// Whose turn each layer's login of each provider is, held while it is read to be
+/// refreshed, refreshed, kept or forgotten: the server's one process is every holder of
+/// its stores.
+pub(super) type Turns = crate::turns::Turns<Entry>;
 
 /// A layer's entry of a provider, which keeps its login: the account whose layer it is,
 /// none for the system's, and the provider's name.
@@ -52,7 +32,16 @@ pub(super) struct Entry(Option<AccountId>, ProviderName);
 
 impl Entry {
     pub(super) fn of(layer: Layer, account: AccountId, provider: &ProviderName) -> Self {
-        Self(account.owning(layer), provider.clone())
+        Self::new(account.owning(layer), provider)
+    }
+
+    pub(super) fn new(owner: Option<AccountId>, provider: &ProviderName) -> Self {
+        Self(owner, provider.clone())
+    }
+
+    /// The account whose layer's entry it is, none for the system's.
+    pub(super) fn owner(&self) -> Option<AccountId> {
+        self.0
     }
 
     pub(super) fn owned_by(&self, account: AccountId) -> bool {
@@ -63,7 +52,8 @@ impl Entry {
 pub(super) struct Store {
     pub(super) logins: Arc<Logins>,
     pub(super) layer: Layer,
-    pub(super) account: AccountId,
+    /// The account whose layer it is, none for the system's.
+    pub(super) owner: Option<AccountId>,
     pub(super) keeper: Keeper,
 }
 
@@ -187,15 +177,12 @@ pub(super) fn forget(db: &Db, owner: Option<AccountId>, provider: &str) -> DbRes
 
 impl Store {
     async fn turn(&self, provider: &ProviderName) -> OwnedMutexGuard<()> {
-        let entry = Entry::of(self.layer, self.account, provider);
+        let entry = Entry::new(self.owner, provider);
         self.logins.turns.turn(&entry).await
     }
 
     async fn saved_login(&self, provider: &ProviderName) -> Result<Option<SavedLogin>, Failed> {
-        let (name, owner) = (
-            provider.as_str().to_owned(),
-            self.account.owning(self.layer),
-        );
+        let (name, owner) = (provider.as_str().to_owned(), self.owner);
         let read = move |db: &Db| Ok::<_, Failed>(read(db, owner, &name)?);
         let saved = self.logins.layers.system.read(read).await?;
         Ok(saved.map(Zeroizing::new))
@@ -205,7 +192,7 @@ impl Store {
         Box::new(Held {
             logins: self.logins.clone(),
             layer: self.layer,
-            account: self.account,
+            owner: self.owner,
             keeper: self.keeper.clone(),
             provider: provider.clone(),
             _turn: turn,
@@ -236,6 +223,16 @@ impl LoginStore for Store {
         })
     }
 
+    /// A login is written whole in a transaction, so a read outside the turn reads one.
+    fn peek<'a>(&'a self, provider: &'a ProviderName) -> LoginFuture<'a, Option<SavedLogin>> {
+        Box::pin(async move { Ok(self.saved_login(provider).await?) })
+    }
+
+    /// The server tells its front ends of each login kept and forgotten.
+    fn followed(&self) -> bool {
+        true
+    }
+
     fn remedy(&self, provider: &ProviderName) -> String {
         match self.layer {
             Layer::System => "it is the system's provider, which an admin signs in".to_owned(),
@@ -249,7 +246,7 @@ impl LoginStore for Store {
 struct Held {
     logins: Arc<Logins>,
     layer: Layer,
-    account: AccountId,
+    owner: Option<AccountId>,
     keeper: Keeper,
     provider: ProviderName,
     _turn: OwnedMutexGuard<()>,
@@ -259,10 +256,7 @@ impl LoginTurn for Held {
     fn save(self: Box<Self>, login: SavedLogin) -> LoginFuture<'static, ()> {
         Box::pin(async move {
             let (layer, keeper, logins) = (self.layer, self.keeper.clone(), self.logins.clone());
-            let (provider, owner) = (
-                self.provider.as_str().to_owned(),
-                self.account.owning(layer),
-            );
+            let (provider, owner) = (self.provider.as_str().to_owned(), self.owner);
             let write = move |db: &Db| {
                 let _standing = keeper.stands(&logins, db, layer)?;
                 let (revision, gone) = match &keeper {

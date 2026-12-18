@@ -5,11 +5,11 @@ use super::events::Work;
 use crate::tui::model;
 use model::{Budget, Direction, Edge, Near};
 use skyhook::display::Viewer;
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::job::{JobEnvelope, JobRole};
 use skyhook_display::session::Page;
 use skyhook_display::{ChildPage, Load, Loaded, Read, Refusal, Want};
-use skyhook_worker::job::JobId;
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
@@ -168,15 +168,16 @@ impl App {
     /// view keeps only its summary.
     pub fn release(&mut self) {
         self.window = None;
+        self.prune(true);
         self.content_cache = model::ContentCache::default();
         self.render.release();
+        self.extensions.release();
         self.outputs.retain(|_| false);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::played::*;
     use super::super::tests::*;
     use super::*;
     use crate::tests::bounded;
@@ -209,8 +210,8 @@ mod tests {
             bounded(futures_util::future::try_join_all(statuses))
                 .await
                 .unwrap();
-            let seen = batch.last().unwrap() + 1;
-            observe_until(&mut app, |app| count(&app.journal, shown) == seen).await;
+            let sent = batch.last().unwrap() + 1;
+            observe_seen_until(&mut app, |_, seen| count(seen, shown) == sent).await;
             app.rebuild_content();
         }
         app.rebuild_content();
@@ -223,7 +224,8 @@ mod tests {
             (budget.kept / 2..=budget.kept / 2 + budget.page).contains(&loaded),
             "{loaded}"
         );
-        let last = app.journal.last().unwrap();
+        let journal = seen(&app).await;
+        let last = journal.last().unwrap();
         let newest = format!(
             "Status · {}",
             match &last.event {
@@ -242,21 +244,21 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn home_reads_a_long_list_back_to_its_start() {
         use futures_util::StreamExt;
-        let (_root, app) = fixture().await;
-        let viewer = app.viewer().unwrap().clone();
         // Four list pages kept, as the terminal keeps.
         let budget = Budget {
             list_page: 32,
             kept: 4 * 32,
             ..Budget::SMALL
         };
+        let (_root, app) = fixture_within(budget).await;
+        let viewer = app.viewer().unwrap().clone();
         let total = budget.kept + budget.list_page + 2;
         // Run together: nothing below depends on the order the scripts ran in.
         let scripts = futures_util::stream::repeat_with(|| execute(&viewer, "return 1;"));
         let scripts = scripts.take(total).buffer_unordered(64);
         let ran = bounded(scripts.collect::<Vec<_>>()).await;
         assert!(ran.into_iter().all(|ran| ran.is_ok()));
-        let (_viewer, mut app) = viewing_within(&viewer, Tab::Jobs, budget).await;
+        let mut app = viewing(&app, Tab::Jobs).await;
         let jobs = |app: &App| {
             app.entries()
                 .iter()
@@ -275,7 +277,7 @@ mod tests {
         }
         let roots = Load {
             agent: app.selected.clone(),
-            want: Want::Roots(Page::First),
+            want: Want::Roots(Page::First.into()),
             page: 1,
             list: 1,
         };
@@ -300,13 +302,13 @@ mod tests {
         let page = recv(&mut work).await;
         assert!(matches!(page, Work::Page { .. }));
         bounded(execute(&viewer, "return 1;")).await.unwrap();
-        let created = |app: &App| {
-            app.journal.iter().find_map(|record| match record.event {
+        let created = |_: &App, seen: &[std::sync::Arc<skyhook_display::session::EventRecord>]| {
+            seen.iter().find_map(|record| match record.event {
                 skyhook_display::session::SessionEvent::JobCreated { job, .. } => Some(job),
                 _ => None,
             })
         };
-        let job = observe_find(&mut app, created).await;
+        let job = observe_seen_find(&mut app, created).await;
         observe_until(&mut app, |app| !app.snapshot.jobs.contains_key(&job)).await;
         app.work(page);
         app.rebuild_content();
@@ -326,8 +328,11 @@ mod tests {
         let (_root, mut app, mut model, _session) = played_fixture().await;
         let root = app.root_agent().clone();
         let asked = ask(app.viewer().unwrap(), "work");
-        let exec = call("exec", "exec", json!({"command": ["true"]}), 1);
-        model.turn().await.end(vec![failing_call("failing"), exec]);
+        let read_file = call("read", "read", json!({"path": "."}), 1);
+        model
+            .turn()
+            .await
+            .end(vec![failing_call("failing"), read_file]);
         let delay = Some(std::time::Duration::from_millis(10));
         let unavailable = ProviderErrorKind::Unavailable.error("HTTP 503");
         model.turn().await.fail(unavailable.with_retry_after(delay));

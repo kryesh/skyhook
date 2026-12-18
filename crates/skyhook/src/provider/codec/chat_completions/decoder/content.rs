@@ -1,7 +1,7 @@
 //! Dispatch a delta's output by block kind, assemble visible text, and build
 //! the completed items.
-use super::super::{ReasoningFormat, wire};
-use super::{Block, Decoder};
+use super::super::{NATIVE, ReasoningFormat, wire};
+use super::{Block, Decoder, Settlement};
 use crate::provider::codec::common::{self, replay};
 use serde_json::json;
 use skyhook_display::provider::{
@@ -10,23 +10,29 @@ use skyhook_display::provider::{
 };
 
 impl Decoder {
-    pub(super) fn delta(&mut self, delta: &wire::Delta, events: &mut Vec<ResponseEvent>) {
-        match (
-            self.format,
-            &delta.thinking_blocks,
-            &delta.reasoning_details,
-        ) {
-            (ReasoningFormat::ThinkingBlocks, Some(blocks), _) => {
-                for block in blocks {
+    pub(super) fn delta(
+        &mut self,
+        delta: &wire::Delta,
+        events: &mut Vec<ResponseEvent>,
+    ) -> Result<(), ProviderError> {
+        if delta.is_noop(self.format) {
+            return Ok(());
+        }
+        if self.settlement != Settlement::Open {
+            return Err(NATIVE.error("output received after finish_reason"));
+        }
+        match self.format {
+            ReasoningFormat::ThinkingBlocks => {
+                for block in &delta.thinking_blocks {
                     self.thinking_block(block, events);
                 }
             }
-            (ReasoningFormat::Details, _, Some(details)) => {
-                for detail in details {
+            ReasoningFormat::Details => {
+                for detail in &delta.reasoning_details {
                     self.detail(detail, events);
                 }
             }
-            _ => {}
+            ReasoningFormat::Text => {}
         }
         // A provider may stream plain reasoning and also send it as native objects,
         // whose text takes its place in the response; see `items`.
@@ -43,13 +49,19 @@ impl Decoder {
                 self.visible_delta(text, false, events);
             }
         }
-        self.tool_deltas(delta, events);
+        if let Some(calls) = &delta.tool_calls {
+            self.tool_deltas(calls, events);
+        }
+        Ok(())
     }
 
     /// The part of a full message not already streamed. A message that
     /// repeats or extends the stream adds only what is new; one that differs
     /// (trimmed, reformatted) leaves the streamed content as it is.
-    pub(super) fn unstreamed(&self, mut message: wire::Delta) -> wire::Delta {
+    pub(super) fn unstreamed(&self, message: wire::Delta) -> wire::Delta {
+        if self.blocks.is_empty() {
+            return message;
+        }
         let streamed = |reasoning: bool| -> String {
             self.blocks
                 .iter()
@@ -78,38 +90,19 @@ impl Decoder {
         // Whole native objects come from the message only in the field this decoder
         // replays, and only when none were streamed; any other field would repeat
         // reasoning as text.
-        let native = |format| self.format == format && !streamed_native;
         let mut missing = wire::Delta {
             reasoning_content: remainder(streamed(true), message.reasoning_text().as_deref()),
             content: remainder(streamed(false), Some(&visible)),
-            thinking_blocks: message
-                .thinking_blocks
-                .take()
-                .filter(|_| native(ReasoningFormat::ThinkingBlocks)),
-            reasoning_details: message
-                .reasoning_details
-                .take()
-                .filter(|_| native(ReasoningFormat::Details)),
             ..Default::default()
         };
-        // Tool calls come from the message only when none were streamed.
-        let streamed_tools = self
-            .blocks
-            .iter()
-            .any(|block| matches!(block, Block::Tool { .. }));
-        if !streamed_tools {
-            missing.tool_calls = Some(
-                message
-                    .tool_calls
-                    .into_iter()
-                    .flatten()
-                    .enumerate()
-                    .map(|(index, call)| wire::ToolDelta {
-                        index: Some(index as u64),
-                        ..call
-                    })
-                    .collect(),
-            );
+        if !streamed_native {
+            match self.format {
+                ReasoningFormat::ThinkingBlocks => {
+                    missing.thinking_blocks = message.thinking_blocks
+                }
+                ReasoningFormat::Details => missing.reasoning_details = message.reasoning_details,
+                ReasoningFormat::Text => {}
+            }
         }
         missing
     }
@@ -175,14 +168,10 @@ impl Decoder {
                     let text = shape.text(object).to_owned();
                     AssistantItem::reasoning(id, position, text, Some(replay))
                 }
-                Block::Tool { .. } if discard_tools => continue,
-                Block::Tool {
-                    call_id,
-                    name,
-                    arguments,
-                } => {
-                    let call = self.tool_call(index, &mut ids, call_id, name, arguments)?;
-                    AssistantItem::tool_call(id, position, call)
+                Block::Omitted => continue,
+                Block::Tool(_) if discard_tools => continue,
+                Block::Tool(tool) => {
+                    AssistantItem::tool_call(id, position, self.tool_call(index, &mut ids, tool)?)
                 }
             });
         }

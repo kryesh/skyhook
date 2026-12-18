@@ -14,35 +14,42 @@ string_newtype! {
     pub struct ModeName(Blank) = |name| nonblank("mode name", name);
 }
 
-/// A named permission preset. Interaction is supplied by the runtime host, never listed.
-/// Configured, its instructions may be a host template; an agent runs its [`Edition`].
+/// A named permission preset as configured. Interaction is supplied by the runtime host,
+/// never listed. Its instructions may be a host template; an agent runs its [`Edition`].
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Decode)]
 #[serde(deny_unknown_fields, bound(deserialize = "I: Deserialize<'de>"))]
 #[decode(bound = "I: Decode")]
 pub struct Mode<I> {
+    #[decode(label = "Capabilities")]
     pub capabilities: ModeCapabilities,
     /// Added to the system prompt of an agent running in the mode.
-    #[serde(default)]
+    #[decode(label = "Instructions", writing = Document)]
     pub instructions: Option<I>,
     /// Describes the mode to agents choosing one for a child; without it they cannot.
-    #[serde(default)]
+    #[decode(label = "Hint", writing = Words)]
     pub hint: Option<Prose>,
+    /// Describes the mode to people choosing one; no model reads it.
+    #[decode(label = "Description", writing = Words)]
+    pub description: Option<Prose>,
 }
 
 /// A mode as an agent entering it runs it, and the journal keeps it: its instructions
-/// as they rendered for that agent.
-pub type Edition = Mode<Prose>;
+/// as they rendered for that agent. It holds only what an agent is sent or offered, so a
+/// configured mode differing in anything else enters as the same edition.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Edition {
+    pub capabilities: ModeCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<Prose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<Prose>,
+}
 
 /// Instructions as they are written out.
 pub trait Written {
     /// Their text; a host's template is not configuration, so it has none.
     fn written(&self) -> Option<&Prose>;
-}
-
-impl Written for Prose {
-    fn written(&self) -> Option<&Prose> {
-        Some(self)
-    }
 }
 
 impl<I: Written> Serialize for Mode<I> {
@@ -54,17 +61,26 @@ impl<I: Written> Serialize for Mode<I> {
             instructions: Option<&'a Prose>,
             #[serde(skip_serializing_if = "Option::is_none")]
             hint: Option<&'a Prose>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description: Option<&'a Prose>,
         }
         let spelled = Spelled {
             capabilities: &self.capabilities,
             instructions: self.instructions.as_ref().and_then(I::written),
             hint: self.hint.as_ref(),
+            description: self.description.as_ref(),
         };
         spelled.serialize(serializer)
     }
 }
 
 impl<I> Mode<I> {
+    /// What people choosing the mode are shown of it: its description, else its hint.
+    #[must_use]
+    pub fn shown(&self) -> Option<&Prose> {
+        self.description.as_ref().or(self.hint.as_ref())
+    }
+
     /// The most any agent of a session whose root runs in `modes` can hold: every
     /// capability they grant, and interaction where someone can be `asked`.
     #[must_use]
@@ -114,6 +130,7 @@ mod tests {
             capabilities: reading.try_into().unwrap(),
             instructions: None,
             hint: Some("Reads".parse().unwrap()),
+            description: None,
         };
         let delegating: CapabilitySet =
             [Capability::Read, Capability::Agents].into_iter().collect();
@@ -126,5 +143,26 @@ mod tests {
         assert!(!unhinted.offered_to(&delegating));
         let only_delegating = [Capability::Agents].into_iter().collect();
         assert!(!mode.offered_to(&only_delegating));
+    }
+
+    #[test]
+    fn a_mode_shows_people_its_description_else_its_hint() {
+        let hinted = Mode::<Prose> {
+            capabilities: CapabilitySet::empty().try_into().unwrap(),
+            instructions: None,
+            hint: Some("Reads".parse().unwrap()),
+            description: None,
+        };
+        assert_eq!(hinted.shown(), hinted.hint.as_ref());
+        let described = Mode {
+            description: Some("Looks around".parse().unwrap()),
+            ..hinted.clone()
+        };
+        assert_eq!(described.shown(), described.description.as_ref());
+        let bare = Mode {
+            hint: None,
+            ..hinted
+        };
+        assert_eq!(bare.shown(), None);
     }
 }

@@ -9,15 +9,11 @@ use skyhook_tools::schema::input_schema_for;
 
 use super::{
     Admitted, Arguments, RegisteredTool, RegistryError, ToolOptions, ToolPlacement,
-    envelope::{NAME, TARGET, name_schema},
+    envelope::{NAME, TARGET},
     options::SchemaOrigin,
-    schema::{
-        add_conditional, check_conditional, tags_first, validate_name, validate_output_schema,
-        validate_schema,
-    },
-    surface::{CatalogTools, Compiled, GeneratedToolDefinition, OutputSchema, ToolRegistry},
+    schema::{check_conditional, validate_name, validate_output_schema, validate_schema},
+    surface::{CatalogTools, ToolRegistry},
 };
-use skyhook_display::tool::policy::{Capability, CapabilitySet};
 use skyhook_tools::target::ExecutionLocation;
 use skyhook_tools::{arguments::deserialize_arguments, error::AdmissionError};
 
@@ -33,11 +29,15 @@ impl ToolRegistryBuilder {
     }
 
     pub fn extend(&mut self, registry: &ToolRegistry) -> Result<&mut Self, RegistryError> {
-        for (name, tool) in registry.tools.iter() {
-            if self.tools.insert(name.clone(), tool.clone()).is_some() {
-                return Err(RegistryError::Duplicate(name.clone()));
-            }
+        if let Some(name) = registry.tools.keys().find(|name| self.contains_name(name)) {
+            return Err(RegistryError::Duplicate(name.clone()));
         }
+        self.tools.extend(
+            registry
+                .tools
+                .iter()
+                .map(|(name, tool)| (name.clone(), tool.clone())),
+        );
         Ok(self)
     }
 
@@ -52,10 +52,23 @@ impl ToolRegistryBuilder {
         options: ToolOptions,
         admit: impl Fn(I) -> Result<Admitted, AdmissionError> + Send + Sync + 'static,
     ) -> Result<&mut Self, RegistryError> {
-        let schema = input_schema_for::<I>();
+        self.register_at(name, description, options, move |input, _| admit(input))
+    }
+
+    pub(crate) fn register_at<I: DeserializeOwned + JsonSchema + 'static>(
+        &mut self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        options: ToolOptions,
+        admit: impl Fn(I, &ExecutionLocation) -> Result<Admitted, AdmissionError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<&mut Self, RegistryError> {
+        let schema = Arc::new(input_schema_for::<I>());
         let typed = schema.clone();
-        let admit = move |arguments: &Arguments, _: &ExecutionLocation| {
-            admit(deserialize_arguments::<I>(&typed, arguments)?)
+        let admit = move |arguments: &Arguments, location: &ExecutionLocation| {
+            admit(deserialize_arguments::<I>(&typed, arguments)?, location)
         };
         self.register_schema(name, description, schema, options, admit)
     }
@@ -66,102 +79,49 @@ impl ToolRegistryBuilder {
         &mut self,
         name: impl Into<String>,
         description: impl Into<String>,
-        input_schema: Value,
-        mut options: ToolOptions,
+        input_schema: impl Into<Arc<Value>>,
+        options: ToolOptions,
         admit: impl Fn(&Arguments, &ExecutionLocation) -> Result<Admitted, AdmissionError>
         + Send
         + Sync
         + 'static,
     ) -> Result<&mut Self, RegistryError> {
-        let all: CapabilitySet = Capability::ALL.into_iter().collect();
-        // Only a typed schema with nothing computed into it is known to compile.
-        let fixed = options.conditional_inputs.is_empty();
-        let compiled = match (fixed, options.schema_origin) {
-            (true, SchemaOrigin::Native) => Compiled::OnFirstUse,
-            _ => Compiled::AsOffered,
-        };
-        let typed = match options.schema_origin {
-            SchemaOrigin::Native => Compiled::OnFirstUse,
-            SchemaOrigin::External => Compiled::AsOffered,
-        };
-        validate_schema(&input_schema, typed)?;
-        if options.execution.placement == ToolPlacement::TargetedWorkspace {
-            if input_schema["properties"].get(TARGET).is_some() {
-                return Err(RegistryError::ReservedTarget);
-            }
-            options = options.conditional_input(
-                TARGET,
-                Capability::Targets,
-                skyhook_config::target::TargetRef::schema(),
-            );
+        let input_schema = input_schema.into();
+        validate_schema(&input_schema, options.schema_origin)?;
+        // Fixed native inputs, including the standard target argument, are
+        // known to compile; validate other inputs as offered to each agent.
+        let compile_on_offer = options.schema_origin == SchemaOrigin::External
+            || !options.conditional_inputs.is_empty()
+            || options.restriction.is_some();
+        if matches!(options.placement, ToolPlacement::Workspace(_))
+            && input_schema["properties"].get(TARGET).is_some()
+        {
+            return Err(RegistryError::ReservedTarget);
         }
         let name = name.into();
         validate_name(&name)?;
         check_conditional(&input_schema, &options.conditional_inputs, "input")?;
-        let ToolOptions {
-            execution,
-            supports_background,
-            schema_origin,
-            script_binding,
-            required,
-            root_required,
-            conditional_inputs,
-            conditional_outputs,
-            output_schema,
-        } = options;
-        let output_schema = match output_schema {
-            Some(base) if !conditional_outputs.is_empty() => {
-                check_conditional(&base.generate(&all), &conditional_outputs, "output")?;
-                Some(OutputSchema::Generated(Arc::new(move |capabilities| {
-                    let mut schema = base.generate(capabilities);
-                    add_conditional(&mut schema, &conditional_outputs, capabilities);
-                    schema
-                })))
-            }
-            output_schema => output_schema,
-        };
-        // Output roots do not vary with capabilities; validate the full one once.
-        if let Some(schema) = &output_schema {
-            validate_output_schema(&schema.generate(&all))?;
+        if let Some(schema) = &options.output_schema {
+            check_conditional(schema, &options.conditional_outputs, "output")?;
+            validate_output_schema(schema)?;
         }
-        let supports_name = execution.supports_name;
-        if supports_name && input_schema["properties"].get(NAME).is_some() {
+        if options.supports_name && input_schema["properties"].get(NAME).is_some() {
             return Err(RegistryError::Schema(
                 "named tools reserve the name argument for job metadata".to_owned(),
             ));
         }
-        let schema = move |capabilities: &CapabilitySet| {
-            let mut schema = input_schema.clone();
-            if supports_name {
-                super::schema::add_schema_property(&mut schema, NAME, name_schema());
-            }
-            if !add_conditional(&mut schema, &conditional_inputs, capabilities) {
-                return None;
-            }
-            tags_first(&mut schema);
-            Some(schema)
-        };
-        let definition = GeneratedToolDefinition {
-            name,
-            description: description.into(),
-            input_schema: Arc::new(schema),
-            output_schema,
-            script_binding,
-            supports_background,
-            schema_origin,
-            compiled,
-            required,
-            root_required,
-        };
-        if self.tools.contains_key(&definition.name) {
-            return Err(RegistryError::Duplicate(definition.name));
+        if self.contains_name(&name) {
+            return Err(RegistryError::Duplicate(name));
         }
         self.tools.insert(
-            definition.name.clone(),
+            name.clone(),
             Arc::new(RegisteredTool {
-                definition,
-                execution,
-                admit: Arc::new(admit),
+                name,
+                description: description.into(),
+                input_schema,
+                compile_on_offer,
+                options,
+                admit: Box::new(admit),
             }),
         );
         Ok(self)
@@ -177,9 +137,42 @@ mod tests {
     use super::*;
     use crate::tool::catalog::AgentLevel;
     use serde::Serialize;
+    use serde_json::json;
+    use skyhook_display::tool::policy::{Capability, CapabilitySet};
 
     #[derive(serde::Deserialize, JsonSchema)]
     struct Empty {}
+
+    /// One typed registration, inspected but never run.
+    fn tool<I: DeserializeOwned + JsonSchema + 'static>(
+        options: ToolOptions,
+    ) -> Result<Arc<RegisteredTool>, RegistryError> {
+        let mut builder = ToolRegistryBuilder::default();
+        builder.register::<I>("test", "", options, |_| unreachable!())?;
+        Ok(builder.build().get("test").unwrap())
+    }
+
+    #[test]
+    fn duplicate_extension_preserves_the_original_registry() {
+        let mut builder = ToolRegistryBuilder::default();
+        let mut other = ToolRegistryBuilder::default();
+        let admit =
+            |_: Empty| -> Result<Admitted, AdmissionError> { unreachable!("registration only") };
+        builder
+            .register("b", "original", ToolOptions::default().background(), admit)
+            .unwrap();
+        for name in ["a", "b"] {
+            other
+                .register(name, "incoming", ToolOptions::default(), admit)
+                .unwrap();
+        }
+        assert!(
+            matches!(builder.extend(&other.build()), Err(RegistryError::Duplicate(name)) if name == "b")
+        );
+        let registry = builder.build();
+        assert!(registry.get("b").unwrap().supports_background());
+        assert!(registry.get("a").is_none());
+    }
 
     /// Inputs follow the deserialization contract and results the serialization
     /// one: an always-emitted `Option` is required and nullable, a skipped one is
@@ -208,25 +201,14 @@ mod tests {
             skipped: Option<String>,
             choice: Choice,
         }
-        let mut builder = ToolRegistryBuilder::default();
-        builder
-            .register::<Input>(
-                "contracts",
-                "serde contracts",
-                ToolOptions::default().result::<Output>(),
-                crate::tests::serving::<Input, Output, _>(|_, _| async {
-                    unreachable!("schema-only fixture")
-                }),
-            )
-            .unwrap();
-        let tool = builder.build().get("contracts").unwrap();
+        let tool = tool::<Input>(ToolOptions::default().result::<Output>()).unwrap();
         let spec = tool
-            .spec(&CapabilitySet::default(), AgentLevel::Root)
+            .spec(&CapabilitySet::default(), None, AgentLevel::Root)
             .unwrap();
 
         let input = jsonschema::validator_for(&spec.input_schema).unwrap();
-        assert!(input.is_valid(&serde_json::json!({})));
-        assert!(input.is_valid(&serde_json::json!({"optional": null})));
+        assert!(input.is_valid(&json!({})));
+        assert!(input.is_valid(&json!({"optional": null})));
 
         let schema = spec.result_schema.unwrap();
         let required = schema["required"].as_array().unwrap();
@@ -234,10 +216,7 @@ mod tests {
             assert!(required.contains(&Value::String(field.into())), "{schema}");
         }
         assert!(!required.contains(&Value::String("skipped".into())));
-        assert_eq!(
-            schema["properties"]["skipped"],
-            serde_json::json!({"type": "string"})
-        );
+        assert_eq!(schema["properties"]["skipped"], json!({"type": "string"}));
         let output = jsonschema::validator_for(&schema).unwrap();
         for value in [
             Output {
@@ -256,7 +235,7 @@ mod tests {
             let value = serde_json::to_value(value).unwrap();
             assert!(output.is_valid(&value), "{value} rejected by {schema}");
         }
-        assert!(!output.is_valid(&serde_json::json!({
+        assert!(!output.is_valid(&json!({
             "defaulted": false, "choice": {"kind": "empty"}
         })));
     }
@@ -273,44 +252,24 @@ mod tests {
             #[serde(rename = "inner")]
             _inner: Inner,
         }
-        let options = |pointer: &str| {
-            let extra = serde_json::json!({"type": "boolean"});
-            ToolOptions::default().conditional_nested_input(
+        let nested = |pointer: &str| {
+            let extra = json!({"type": "boolean"});
+            tool::<Input>(ToolOptions::default().conditional_nested_input(
                 pointer,
                 "extra",
                 Capability::Targets,
                 extra,
-            )
+            ))
         };
-        let mut builder = ToolRegistryBuilder::default();
-        let handler = |_, _: Input| async { Ok(String::new()) };
-        builder
-            .register::<Input>(
-                "nested",
-                "Nested input",
-                options("/$defs/Inner").result::<String>(),
-                crate::tests::serving(handler),
-            )
-            .unwrap();
-        let missing = options("/$defs/Missing");
-        assert!(
-            builder
-                .register::<Input>(
-                    "bad",
-                    "Bad",
-                    missing.result::<String>(),
-                    crate::tests::serving(handler)
-                )
-                .is_err()
-        );
-        let registry = builder.build();
+        assert!(matches!(
+            nested("/$defs/Missing"),
+            Err(RegistryError::Schema(_))
+        ));
+        let tool = nested("/$defs/Inner").unwrap();
         let extra = |capabilities: &CapabilitySet| {
-            let spec = registry
-                .get("nested")
-                .unwrap()
-                .spec(capabilities, AgentLevel::Root);
-            spec.unwrap().input_schema["$defs"]["Inner"]["properties"]
-                .get("extra")
+            let spec = tool.spec(capabilities, None, AgentLevel::Root).unwrap();
+            spec.input_schema
+                .pointer("/$defs/Inner/properties/extra")
                 .is_some()
         };
         let mut capabilities = CapabilitySet::default();
@@ -338,63 +297,33 @@ mod tests {
             #[serde(rename = "auth")]
             _auth: Auth,
         }
-        let mut builder = ToolRegistryBuilder::default();
-        let handler = |_, _: Input| async { Ok(String::new()) };
-        let options = ToolOptions::default();
-        builder
-            .register::<Input>(
-                "tagged",
-                "Tagged",
-                options.result::<String>(),
-                crate::tests::serving(handler),
-            )
+        let options = ToolOptions::default().computed_input("operation", |_, _| {
+            Some(json!({"oneOf":[
+                {"type":"object", "properties":{
+                    "value":{"type":"string"}, "action":{"const":"record"}
+                }, "required":["value","action"]},
+                {"type":"object", "properties":{
+                    "value":{"type":"string"}, "mode":{"enum":["x"]}
+                }}
+            ]}))
+        });
+        let tool = tool::<Input>(options).unwrap();
+        let spec = tool
+            .spec(&CapabilitySet::default(), None, AgentLevel::Root)
             .unwrap();
-        builder
-            .register::<Empty>(
-                "computed",
-                "Computed tagged input",
-                ToolOptions::default()
-                    .computed_input("operation", |_| {
-                        Some(serde_json::json!({
-                            "oneOf":[{"type":"object","properties":{
-                                "value":{"type":"string"},"action":{"const":"record"}
-                            },"required":["value","action"]},{"type":"object","properties":{
-                                "value":{"type":"string"},"mode":{"enum":["x"]}
-                            }}]
-                        }))
-                    })
-                    .result::<String>(),
-                crate::tests::serving(|_, _| async { Ok(String::new()) }),
-            )
-            .unwrap();
-        let registry = builder.build();
-        let spec = |name| {
-            registry
-                .get(name)
-                .unwrap()
-                .spec(&CapabilitySet::default(), AgentLevel::Root)
-                .unwrap()
-        };
-        let variants = spec("tagged").input_schema["$defs"]["Auth"]["oneOf"]
+        fn keys(variant: &Value) -> Vec<&String> {
+            variant["properties"].as_object().unwrap().keys().collect()
+        }
+        let variants = spec.input_schema["$defs"]["Auth"]["oneOf"]
             .as_array()
-            .unwrap()
-            .clone();
+            .unwrap();
         let key = variants
             .iter()
             .find(|variant| variant["properties"]["kind"]["const"] == "key")
             .unwrap();
-        let keys: Vec<_> = key["properties"].as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["kind", "path"]);
-        let computed = spec("computed").input_schema["properties"]["operation"]["oneOf"].clone();
-        let keys = |variant: usize| -> Vec<String> {
-            computed[variant]["properties"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect()
-        };
-        assert_eq!(keys(0), ["action", "value"]);
-        assert_eq!(keys(1), ["mode", "value"]);
+        assert_eq!(keys(key), ["kind", "path"]);
+        let computed = &spec.input_schema["properties"]["operation"]["oneOf"];
+        assert_eq!(keys(&computed[0]), ["action", "value"]);
+        assert_eq!(keys(&computed[1]), ["mode", "value"]);
     }
 }

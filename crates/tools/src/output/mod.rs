@@ -12,8 +12,8 @@ use skyhook_base::enums::NamedEnum;
 
 #[cfg(not(target_family = "wasm"))]
 pub use capture::{
-    Abandonment, CaptureEvent, CaptureFile, CaptureId, FinishedOutput, Output, OutputContext,
-    OutputEvent, OutputSink, OutputWriter, ProducedOutput,
+    Abandonment, CaptureEvent, CaptureId, FinishedOutput, Output, OutputContext, OutputEvent,
+    OutputSink, OutputWriter, ProducedOutput,
 };
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use capture::{AsyncOutput, PendingOutput};

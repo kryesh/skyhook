@@ -5,10 +5,15 @@
 use std::ffi::OsString;
 
 use crate::tool::ToolError;
-use skyhook_worker::diagnostic::{Failure, Fault, Operation, Subject};
+use skyhook_base::{
+    failure::{Failure, Fault, IoKind, Operation, Subject},
+    files::ReadFrom,
+    path::{Resolved, ResolvedPath, TargetPath},
+};
 use skyhook_worker::local::Local;
-use skyhook_worker::op::{self, Answer, IoKind, ResolvedPath, TargetPath};
+use skyhook_worker::op::{self, Answer};
 use skyhook_worker::target::Target;
+pub use skyhook_worker::target::list;
 
 /// This machine working in `directory`, for what the session host keeps there: none when
 /// there is no such directory.
@@ -84,7 +89,7 @@ pub(crate) async fn resolved_each<T: Target, const N: usize>(
     target: &T,
     workspace: TargetPath,
     paths: [(TargetPath, op::PathKind); N],
-) -> Result<[op::Resolved; N], T::Unreachable> {
+) -> Result<[Resolved; N], T::Unreachable> {
     let paths = paths.into();
     let Ok(resolved) = target.call(op::Resolve { workspace, paths }).await?;
     // A remote target's reply holding another count is refused as it is decoded.
@@ -103,19 +108,10 @@ pub(crate) async fn resolve_each<T: Target, const N: usize>(
         .map(sought))
 }
 
-fn sought(resolved: op::Resolved) -> Sought {
+fn sought(resolved: Resolved) -> Sought {
     Sought {
-        found: match resolved.resolution {
-            Ok(op::Resolution::Resolved(path)) => Ok(path),
-            Ok(op::Resolution::Unresolved(_, failure)) | Err(failure) => Err(failure),
-            // Only a job's workspace resolves as one to create.
-            Ok(op::Resolution::MissingWorkspace(path)) => Err(Failure::at(
-                Operation::Resolve,
-                Subject::Path(path.path),
-                std::io::Error::from(std::io::ErrorKind::NotFound),
-            )),
-        },
-        spelled: resolved.spelled,
+        spelled: resolved.spelled.clone(),
+        found: resolved.found(),
     }
 }
 
@@ -130,45 +126,19 @@ pub(crate) async fn find<T: Target>(
     Ok(found.found)
 }
 
-/// The entries of the resolved `directory`, each classified by its own metadata.
-pub async fn list<T: Target>(
-    target: &T,
-    directory: &TargetPath,
-) -> Answer<Vec<op::Entry>, Failure, T::Unreachable> {
-    let read = op::Read {
-        path: directory.clone(),
-        workspace: directory.clone(),
-        mode: op::ReadMode::Entry { counts: u64::MAX },
-        from: op::ReadFrom::Start,
-    };
-    let mut running = target.run(read).await?;
-    let mut entries = Vec::new();
-    while let Some(event) = running.event().await {
-        match event {
-            op::ReadEvent::Entries(listed) => entries.extend(listed),
-            // A file is there instead; dropping the read stops it.
-            op::ReadEvent::Opened { .. } | op::ReadEvent::Bytes(_) => {
-                let subject = Subject::path(directory);
-                let fault = Fault::NotDirectory;
-                return Ok(Err(Failure::at(Operation::ReadDirectory, subject, fault)));
-            }
-        }
-    }
-    Ok(running.end().await?.map(|_| entries))
-}
-
-/// The bytes of the resolved regular file `path`, when it holds at most `limit`: none
-/// of a longer one is sent.
+/// The bytes of the resolved regular file `path` from `from` on, when they are at most
+/// `limit`: none of a longer run is sent.
 pub(crate) async fn read_regular<T: Target>(
     target: &T,
     path: &TargetPath,
+    from: ReadFrom,
     limit: u64,
 ) -> Answer<Vec<u8>, Failure, T::Unreachable> {
     let read = op::Read {
         path: path.clone(),
         workspace: path.clone(),
         mode: op::ReadMode::File,
-        from: op::ReadFrom::Start,
+        from,
     };
     let too_large = || {
         Failure::at(
@@ -181,7 +151,11 @@ pub(crate) async fn read_regular<T: Target>(
     let mut bytes = Vec::new();
     while let Some(event) = running.event().await {
         match event {
-            op::ReadEvent::Opened { length, .. } if length > limit => return Ok(Err(too_large())),
+            op::ReadEvent::Opened { length, offset, .. }
+                if length.saturating_sub(offset) > limit =>
+            {
+                return Ok(Err(too_large()));
+            }
             op::ReadEvent::Bytes(chunk) => {
                 bytes.extend(chunk);
                 // The file grew as it was read.

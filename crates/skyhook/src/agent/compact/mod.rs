@@ -1,14 +1,15 @@
 //! Runtime orchestration for transactional compaction. Original messages remain journaled.
 
-use std::num::NonZeroU64;
+use std::{collections::BTreeSet, num::NonZeroU64};
 
 use super::{
     AgentContext, HarnessError, SessionRuntime, TurnContext,
     recovery::{FailureRecord, TurnError},
 };
+use skyhook_base::job::JobId;
 use skyhook_display::{
-    provider::{ProviderErrorKind, protocol::ModelRequest},
-    session::{AttemptRef, CompactionFailure, CompactionTrigger, ProfileSnapshot},
+    provider::{ProviderErrorKind, model::ModelProfile},
+    session::{AttemptRef, CompactionFailure, CompactionTrigger, MessageSeq},
 };
 
 /// Context/validation recovery is bounded independently of transient retries.
@@ -19,7 +20,16 @@ pub(super) const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_
 mod checkpoint;
 mod retention;
 pub(super) mod summary;
-use checkpoint::CompactionInput;
+
+/// What survives a fresh summary request, even if a job finished during the last one.
+#[derive(Default)]
+struct Compaction {
+    model_attempt: u64,
+    fit: SummaryFit,
+    ceiling: Option<NonZeroU64>,
+    origins: BTreeSet<MessageSeq>,
+    host_jobs: BTreeSet<JobId>,
+}
 
 /// How a summary request is shrunk after one overflowed the context window: each stage
 /// changes something that can make the next fit.
@@ -29,45 +39,49 @@ enum SummaryFit {
     Full,
     /// Half the output reserve.
     HalfReserve,
-    /// Half the output reserve, and about the older half of the history after its
-    /// opening exchange dropped (`Projection::trim`).
+    /// Half the output reserve, with the older half after the opening exchange
+    /// reduced to dialogue (`Projection::trim`).
     HalfHistory,
 }
 
-impl SummaryFit {
-    /// The next stage after an overflow. Without a sent limit the reported occupancy left
-    /// no room at all, which a smaller reserve cannot fix, so history goes first.
-    fn after_overflow(self, sent: bool) -> Self {
-        match self {
-            Self::Full if sent => Self::HalfReserve,
-            Self::Full | Self::HalfReserve | Self::HalfHistory => Self::HalfHistory,
-        }
+impl Compaction {
+    /// Without a sent limit the reported occupancy left no room at all, which a
+    /// smaller reserve cannot fix, so history goes first.
+    fn overflow(&mut self) {
+        self.fit = match self.fit {
+            SummaryFit::Full if self.ceiling.is_some() => SummaryFit::HalfReserve,
+            _ => SummaryFit::HalfHistory,
+        };
     }
 
-    fn reserve(self, limit: NonZeroU64) -> NonZeroU64 {
-        match self {
-            Self::Full => limit,
-            Self::HalfReserve | Self::HalfHistory => {
+    /// Fit the configured output within the space the reported occupancy leaves.
+    /// Dropping history on retry must not raise the limit again.
+    fn output(
+        &mut self,
+        profile: &ModelProfile,
+        occupied: u64,
+    ) -> Result<NonZeroU64, HarnessError> {
+        let available = profile.max_context.get().saturating_sub(occupied);
+        let limit = NonZeroU64::new(profile.max_output.get().min(available)).ok_or_else(|| {
+            ProviderErrorKind::ContextWindowExceeded.error(
+                "compaction summary leaves no room for output within the model context window",
+            )
+        })?;
+        let limit = match self.fit {
+            SummaryFit::Full => limit,
+            SummaryFit::HalfReserve | SummaryFit::HalfHistory => {
                 NonZeroU64::new(limit.get() / 2).unwrap_or(limit)
             }
-        }
+        };
+        let limit = self.ceiling.map_or(limit, |ceiling| limit.min(ceiling));
+        self.ceiling = Some(limit);
+        Ok(limit)
     }
 }
 
-/// The summary's output limit: the configured one, within the space the completed
-/// response's reported occupancy leaves. A summary that overflows anyway is retried
-/// smaller (`SummaryFit`).
-fn summary_max_output(
-    profile: &ProfileSnapshot,
-    occupied: Option<u64>,
-) -> Result<NonZeroU64, HarnessError> {
-    let occupied = occupied.unwrap_or_default();
-    let available = profile.profile.max_context.get().saturating_sub(occupied);
-    NonZeroU64::new(profile.profile.max_output.get().min(available)).ok_or_else(|| {
-        ProviderErrorKind::ContextWindowExceeded
-            .error("compaction summary leaves no room for output within the model context window")
-            .into()
-    })
+pub(super) enum Compacted {
+    Installed,
+    Steered,
 }
 
 impl SessionRuntime {
@@ -75,50 +89,31 @@ impl SessionRuntime {
     /// that ends the turn, unless an interrupt, is handed back with its record.
     pub(super) async fn compact_history(
         &self,
-        turn: &TurnContext<'_>,
+        turn: &mut TurnContext<'_>,
         context: &mut AgentContext,
-        input: &ModelRequest,
         trigger: CompactionTrigger,
-    ) -> Result<(), TurnError> {
-        let profile = &context.model.profile.clone();
-        let mut launches = self.jobs.active_launches(turn.agent);
-        let mut model_attempt = 0;
-        let mut fit = SummaryFit::default();
-        // A smaller stage never raises the output limit an earlier attempt sent.
-        let mut ceiling = None;
+    ) -> Result<Compacted, TurnError> {
+        let mut round = Compaction::default();
         for attempt in 1..=MAX_COMPACTION_ATTEMPTS {
             let mut request_sequence = None;
-            let attempted = model_attempt;
+            let attempted = round.model_attempt;
             let result = self
-                .compact_inner(
-                    turn,
-                    context,
-                    CompactionInput {
-                        profile,
-                        request: input,
-                        trigger,
-                        fit,
-                        ceiling: &mut ceiling,
-                        model_attempt: &mut model_attempt,
-                    },
-                    &mut request_sequence,
-                    &mut launches,
-                )
+                .compact_inner(turn, context, trigger, &mut round, &mut request_sequence)
                 .await;
             // Only an attempt of this summary request belongs to its outcome, and the
             // count moves only once an attempt's start commits.
             let failure = match request_sequence {
                 None => CompactionFailure::BeforeRequest,
-                Some(request) if model_attempt > attempted => {
+                Some(request) if round.model_attempt > attempted => {
                     CompactionFailure::Attempted(AttemptRef {
                         request,
-                        attempt: model_attempt,
+                        attempt: round.model_attempt,
                     })
                 }
                 Some(request) => CompactionFailure::Requested(request),
             };
             match result {
-                Ok(()) => return Ok(()),
+                Ok(outcome) => return Ok(outcome),
                 // Refused before it requested anything, the turn ends interrupted
                 // with no compaction to fail.
                 Err(HarnessError::Interrupted) if request_sequence.is_none() => {
@@ -129,7 +124,7 @@ impl SessionRuntime {
                     let fault = CompactionFault::from(&error);
                     let ends = !fault.retryable() || attempt == MAX_COMPACTION_ATTEMPTS;
                     if fault == CompactionFault::Overflowed {
-                        fit = fit.after_overflow(ceiling.is_some());
+                        round.overflow();
                     }
                     let interrupted = fault == CompactionFault::Interrupted;
                     let record = FailureRecord::compaction(failure, fault);
@@ -143,11 +138,7 @@ impl SessionRuntime {
                     if ends {
                         return Err(error.into());
                     }
-                    tokio::select! {
-                        biased;
-                        () = turn.cancellation.cancelled() => return Err(HarnessError::Interrupted.into()),
-                        () = backoff => {}
-                    }
+                    self.backoff(turn, backoff).await?;
                 }
             }
         }
@@ -162,47 +153,46 @@ mod tests {
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
-    use super::{TurnError, summary_max_output};
+    use super::{Compaction, TurnError};
+    use crate::agent::tests::Served;
     pub(super) use crate::agent::tests::{
-        Requests, Script, Sent, SentPart, Step, answer, bounded, count, cut, ephemeral_session,
-        events, interrupt_on, models, recoverable, response, retrying, set_root_turn, spawn_prompt,
-        summary_json, test_config, todo, until_queued, usage,
+        Requests, Script, Sent, Step, answer, bounded, count, cut, events, interrupt_on, model_ref,
+        open_session, recoverable, response, retrying, set_root_turn, spawn_prompt, summary_json,
+        test_config, todo, until_queued, usage,
     };
     use crate::agent::{HarnessError, SessionHandle, Turn, TurnContext};
     use skyhook_display::provider::model::StateMode;
-    use skyhook_display::tool::policy::CapabilitySet;
     use skyhook_display::{
         provider::{
             ProviderErrorKind,
-            protocol::{AssistantItem, CutReason, ModelRequest, ResponseEvent, ToolCall, Usage},
+            protocol::{AssistantItem, CutReason, ResponseEvent, ToolCall, Usage},
         },
         session::{
             CompactionFault, CompactionTrigger, Message, SessionEvent, TodoStatus, UserPart,
         },
     };
-    use skyhook_tools::target::ExecutionLocation;
 
     /// The summary's output limit is the configured one within the space the completed
     /// response's reported occupancy leaves; no space left fails as an overflow.
     #[test]
     fn summary_output_limit_fits_the_reported_occupancy() {
-        let mut profile = crate::session::tests::profile();
-        profile.profile.max_context = crate::tests::limit(1_000);
-        profile.profile.max_output = crate::tests::limit(400);
-        for (completed, expected) in [
-            (None, Some(400)),
-            (Some(500), Some(400)),
-            (Some(900), Some(100)),
-            (Some(1_000), None),
-        ] {
-            match summary_max_output(&profile, completed) {
-                Ok(limit) => assert_eq!(Some(limit.get()), expected, "{completed:?}"),
-                Err(error) => assert!(
-                    expected.is_none()
-                        && matches!(error, HarnessError::Provider(ref error)
-                            if error.kind() == ProviderErrorKind::ContextWindowExceeded),
-                    "{completed:?}: {error}"
-                ),
+        let mut profile = crate::tests::profile("test", false);
+        profile.max_context = crate::tests::limit(1_000);
+        for reserve in [1, 400, 999] {
+            profile.max_output = crate::tests::limit(reserve);
+            for used in (0..=1_001).chain([u64::MAX]) {
+                match Compaction::default().output(&profile, used) {
+                    Ok(limit) => {
+                        let limit = limit.get();
+                        assert!(limit <= reserve && used + limit <= 1_000);
+                        assert!(limit == reserve || used + limit == 1_000);
+                    }
+                    Err(error) => {
+                        assert!(used >= 1_000);
+                        assert_matches!(error, HarnessError::Provider(error)
+                            if error.kind() == ProviderErrorKind::ContextWindowExceeded);
+                    }
+                }
             }
         }
     }
@@ -217,12 +207,6 @@ mod tests {
         ])
     }
 
-    /// A stream that fails transiently after reporting `usage`, if any.
-    pub(super) fn failing_stream(usage: Option<Usage>) -> Step {
-        let usage = usage.map(|usage| Ok(ResponseEvent::Usage(usage)));
-        Step::stream(usage.into_iter().chain([Err(recoverable())]).collect())
-    }
-
     /// Streams `usage`, then holds until released.
     pub(super) fn held_after(usage: Usage) -> Step {
         let mut events = vec![ResponseEvent::Usage(usage)];
@@ -234,7 +218,6 @@ mod tests {
         pub(super) workspace: tempfile::TempDir,
         pub(super) session: SessionHandle,
         pub(super) script: Arc<Script>,
-        pub(super) template: ModelRequest,
     }
 
     impl Fixture {
@@ -253,56 +236,41 @@ mod tests {
             let steps = [Step::new(answer("done"))].into_iter().chain(steps);
             let script = Script::new(steps, &Requests::default());
             let sessions = workspace.path().join("sessions");
-            let profile = skyhook_display::provider::model::ModelProfile {
-                max_output: crate::tests::limit(16_384),
-                state_mode,
-                ..crate::tests::profile("test", false)
-            };
             let mut config = test_config(workspace.path(), &sessions, script.clone(), false);
-            config.models = models("test", script.clone(), [("test", profile)]);
+            config.models[&model_ref("test")].profile.state_mode = state_mode;
             let harness = crate::agent::Harness::new(config).await.unwrap();
-            let session = ephemeral_session(&harness).await;
-            let research =
-                session.prompt("Research the existing task and preserve its constraints.");
-            research.await.unwrap();
-            let mut template = script.request(0).await;
-            template.context.clear();
-            template.history_lifetime = Default::default();
+            let session = open_session(&harness).await;
+            session
+                .prompt("Research the existing task and preserve its constraints.")
+                .await
+                .unwrap();
             Self {
                 workspace,
                 session,
                 script,
-                template,
             }
         }
 
-        pub(super) fn requests(&self) -> Vec<ModelRequest> {
-            let requests = self.script.requests.lock().unwrap();
-            requests
-                .iter()
-                .map(|served| served.request.clone())
-                .collect()
+        pub(super) fn requests(&self) -> Vec<Arc<Served>> {
+            self.script.requests.lock().unwrap().clone()
         }
 
-        pub(super) async fn add_history(&self, tokens: usize) {
-            let (runtime, root) = (&self.session.runtime, &self.session.root);
-            let research = "research ".repeat(tokens * 4 / 9);
-            let research = Message::Assistant(vec![AssistantItem::text("text/0", 0, research)]);
-            runtime.commit(root, research).await.unwrap();
+        pub(super) async fn add_input(&self) {
             let text = "Continue the existing task.".into();
             let next = Message::User(vec![UserPart::Text { text }]);
-            runtime.commit(root, next).await.unwrap();
+            self.session
+                .runtime
+                .commit(&self.session.root, next)
+                .await
+                .unwrap();
         }
 
         pub(super) fn records(&self) -> Vec<Arc<skyhook_display::session::EventRecord>> {
             self.session.runtime.store.records()
         }
 
-        pub(super) async fn history(
-            &self,
-            agent: &skyhook_display::identity::AgentId,
-        ) -> crate::session::Projection {
-            crate::session::tests::projected(&self.session.runtime.store, agent).await
+        pub(super) async fn history(&self) -> crate::session::Projection {
+            crate::session::tests::projected(&self.session.runtime.store, &self.session.root).await
         }
 
         pub(super) async fn compact(&self) -> Result<(), HarnessError> {
@@ -319,46 +287,50 @@ mod tests {
         ) -> Result<(), TurnError> {
             let runtime = &self.session.runtime;
             let agent = &self.session.root;
-            let records = runtime.store.records();
-            let profile = records.iter().find_map(|record| match &record.event {
-                SessionEvent::ModelContext { context } => Some(context.profile.clone()),
-                _ => None,
-            });
-            let profile = profile.expect("the fixture prompt journaled a model context");
-            let (system, tools) = (self.template.system.clone(), self.template.tools.clone());
-            let capabilities = CapabilitySet::default();
-            let context =
-                runtime.open_agent_context(agent, profile, system, &capabilities, Some(tools));
-            let mut context = context.await.unwrap();
-            let mut input = self.template.clone();
-            let location = ExecutionLocation::root(crate::tests::text(self.workspace.path()));
-            let cancellation = CancellationToken::new();
-            let mut settings = crate::agent::AgentSettings {
-                mode: None,
-                capabilities,
+            let (contract, mut capabilities) = runtime
+                .held(agent, |contract, _, capabilities| {
+                    (contract.clone(), capabilities)
+                })
+                .unwrap();
+            let (_, model) = contract
+                .context
+                .as_deref()
+                .expect("a request precedes compaction");
+            let conversation = runtime
+                .open_conversation(agent, model.profile.clone())
+                .unwrap();
+            let surface = crate::agent::context::Surface {
+                system: model.system.clone(),
+                tools: model.tools.clone(),
             };
-            let turn = TurnContext {
+            let (mut context, _) = crate::agent::AgentContext::open(
+                agent,
+                conversation,
+                Some(surface),
+                &runtime.store,
+            )
+            .await
+            .unwrap();
+            let cancellation = CancellationToken::new();
+            let mut turn = TurnContext {
                 agent,
                 owner_job: None,
                 cancellation: &cancellation,
-                location: &location,
-                settings: &mut settings,
+                location: &contract.location,
+                streaming: None,
+                capabilities: &mut capabilities,
             };
-            // As the agent's context builds it: only a stateless mode sends no state.
-            let state = runtime.runtime_state(&turn).await.unwrap();
-            let state = skyhook_display::session::Message::State(state);
-            let sends = context.sends_state();
-            input.context = context.projected.context(sends.then_some(&state));
             let (root, token) = (agent.clone(), cancellation.clone());
             runtime.store.enqueue(move |state| {
                 let facts = state.agents.get_mut(&root).expect("the root runs");
                 facts.turn_token = token;
                 facts.set_turn(Turn::Busy);
             });
-            let compacted = runtime.compact_history(&turn, &mut context, &input, trigger);
-            let compacted = compacted.await;
+            let compacted = runtime
+                .compact_history(&mut turn, &mut context, trigger)
+                .await;
             set_root_turn(&self.session, Turn::Idle);
-            compacted
+            compacted.map(drop)
         }
     }
 
@@ -379,7 +351,6 @@ mod tests {
                 Step::new(summary(summary_json())).gated(),
             ];
             let fixture = Fixture::new(steps).await;
-            fixture.add_history(20_000).await;
             let session = &fixture.session;
             let behind = match started {
                 true => None,
@@ -417,7 +388,6 @@ mod tests {
         let end = summarized.pop().unwrap();
         summarized.extend([ResponseEvent::Usage(usage(1, 0, 1)), end]);
         let fixture = Fixture::new([Step::new(summarized)]).await;
-        fixture.add_history(20_000).await;
         let used: fn(&SessionEvent) -> bool = |event| matches!(event, SessionEvent::Usage { .. });
         let interrupted = interrupt_on(&fixture.session, &fixture.session.root, used).await;
         let (result, stopped) =
@@ -449,15 +419,18 @@ mod tests {
         let session = &fixture.session;
         let prompt = spawn_prompt(session, "Continue.");
         fixture.script.request(1).await;
-        let queued = crate::agent::QueuedPrompt {
+        let queued = skyhook_display::Queued {
             text: "joined".into(),
             ..Default::default()
         };
         let seen = session.store().revision();
-        session
-            .enqueue_prompts(vec![queued], skyhook_display::agent::Seen::At(seen))
-            .await
-            .unwrap();
+        crate::agent::tests::enqueue_at(
+            session,
+            vec![queued],
+            skyhook_display::agent::Seen::At(seen),
+        )
+        .await
+        .unwrap();
         until_queued(session, &session.root).await;
         let joined: fn(&SessionEvent) -> bool = |event| {
             matches!(
@@ -521,7 +494,6 @@ mod tests {
         for failing in [refused, rejected] {
             let overflow = ProviderErrorKind::ContextWindowExceeded.error("prompt is too long");
             let fixture = Fixture::new([Step::stream(vec![Err(overflow)]), failing]).await;
-            fixture.add_history(20_000).await;
             let error = fixture.session.prompt("Continue.").await.unwrap_err();
             assert!(!matches!(error, HarnessError::Interrupted), "{error}");
             let records = fixture.records();
@@ -559,8 +531,10 @@ mod tests {
         let partial = || vec![AssistantItem::text("text/0", 0, "partial")];
         let mut blank_todo = summary_json();
         blank_todo["todos"] = json!([{"text":" \t", "status":"pending"}]);
+        let mut unknown = summary_json();
+        unknown["jobs"] = json!([99999]);
         type Expected = fn(&CompactionFault) -> bool;
-        let cases: [(_, usize, Expected); 4] = [
+        let cases: [(_, usize, Expected); 5] = [
             (
                 cut(vec![reasoning, text], CutReason::MaxTokens),
                 3,
@@ -568,6 +542,9 @@ mod tests {
             ),
             (tool_call, 3, |fault| {
                 matches!(fault, CompactionFault::ToolCall)
+            }),
+            (summary(unknown), 3, |fault| {
+                matches!(fault, CompactionFault::UnknownJob)
             }),
             (summary(blank_todo), 3, |fault| {
                 matches!(fault, CompactionFault::Continuation(_))
@@ -580,13 +557,9 @@ mod tests {
             let steps = (0..3).map(|_| Step::new(events.clone()));
             let fixture = Fixture::new(steps).await;
             let (todos, agent) = (&fixture.session.runtime.store, &fixture.session.root);
-            fixture.add_history(20_000).await;
             let old_todos = vec![todo("Preserve unfinished work", TodoStatus::InProgress)];
-            todos
-                .replace_todos(agent, old_todos.clone(), None)
-                .await
-                .unwrap();
-            let before = fixture.history(agent).await;
+            todos.replace_todos(agent, old_todos.clone()).await.unwrap();
+            let before = fixture.history().await;
             let compacted = fixture.compact_for(CompactionTrigger::Overflow);
             let fault = final_fault(retrying(&fixture.session, compacted).await, agent);
             assert!(expected(&fault), "{fault}");
@@ -595,30 +568,12 @@ mod tests {
                 events!(&records, SessionEvent::CompactionFailed { error, .. } => error.clone());
             assert_eq!(faults, vec![fault.clone(); attempts - 1]);
             let requests = fixture.requests().len() - 1;
-            let unchanged = fixture.history(agent).await == before;
+            let unchanged = fixture.history().await == before;
             let compactions = count!(&records, SessionEvent::Compaction { .. });
             let kept_todos = todos.inspect_todos(agent) == old_todos;
             let outcome = (requests, unchanged, compactions, kept_todos);
             assert_eq!(outcome, (attempts, true, 0, true), "{fault}");
             fixture.session.shutdown().await.unwrap();
         }
-    }
-
-    /// A summary selecting an unknown job may succeed on retry.
-    #[tokio::test]
-    async fn a_summary_selecting_an_unknown_job_retries_without_installing_compaction() {
-        let mut selected = summary_json();
-        selected["jobs"] = json!([99999]);
-        let fixture = Fixture::new((0..3).map(|_| Step::new(summary(&selected)))).await;
-        fixture.add_history(20_000).await;
-        let compacted = fixture.compact_for(CompactionTrigger::Overflow);
-        let Err(TurnError { error, record }) = retrying(&fixture.session, compacted).await else {
-            panic!("compaction succeeded")
-        };
-        assert!(record.is_some(), "{error}");
-        let records = fixture.records();
-        assert_eq!(count!(&records, SessionEvent::Compaction { .. }), 0);
-        assert_eq!(count!(&records, SessionEvent::CompactionFailed { .. }), 2);
-        fixture.session.shutdown().await.unwrap();
     }
 }

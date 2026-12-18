@@ -106,68 +106,59 @@ pub(crate) fn wrap_words(line: Line<'static>, width: usize) -> Vec<Line<'static>
         alignment: line.alignment,
         ..Line::default()
     };
-    let mut tokens: Vec<(bool, Vec<Span<'static>>)> = Vec::new();
-    for span in line.spans {
-        let mut start = 0;
-        let mut whitespace = None;
-        for (offset, ch) in span.content.char_indices() {
-            let next = ch.is_whitespace();
-            if whitespace.is_some_and(|previous| previous != next) {
-                let previous = whitespace.unwrap();
-                if tokens.last().is_none_or(|token| token.0 != previous) {
-                    tokens.push((previous, Vec::new()));
-                }
-                tokens.last_mut().unwrap().1.push(Span::styled(
-                    span.content[start..offset].to_owned(),
-                    span.style,
-                ));
-                start = offset;
-            }
-            whitespace = Some(next);
-        }
-        if let Some(whitespace) = whitespace {
-            if tokens.last().is_none_or(|token| token.0 != whitespace) {
-                tokens.push((whitespace, Vec::new()));
-            }
-            tokens
-                .last_mut()
-                .unwrap()
-                .1
-                .push(Span::styled(span.content[start..].to_owned(), span.style));
-        }
-    }
     let mut result = Vec::new();
     let mut row = template.clone();
     let mut used = 0;
-    for (whitespace, spans) in tokens {
+    let mut emit = |whitespace: bool, spans: &mut Vec<Span<'static>>| {
         let token_width = spans.iter().map(Span::width).sum::<usize>();
-        if whitespace {
-            // Keep separators on the preceding row, even when they lie beyond
-            // its visible edge. They are clipped by the viewport, not discarded
-            // from selection text or rendered as a blank-only continuation row.
-            used += token_width;
-            row.spans.extend(spans);
-            continue;
-        }
-        if token_width > 0
+        // Keep separators on the preceding row even beyond its visible edge.
+        // Clipping preserves selection without a blank-only continuation row.
+        if !whitespace
+            && token_width > 0
             && used > 0
             && (used >= width || token_width <= width && used + token_width > width)
         {
             result.push(std::mem::replace(&mut row, template.clone()));
             used = 0;
         }
-        if used + token_width <= width {
-            used += token_width;
-            row.spans.extend(spans);
-        } else {
-            // Whitespace and overlong tokens retain every grapheme; the latter
-            // cannot fit on any row even if moved to its own line.
-            row.spans.extend(spans);
-            let mut wrapped = wrap_line(row, width, width);
+        row.spans.append(spans);
+        used += token_width;
+        if !whitespace && used > width {
+            // An overlong word cannot fit even on a row of its own.
+            let mut wrapped = wrap_line(std::mem::take(&mut row), width, width);
             row = wrapped.pop().unwrap_or_default();
             used = row.width();
             result.extend(wrapped);
         }
+    };
+    // A word may cross style boundaries. Keep only the current token's spans,
+    // reusing their buffer once the row has taken them.
+    let mut token = Vec::new();
+    let mut whitespace = None;
+    for span in line.spans {
+        let mut start = 0;
+        for (offset, ch) in span.content.char_indices() {
+            let next = ch.is_whitespace();
+            if let Some(previous) = whitespace
+                && previous != next
+            {
+                if start < offset {
+                    token.push(Span::styled(
+                        span.content[start..offset].to_owned(),
+                        span.style,
+                    ));
+                }
+                emit(previous, &mut token);
+                start = offset;
+            }
+            whitespace = Some(next);
+        }
+        if start < span.content.len() {
+            token.push(Span::styled(span.content[start..].to_owned(), span.style));
+        }
+    }
+    if let Some(whitespace) = whitespace {
+        emit(whitespace, &mut token);
     }
     result.push(row);
     result

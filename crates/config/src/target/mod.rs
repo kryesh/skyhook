@@ -9,6 +9,6 @@ mod name;
 #[cfg(not(target_family = "wasm"))]
 pub use definition::*;
 pub use name::{
-    InvalidMachineName, MAX_TARGET_NAME_BYTES, MachineId, MachineName, Revisions, TargetName,
-    TargetNameError, TargetRef,
+    InvalidMachineName, MAX_TARGET_NAME_BYTES, MachineName, Revisions, TargetName, TargetNameError,
+    TargetRef,
 };

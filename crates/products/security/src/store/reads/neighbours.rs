@@ -538,12 +538,13 @@ pub(in crate::store) fn undecided_premises(db: &Db, candidate: NodeId) -> Result
     rows(db, sql, params![candidate], premise_ref)
 }
 
-/// The premises candidate `candidate`'s chain rests on that the user left open.
-pub(in crate::store) fn left_open_premises(db: &Db, candidate: NodeId) -> Result<Vec<PremiseRef>> {
+/// The live deployment premises the user left open.
+pub(in crate::store) fn left_open(db: &Db) -> Result<Vec<PremiseRef>> {
     rows(
         db,
-        chain_premise_refs!("p.left_open"),
-        params![candidate],
+        "SELECT p.node,n.title,p.scope,p.status FROM premise_standing p JOIN node n ON n.id=p.node \
+         WHERE p.left_open AND n.merged_into IS NULL ORDER BY p.node",
+        Vec::new(),
         premise_ref,
     )
 }
@@ -750,7 +751,8 @@ pub(super) fn finding(db: &Db, head: Head) -> Result<FindingView> {
     let scenarios = rows(
         db,
         "SELECT s.candidate,n.title,s.state,s.confidence,s.severity FROM finding_scenario s JOIN \
-         node n ON n.id=s.candidate WHERE s.root=?1 ORDER BY s.rank DESC,s.candidate",
+         node n ON n.id=s.candidate WHERE s.root=?1 ORDER BY s.state='unproven',s.rank DESC,\
+         s.candidate",
         params![root.id],
         |row| {
             Ok(Scenario {

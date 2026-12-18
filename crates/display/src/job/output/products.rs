@@ -108,6 +108,19 @@ pub struct Continuation<'a> {
 }
 
 impl OutputPreview {
+    /// Whether the page shows nothing of its field.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Lines(page) => match &page.lines {
+                PageLines::Text(lines) => lines.is_empty(),
+                PageLines::Numbered(lines) => lines.is_empty(),
+            },
+            Self::Elements(page) => page.elements.is_empty(),
+            Self::Members(page) => page.members.is_empty(),
+            Self::Matches(page) => page.matches.is_empty(),
+        }
+    }
+
     /// None when the page is of the field that was requested.
     pub fn field(&self) -> Option<&FieldPointer> {
         match self {

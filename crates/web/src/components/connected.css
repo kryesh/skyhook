@@ -1,0 +1,2 @@
+/* Connected */
+.connected { display: flex; align-items: center; gap: 5px; font-size: var(--sk-text-caption); color: var(--sk-ink-muted); }

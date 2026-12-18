@@ -1,9 +1,6 @@
 //! Presentation-only tool documents.
 mod document;
 mod highlighting;
-mod hints;
-
-pub use hints::{Hints, starts_child};
 
 use super::{format::Clean, theme::theme};
 pub use highlighting::{CodeKey, CodeSource, HighlightCache};
@@ -36,6 +33,7 @@ pub enum Role {
     Removed,
     Added,
 }
+
 impl Role {
     /// Data roles follow the code palette so tool output matches the code beside it.
     pub fn color(self) -> Color {

@@ -29,7 +29,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::{
-        job::{JobLease, JobManager, JobWorker, stage},
+        job::{JobLease, JobManager, stage, tests::JobWorker},
         session::SessionStore,
         tool::{
             ToolContext, ToolRegistryBuilder,
@@ -39,6 +39,7 @@ mod tests {
             policy::{AllowAll, Approval, Policy, PolicyDecision},
         },
     };
+    use skyhook_base::job::JobId;
     use skyhook_display::identity::AgentId;
     use skyhook_display::provider::protocol::{
         AssistantItem, Entry, Message, ModelRequest, State, StateLifetime,
@@ -49,7 +50,6 @@ mod tests {
         tool::policy::{AuthorizationRequest, PermissionUse},
     };
     use skyhook_tools::{error::AdmissionError, target::ExecutionLocation};
-    use skyhook_worker::job::JobId;
 
     /// The id of a session no test has created.
     pub(crate) fn new_id() -> skyhook_display::identity::SessionId {
@@ -57,8 +57,40 @@ mod tests {
     }
 
     /// A test's own path as the session host spells it.
-    pub(crate) fn text(path: impl AsRef<std::path::Path>) -> skyhook_worker::op::TargetPath {
+    pub(crate) fn text(path: impl AsRef<std::path::Path>) -> skyhook_base::path::TargetPath {
         path.as_ref().to_str().unwrap().into()
+    }
+
+    /// Whether the tests run as root, whom no file's or directory's mode stops.
+    pub(crate) fn as_root() -> bool {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// `tree` in a directory, holding one whose entry cannot be removed while this
+    /// lives, so removing the tree fails partway; none as root, whom its mode does not
+    /// stop.
+    pub(crate) struct LockedTree(std::path::PathBuf);
+
+    impl LockedTree {
+        pub(crate) fn new(directory: &std::path::Path) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            if as_root() {
+                return None;
+            }
+            let locked = directory.join("tree/locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::write(locked.join("entry"), "entry").unwrap();
+            std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o500)).unwrap();
+            Some(Self(locked))
+        }
+    }
+
+    impl Drop for LockedTree {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, PermissionsExt::from_mode(0o700));
+        }
     }
 
     /// Await `future`, failing the test at the caller if it stalls.
@@ -376,9 +408,7 @@ mod tests {
 
     impl Policy for PromptingPolicy {
         fn authorize(&self, request: AuthorizationRequest) -> Approval<'_> {
-            let grants = (request.permissions.iter())
-                .filter_map(skyhook_display::tool::policy::PermissionUse::proposed_grant)
-                .collect();
+            let grants = request.proposed_grants().collect();
             Approval::Ask(Box::pin(async move {
                 let (reply, replied) = tokio::sync::oneshot::channel();
                 self.0.send((request, reply)).unwrap();
@@ -400,29 +430,17 @@ mod tests {
     }
 
     impl TestRuntime {
+        /// Journals under `root/sessions`.
         pub async fn new() -> Self {
-            Self::with_durability(false).await
-        }
-
-        /// Journals under `root/sessions`, for tests that reopen the session.
-        pub async fn on_disk() -> Self {
-            Self::with_durability(true).await
-        }
-
-        async fn with_durability(durable: bool) -> Self {
             let root = tempfile::tempdir().unwrap();
             let sessions = root.path().join("sessions");
-            let store = if durable {
-                SessionStore::create(
-                    &sessions,
-                    new_id(),
-                    "test".parse().unwrap(),
-                    crate::session::Schema::JOURNAL,
-                )
-                .await
-            } else {
-                SessionStore::create_ephemeral(&sessions, crate::session::Schema::JOURNAL).await
-            }
+            let store = SessionStore::create(
+                &sessions,
+                new_id(),
+                "test".parse().unwrap(),
+                crate::session::Schema::JOURNAL,
+            )
+            .await
             .unwrap();
             let spill = crate::job::output::Spill {
                 root: Some(root.path().join("spills")),

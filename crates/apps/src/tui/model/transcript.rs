@@ -4,13 +4,12 @@
 
 use super::entries::{Dep, presents};
 use super::window::List;
+use skyhook_base::job::JobId;
 use skyhook_display::session::{
-    EventRecord, Fact, Page, PageFacts, RecordSeq, RequestRecord, RequestSeq, SessionEvent,
-    TranscriptPage,
+    EventRecord, Fact, Page, PageFacts, RecordSeq, RequestSeq, SessionEvent, TranscriptPage,
 };
 use skyhook_display::shown;
-use skyhook_worker::job::JobId;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -18,7 +17,7 @@ pub struct Transcript {
     /// The ordinals read, and those kept: the records the conversation can show.
     pub run: List<u64>,
     records: HashMap<u64, Arc<EventRecord>>,
-    /// What presenting the loaded records reads; their requests are the window's.
+    /// What presenting the loaded records reads beyond them.
     pub facts: PageFacts,
 }
 
@@ -34,34 +33,14 @@ impl Transcript {
     }
 
     /// Add what `page`, of up to `size` records, read where it adjoins what is loaded,
-    /// and what presenting it reads; returns the requests it read.
-    pub(super) fn place(
-        &mut self,
-        page: Page<u64>,
-        read: TranscriptPage,
-        size: usize,
-    ) -> BTreeMap<RequestSeq, RequestRecord> {
+    /// and what presenting it reads.
+    pub(super) fn place(&mut self, page: Page<u64>, read: TranscriptPage, size: usize) {
         let TranscriptPage {
             first,
             records,
             facts,
         } = read;
-        // What the updates since the read changed stays.
-        let PageFacts {
-            requests,
-            answers,
-            results,
-            admitted,
-            reported,
-        } = facts;
-        for (message, answer) in answers {
-            self.facts.answers.entry(message).or_insert(answer);
-        }
-        for (call, result) in results {
-            self.facts.results.entry(call).or_insert(result);
-        }
-        self.facts.admitted.extend(admitted);
-        self.facts.reported.extend(reported);
+        self.facts.merge(facts);
         let full = records.len() == size;
         let read: Vec<_> = (first..).zip(records).collect();
         let kept = read
@@ -78,7 +57,6 @@ impl Transcript {
                 }
             }
         }
-        requests
     }
 
     /// Fold the agent's entry `ordinal` from the updates, which the live slice decided

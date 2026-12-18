@@ -8,7 +8,7 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 
 use super::headers::{Headers, ProducedValue, Value, header_value, prefixed};
 use skyhook_display::provider::model::ProviderName;
-use skyhook_display::provider::{CodecName, ProviderError};
+use skyhook_display::provider::{CodecName, ProviderError, ProviderErrorKind};
 use skyhook_worker::secret::{Credential, CredentialKind, ResolveError, SourceProblem};
 
 /// The setting a configured value belongs to.
@@ -212,6 +212,10 @@ impl skyhook_base::decode::Decode for ConfiguredHeaders {
             })
             .ok()
     }
+
+    fn describe(reach: skyhook_base::decode::Reach) -> skyhook_base::decode::Shape {
+        Configured::describe(reach)
+    }
 }
 
 type Configured = indexmap::IndexMap<String, Credential>;
@@ -268,6 +272,20 @@ pub enum BuildError {
     Value(#[from] ValueError),
     #[error(transparent)]
     Provider(#[from] ProviderError),
+}
+
+impl BuildError {
+    pub(crate) fn for_provider(self, name: &ProviderName) -> ProviderError {
+        let mut error = match self {
+            Self::Value(error) => ProviderErrorKind::Authentication.error(error.to_string()),
+            Self::Provider(error) => error,
+        };
+        error.message = format!(
+            "provider `{name}` could not be initialized: {}",
+            error.message
+        );
+        error
+    }
 }
 
 /// How a key travels.

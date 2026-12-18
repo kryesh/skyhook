@@ -1,28 +1,35 @@
 //! Dialect-owned provider declarations, admission, and shared-resource construction.
 
-use std::{fmt::Debug, path::PathBuf, sync::Arc};
+use std::{
+    fmt::Debug,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 
 use indexmap::IndexMap;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
-use skyhook_base::decode::{Context, Decode, Fields, Node};
+use skyhook_base::decode::{Applies, Context, Decode, Field, Fields, Group, LeftOut, Node, Record};
 
 use super::{
     self as dialect, AdmissionError, BuildError, Common, Connection, Dialect, DialectConfig,
-    DialectError, Login, ModelError, ModelSpec, Request, RequestSettings, Unset, Wire, anthropic,
-    codex, compatible, litellm, openai, openrouter,
+    DialectError, Login, ModelError, ModelSpec, Request, RequestPatch, RequestSettings, Unset,
+    Wire, anthropic, codex, compatible, litellm, models::CODEC, openai, openrouter,
 };
 use crate::config::object;
 use crate::provider::{
+    ModelEntry, Provider, ProviderContext,
     dialect::{LoginCommand, LoginStore},
-    settings::{Empty, MissingSetting, Patch, Settings},
+    http::HttpProvider,
+    settings::{Empty, MissingSetting, Patch, Setting, Settings},
 };
 use skyhook_display::identity::HostName;
 use skyhook_display::provider::CodecName;
 use skyhook_display::provider::{
     ProviderError,
     ProviderErrorKind::Authentication,
-    model::{ModelName, ModelProfile, ProviderName},
+    model::{ModelName, ModelProfile, ModelRef, ProviderName},
+    protocol::ContextId,
 };
 
 /// Where an entry's credentials come from.
@@ -32,6 +39,18 @@ pub(crate) enum KeySource {
     ApiKey,
     /// The host's `auth` commands, which leave no room for an `api_key`.
     Login,
+}
+
+/// Where a source of credentials applies: under the dialects whose entries take it.
+impl From<KeySource> for Applies {
+    fn from(source: KeySource) -> Self {
+        let taking = ProviderSettings::dialects().filter(|(_, key, _)| *key == source);
+        Self {
+            key: "dialect".into(),
+            values: Vec::from_iter(taking.map(|(dialect, ..)| dialect.as_str().into())),
+            null: None,
+        }
+    }
 }
 
 /// Provider-only options own connection rules and authentication.
@@ -53,18 +72,38 @@ pub(crate) trait ProviderOptions:
 
 impl ProviderOptions for Empty {}
 
+/// An entry of the dialect whose settings are `C`, with its provider options `O`.
 #[derive(Clone, Debug, Decode)]
-#[decode(bound = "P: Patch, O: ProviderOptions")]
-pub struct ProviderModels<P, O> {
-    #[decode(flatten)]
+#[decode(
+    bound = "C: Settings + DialectConfig, O: ProviderOptions",
+    describe = "Self::narrowed"
+)]
+pub struct ProviderModels<C: Settings, O> {
+    #[decode(flatten, group = "Connection")]
     pub options: O,
     #[decode(flatten)]
-    pub defaults: RequestSettings<P>,
-    #[decode(default)]
-    pub models: IndexMap<ModelName, ModelSpec<P>>,
+    pub defaults: RequestSettings<C::Patch>,
+    #[decode(
+        default,
+        label = "Models",
+        key_label = "Display name",
+        called = "model",
+        group = "Models"
+    )]
+    pub models: IndexMap<ModelName, ModelSpec<C::Patch>>,
 }
 
-impl<P: Patch, O> ProviderModels<P, O> {
+impl<C: Settings, O> ProviderModels<C, O> {
+    /// The fields as they hold under the dialect's codecs.
+    fn narrowed(record: &mut Record)
+    where
+        C: DialectConfig,
+    {
+        let codecs = Vec::from_iter(C::CODECS.iter().map(|codec| codec.as_str()));
+        let withheld = Vec::from_iter(C::WITHHELD.iter().map(|setting| setting.as_str()));
+        record.narrow(CODEC, &codecs, &withheld);
+    }
+
     fn fields(&self) -> Map<String, Value>
     where
         O: Serialize,
@@ -75,25 +114,45 @@ impl<P: Patch, O> ProviderModels<P, O> {
         fields
     }
 
-    fn admit<C>(
+    fn admit(
         &self,
         dialect: Dialect,
         common: &Common,
         home: &ConfigHome,
     ) -> Result<AdmittedEntry<O>, AdmissionError>
     where
-        C: Settings<Patch = P> + DialectConfig,
+        C: DialectConfig,
         O: ProviderOptions,
     {
         if O::KEY == KeySource::Login && common.api_key.is_some() {
             return Err(DialectError::ManagedLogin { dialect }.into());
         }
         let connection = common.admit(C::base_url())?;
-        let admit = |model: &ModelSpec<P>| -> Result<AdmittedModel, ModelError> {
-            let settings = self.defaults.overlay(&model.settings);
-            let request = Request::resolve(&settings.request)?;
-            let wire = C::resolve(&settings.dialect)?.admit(request.codec)?;
-            let wire = request.apply(wire)?;
+        if let Some(setting) = self.defaults.request.foreign(C::CODECS, C::WITHHELD) {
+            return Err(AdmissionError::Inapplicable { setting, dialect });
+        }
+        // The dialect's only codec, if it has one, is the default beneath the entry's.
+        let only = match C::CODECS {
+            &[codec] => Setting::Set(codec),
+            _ => Setting::Inherit,
+        };
+        let defaults = RequestPatch {
+            codec: only.overlay(&self.defaults.request.codec),
+            ..self.defaults.request.clone()
+        };
+        // A model inherits only what its codec carries, and may set only that itself.
+        let admit = |model: &ModelSpec<C::Patch>| -> Result<AdmittedModel, ModelError> {
+            let own = &model.settings.request;
+            let codec = defaults.codec.overlay(&own.codec).required("codec")?;
+            if !C::CODECS.contains(&codec) {
+                return Err(DialectError::UnsupportedCodec { dialect, codec }.into());
+            }
+            if let Some(setting) = own.foreign(&[codec], C::WITHHELD) {
+                return Err(ModelError::Inapplicable { setting, codec });
+            }
+            let request = Request::resolve(&defaults.carried(codec, C::WITHHELD).overlay(own))?;
+            let settings = C::resolve(&self.defaults.dialect.overlay(&model.settings.dialect))?;
+            let wire = request.apply(settings.admit(request.codec));
             model.validate(&wire)?;
             Ok(AdmittedModel {
                 profile: model.profile.clone(),
@@ -138,15 +197,25 @@ impl<P: Patch, O> ProviderModels<P, O> {
 }
 
 macro_rules! providers {
-    ($($variant:ident => $module:ident),+ $(,)?) => {
+    ($($variant:ident => $module:ident, $label:literal),+ $(,)?) => {
         /// Each variant binds defaults, models, and provider options to one dialect.
         #[derive(Clone, Debug, Decode)]
-        #[decode(tag = "dialect", rename_all = "snake_case")]
+        #[decode(tag = "dialect", rename_all = "snake_case", label = "Service")]
         pub enum ProviderSettings {
-            $($variant(ProviderModels<$module::Patch, $module::Options>)),+
+            $(#[decode(label = $label)] $variant(ProviderModels<$module::Config, $module::Options>)),+
         }
 
         impl ProviderSettings {
+            /// Each dialect, where its entries' credentials come from, and what its
+            /// `base_url` means to it.
+            fn dialects() -> impl Iterator<Item = (Dialect, KeySource, dialect::BaseUrl)> {
+                [$((
+                    Dialect::$variant,
+                    <$module::Options as ProviderOptions>::KEY,
+                    <$module::Config as DialectConfig>::base_url(),
+                )),+].into_iter()
+            }
+
             pub fn dialect(&self) -> Dialect {
                 match self { $(Self::$variant(_) => Dialect::$variant),+ }
             }
@@ -158,11 +227,6 @@ macro_rules! providers {
                 }
             }
 
-            pub(crate) fn model_profile_mut(&mut self, name: &ModelName) -> Option<&mut ModelProfile> {
-                match self {
-                    $(Self::$variant(entry) => entry.models.get_mut(name).map(|model| &mut model.profile)),+
-                }
-            }
 
             pub(crate) fn model_profiles(&self) -> Box<dyn Iterator<Item = (&ModelName, &ModelProfile)> + '_> {
                 match self {
@@ -177,7 +241,7 @@ macro_rules! providers {
             fn admit(&self, common: &Common, home: &ConfigHome) -> Result<AdmittedProvider, AdmissionError> {
                 Ok(match self {
                     $(Self::$variant(entry) => {
-                        AdmittedProvider::$variant(entry.admit::<$module::Config>(Dialect::$variant, common, home)?)
+                        AdmittedProvider::$variant(entry.admit(Dialect::$variant, common, home)?)
                     }),+
                 })
             }
@@ -192,14 +256,8 @@ macro_rules! providers {
                 match self { $(Self::$variant(entry) => &entry.models),+ }
             }
 
-            /// The API root: the entry's, else the dialect's own.
-            pub(crate) fn root(&self) -> &str {
-                match self { $(Self::$variant(entry) => entry.connection.root.as_str().trim_end_matches('/')),+ }
-            }
-
-            /// `program` is the host command that manages managed logins.
-            pub(crate) fn build(&self, name: &ProviderName, program: &HostName) -> Result<Vec<BuiltModel>, BuildError> {
-                match self { $(Self::$variant(entry) => entry.build(name, program)),+ }
+            fn connection(&self) -> &Connection {
+                match self { $(Self::$variant(entry) => &entry.connection),+ }
             }
 
             pub(crate) fn login(&self, name: &ProviderName, program: &HostName) -> Result<Option<Login>, ProviderError> {
@@ -211,12 +269,12 @@ macro_rules! providers {
 }
 
 providers! {
-    Compatible => compatible,
-    Openai => openai,
-    Anthropic => anthropic,
-    Codex => codex,
-    Litellm => litellm,
-    Openrouter => openrouter,
+    Compatible => compatible, "Compatible",
+    Openai => openai, "OpenAI",
+    Anthropic => anthropic, "Anthropic",
+    Codex => codex, "Codex",
+    Litellm => litellm, "LiteLLM",
+    Openrouter => openrouter, "OpenRouter",
 }
 
 /// Where an entry was defined, and so where the logins of its provider are kept.
@@ -254,6 +312,11 @@ impl Debug for ConfigHome {
 }
 
 impl ConfigHome {
+    /// Whether the host follows the logins kept here ([`LoginStore::followed`]).
+    pub(crate) fn followed(&self) -> bool {
+        matches!(self, Self::Store(store) if store.followed())
+    }
+
     pub(crate) fn logins(&self) -> Result<Arc<dyn LoginStore>, ProviderError> {
         match self {
             Self::Unfiled => Err(Authentication
@@ -270,9 +333,12 @@ impl ConfigHome {
 /// Mutable declarations; model inheritance is resolved only on admission, which
 /// decoding runs to refuse the entry where it is written.
 #[derive(Clone, Debug, Decode)]
-#[decode(check = "RawProviderConfig::admitted")]
+#[decode(
+    check = "RawProviderConfig::admitted",
+    describe = "RawProviderConfig::described"
+)]
 pub struct RawProviderConfig {
-    #[decode(flatten)]
+    #[decode(flatten, group = "Connection")]
     pub common: Common,
     #[decode(flatten)]
     pub settings: ProviderSettings,
@@ -298,6 +364,52 @@ impl Serialize for RawProviderConfig {
 impl RawProviderConfig {
     pub(crate) fn admit(&self) -> Result<AdmittedProvider, AdmissionError> {
         self.settings.admit(&self.common, &self.home)
+    }
+
+    /// Whether its credentials come from a login its host keeps, which it is signed in to.
+    pub fn signs_in(&self) -> bool {
+        let dialect = self.settings.dialect();
+        let mut dialects = ProviderSettings::dialects();
+        dialects.any(|(held, key, _)| held == dialect && key == KeySource::Login)
+    }
+
+    /// Each dialect's `base_url`: the dialect's own service where it has one, required
+    /// where it has none. An entry's settings belong with its models, then with how it is
+    /// reached (its dialect among them, its headers and time-outs within), then with what
+    /// it requests, where it places values, and how a router routes it.
+    fn described(record: &mut Record) {
+        let group = |label: &str, within: Option<&str>| Group {
+            label: label.into(),
+            within: within.map(str::to_owned),
+        };
+        record.groups = vec![
+            group("Models", None),
+            group("Connection", None),
+            group("Headers", Some("Connection")),
+            group("Timeouts", Some("Connection")),
+            group("Requests", None),
+            group("Placements", None),
+            group("Routing", None),
+        ];
+        let base_url = record.take("base_url");
+        let tag = record
+            .tag
+            .as_mut()
+            .expect("an entry is tagged by its dialect");
+        tag.group = Some("Connection".into());
+        for variant in &mut tag.variants {
+            let dialect = ProviderSettings::dialects().find(|(d, ..)| d.as_str() == variant.name);
+            let (.., root) = dialect.expect("each variant is a dialect");
+            let left_out = match root {
+                dialect::BaseUrl::Required => LeftOut::Refused,
+                dialect::BaseUrl::Default(url) => LeftOut::Default(url.into()),
+            };
+            let base_url = Field {
+                left_out,
+                ..base_url.clone()
+            };
+            variant.record.fields.insert(0, base_url);
+        }
     }
 
     fn admitted(&mut self, node: &Node, cx: &mut Context) {
@@ -334,13 +446,6 @@ impl AdmittedModel {
     }
 }
 
-/// Provider-owned construction output, adapted into the host's model catalog.
-pub(crate) struct BuiltModel {
-    pub name: ModelName,
-    pub profile: ModelProfile,
-    pub provider: Arc<crate::provider::http::HttpProvider>,
-}
-
 impl<O: ProviderOptions> AdmittedEntry<O> {
     fn login_command(&self, name: &ProviderName, program: &HostName) -> LoginCommand {
         LoginCommand {
@@ -349,36 +454,84 @@ impl<O: ProviderOptions> AdmittedEntry<O> {
             home: self.home.clone(),
         }
     }
+}
 
-    fn build(
-        &self,
+impl AdmittedProvider {
+    /// The API root: the entry's, else the dialect's own.
+    pub(crate) fn root(&self) -> &str {
+        self.connection().root.as_str().trim_end_matches('/')
+    }
+
+    pub(crate) fn serve(
+        self: &Arc<Self>,
         name: &ProviderName,
-        program: &HostName,
-    ) -> Result<Vec<BuiltModel>, BuildError> {
-        if self.models.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut resources = dialect::Resources::default();
-        let authentication = self
-            .options
-            .login(self.login_command(name, program), &self.connection)?
-            .map(Login::into_headers);
-        self.models
+        host: &HostName,
+    ) -> impl Iterator<Item = (ModelRef, ModelEntry)> {
+        let instance = Arc::new(Instance {
+            settings: self.clone(),
+            name: name.clone(),
+            host: host.clone(),
+            built: OnceLock::new(),
+        });
+        self.models()
             .iter()
-            .map(|(model, admitted)| {
+            .enumerate()
+            .map(move |(index, (model, settings))| {
+                let id = ModelRef::new(name.clone(), model.clone());
+                let entry = ModelEntry {
+                    profile: settings.profile.clone(),
+                    provider: Arc::new(Model {
+                        instance: instance.clone(),
+                        index,
+                    }),
+                };
+                (id, entry)
+            })
+    }
+
+    /// Build in declaration order, the indices the harness's models hold.
+    fn build(&self, name: &ProviderName, host: &HostName) -> Result<Vec<HttpProvider>, BuildError> {
+        let mut resources = dialect::Resources::default();
+        let authentication = self.login(name, host)?.map(Login::into_headers);
+        let connection = self.connection();
+        self.models()
+            .values()
+            .map(|admitted| {
                 let wire = admitted.wire.clone();
                 let credentials = authentication
                     .clone()
-                    .unwrap_or_else(|| self.connection.credentials(wire.key));
-                let provider =
-                    dialect::build(name, wire, &self.connection, credentials, &mut resources)?;
-                Ok(BuiltModel {
-                    name: model.clone(),
-                    profile: admitted.profile.clone(),
-                    provider: Arc::new(provider),
-                })
+                    .unwrap_or_else(|| connection.credentials(wire.key));
+                dialect::build(name, wire, connection, credentials, &mut resources)
             })
             .collect()
+    }
+}
+
+/// One build per harness and provider, so all its models share credentials and
+/// connections, and a failed build affects only conversations on this provider.
+struct Instance {
+    settings: Arc<AdmittedProvider>,
+    name: ProviderName,
+    host: HostName,
+    built: OnceLock<Result<Vec<HttpProvider>, ProviderError>>,
+}
+
+struct Model {
+    instance: Arc<Instance>,
+    index: usize,
+}
+
+impl Provider for Model {
+    fn open_context(&self, id: ContextId) -> Result<Box<dyn ProviderContext>, ProviderError> {
+        let instance = &self.instance;
+        let built = instance.built.get_or_init(|| {
+            instance
+                .settings
+                .build(&instance.name, &instance.host)
+                .map_err(|error| error.for_provider(&instance.name))
+        });
+        let models = built.as_ref().map_err(Clone::clone)?;
+        models[self.index].open_context(id)
     }
 }
 
@@ -405,27 +558,6 @@ providers:
         max_output: 512
 "#;
 
-    /// A root in this process's working directory.
-    fn here() -> crate::agent::Root {
-        crate::agent::Root::Local(".".into())
-    }
-
-    fn builds(text: &str) -> bool {
-        let config = Config::from_yaml(text).unwrap();
-        config
-            .into_runtime()
-            .and_then(|runtime| {
-                let model = runtime.select_model(&"local/local".parse().unwrap())?;
-                crate::agent::HarnessConfig::configured(
-                    &model,
-                    here(),
-                    ".",
-                    "test".parse().unwrap(),
-                )
-            })
-            .is_ok()
-    }
-
     fn with(text: &str, extra: &str) -> String {
         text.replace("    models:", &format!("{extra}\n    models:"))
     }
@@ -441,16 +573,31 @@ providers:
         Config::from_yaml(text).unwrap_err().to_string()
     }
 
+    struct BuiltModel {
+        profile: ModelProfile,
+        provider: HttpProvider,
+    }
+
     /// Every model of the `local` entry, built as a harness builds them.
     fn build(text: &str) -> Vec<BuiltModel> {
         let config = Config::from_yaml(text).unwrap();
         let admitted = config.providers["local"].admit().unwrap();
-        (admitted.build(&"local".parse().unwrap(), &"skyhook".parse().unwrap())).unwrap()
+        let built = admitted
+            .build(&"local".parse().unwrap(), &"skyhook".parse().unwrap())
+            .unwrap();
+        admitted
+            .models()
+            .values()
+            .zip(built)
+            .map(|(model, provider)| BuiltModel {
+                profile: model.profile.clone(),
+                provider,
+            })
+            .collect()
     }
 
     #[test]
     fn entries_are_dialect_tagged_and_dump_with_resolved_defaults() {
-        assert!(builds(LOCAL));
         let config = Config::from_yaml(LOCAL).unwrap();
         let entry = &config.providers["local"];
         let ProviderSettings::Compatible(models) = &entry.settings else {
@@ -636,31 +783,7 @@ providers:
             ),
             "{refused}"
         );
-        assert!(builds(&adaptive.replace("adaptive", "high")));
-    }
-
-    /// A value missing when the provider is built is reported with its provider.
-    #[test]
-    fn build_errors_name_the_provider() {
-        let field = "    headers: {x-token: {env: SKYHOOK_TEST_UNSET_HEADER}}";
-        let error = Config::from_yaml(&with(LOCAL, field))
-            .unwrap()
-            .into_runtime()
-            .and_then(|runtime| {
-                let model = runtime.select_model(&"local/local".parse().unwrap())?;
-                crate::agent::HarnessConfig::configured(
-                    &model,
-                    here(),
-                    ".",
-                    "test".parse().unwrap(),
-                )
-            })
-            .err()
-            .unwrap()
-            .to_string();
-        let expected =
-            "provider `local` could not be initialized: its credential could not be read";
-        assert!(error.contains(expected), "{error}");
+        build(&adaptive.replace("adaptive", "high"));
     }
 
     #[test]
@@ -686,6 +809,368 @@ providers:
         ] {
             assert!(admits(&format!("{text}\n{model}")), "{text}");
         }
+    }
+
+    /// A dialect that speaks one codec gives it to every model that names none, and
+    /// refuses any other; a dialect that speaks several refuses one it does not.
+    #[test]
+    fn a_single_codec_dialect_takes_its_codec_and_refuses_another() {
+        let entry = |dialect: &str, model: &str| {
+            format!(
+                "providers:\n  p:\n    dialect: {dialect}\n    models:\n      m: {{model: m, max_context: 4096, max_output: 512{model}}}\n"
+            )
+        };
+        for (dialect, codec) in [
+            ("anthropic", CodecName::Messages),
+            ("codex", CodecName::Responses),
+        ] {
+            let config = Config::from_yaml(&entry(dialect, "")).unwrap();
+            let admitted = config.providers["p"].admit().unwrap();
+            assert_eq!(admitted.models()["m"].codec(), codec, "{dialect}");
+        }
+        for (dialect, codec) in [("anthropic", "responses"), ("openai", "messages")] {
+            let refused = error(&entry(dialect, &format!(", codec: {codec}")));
+            let expected =
+                format!("`providers.p.models.m.codec`: dialect {dialect} does not speak {codec}");
+            assert!(refused.contains(&expected), "{refused}");
+        }
+    }
+
+    /// Each dialect's entry and its models are described by the fields they read, each
+    /// labelled, in the states its kind of setting takes, and applying where the
+    /// dialect's codecs carry it; `base_url` is the dialect's, a reasoning effort applies
+    /// where a codec accepts it, and a dialect that speaks one codec takes it.
+    #[test]
+    fn the_provider_description_lists_each_dialects_fields_and_where_they_apply() {
+        use skyhook_base::decode::{Applies, LeftOut, Reach, Record, Shape};
+        let Shape::Record(entry) = RawProviderConfig::describe(Reach::Process) else {
+            panic!("an entry is described as a record");
+        };
+        let keys = |record: &Record| Vec::from_iter(record.fields.iter().map(|f| f.key.clone()));
+        let field = |record: &Record, key: &str| {
+            let field = record.fields.iter().find(|field| field.key == key);
+            field.unwrap_or_else(|| panic!("{key}")).clone()
+        };
+        let states = |record: &Record, key: &str| {
+            let field = field(record, key);
+            (field.left_out, field.null)
+        };
+        let common = ["api_key", "headers", "startup_timeout_secs"];
+        let common = [&common[..], &["read_idle_timeout_secs"]].concat();
+        assert_eq!(keys(&entry), common);
+        let keyed = ["compatible", "openai", "anthropic", "litellm", "openrouter"];
+        let keyed = Vec::from_iter(keyed.map(String::from));
+        let api_key = field(&entry, "api_key").applies.unwrap();
+        assert_eq!((api_key.key.as_str(), api_key.values), ("dialect", keyed));
+        let placements = ["output_limit", "reasoning_effort", "reasoning_replay"];
+        let placements = [&placements[..], &["tool_stream", "cache_key", "user_id"]].concat();
+        let request = [
+            "codec",
+            "service_tier",
+            "reasoning_summary",
+            "access_programs",
+        ];
+        let request = [
+            &placements[..],
+            &request,
+            &["explicit_caching", "image_limits"],
+        ];
+        let request = request.concat();
+        let profile = ["model", "reasoning", "max_context", "max_output"];
+        let profile = [&profile[..], &["supports_images", "state_mode"]].concat();
+        let tag = entry.tag.unwrap();
+        let labels = tag
+            .variants
+            .iter()
+            .map(|v| (&*v.name, v.label.as_deref().unwrap()));
+        let services = [
+            ("compatible", "Compatible"),
+            ("openai", "OpenAI"),
+            ("anthropic", "Anthropic"),
+            ("codex", "Codex"),
+            ("litellm", "LiteLLM"),
+            ("openrouter", "OpenRouter"),
+        ];
+        assert_eq!(Vec::from_iter(labels), services);
+        assert_eq!(
+            (&*tag.key, tag.label.as_deref()),
+            ("dialect", Some("Service"))
+        );
+        let mut dialects = Vec::new();
+        for variant in &tag.variants {
+            let responses = ["reasoning_summary", "access_programs"];
+            let chat = ["explicit_caching", "reasoning_replay", "tool_stream"];
+            let (options, left_out, own): (&[&str], &[&str], &[&str]) = match &*variant.name {
+                "compatible" => (&[], &[], &["state_role"]),
+                "openai" => (&[], &[], &["organization", "project"]),
+                "anthropic" => (
+                    &[],
+                    &[&responses[..], &chat].concat(),
+                    &["workspace_id", "cache_ttl", "state_role"],
+                ),
+                "codex" => (&["auth_url"], &chat, &[]),
+                "litellm" => (&[], &[], &["upstream", "tags", "state_role"]),
+                "openrouter" => (&[], &[], &["routing", "cache_ttl", "state_role"]),
+                other => panic!("{other}"),
+            };
+            let carried = request.iter().filter(|key| !left_out.contains(key));
+            let request = Vec::from_iter(carried.chain(own).copied());
+            let entry = [&["base_url"], options, &request, &["models"]].concat();
+            assert_eq!(keys(&variant.record), entry, "{}", variant.name);
+            let Shape::Map {
+                key, value, called, ..
+            } = field(&variant.record, "models").shape
+            else {
+                panic!("models are a mapping");
+            };
+            assert_eq!(called.as_deref(), Some("model"));
+            let Shape::Record(model) = *value else {
+                panic!("a model is a record");
+            };
+            assert_eq!(key.as_deref(), Some("Display name"));
+            let expected = [&profile[..], &request].concat();
+            assert_eq!(keys(&model), expected, "{}", variant.name);
+            for record in [&variant.record, &model] {
+                let mut unlabelled = Vec::new();
+                unlabelled_in(record, &mut unlabelled);
+                assert_eq!(unlabelled, Vec::<String>::new(), "{}", variant.name);
+            }
+            dialects.push((variant.record.clone(), model));
+        }
+        let (compatible, model) = (&dialects[0].0, &dialects[0].1);
+        assert_eq!(
+            field(compatible, "base_url").group.as_deref(),
+            Some("Connection")
+        );
+        assert_eq!(
+            field(compatible, "output_limit").group.as_deref(),
+            Some("Placements")
+        );
+        assert_eq!(field(model, "model").group.as_deref(), Some("Model"));
+        assert_eq!(field(model, "codec").group.as_deref(), Some("Connection"));
+        // A model is a row of its provider's table, whose other settings fall back to the
+        // provider's.
+        assert_eq!(model.columns.first().map(String::as_str), Some("model"));
+        assert_eq!(model.inherits.as_deref(), Some("Provider"));
+        let openai = LeftOut::Default("https://api.openai.com/v1".into());
+        assert_eq!(states(compatible, "base_url"), (LeftOut::Refused, false));
+        assert_eq!(states(&dialects[1].0, "base_url"), (openai, false));
+        assert_eq!(
+            states(&dialects[4].0, "base_url"),
+            (LeftOut::Refused, false)
+        );
+        // One setting of each kind: required, defaulted, nullable, optional, a list and an
+        // object; a profile's optional value, whose null is leaving it out.
+        assert_eq!(states(compatible, "codec"), (LeftOut::Elsewhere, false));
+        assert_eq!(states(model, "codec"), (LeftOut::Elsewhere, false));
+        assert_eq!(
+            states(&dialects[4].0, "upstream"),
+            (LeftOut::Elsewhere, false)
+        );
+        assert_eq!(states(compatible, "service_tier"), (LeftOut::Allowed, true));
+        assert_eq!(
+            states(compatible, "reasoning_summary"),
+            (LeftOut::Allowed, true)
+        );
+        assert_eq!(states(compatible, "state_role"), (LeftOut::Allowed, false));
+        assert_eq!(states(&dialects[4].0, "tags"), (LeftOut::Allowed, false));
+        assert_eq!(states(compatible, "image_limits"), (LeftOut::Allowed, true));
+        assert_eq!(states(model, "reasoning"), (LeftOut::Allowed, false));
+        let tags = Shape::List {
+            item: Box::new(Shape::Text),
+            empty: true,
+        };
+        assert_eq!(field(&dialects[4].0, "tags").shape, tags);
+        assert!(matches!(
+            field(compatible, "image_limits").shape,
+            Shape::Record(_)
+        ));
+        let codec = |dialect: usize, key: &str| field(&dialects[dialect].0, key).applies;
+        let applies = |values: &[&str], null: Option<&[&str]>| {
+            let names = |values: &[&str]| Vec::from_iter(values.iter().map(|&v| v.into()));
+            Some(Applies {
+                key: "codec".into(),
+                values: names(values),
+                null: null.map(names),
+            })
+        };
+        let all = ["chat_completions", "responses", "messages"];
+        assert_eq!(codec(0, "reasoning_summary"), applies(&["responses"], None));
+        assert_eq!(codec(0, "access_programs"), applies(&["responses"], None));
+        assert_eq!(codec(0, "explicit_caching"), applies(&all[..2], None));
+        assert_eq!(codec(0, "tool_stream"), applies(&all[..1], None));
+        assert_eq!(codec(0, "output_limit"), applies(&all, Some(&all[..2])));
+        assert_eq!(codec(1, "explicit_caching"), None);
+        assert_eq!(codec(1, "output_limit"), None);
+        assert_eq!(codec(3, "reasoning_summary"), None);
+        // Messages carries no null of the output limit.
+        let anthropic = &dialects[2].0;
+        assert_eq!(codec(2, "output_limit"), None);
+        assert_eq!(states(anthropic, "output_limit"), (LeftOut::Allowed, false));
+        for (dialect, codec) in [(2, "messages"), (3, "responses")] {
+            let only = field(&dialects[dialect].1, "codec");
+            assert_eq!(only.left_out, LeftOut::Default(codec.into()));
+        }
+        let efforts = |model: &Record| {
+            let Shape::Enum(names) = field(model, "reasoning").shape else {
+                panic!("efforts are names");
+            };
+            Vec::from_iter(names.into_iter().map(|named| (named.name, named.applies)))
+        };
+        let (chat, messages) = (applies(&all[..2], None), applies(&all[2..], None));
+        let compatible = [
+            "none", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+        ];
+        let wheres = [
+            chat.clone(),
+            messages.clone(),
+            chat,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ];
+        let compatible = compatible.iter().map(|name| name.to_string()).zip(wheres);
+        let adaptive = ("adaptive".to_owned(), messages);
+        let expected = Vec::from_iter(compatible.chain([adaptive]));
+        assert_eq!(efforts(&dialects[0].1), expected);
+        let anthropic = Vec::from_iter(efforts(&dialects[2].1).into_iter().map(|(name, _)| name));
+        assert_eq!(
+            anthropic,
+            ["off", "low", "medium", "high", "xhigh", "max", "adaptive"]
+        );
+    }
+
+    /// The keys of the fields within `record`, its own and its nested records', that have
+    /// no label.
+    fn unlabelled_in(record: &skyhook_base::decode::Record, found: &mut Vec<String>) {
+        use skyhook_base::decode::Shape;
+        for field in &record.fields {
+            if field.label.is_none() {
+                found.push(field.key.clone());
+            }
+            let mut shape = &field.shape;
+            while let Shape::Map { value: inner, .. } | Shape::List { item: inner, .. } = shape {
+                shape = inner;
+            }
+            if let Shape::Record(inner) = shape {
+                unlabelled_in(inner, found);
+            }
+        }
+    }
+
+    /// A model inherits only the choices its codec carries. Its own value of each
+    /// codec-bound setting changes what a codec that carries it sends and is refused
+    /// by every other, an empty value too, so none is admitted and left unsent; its own
+    /// null is refused only where the codec carries the setting's values but not its null.
+    #[tokio::test]
+    async fn a_model_inherits_only_what_its_codec_carries() {
+        use super::super::CodecSetting;
+        use crate::provider::dialect::tests::{ROOT, request};
+        let text = format!(
+            "providers:\n  local:\n    dialect: openrouter\n    base_url: {ROOT}\n    \
+             explicit_caching: true\n    reasoning_summary: detailed\n    output_limit: null\n    \
+             models:\n      responses: {{model: r, codec: responses, max_context: 4096, max_output: 512}}\n      \
+             messages: {{model: m, codec: messages, max_context: 4096, max_output: 512}}\n"
+        );
+        let built = build(&text);
+        let [responses, messages] = &built[..] else {
+            panic!("two models")
+        };
+        let responses = responses.provider.sent(request()).await.unwrap().body;
+        assert_eq!(responses["reasoning"]["summary"], "detailed");
+        assert_eq!(responses["prompt_cache_options"]["mode"], "explicit");
+        assert!(responses.get("max_output_tokens").is_none(), "{responses}");
+        let messages = messages.provider.sent(request()).await.unwrap().body;
+        assert_eq!(messages["max_tokens"], 16);
+        assert!(messages.get("reasoning").is_none(), "{messages}");
+
+        let model = |codec: CodecName, own: &str| {
+            format!(
+                "providers:\n  local:\n    dialect: compatible\n    base_url: {ROOT}\n    models:\n      \
+                 local: {{model: m, codec: {codec}, max_context: 4096, max_output: 512{own}}}\n"
+            )
+        };
+        for setting in CodecSetting::ALL {
+            let key = setting.as_str();
+            let value = match setting {
+                CodecSetting::ReasoningSummary => "concise",
+                CodecSetting::AccessPrograms => "{cyber: standard}",
+                CodecSetting::ExplicitCaching => "true",
+                CodecSetting::OutputLimit => "limit_field",
+                CodecSetting::ReasoningReplay => "replay_field",
+                CodecSetting::ToolStream => "stream_field",
+            };
+            let carriers = setting.carriers();
+            let at = format!("`providers.local.models.local.{key}`: ");
+            for codec in CodecName::ALL {
+                let case = format!("{key} on {codec}");
+                let given = model(codec, &format!(", {key}: {value}"));
+                if carriers.values.contains(&codec) {
+                    let without = replayed(&model(codec, "")).await;
+                    assert_ne!(replayed(&given).await, without, "{case} is left unsent");
+                } else {
+                    let refused = error(&given);
+                    assert!(refused.contains(&at), "{case}: {refused}");
+                }
+                let null = model(codec, &format!(", {key}: null"));
+                if carriers.values.contains(&codec) && !carriers.null.contains(&codec) {
+                    let refused = error(&null);
+                    assert!(refused.contains(&at), "{case} null: {refused}");
+                } else {
+                    assert!(Config::from_yaml(&null).is_ok(), "{case} null");
+                }
+                // A value that asks for nothing is still a value.
+                let empty = match setting {
+                    CodecSetting::ExplicitCaching => Some("false"),
+                    CodecSetting::AccessPrograms => Some("{}"),
+                    _ => None,
+                };
+                if let Some(empty) = empty {
+                    let empty = model(codec, &format!(", {key}: {empty}"));
+                    if carriers.values.contains(&codec) {
+                        assert!(Config::from_yaml(&empty).is_ok(), "{case} empty");
+                    } else {
+                        let refused = error(&empty);
+                        assert!(refused.contains(&at), "{case} empty: {refused}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The body the `local` model sends for a turn that replays reasoning and a call.
+    async fn replayed(text: &str) -> Value {
+        use crate::provider::{
+            codec::common::{
+                self,
+                tests::{tool_result, user},
+            },
+            http::tests::chat_request,
+        };
+        use serde_json::json;
+        use skyhook_display::provider::protocol::{
+            AssistantItem, Binding, Message, ReplayFormat, ToolCall,
+        };
+        let built = build(text);
+        let provider = &built[0].provider;
+        let plan = json!({"text": "plan"});
+        let replay = common::replay(
+            ReplayFormat::ChatText,
+            "m",
+            &provider.scope,
+            plan,
+            Binding::Free,
+        );
+        let call = ToolCall::new("call_a", "lookup", json!({})).unwrap();
+        let assistant = Message::Assistant(vec![
+            AssistantItem::reasoning("r", 0, "plan", Some(replay)),
+            AssistantItem::tool_call("c", 1, call),
+        ]);
+        let result = tool_result("call_a", "lookup", json!({}), vec![], false);
+        let request = chat_request("m", vec![user("find"), assistant, result]);
+        provider.sent(request).await.unwrap().body
     }
 
     /// Each model is served with its own settings: one caps output under

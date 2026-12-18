@@ -3,6 +3,7 @@
 
 use crate::config::mode::Instructions;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::{
     mcp::config::McpServerConfig,
@@ -11,12 +12,15 @@ use crate::{
 };
 use serde::Serialize;
 use skyhook_base::decode::{Context, Decode, Diagnostics, Expected, Node};
+use skyhook_display::config::delegation::{Delegation, DelegationName, LeftOut};
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::{
     config::mode::Mode,
     interaction::ApprovalMode,
     provider::model::{ModelProfile, ModelRef, ProviderName},
-    tool::policy::ModeCapabilities,
+    tool::policy::{
+        Capability, HostCapability, HostCapabilityDeclaration, ModeCapabilities, undeclared,
+    },
 };
 use thiserror::Error;
 
@@ -25,31 +29,48 @@ mod check;
 pub mod layer;
 pub mod mode;
 mod runtime;
+mod shared;
+pub mod workspace;
 
 pub use builder::ConfigBuilder;
 pub use check::{Refused, process, undeclared_capabilities};
-pub use runtime::{ConfiguredModel, RuntimeConfig, SelectionError};
+pub use runtime::{ConfiguredChoice, ConfiguredModel, RuntimeConfig, SelectionError};
 
 #[derive(Clone, Debug, Serialize, Decode)]
 #[serde(default)]
 pub struct Config {
     /// The mode a new session starts in: `general` or a declared mode.
+    #[decode(label = "Mode")]
     pub default_mode: ModeName,
     /// The approval mode a session starts in each time it is loaded.
+    #[decode(label = "Approvals")]
     pub default_approvals: ApprovalMode,
     /// Named permission presets in declaration order, after the built-in `general`
     /// unless that name is declared.
-    #[decode(with = "declared_modes")]
+    #[decode(with = "declared_modes", label = "Modes", key_label = "Name")]
     pub modes: indexmap::IndexMap<ModeName, Mode<Instructions>>,
     /// Providers in declaration order, each with the models served through it.
+    #[decode(label = "Model providers", key_label = "Name")]
     pub providers: indexmap::IndexMap<ProviderName, RawProviderConfig>,
     /// The model a new session starts with, as `provider/model`; without it, the first
     /// model of the first provider.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[decode(label = "Model")]
     pub default_model: Option<ModelRef>,
+    /// Named delegations in declaration order: each the model a session that selects it
+    /// runs on, and the models its agents may choose for their children.
+    #[decode(label = "Delegations", key_label = "Name")]
+    pub delegations: indexmap::IndexMap<DelegationName, Delegation>,
+    /// The delegation a new session starts in, over `default_model`, where it is offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[decode(label = "Delegation")]
+    pub default_delegation: Option<DelegationName>,
+    #[decode(label = "Targets", key_label = "Name")]
     pub targets: TargetsConfig,
     /// Named, trusted MCP server connections. Empty by default.
+    #[decode(label = "MCP servers", key_label = "Name")]
     pub mcp: BTreeMap<String, McpServerConfig>,
+    #[decode(label = "Agents may delegate")]
     pub max_child_depth: usize,
 }
 
@@ -64,6 +85,8 @@ impl Default for Config {
             modes: default_modes(),
             providers: indexmap::IndexMap::new(),
             default_model: None,
+            delegations: indexmap::IndexMap::new(),
+            default_delegation: None,
             targets: TargetsConfig::default(),
             mcp: BTreeMap::new(),
             max_child_depth: DEFAULT_MAX_CHILD_DEPTH,
@@ -100,6 +123,7 @@ pub(crate) fn default_modes() -> indexmap::IndexMap<ModeName, Mode<Instructions>
         capabilities: ModeCapabilities::general(),
         instructions: None,
         hint: None,
+        description: None,
     };
     [(default_mode(), general)].into()
 }
@@ -141,7 +165,9 @@ impl Config {
     }
 
     /// Admit every provider entry; sealing keeps the admitted entries.
-    fn admit(&self) -> Result<indexmap::IndexMap<ProviderName, AdmittedProvider>, ConfigError> {
+    fn admit(
+        &self,
+    ) -> Result<indexmap::IndexMap<ProviderName, Arc<AdmittedProvider>>, ConfigError> {
         self.providers
             .iter()
             .map(|(name, entry)| {
@@ -154,7 +180,7 @@ impl Config {
                     path.extend(within);
                     ConfigError::Refused(Refused::new(path, message))
                 })?;
-                Ok((name.clone(), provider))
+                Ok((name.clone(), Arc::new(provider)))
             })
             .collect()
     }
@@ -188,6 +214,13 @@ impl Config {
         })
     }
 
+    /// The model new sessions start on where no delegation starts them: `default_model`,
+    /// else the first configured model.
+    pub fn starting_model(&self) -> Option<ModelRef> {
+        let first = || self.models().next().map(|(model, _)| model);
+        self.default_model.clone().or_else(first)
+    }
+
     /// The model `name` selects, and where its provider and it are declared.
     pub(crate) fn selected(
         &self,
@@ -200,6 +233,47 @@ impl Config {
         Ok(((index, model), profile))
     }
 
+    /// The delegations the configuration offers: each declared one whose model is
+    /// configured, offering those of its children that are, and what that leaves out,
+    /// the default delegation among it where it names none offered.
+    pub fn offered_delegations(&self) -> Offered {
+        let configured = |model: &ModelRef| self.selected(model).is_ok();
+        Offered::of(
+            &self.delegations,
+            self.default_delegation.as_ref(),
+            configured,
+        )
+    }
+
+    /// Leave out what a product declaring `declared` cannot use, as though it were not
+    /// configured: each mode and MCP server naming a host capability it does not declare,
+    /// the built-in mode of a left-out mode's name standing in its place. A default mode
+    /// left out with nothing in its place falls back to the built-in default.
+    pub(crate) fn offer(&mut self, declared: &[HostCapabilityDeclaration]) {
+        fn usable<'a>(
+            capabilities: impl IntoIterator<Item = &'a Capability>,
+            declared: &[HostCapabilityDeclaration],
+        ) -> bool {
+            let known = |name: &HostCapability| declared.iter().any(|held| held.name == *name);
+            undeclared(capabilities, known).next().is_none()
+        }
+        let builtin = default_modes();
+        let mut default_left = false;
+        self.modes.retain(|name, mode| {
+            if usable(mode.capabilities.iter(), declared) {
+                return true;
+            }
+            let standing = builtin.get(name).cloned();
+            default_left |= standing.is_none() && *name == self.default_mode;
+            standing.map(|builtin| *mode = builtin).is_some()
+        });
+        if default_left {
+            self.default_mode = default_mode();
+        }
+        self.mcp
+            .retain(|_, server| usable(server.capabilities(), declared));
+    }
+
     /// The profile of a configured model; an unknown provider or model is
     /// [`ConfigError::Model`].
     pub fn model_profile(&self, name: &ModelRef) -> Result<&ModelProfile, ConfigError> {
@@ -210,21 +284,77 @@ impl Config {
             configured: self.configured_models(),
         })
     }
+}
 
-    /// Edit a configured model's profile without changing its settings or provider
-    /// provenance. Seal with [`Config::into_runtime`] to use the edit.
-    pub fn model_profile_mut(&mut self, name: &ModelRef) -> Result<&mut ModelProfile, ConfigError> {
-        let configured = self.configured_models();
-        let provider = self.providers.get_mut(&name.provider);
-        let provider = provider.ok_or(SelectionError::UnknownProvider);
-        let profile = provider.and_then(|provider| {
-            (provider.settings.model_profile_mut(&name.model)).ok_or(SelectionError::UnknownModel)
-        });
-        profile.map_err(|error| ConfigError::Model {
-            name: name.clone(),
-            error,
-            configured,
-        })
+impl Config {
+    /// The providers a picker lists no model of: those whose credentials come from a login
+    /// their host keeps none of now, or none it can read, where the host follows which are
+    /// signed in, `program` being the host command that signs them in. Where it follows
+    /// none, every provider is listed. A session may still start on one, and is told at
+    /// its first request that it is signed out; what agents are offered is not narrowed.
+    pub async fn signed_out(
+        &self,
+        program: &skyhook_display::identity::HostName,
+    ) -> std::collections::BTreeSet<ProviderName> {
+        let mut out = std::collections::BTreeSet::new();
+        let followed = |entry: &RawProviderConfig| entry.signs_in() && entry.home.followed();
+        for (name, _) in self.providers.iter().filter(|(_, entry)| followed(entry)) {
+            let kept = match self.login(name, program) {
+                Ok(login) => login.status().await.ok(),
+                Err(_) => None,
+            };
+            if !matches!(kept, Some(skyhook_display::Kept::LoggedIn { .. })) {
+                out.insert(name.clone());
+            }
+        }
+        out
+    }
+}
+
+/// The delegations a configuration offers, in declaration order, and what it leaves out.
+#[derive(Clone, Debug, Default)]
+pub struct Offered {
+    pub delegations: indexmap::IndexMap<DelegationName, Delegation>,
+    pub left_out: Vec<LeftOut>,
+}
+
+impl Offered {
+    /// What `delegations` offer where `configured` says which models are configured, the
+    /// default among them `default`: each whose model is, offering those of its children
+    /// that are, and what that leaves out, the default delegation among it where it names
+    /// none offered.
+    pub fn of<'a>(
+        delegations: impl IntoIterator<Item = (&'a DelegationName, &'a Delegation)>,
+        default: Option<&DelegationName>,
+        configured: impl Fn(&ModelRef) -> bool,
+    ) -> Self {
+        let mut offered = Offered::default();
+        for (name, delegation) in delegations {
+            if !configured(&delegation.model) {
+                let (name, model) = (name.clone(), delegation.model.clone());
+                offered.left_out.push(LeftOut::Delegation { name, model });
+                continue;
+            }
+            let children = delegation.children.iter().filter(|(model, _)| {
+                let kept = configured(model);
+                if !kept {
+                    let (delegation, model) = (name.clone(), (*model).clone());
+                    offered.left_out.push(LeftOut::Child { delegation, model });
+                }
+                kept
+            });
+            let children = children.map(|(model, hint)| (model.clone(), hint.clone()));
+            let model = delegation.model.clone();
+            let children = children.collect();
+            (offered.delegations).insert(name.clone(), Delegation { model, children });
+        }
+        if let Some(name) = default
+            && !offered.delegations.contains_key(name)
+        {
+            let name = name.clone();
+            offered.left_out.push(LeftOut::Default { name });
+        }
+        offered
     }
 }
 
@@ -240,11 +370,6 @@ pub enum ConfigError {
     /// A setting of a configuration built in code, by its path.
     #[error("invalid configuration: {0}")]
     Refused(Refused),
-    #[error("provider `{provider}` could not be initialized: {error}")]
-    Provider {
-        provider: ProviderName,
-        error: crate::provider::dialect::BuildError,
-    },
     #[error("No models configured. Add a named entry under a provider's models in your config.")]
     NoModels,
     #[error("invalid model `{name}`: {error}, {configured}")]
@@ -252,6 +377,11 @@ pub enum ConfigError {
         name: ModelRef,
         error: SelectionError,
         configured: Expected<ModelRef>,
+    },
+    #[error("invalid delegation `{name}`: {}", unoffered(offered))]
+    Delegation {
+        name: DelegationName,
+        offered: Expected<DelegationName>,
     },
     #[error("invalid mode `{name}`: mode is not configured, {declared}")]
     Mode {
@@ -263,6 +393,14 @@ pub enum ConfigError {
         name: String,
         configured: Expected<String>,
     },
+}
+
+/// Why a name selects no delegation: none is offered, or it is not one of those offered.
+fn unoffered(offered: &Expected<DelegationName>) -> String {
+    match offered.0.is_empty() {
+        true => "no delegation is offered".to_owned(),
+        false => format!("delegation is not offered, {offered}"),
+    }
 }
 
 #[cfg(test)]
@@ -341,6 +479,7 @@ mod tests {
             Capability::Write,
             Capability::Exec,
             Capability::Network,
+            Capability::Targets,
             Capability::Agents,
             Capability::Mcp,
         ];
@@ -488,6 +627,35 @@ providers:
             assert!(refused(&text.replace("revew", "review"), &[]).is_err());
             refused(&text.replace("revew", "review"), &declared).unwrap();
         }
+    }
+
+    /// A product is offered what it can use alone: a mode or an MCP server naming a host
+    /// capability it does not declare is left out as though it were not configured, the
+    /// built-in mode of its name standing in for a mode, and a default mode left out
+    /// falls back to `general`; a product declaring the capability is offered every one
+    /// as written.
+    #[test]
+    fn a_product_is_offered_only_what_it_can_use() {
+        let text = "default_mode: review\nmodes:\n  general:\n    capabilities: [read, host.review]\n  \
+                    review:\n    capabilities: [host.review]\n  look:\n    capabilities: [read]\nmcp:\n  \
+                    docs:\n    transport: stdio\n    start_command: [docs]\n    \
+                    capabilities: [read, host.review]\n  plain:\n    transport: stdio\n    \
+                    start_command: [plain]\n";
+        let config = parse(text).unwrap();
+        let declared = [HostCapabilityDeclaration {
+            name: "host.review".parse().unwrap(),
+            title: "Review".into(),
+        }];
+        let mut declaring = config.clone();
+        declaring.offer(&declared);
+        assert_eq!(declaring.to_yaml().unwrap(), config.to_yaml().unwrap());
+        let mut offered = config;
+        offered.offer(&[]);
+        let modes = Vec::from_iter(offered.modes.keys().map(ModeName::as_str));
+        assert_eq!(modes, ["general", "look"]);
+        assert_eq!(offered.modes["general"], default_modes()["general"]);
+        assert_eq!(offered.default_mode, default_mode());
+        assert_eq!(Vec::from_iter(offered.mcp.keys()), ["plain"]);
     }
 
     /// One run refuses every bad value of a document and every reference to something

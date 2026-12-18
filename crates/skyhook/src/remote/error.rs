@@ -1,13 +1,14 @@
 //! Remote connection, deployment and authorization errors, with tool-facing conversion.
 use super::ConnectorError;
 use crate::tool::authorization::AuthorizationError;
+use skyhook_base::failure::{Effects, Operation, Subject};
+use skyhook_base::host::{Os, Platform};
 use skyhook_config::target::TargetRef;
 use skyhook_tools::{
     diagnostic::{ConnectionFault, PartialContext},
     error::{AdmissionError, OperationError},
 };
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
-use skyhook_worker::target::{Os, Platform, SettingsError};
+use skyhook_worker::target::SettingsError;
 use skyhook_worker::{
     origin::error::{SshError, TransportError},
     protocol::Violation,

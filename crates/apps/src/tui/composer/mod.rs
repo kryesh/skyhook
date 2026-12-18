@@ -1,6 +1,6 @@
-//! Rich editing is deliberately confined to the message composer. `text` contains
+//! The composer's draft text contains
 //! one object-replacement character per paste; use `expanded_text` to copy it and
-//! `take` to send it with its attachments. Use `set` rather than assigning to `text`.
+//! `take` to send it with its attachments.
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::Range,
@@ -48,15 +48,6 @@ impl Submission {
         self.text.trim().is_empty() && self.attachments.is_empty()
     }
 }
-#[cfg(test)]
-impl From<&str> for Submission {
-    fn from(text: &str) -> Self {
-        Self {
-            text: text.into(),
-            attachments: Vec::new(),
-        }
-    }
-}
 
 #[derive(Clone, Default)]
 struct Snapshot {
@@ -67,13 +58,11 @@ struct Snapshot {
     anchor: Option<usize>,
 }
 
+type LayoutKey = (u64, usize, Option<usize>, usize);
+
 #[derive(Clone)]
 pub struct Composer {
-    text: SensitiveText,
-    cursor: usize,
-    anchor: Option<usize>,
-    pastes: BTreeMap<usize, Arc<Paste>>,
-    attachments: Vec<Arc<Attachment>>,
+    draft: Snapshot,
     next_id: usize,
     undo: VecDeque<Snapshot>,
     redo: VecDeque<Snapshot>,
@@ -81,17 +70,13 @@ pub struct Composer {
     preferred_column: Option<usize>,
     /// Bumped by every edit, so a caller can tell whether the draft changed.
     revision: u64,
-    /// Last layout, keyed by a hash of everything it was built from.
-    layout_cache: std::cell::RefCell<Option<(u64, std::sync::Arc<ComposerLayout>)>>,
+    /// The revision covers text and pastes; navigation changes only the caret and selection.
+    layout_cache: std::cell::RefCell<Option<(LayoutKey, Arc<ComposerLayout>)>>,
 }
 impl Default for Composer {
     fn default() -> Self {
         Self {
-            text: SensitiveText::default(),
-            cursor: 0,
-            anchor: None,
-            pastes: BTreeMap::new(),
-            attachments: Vec::new(),
+            draft: Snapshot::default(),
             next_id: 1,
             undo: VecDeque::new(),
             redo: VecDeque::new(),
@@ -157,62 +142,52 @@ impl Token {
     }
 }
 impl Composer {
-    /// Move to a source-byte offset, snapping inside graphemes/pastes to the start.
-    #[cfg(test)]
-    pub fn set_cursor(&mut self, cursor: usize) {
-        self.set_selection(None, cursor);
-    }
-    #[cfg(test)]
-    pub fn set_selection(&mut self, anchor: Option<usize>, cursor: usize) {
-        self.cursor = self.boundary(cursor);
-        self.anchor = anchor.map(|a| self.boundary(a));
-        self.preferred_column = None;
-    }
-
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.attachments.is_empty()
+        self.draft.text.is_empty() && self.draft.attachments.is_empty()
     }
     pub fn revision(&self) -> u64 {
         self.revision
     }
     pub fn attachments(&self) -> &[Arc<Attachment>] {
-        &self.attachments
+        &self.draft.attachments
     }
     pub fn attach(&mut self, attachment: Attachment) -> EditOutcome {
         self.save();
-        self.attachments.push(Arc::new(attachment));
+        self.draft.attachments.push(Arc::new(attachment));
         EditOutcome::Changed
     }
     pub fn remove_attachment(&mut self, index: usize) -> EditOutcome {
-        if index >= self.attachments.len() {
+        if index >= self.draft.attachments.len() {
             return EditOutcome::Ignored;
         }
         self.save();
-        self.attachments.remove(index);
+        self.draft.attachments.remove(index);
         EditOutcome::Changed
     }
     /// Delete a source range as one undoable edit.
     pub fn delete(&mut self, range: Range<usize>) {
         self.normalize();
         self.save();
-        self.anchor = None;
+        self.draft.anchor = None;
         self.delete_range(range);
     }
     pub fn has_pastes(&self) -> bool {
-        !self.pastes.is_empty()
+        !self.draft.pastes.is_empty()
     }
     /// Inline items in document order, not insertion order.
     pub fn pastes(&self) -> impl Iterator<Item = (usize, &str)> {
-        self.pastes.values().map(|p| (p.id, &*p.content))
+        self.draft.pastes.values().map(|p| (p.id, &*p.content))
     }
     pub fn paste(&self, id: usize) -> Option<&str> {
-        self.pastes
+        self.draft
+            .pastes
             .values()
             .find(|p| p.id == id)
             .map(|p| &*p.content)
     }
     pub fn remove_paste(&mut self, id: usize) -> EditOutcome {
         let Some(offset) = self
+            .draft
             .pastes
             .iter()
             .find(|(_, p)| p.id == id)
@@ -222,14 +197,14 @@ impl Composer {
         };
         self.normalize();
         self.save();
-        let cursor = self.cursor;
+        let cursor = self.draft.cursor;
         self.delete_range(offset..offset + OBJECT.len());
-        self.cursor = if cursor > offset {
+        self.draft.cursor = if cursor > offset {
             cursor - OBJECT.len()
         } else {
             cursor
         };
-        self.anchor = None;
+        self.draft.anchor = None;
         self.normalize();
         EditOutcome::Changed
     }
@@ -241,7 +216,7 @@ impl Composer {
         self.width = width;
     }
     pub fn expanded_text(&self) -> String {
-        self.expand(0..self.text.len())
+        self.expand(0..self.draft.text.len())
     }
     pub fn selected_text(&self) -> Option<String> {
         self.selection()
@@ -251,22 +226,18 @@ impl Composer {
     fn expand(&self, range: Range<usize>) -> String {
         let mut out = String::new();
         let mut start = range.start;
-        for (&offset, paste) in self.pastes.range(range.clone()) {
-            out.push_str(&self.text[start..offset]);
+        for (&offset, paste) in self.draft.pastes.range(range.clone()) {
+            out.push_str(&self.draft.text[start..offset]);
             out.push_str(&paste.content);
             start = offset + OBJECT.len();
         }
-        out.push_str(&self.text[start..range.end]);
+        out.push_str(&self.draft.text[start..range.end]);
         out
     }
     pub fn clear_sensitive(&mut self) {
-        self.text = SensitiveText::default();
-        self.pastes.clear();
-        self.attachments.clear();
+        self.draft = Snapshot::default();
         self.undo.clear();
         self.redo.clear();
-        self.cursor = 0;
-        self.anchor = None;
         self.preferred_column = None;
         self.next_id = 1;
         self.revision += 1;
@@ -274,40 +245,18 @@ impl Composer {
     }
     /// Replace the whole document as plain text (history/menu recall).
     pub fn set(&mut self, text: String) -> EditOutcome {
-        let text_changed = *self.text != text || self.has_pastes() || !self.attachments.is_empty();
+        let text_changed =
+            *self.draft.text != text || self.has_pastes() || !self.draft.attachments.is_empty();
         self.clear_sensitive();
-        self.text = text.into();
-        self.cursor = self.text.len();
+        self.draft.text = text.into();
+        self.draft.cursor = self.draft.text.len();
         EditOutcome::handled(text_changed)
     }
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            text: self.text.clone(),
-            pastes: self.pastes.clone(),
-            attachments: self.attachments.clone(),
-            cursor: self.cursor,
-            anchor: self.anchor,
-        }
-    }
-    fn restore(&mut self, snapshot: Snapshot) {
-        let Snapshot {
-            text,
-            pastes,
-            attachments,
-            cursor,
-            anchor,
-        } = snapshot;
-        self.text = text;
-        self.pastes = pastes;
-        self.attachments = attachments;
-        self.cursor = cursor;
-        self.anchor = anchor;
-        self.preferred_column = None;
-        self.revision += 1;
-    }
     fn save(&mut self) {
-        let snapshot = self.snapshot();
-        push_history(&mut self.undo, snapshot);
+        self.remember(self.draft.clone());
+    }
+    fn remember(&mut self, draft: Snapshot) {
+        push_history(&mut self.undo, draft);
         self.redo.clear();
         self.preferred_column = None;
         self.revision += 1;
@@ -315,40 +264,32 @@ impl Composer {
     fn tokens(&self) -> Vec<Token> {
         let mut tokens = Vec::new();
         let mut offset = 0;
-        while offset < self.text.len() {
-            if let Some(paste) = self.pastes.get(&offset) {
-                tokens.push(Token {
-                    source: offset..offset + OBJECT.len(),
-                    text: paste.label(),
-                    kind: Kind::Paste,
-                });
-                offset += OBJECT.len();
-            } else {
-                let end = self
-                    .pastes
-                    .range(offset..)
-                    .next()
-                    .map_or(self.text.len(), |(&i, _)| i);
-                tokens.extend(Token::plain(&self.text[offset..end], offset));
-                offset = end;
-            }
+        for (&start, paste) in &self.draft.pastes {
+            tokens.extend(Token::plain(&self.draft.text[offset..start], offset));
+            offset = start + OBJECT.len();
+            tokens.push(Token {
+                source: start..offset,
+                text: paste.label(),
+                kind: Kind::Paste,
+            });
         }
+        tokens.extend(Token::plain(&self.draft.text[offset..], offset));
         tokens
     }
     fn boundary(&self, offset: usize) -> usize {
         self.unit(offset).start
     }
     fn normalize(&mut self) {
-        self.cursor = self.boundary(self.cursor);
-        self.anchor = self.anchor.map(|a| self.boundary(a));
+        self.draft.cursor = self.boundary(self.draft.cursor);
+        self.draft.anchor = self.draft.anchor.map(|a| self.boundary(a));
     }
     fn delete_range(&mut self, range: Range<usize>) {
         let removed = range.end - range.start;
         if removed == 0 {
             return;
         }
-        let old = std::mem::take(&mut self.pastes);
-        self.pastes = old
+        let old = std::mem::take(&mut self.draft.pastes);
+        self.draft.pastes = old
             .into_iter()
             .filter_map(|(i, p)| {
                 if range.contains(&i) {
@@ -358,12 +299,12 @@ impl Composer {
                 }
             })
             .collect();
-        self.text.replace_range(range.clone(), "");
-        self.cursor = range.start;
+        self.draft.text.replace_range(range.clone(), "");
+        self.draft.cursor = range.start;
     }
     fn delete_selection(&mut self) -> bool {
         let range = self.selection();
-        self.anchor = None;
+        self.draft.anchor = None;
         if let Some(range) = range.filter(|r| !r.is_empty()) {
             self.delete_range(range);
             true
@@ -372,13 +313,24 @@ impl Composer {
         }
     }
     fn insert_raw(&mut self, text: &str) {
-        let old = std::mem::take(&mut self.pastes);
-        self.pastes = old
+        let old = std::mem::take(&mut self.draft.pastes);
+        self.draft.pastes = old
             .into_iter()
-            .map(|(i, p)| (if i >= self.cursor { i + text.len() } else { i }, p))
+            .map(|(i, p)| {
+                (
+                    if i >= self.draft.cursor {
+                        i + text.len()
+                    } else {
+                        i
+                    },
+                    p,
+                )
+            })
             .collect();
-        self.text.replace_range(self.cursor..self.cursor, text);
-        self.cursor += text.len();
+        self.draft
+            .text
+            .replace_range(self.draft.cursor..self.draft.cursor, text);
+        self.draft.cursor += text.len();
     }
     /// Insert `content` as an inline item. Pasting the same content again right
     /// after its item expands that item into editable text instead.
@@ -390,22 +342,24 @@ impl Composer {
         self.normalize();
         self.save();
         if !self.delete_selection()
-            && let Some(offset) = self.cursor.checked_sub(OBJECT.len())
+            && let Some(offset) = self.draft.cursor.checked_sub(OBJECT.len())
             && self
+                .draft
                 .pastes
                 .get(&offset)
                 .is_some_and(|p| p.content == content)
         {
-            self.delete_range(offset..self.cursor);
+            self.delete_range(offset..self.draft.cursor);
             self.insert_raw(&content);
             return EditOutcome::Changed;
         }
-        let offset = self.cursor;
+        let offset = self.draft.cursor;
         self.insert_raw(OBJECT);
         let id = self.next_id;
         self.next_id += 1;
         let lines = content.lines().count().max(1);
-        self.pastes
+        self.draft
+            .pastes
             .insert(offset, Arc::new(Paste { id, content, lines }));
         EditOutcome::Changed
     }
@@ -414,14 +368,10 @@ impl Composer {
     pub fn clear(&mut self) -> EditOutcome {
         self.normalize();
         let text_changed = !self.is_empty();
+        let draft = std::mem::take(&mut self.draft);
         if text_changed {
-            self.save();
+            self.remember(draft);
         }
-        self.text = SensitiveText::default();
-        self.pastes.clear();
-        self.attachments.clear();
-        self.cursor = 0;
-        self.anchor = None;
         self.preferred_column = None;
         EditOutcome::handled(text_changed)
     }
@@ -429,7 +379,7 @@ impl Composer {
     /// Expand pastes and take the attachments. Sending starts a fresh undo history.
     pub fn take(&mut self) -> Submission {
         let text = self.expanded_text();
-        let attachments = std::mem::take(&mut self.attachments);
+        let attachments = std::mem::take(&mut self.draft.attachments);
         self.clear_sensitive();
         let attachments = attachments.into_iter().map(Arc::unwrap_or_clone).collect();
         Submission { text, attachments }
@@ -459,7 +409,7 @@ impl Composer {
             row.saturating_sub(rows)
         };
         if target == row {
-            self.cursor
+            self.draft.cursor
         } else {
             layout.closest(target, column)
         }
@@ -467,35 +417,36 @@ impl Composer {
     /// Replace the draft with a submission taken back for editing.
     pub fn set_submission(&mut self, submission: Submission) {
         self.set(submission.text);
-        self.attachments = submission.attachments.into_iter().map(Arc::new).collect();
+        self.draft.attachments = submission.attachments.into_iter().map(Arc::new).collect();
     }
 }
 
 impl TextField for Composer {
     /// Raw document text; inline pastes occupy one object-replacement grapheme.
     fn text(&self) -> &str {
-        &self.text
+        &self.draft.text
     }
     fn cursor(&self) -> usize {
-        self.cursor
+        self.draft.cursor
     }
     fn anchor(&self) -> Option<usize> {
-        self.anchor
+        self.draft.anchor
     }
     /// A whole paste, or a grapheme of the text between pastes.
     fn unit(&self, offset: usize) -> Range<usize> {
-        let before = self.pastes.range(..=offset).next_back();
+        let before = self.draft.pastes.range(..=offset).next_back();
         let start = before.map_or(0, |(&paste, _)| paste + OBJECT.len());
         if offset < start {
             return start - OBJECT.len()..start;
         }
-        let end = self.pastes.range(offset..).next();
-        let segment = &self.text[start..end.map_or(self.text.len(), |(&paste, _)| paste)];
+        let end = self.draft.pastes.range(offset..).next();
+        let segment =
+            &self.draft.text[start..end.map_or(self.draft.text.len(), |(&paste, _)| paste)];
         let unit = grapheme(segment, offset - start);
         start + unit.start..start + unit.end
     }
     fn is_object(&self, unit: &Range<usize>) -> bool {
-        self.pastes.contains_key(&unit.start)
+        self.draft.pastes.contains_key(&unit.start)
     }
     fn vertical(&mut self, down: bool) -> usize {
         self.rows_away(1, down)
@@ -504,15 +455,15 @@ impl TextField for Composer {
         self.preferred_column = None;
     }
     fn place(&mut self, cursor: usize, anchor: Option<usize>) {
-        self.cursor = self.boundary(cursor);
-        self.anchor = anchor;
+        self.draft.cursor = self.boundary(cursor);
+        self.draft.anchor = anchor;
     }
     fn erase(&mut self, range: Range<usize>) -> bool {
         let changed = !range.is_empty();
         if changed {
             self.save();
         }
-        self.anchor = None;
+        self.draft.anchor = None;
         self.delete_range(range);
         self.normalize();
         changed
@@ -523,7 +474,8 @@ impl TextField for Composer {
         }
         self.normalize();
         let text_changed = self.selection().is_none_or(|range| {
-            self.text[range.clone()] != *text || self.pastes.range(range).next().is_some()
+            self.draft.text[range.clone()] != *text
+                || self.draft.pastes.range(range).next().is_some()
         });
         if text_changed {
             self.save();
@@ -532,9 +484,9 @@ impl TextField for Composer {
         self.insert_raw(text);
         // Inserting a combining mark can merge with its neighbor. Never leave
         // the caret in the middle of the newly formed grapheme.
-        let unit = self.unit(self.cursor);
-        if unit.start < self.cursor {
-            self.cursor = unit.end;
+        let unit = self.unit(self.draft.cursor);
+        if unit.start < self.draft.cursor {
+            self.draft.cursor = unit.end;
         }
         EditOutcome::handled(text_changed)
     }
@@ -542,10 +494,11 @@ impl TextField for Composer {
         let Some(snapshot) = (if redo { &mut self.redo } else { &mut self.undo }).pop_back() else {
             return false;
         };
-        let current = self.snapshot();
+        let current = std::mem::replace(&mut self.draft, snapshot);
+        let changed = self.draft.text != current.text || self.draft.pastes != current.pastes;
         push_history(if redo { &mut self.undo } else { &mut self.redo }, current);
-        let changed = self.text != snapshot.text || self.pastes != snapshot.pastes;
-        self.restore(snapshot);
+        self.preferred_column = None;
+        self.revision += 1;
         changed
     }
 }
@@ -553,8 +506,30 @@ impl TextField for Composer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::tui::editor::HISTORY_LIMIT;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
+
+    impl From<&str> for Submission {
+        fn from(text: &str) -> Self {
+            Self {
+                text: text.into(),
+                attachments: Vec::new(),
+            }
+        }
+    }
+
+    impl Composer {
+        /// Move to a source-byte offset, snapping inside graphemes/pastes to the start.
+        pub(crate) fn set_cursor(&mut self, cursor: usize) {
+            self.set_selection(None, cursor);
+        }
+        pub(crate) fn set_selection(&mut self, anchor: Option<usize>, cursor: usize) {
+            self.draft.cursor = self.boundary(cursor);
+            self.draft.anchor = anchor.map(|a| self.boundary(a));
+            self.preferred_column = None;
+        }
+    }
 
     fn key(editor: &mut Composer, code: KeyCode, modifiers: M) {
         assert_ne!(
@@ -580,7 +555,7 @@ mod tests {
     /// Press `code` and check the resulting caret.
     fn step(editor: &mut Composer, code: KeyCode, modifiers: M, cursor: usize) {
         key(editor, code, modifiers);
-        assert_eq!(editor.cursor, cursor, "after {code:?}");
+        assert_eq!(editor.draft.cursor, cursor, "after {code:?}");
     }
 
     fn assert_document_invariants(editor: &Composer) {
@@ -594,11 +569,11 @@ mod tests {
         }
         for token in &tokens {
             let offsets = token.source.clone();
-            for offset in offsets.filter(|&offset| editor.text.is_char_boundary(offset)) {
+            for offset in offsets.filter(|&offset| editor.draft.text.is_char_boundary(offset)) {
                 assert_eq!(editor.unit(offset), token.source);
             }
         }
-        for (&offset, paste) in &editor.pastes {
+        for (&offset, paste) in &editor.draft.pastes {
             assert_eq!(&editor.text()[offset..offset + OBJECT.len()], OBJECT);
             assert!(paste.id < editor.next_id);
             let mut tokens = tokens.iter();
@@ -631,44 +606,83 @@ mod tests {
         assert!(editor.is_empty(), "sent documents cannot reappear via undo");
     }
 
-    #[test]
-    fn inserting_before_paste_tracks_positions_and_stable_ids() {
-        let mut editor = plain("abc");
-        editor.insert_paste("first".into());
-        editor.set_selection(editor.anchor(), 0);
-        editor.insert_paste("second".into());
-        editor.insert(" ");
-        assert_eq!(editor.expanded_text(), "second abcfirst");
-        assert_eq!(
-            editor.pastes().collect::<Vec<_>>(),
-            [(2, "second"), (1, "first")]
-        );
-        assert_eq!(editor.paste(1), Some("first"));
-        assert_eq!(editor.remove_paste(2), EditOutcome::Changed);
-        assert_eq!(
-            (editor.expanded_text().as_str(), editor.cursor),
-            (" abcfirst", 1)
-        );
-        undo(&mut editor);
-        assert_eq!(editor.expanded_text(), "second abcfirst");
-        assert_eq!(editor.paste(2), Some("second"));
-        redo(&mut editor);
-        assert_eq!(editor.expanded_text(), " abcfirst");
-        assert_eq!(editor.remove_paste(99), EditOutcome::Ignored);
+    /// The full edit, including both selection ends and the identities of shifted
+    /// pastes, survives a trip through undo and redo.
+    fn round_trip(editor: &mut Composer, edit: impl FnOnce(&mut Composer)) {
+        let state = |e: &Composer| {
+            assert_document_invariants(e);
+            let pastes: Vec<_> = e.pastes().map(|(id, text)| (id, text.to_owned())).collect();
+            (
+                e.text().to_owned(),
+                e.expanded_text(),
+                e.cursor(),
+                e.anchor(),
+                pastes,
+                e.selected_text(),
+            )
+        };
+        let before = state(editor);
+        edit(editor);
+        let after = state(editor);
+        undo(editor);
+        assert_eq!(state(editor), before);
+        redo(editor);
+        assert_eq!(state(editor), after);
     }
 
     #[test]
-    fn pasting_the_same_content_after_its_item_expands_it() {
-        let mut editor = plain("a");
-        editor.insert_paste("long".into());
-        editor.insert_paste("other".into());
-        assert_eq!(editor.pastes().count(), 2);
-        editor.insert_paste("other".into());
-        assert_eq!(editor.text(), format!("a{OBJECT}other"));
-        assert_eq!(editor.pastes().collect::<Vec<_>>(), [(1, "long")]);
-        assert_eq!(editor.cursor, editor.text.len());
-        undo(&mut editor);
-        assert_eq!(editor.pastes().count(), 2);
+    fn paste_edits_restore_ids_and_selections_in_both_directions() {
+        for middle in ["", "abc", "e\u{301}👩‍💻界\r\n"] {
+            let mut draft = plain(middle);
+            draft.insert_paste("first".into());
+            draft.set_cursor(0);
+            draft.insert_paste("second\n".into());
+            assert_eq!(
+                draft.pastes().collect::<Vec<_>>(),
+                [(2, "second\n"), (1, "first")]
+            );
+            round_trip(&mut draft.clone(), |e| {
+                e.insert_paste("second\n".into());
+                assert_eq!(e.text(), format!("second\n{middle}{OBJECT}"));
+                assert_eq!(e.cursor(), "second\n".len());
+                assert_eq!(e.pastes().collect::<Vec<_>>(), [(1, "first")]);
+            });
+            draft.insert(" ");
+            assert_eq!(draft.expanded_text(), format!("second\n {middle}first"));
+            round_trip(&mut draft.clone(), |e| {
+                assert_eq!(e.remove_paste(99), EditOutcome::Ignored);
+                assert_eq!(e.remove_paste(2), EditOutcome::Changed);
+                assert_eq!(e.cursor(), 1);
+                assert_eq!(e.expanded_text(), format!(" {middle}first"));
+                assert_eq!(e.paste(1), Some("first"));
+            });
+            for end in [OBJECT.len(), draft.text().len()] {
+                for (anchor, cursor) in [(0, end), (end, 0)] {
+                    draft.set_selection(Some(anchor), cursor);
+                    let (selected, tail) = if end == OBJECT.len() {
+                        ("second\n".to_owned(), format!(" {middle}first"))
+                    } else {
+                        (draft.expanded_text(), String::new())
+                    };
+                    assert_eq!(draft.selected_text(), Some(selected));
+                    round_trip(&mut draft.clone(), |e| {
+                        e.insert("new");
+                        assert_eq!(e.expanded_text(), format!("new{tail}"));
+                    });
+                    round_trip(&mut draft.clone(), |e| {
+                        key(e, KeyCode::Delete, M::NONE);
+                        assert_eq!(e.expanded_text(), tail);
+                    });
+                    let mut cleared = draft.clone();
+                    round_trip(&mut cleared, |e| {
+                        e.clear();
+                        assert!(e.is_empty());
+                    });
+                    cleared.insert_paste("next".into());
+                    assert_eq!(cleared.paste(3), Some("next"));
+                }
+            }
+        }
     }
 
     #[test]
@@ -682,71 +696,27 @@ mod tests {
     }
 
     #[test]
-    fn paste_cursor_word_movement_and_deletion_are_atomic() {
-        let mut editor = plain("L");
-        editor.insert_paste("not individually editable".into());
-        editor.insert("R");
-        step(&mut editor, KeyCode::Left, M::NONE, 1 + OBJECT.len());
-        step(&mut editor, KeyCode::Left, M::NONE, 1);
-        step(&mut editor, KeyCode::Right, M::NONE, 1 + OBJECT.len());
-        key(&mut editor, KeyCode::Backspace, M::NONE);
-        assert_eq!(editor.text(), "LR");
-        assert!(!editor.has_pastes());
-        undo(&mut editor);
-        assert_eq!(editor.expanded_text(), "Lnot individually editableR");
-        key(&mut editor, KeyCode::Left, M::NONE);
-        key(&mut editor, KeyCode::Delete, M::NONE);
-        assert_eq!(editor.text(), "LR");
-        undo(&mut editor);
-        assert_eq!(editor.paste(1), Some("not individually editable"));
-
-        let mut editor = plain("first");
-        editor.insert_paste("paste".into());
-        editor.insert("second");
-        step(
-            &mut editor,
-            KeyCode::Left,
-            M::CONTROL,
-            "first".len() + OBJECT.len(),
-        );
-        step(&mut editor, KeyCode::Left, M::CONTROL, "first".len());
-        step(&mut editor, KeyCode::Left, M::CONTROL, 0);
-        step(&mut editor, KeyCode::Right, M::CONTROL, "first".len());
-        key(&mut editor, KeyCode::Delete, M::CONTROL);
-        assert_eq!(editor.text(), "firstsecond");
-    }
-
-    #[test]
-    fn paste_selection_copies_expanded_and_replacement_undo_restores_selection() {
-        let mut editor = plain("head");
-        editor.insert_paste("\nx\ny\n".into());
-        editor.insert("tail");
-        editor.set_selection(editor.anchor(), 4);
-        key(&mut editor, KeyCode::Right, M::SHIFT);
-        assert_eq!(editor.selected_text().as_deref(), Some("\nx\ny\n"));
-        editor.insert("new");
-        assert_eq!(editor.expanded_text(), "headnewtail");
-        undo(&mut editor);
-        assert_eq!(editor.expanded_text(), "head\nx\ny\ntail");
-        assert_eq!(editor.selected_text().as_deref(), Some("\nx\ny\n"));
-        redo(&mut editor);
-        assert_eq!(editor.expanded_text(), "headnewtail");
-
-        // Backward selections span several pastes.
-        let mut editor = plain("A");
-        for (paste, text) in [("111", "B"), ("222", "C")] {
-            editor.insert_paste(paste.into());
-            editor.insert(text);
+    fn pastes_are_one_step_for_both_grapheme_and_word_movements() {
+        for (left, right, motion) in [("L", "R", M::NONE), ("first", "second", M::CONTROL)] {
+            let mut editor = plain(left);
+            editor.insert_paste("paste".into());
+            editor.insert(right);
+            let end = left.len() + OBJECT.len();
+            for cursor in [end, left.len(), 0] {
+                step(&mut editor, KeyCode::Left, motion, cursor);
+            }
+            step(&mut editor, KeyCode::Right, motion, left.len());
+            step(&mut editor, KeyCode::Right, M::SHIFT, end);
+            assert_eq!(editor.selected_text().as_deref(), Some("paste"));
+            for (cursor, keycode) in [(end, KeyCode::Backspace), (left.len(), KeyCode::Delete)] {
+                editor.set_cursor(cursor);
+                round_trip(&mut editor.clone(), |e| {
+                    key(e, keycode, motion);
+                    assert_eq!(e.text(), format!("{left}{right}"));
+                    assert!(!e.has_pastes());
+                });
+            }
         }
-        editor.set_selection(Some(editor.text.len()), editor.cursor());
-        editor.set_selection(editor.anchor(), 1);
-        assert_eq!(editor.selected_text().as_deref(), Some("111B222C"));
-        key(&mut editor, KeyCode::Delete, M::NONE);
-        assert_eq!(editor.text(), "A");
-        assert!(editor.pastes.is_empty());
-        undo(&mut editor);
-        assert_eq!(editor.pastes().count(), 2);
-        assert_eq!(editor.expanded_text(), "A111B222C");
     }
 
     #[test]
@@ -770,7 +740,10 @@ mod tests {
         key(&mut editor, KeyCode::Backspace, M::NONE);
         assert!(!editor.has_pastes());
         assert_eq!(editor.text(), "e\u{301}\u{301}");
-        assert_eq!(editor.cursor, 0, "joining graphemes normalizes the caret");
+        assert_eq!(
+            editor.draft.cursor, 0,
+            "joining graphemes normalizes the caret"
+        );
 
         let mut editor = plain("a\r\nb");
         editor.set_selection(editor.anchor(), 0);
@@ -794,8 +767,8 @@ mod tests {
         editor.insert("x");
         undo(&mut editor);
         editor.clear_sensitive();
-        assert!(editor.text.is_empty() && editor.undo.is_empty() && editor.redo.is_empty());
-        assert_eq!((editor.cursor, editor.anchor), (0, None));
+        assert!(editor.draft.text.is_empty() && editor.undo.is_empty() && editor.redo.is_empty());
+        assert_eq!((editor.draft.cursor, editor.draft.anchor), (0, None));
     }
 
     #[test]
@@ -817,27 +790,6 @@ mod tests {
         key(&mut editor, KeyCode::Down, M::NONE);
         assert_eq!(editor.layout(8).cursor, (1, 2));
         step(&mut editor, KeyCode::Up, M::NONE, "界".len());
-    }
-
-    #[test]
-    fn local_clear_is_undoable_with_paste_ids_positions_and_selection() {
-        let mut editor = plain("before ");
-        editor.insert_paste("private\ncontents".into());
-        editor.insert(" after");
-        editor.set_selection(Some(7), editor.cursor());
-        editor.set_selection(editor.anchor(), 7 + OBJECT.len());
-        let expected = editor.expanded_text();
-        editor.clear();
-        assert!(editor.is_empty() && !editor.has_pastes());
-        undo(&mut editor);
-        assert_eq!(editor.expanded_text(), expected);
-        assert_eq!(editor.paste(1), Some("private\ncontents"));
-        assert_eq!((editor.cursor, editor.anchor), (7 + OBJECT.len(), Some(7)));
-        assert_eq!(editor.selected_text().as_deref(), Some("private\ncontents"));
-        redo(&mut editor);
-        assert!(editor.is_empty());
-        editor.insert_paste("next".into());
-        assert_eq!(editor.paste(2), Some("next"));
     }
 
     #[test]

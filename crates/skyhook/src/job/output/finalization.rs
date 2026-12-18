@@ -18,7 +18,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 pub(crate) fn prepare_completed(
     output: &Output,
     schema: &Value,
-    (result, captures_complete): (Option<Value>, bool),
+    mut product: crate::session::Product,
     completed: Vec<CompletedCapture>,
     mut presented: Presented,
 ) -> io::Result<OutputRows> {
@@ -26,48 +26,46 @@ pub(crate) fn prepare_completed(
     let saved = Saved::load(output).ok();
     let empty = BTreeMap::new();
     let registered = saved.as_ref().map_or(&empty, |saved| &saved.captures);
-    let has_result = result.is_some();
-    let mut document = json!({"result": result});
+    let has_result = product.result.is_some();
+    let mut document = json!({});
+    document["result"] = product.result.take().unwrap_or_default();
     let mut references = BTreeSet::new();
     for capture in &completed {
-        let field = capture.field();
+        let field = &capture.field;
         let Some(saved) = &saved else { break };
         let Some(value) = admitted_value(&document, saved, capture).ok().flatten() else {
             continue;
         };
-        if install(&mut document, field, value.clone()).is_err() {
-            continue;
-        }
-        if capture.kind() == CaptureKind::Text || value.is_array() || value.is_object() {
+        let stored = capture.kind == CaptureKind::Text || value.is_array() || value.is_object();
+        if install(&mut document, field, value).is_ok() && stored {
             references.insert(field.clone());
         }
     }
-    let files: Vec<_> = (completed.iter())
-        .filter_map(|capture| {
-            let registration = registered.get(capture.field())?;
-            Some((registration.id, capture.file()?.clone()))
-        })
-        .collect();
     let root = FieldPointer::result();
     // Cut-off output is never taken as JSON, however it happens to end, and neither
     // is a field whose capture holds only the first bytes of a file.
-    let mut candidates = match captures_complete {
-        true => projection::json_text_fields(&document["result"], &root, schema),
-        false => BTreeSet::new(),
-    };
-    for capture in completed.iter().filter(|capture| capture.file().is_some()) {
-        candidates.remove(capture.field());
-    }
-    presented.extend(projection::presented_fields(
+    let mut candidates = BTreeSet::new();
+    projection::annotate(
         &document["result"],
         &root,
         schema,
-    ));
-    let result = has_result.then(|| document["result"].take());
+        &mut presented,
+        product.captures_complete.then_some(&mut candidates),
+    );
+    let files = completed
+        .into_iter()
+        .filter_map(|capture| {
+            let file = capture.file?;
+            candidates.remove(&capture.field);
+            let registration = registered.get(&capture.field)?;
+            Some((registration.id, file))
+        })
+        .collect();
+    product.result = has_result.then(|| document["result"].take());
     prepare_document(
         output,
         registered,
-        (result, captures_complete),
+        product,
         Stored {
             referenced: &references,
             candidates: &candidates,
@@ -85,7 +83,7 @@ fn admitted_value(
     saved: &Saved,
     capture: &CompletedCapture,
 ) -> io::Result<Option<Value>> {
-    let field = capture.field();
+    let field = &capture.field;
     let source = || {
         saved
             .held(field)
@@ -97,7 +95,7 @@ fn admitted_value(
     {
         return Ok(None);
     }
-    Ok(Some(match capture.kind() {
+    Ok(Some(match capture.kind {
         CaptureKind::Text => {
             validate_utf8(source()?, &mut [0; IO_BUFFER_BYTES])?;
             Value::String(String::new())
@@ -213,7 +211,7 @@ mod tests {
 
     async fn output(manager: &JobManager, agent: &AgentId) -> Output {
         let job = fixture_with(manager, agent, None, None).await;
-        manager.output(job).await
+        manager.test_output(job).await
     }
 
     fn completed(
@@ -222,7 +220,9 @@ mod tests {
         kind: CaptureKind,
         bytes: &[u8],
     ) -> CompletedCapture {
-        let mut capture = super::StoredCapture::reserve(output, &pointer(field), kind).unwrap();
+        let mut capture =
+            crate::job::output::tests::StoredCapture::reserve(output, &pointer(field), kind)
+                .unwrap();
         capture.append(bytes).unwrap();
         capture.finish().unwrap()
     }
@@ -274,9 +274,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["/result/a~1b/~0key", "/result/matches", "/result/text"]
         );
-        let hydrated = hydrate(&saved(&output), document).unwrap();
+        let hydrated = saved(&output).result().unwrap().unwrap();
         let expected = json!({"text":"é\ntext","matches":{"a":[1,true]},"a/b":{"~key":[null,"x"]}});
-        assert_eq!(hydrated["result"], expected);
+        assert_eq!(hydrated, expected);
         assert!(
             captures::available_captures(&saved(&output), true)
                 .iter()
@@ -344,27 +344,20 @@ mod tests {
     }
 
     #[test]
-    fn utf8_validation_is_chunked_and_carries_split_sequences() {
-        let valid = "aé€😀z".repeat(3);
-        for size in 4..=9 {
+    fn chunked_validation_agrees_with_utf8_at_every_split() {
+        let text = "aé€😀z".repeat(3);
+        for size in 4..=text.len() {
             let mut buffer = vec![0; size];
-            assert!(
-                validate_utf8(valid.as_bytes(), &mut buffer).is_ok(),
-                "{size}"
-            );
-            for invalid in [
-                &b"a\xff"[..],
-                b"\xe2\x82",
-                b"\xf0\x9f\x98a",
-                b"\xed\xa0\x80",
-            ] {
-                let bytes = [valid.as_bytes(), invalid].concat();
-                let error = validate_utf8(bytes.as_slice(), &mut buffer).unwrap_err();
-                assert_eq!(
-                    error.kind(),
-                    io::ErrorKind::InvalidData,
-                    "{size} {invalid:?}"
-                );
+            for end in 0..=text.len() {
+                let prefix = &text.as_bytes()[..end];
+                for tail in [&b""[..], b"\xff", b"\x82\xac", b"\xed\xa0\x80"] {
+                    let bytes = [prefix, tail].concat();
+                    assert_eq!(
+                        validate_utf8(bytes.as_slice(), &mut buffer).is_ok(),
+                        std::str::from_utf8(&bytes).is_ok(),
+                        "{size} {end} {tail:?}"
+                    );
+                }
             }
         }
     }

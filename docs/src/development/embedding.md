@@ -8,11 +8,12 @@ request lifecycle. What a session records and a front end reads of it, its ident
 (`skyhook_display::identity`), messages, jobs and capabilities among them, comes from
 `skyhook-display`. The tools' vocabulary, such as diagnostics and execution locations, comes from
 `skyhook-tools`, the YAML reader, target names and a configuration file's targets from
-`skyhook-config`, types the library shares with the remote shim, such as operations, credentials
-and job identifiers, from `skyhook-worker`, and generic primitives, such as `enums::NamedEnum` and
-`bounded::Bounded`, from `skyhook-base`; a host depends on them beside `skyhook`.
+`skyhook-config`, types the library shares with the remote shim, such as operations and
+credentials, from `skyhook-worker`, and the primitives every crate shares, generic ones such as
+`enums::NamedEnum` and `bounded::Bounded` and the facts of a target's work such as job identifiers,
+from `skyhook-base`; a host depends on them beside `skyhook`.
 
-## Configuration and model hints
+## Configuration
 
 `skyhook::config::Config` is the configuration: public sections a host parses or builds, then
 seals with `into_runtime()`. The library reads no configuration file of the host's; where a
@@ -38,12 +39,28 @@ root on another machine was given, and only its `targets`, through that root (se
   configuration file a root was given is `Source::RootFile`, and one `target_add` makes is
   `Source::Session`). A configuration document's target names no machine. A target of the
   `System` layer whose route passes through one from anywhere else is no part of a session.
+  A target decoded within a value bound to a machine names that machine
+  (`TargetEntry::reader`), and its password, where it names a source, is handed only to a
+  connection that machine starts; a session leaves out a target it would not be handed.
   The check is the host's: `Config::refusals` is what `from_yaml` checks, and takes
   the host capabilities a product declares. `decode` also takes a `Reach`: `Process` for a
   document the host's own, `Document` for one whose author may not have the host read
   anything for it, where a credential that names an environment variable, a file or a
-  command is refused and only a literal value is admitted. `skyhook::config::process`
-  decodes one tree the same way.
+  command is refused and only a literal value is admitted, but within a value the decode is
+  told is bound to a machine (`Merged::bind`, `skyhook_base::decode::Bound`): one that machine
+  alone reads, as it reads its own. `skyhook::config::process` decodes one tree the same way.
+- Every type a document decodes as also describes what a document may write for it
+  (`skyhook_base::decode::Decode::describe`, under a `Reach`), for a form to be drawn from: each
+  field with its label and group, whether it may be left out and what it then takes, whether
+  null is a choice of its own rather than the same as leaving it out, and where it applies; a
+  text, or the names of a mapping, that names a configured model, a target, or a target to
+  jump through (`Shape::Names`);
+  and a tag's variant by its words and, where a table or a title names it, a word (`short`). A
+  provider entry is described per dialect: its `base_url` the dialect's own service, or
+  required where there is none; each setting under the codecs that dialect speaks and carry it,
+  a required one as given on the entry or on each model; and its `api_key` under the dialects
+  that take one. A credential lists the sources its `Reach` admits (`Sources`); `Shape::bind`
+  marks them admitted only in a value bound to a machine its writer owns.
 - `Config::builder()` builds one in code from `Config::default()`, what an empty document
   configures. It declares the named entries (`provider`, `mode`, `target`) and selects among
   them (`default_model`, `default_mode`); `build()` refuses what a document of it and sealing
@@ -90,17 +107,17 @@ documents of several owners over each other sets each entry's home to its own ow
 file its node was read from, and stays as written for a document read without one, which
 names a directory within the session's workspace on its root.
 
-Before sealing a `Config`, hosts can edit a configured model's profile through
-`model_profile_mut(&ModelRef)`, which returns `ConfigError::Model` for an unknown provider or
-model. Clearing a hint removes that model from the choices offered to agents, not from the
-configured catalog. Hosts can also assign the public `default_model: Option<ModelRef>` before
-calling `into_runtime()`, which validates the selection. Edits affect the new runtime generation
-only, not previously sealed configurations.
+Before sealing a `Config`, hosts can assign the public `default_model: Option<ModelRef>`, which
+`into_runtime()` validates, and set `delegations` and `default_delegation`, which
+`into_runtime()` offers by `Config::offered_delegations`: what names a model that is not
+configured is left out, and each `LeftOut` it leaves is a warning `HarnessConfig::configured`
+gives every session it opens. Edits affect the new runtime generation only, not previously
+sealed configurations.
 
 ## Products and launching their sessions
 
 A product is a library on `skyhook` alone. It implements `skyhook::product::Product` with two
-types of its own beside the shared configuration, the `schema` of its sessions (see below;
+types of its own beside the shared configuration, the `tables` of its sessions (see below;
 the journal's alone unless it keeps tables of its own), and a `Profile`, what it is to every
 host and front end: the `HostName` its sessions are tagged with, display name, a `RootMode`
 (`Switchable`, or `Fixed` to run the root in the configured default mode alone, the one mode
@@ -111,8 +128,14 @@ modes grant, which every session the product opens declares, and what its root c
 without (`required`, a `Requires` of clauses each met by any one of its capabilities): a
 command line's block that names any of it is refused for it (`Profile::blocks`), and so is a
 draft, a new session or a reopen whose root's grant lacks any of it, whatever withdrew it
-(`Refusal::Required`). A host offers and opens a
-product only in a kind of place its `Rooting` names.
+(`Refusal::Required`), the `badge` a front end tags it and its sessions with, a short label in
+a `BadgeTone` (none for a product shown as no other's), its `Presentation`: `Workbench`,
+its sessions shown with their agents, jobs and files, or `Chat`, the conversation alone, and
+its own `delegation`, where it makes one of its settings (`OwnDelegation`: the delegation's
+name and the section of its settings that is its table, the delegation itself made by
+`Settings::delegation`). A
+front end tells a chat product by its presentation, never by where it is rooted. A host offers
+and opens a product only in a kind of place its `Rooting` names.
 `skyhook::product::Skyhook` is the plain coding-agent product. Any
 host can serve it.
 
@@ -129,9 +152,9 @@ A host that serves several products holds them without their types: every produc
 `skyhook::product::Hosted`, and `Products::default().with(Skyhook)?.with(...)?` registers them
 by host name, refusing a name given twice; a product registers only if its `Launch` has a
 `Default`. `Products::get` answers the product of a name, or `Unhosted`, which names it and
-every product hosted. A hosted product tells its `profile` and `schema`, the sections of its
-settings that layer by name (`named`), the least trusted layer that writes them (`writer`),
-and whether a merged document decodes as its settings
+every product hosted. A hosted product tells its `profile` and `schema`,
+the sections of its settings that layer by name (`named`), the least trusted layer that
+writes them (`writer`), and whether a merged document decodes as its settings
 (`admit`), and is `configure`d for a launch from `product::Launching`: the host's
 `Config`, the merged settings document, the sessions directory and the request. It decodes the settings, consulting nothing beyond what they write, takes
 the product's default launch choices, and configures it as `launch::configure` does.
@@ -148,21 +171,24 @@ A front end opens a product's sessions through `skyhook::launch`:
   (`launch::request::ExecutionRequest`) names a session to resume.
   The product's `warnings` are what it said of its settings, for the front
   end to show with where it read them.
-- `launch::startup::Startup { host, remembered, approvals }` is the product as the front end
-  started it, and `new_session(attendance, &blocked)` the launch of a new session; the
+- `launch::startup::Startup { host, approvals, workspace }` is the product as the
+  front end started it, `workspace` being what its workspace's configuration file gives its
+  sessions beside the modes laid in its configuration, or why it gives nothing
+  (`config::workspace::Workspace`), and `new_session(attendance, &blocked)` the launch of a new
+  session; the
   display interface reopens a kept one from it, with the blocks its journal holds. Either
-  removes what the session blocks from every mode of the configuration, then admits the
-  configuration and selects the model and mode a new session's root is offered: the front
-  end's `remembered` choices while configured and someone attends, else the configured
-  defaults. The model and mode a session starts on are its opening's to name. Every launch
-  is prepared there, once for each opening; a kept session this product cannot open is
-  refused there.
-  A `Fixed` root's only mode is the configured default, so no other is remembered or named.
-  Persisting the remembered choices is the front end's own. The host says how the launch's
+  leaves out of the configuration each mode and MCP server naming a host capability the
+  product does not declare, removes what the session blocks from every mode of
+  the configuration, then admits the configuration and offers the configured defaults.
+  The front end applies any remembered choices against the draft catalog and names the
+  model and mode in the opening. Every launch is prepared there, once for each opening;
+  a kept session this product cannot open is refused there.
+  A `Fixed` root's only mode is the configured default. The host says how the launch's
   sessions are approved (`launch::Approvals`): `Mode`, where each session's
-  [approval mode](#what-a-session-asks) decides and a batch job allows every call, or
+  [approval mode](#what-a-session-asks) decides and a batch job allows every call its capabilities permit, or
   `Policy(policy)`, its own policy alone, which no viewer switches: what it allows runs
-  unasked.
+  unasked. A policy may also bound what the session's viewers reach outside its root with
+  their own file operations (`Policy::viewers`); none bounds them by default.
 - `launch::Hosting` is what the front end supplies every session the launch opens; the library
   finds none of it itself. It holds the `root` the root agent works at (see
   [the session's root](#the-sessions-root)), the host's own
@@ -174,14 +200,17 @@ A front end opens a product's sessions through `skyhook::launch`:
   `spill` directory, if any, where job output too large for a journal is kept, and the
   `machines` (`remote::MachineHost`), if the host links machines a session may use as
   targets: `machines` answers them as definitions of `Endpoint::Daemon` as the session reads its
-  targets, the lowest layer beneath the configured ones, with the name of the machine the
-  session is rooted on; `connect` is asked with a `MachineRequest` (a machine's id, the
+  targets, the lowest layer beneath the configured ones. Include the root among them where
+  its name denotes it, and give its id separately even where another machine has its name.
+  `connect` is asked with a `MachineRequest` (a machine's id, the
   workspace to serve and the target's name) for a byte stream to a worker there under
   `RootConnector`'s contract. Without it, a session has no machines as targets. What belongs to the workspace, its instruction file and the `.agents/skills` of
   it and the directories above it, each session reads itself: through its root, with the
   operations its tools run there, and so are the `targets` of the configuration file a root
   was given (`skyhook_root::Root::configured`), which a session takes as a layer over the host's.
-- `skyhook::attachment::read_attachment` reads a workspace file as a prompt attachment.
+- `skyhook::attachment::read_attachment` reads a workspace file as a prompt attachment;
+  `skyhook_media::Attachment::of` makes one of a file's bytes a front end already holds,
+  by the same rule and within the same limits.
 
 The `Launch` that `Startup::new_session` returns describes what a front end is offered;
 with a `Hosting` it is what a session is opened on, through
@@ -195,17 +224,27 @@ several products in several places implements `display::local::Host`, which star
 session as it opens, the sessions preparing its launch, for an opening that says whether
 anyone attends it, from the `Startup` the host gives
 (`launch` for a new one of a product in a place, with its hosting; `startup` for a draft's
-catalog of one in a kind of place, which reaches nothing that would host it; `resume`, asked before every
+catalog of one in a place, which reads what `launch` reads of a machine, its workspace's
+configuration file among it, before there is a session, and reaches nothing that would host
+it; `resume`, asked before every
 resume whether the session is open or not, answering with the product, the kind of place, and
 the startup and hosting it is opened afresh on if it is closed, `Resumed::Reopened`, or
 letting it be joined only while open, `Resumed::Joined` with the reason it is not reopened,
-and refusing one it keeps none of as one it never heard of), keeps a new one (`created`, told the MCP servers it was opened with, which a host that keeps
-them narrows the launch it resumes the session on to), lists those it keeps (`kept`, each with the product
+and refusing one it keeps none of as one it never heard of), keeps a new one (`created`), lists those
+it keeps (`kept`, each with the product
 that created it: every read of saved sessions, their accounting and pages included, is of
-these alone) and the directory it keeps them in (`sessions`), says whether its front end may still act (`admit`, asked before every call),
+these alone) and the directory it keeps them in (`sessions`), may answer a list's page from
+an index it keeps of their rows (`page`; without one, each kept session's row is read and
+the page is taken from them all), may answer a subscription to a list where it tells what
+changes of its rows (`subscribe_list`: a `Listing` of the first page, the changes of its
+rows from then on with none the page holds, and how its front end presents a row of a
+session it lists; without one, a subscription is its first page alone),
+says whether its front end may still act (`admit`, asked before every call),
 lists the machines it may root a session on (`machines`, none by default), performs the
 account's chores, its provider logins, configuration and skills (`account`, refused by default
-with `Refusal::NoAccount`), and is told as each closes, or an opening of one is given up (`closed`). A `skyhook_display::Place` is
+with `Refusal::NoAccount`), and is told as each closes, or an opening of one is given up (`closed`),
+each row of one open here as it changes (`listed`), and its first prompt as it opens with
+one and as it is first sent one (`prompted`). A `skyhook_display::Place` is
 `Own`, `Scratch` (the host's own, a directory of the session's own in its process, where
 the host decides what the session may reach), or `Machine { machine, workspace }`, whose root
 is the host's to supply, such as a `RootConnector` reaching that machine; the catalog names
@@ -223,8 +262,9 @@ another `skyhook_display::Closure`, after which only the host decides whether it
 ended has closed; the closing is the owner's, whatever becomes of their caller. Where several
 reasons end one session, its viewers are told the greatest, as `Closure` orders them: a
 deleted session is deleted, whatever else ended it first. No viewer holds a session open,
-whatever its place: one nobody views closes once nothing of it runs and no stop holds what is
-queued for it. A session's root going away is its host's to tell, with `end`;
+whatever its place: one nobody views closes once nothing of it runs and no queued input
+remains, including input held for a child that has yet to start. A session's root going
+away is its host's to tell, with `end`;
 `display::Sessions::close` stops every session still open in this process, as the process that
 roots them leaves. Each session is created or resumed in a directory
 of its own under `sessions`, with the product's factory. A new session's `created` is given
@@ -297,7 +337,8 @@ The extension points are:
   resources here, and finish a setup an interruption left undone. A session only viewed never
   runs it, and its product tables refuse every write. A failure refuses the call that ran it (a
   new session's `Begin`, or the call that activated a reopened one, the session then running
-  unset), and the next such call runs it again before its work.
+  unset), and the next such call runs it again before its work; or the opening that carried a
+  new session's first message, which then leaves nothing of the session.
 - `SessionExtension::scope(&self, &SessionHandle) -> HookFuture<'_, Option<ScopeForm>>` is the
   scope a session runs under, as the factory's form holding those values. The terminal
   reads it as it begins a session it opens rather than starts from a draft (a resume, or a
@@ -305,34 +346,42 @@ The extension points are:
   default is none.
 
 Hooks before `opened` create no sessions and write nothing to stdout; a batch run prints the
-session ID first. A product that keeps its own data in each session declares it as
-`Product::schema`, a `session::Schema` the host sets as `HarnessConfig::schema`: the
-harness creates every session from it and opens only sessions of it. `Schema::extended(image,
-seed)` takes the tables as a `ProductImage` and a function that fills their dictionaries in a new
-session (`Seeding::Fill`) and checks them on an open (`Seeding::Check`).
-`ProductImage::layered(ddl, revision)` runs the product's DDL over the journal's image as each
-session is created; the revision is the product's alone, and any change to its tables takes a new
-one. A plain host passes `Schema::JOURNAL`. A session database's header carries one number, its
-schema's (`Schema::version`): the library builds it from the journal's format and the product's
-revision, so a change to the journal moves every product's number and a change to a product's
-tables moves that product's alone. A session also records the host name of the product that
-made it. Every open, summary, statistics read and inspection is given a host name and a schema
-and refuses a session whose number is not that schema's, or that another host made, with
-`SessionError::Unsupported`, whose `Foreign` says which: another product's session, at its
-number or at the same one, or one a build of another journal format left, is refused before
-anything of it is read. The session switcher leaves such a session
-out and `--resume` refuses it before `prepare`. The harness hands the extension's state and
-events the tables as an `ExtensionDb` on the session's own writer and read pool;
-tools reach them through `ToolContext::extension()`, and the extension's terminal hooks through
-the session (`SessionStore::extension()`); a write whose commit failed reports `Unconfirmed`, since it may have committed.
-`ExtensionDb::inspect` reads them read-only without opening the session. `HookFuture` is a boxed `Send` future returning
+session ID first.
+
+A host sets `HarnessConfig::schema` to `skyhook::product::schema(&product)` (`Hosted::schema`
+for a hosted product). It combines `Product::tables` with the presentation in the product's
+profile. `Product::tables` returns a `session::Schema`, by default `Schema::JOURNAL`.
+A product with tables of its own returns `Schema::extended(image, seed)`: a `ProductImage`
+and a function that fills their dictionaries in a new session (`Seeding::Fill`) and checks
+them on opening at the current format (`Seeding::Check`).
+
+`ProductImage::layered(name, ddl, migrations)` takes a stable name for your family of tables,
+the DDL for a new session and a static slice of `(destination, change)` pairs for existing ones.
+Choose a name distinct from other table families and keep it as the DDL changes. It is not a
+revision: all products share one [session format](architecture.md#database-formats-and-upgrades).
+
+Give one `fn(&Db) -> DbResult<()>` for each step that changes your tables, persistent views
+or dictionaries. Omit the other steps. `layered` checks that destinations are unique, above
+the first supported format and no higher than `Schema::version()`. Each change runs after
+that step's journal change in the same transaction, not on creation.
+
+Before using product tables the harness checks the session's application, format, host,
+public id and table family. `SessionError::Unsupported` distinguishes another application,
+format, product or table family (`Foreign`); a public id different from the directory's is
+corrupt data.
+
+The harness hands the extension's state and events the tables as an `ExtensionDb` on the
+session's own writer and read pool. Tools reach them through `ToolContext::extension()`,
+and the extension's terminal hooks through `SessionStore::extension()`. A write whose commit
+failed reports `Unconfirmed`, since it may have committed. `ExtensionDb::inspect` reads them
+without opening the session. `HookFuture` is a boxed `Send` future returning
 `Result<T, skyhook::product::Error>`.
 
 Files of the product's own are files of the session's [root](#the-sessions-root), and
 `tool::RootFiles` is the product's one way to them: a tool takes it from `ToolContext::root()`,
 and the extension's state and events are handed it beside the tables, as a `HostSession`. It
-offers the file operations the built-in tools run, performed alike on a root in the session's
-process and on one its host connects:
+offers file operations performed alike on a root in the session's process and on one its host
+connects:
 
 - `resolve(paths)` resolves each path in the root's workspace as its `PathKind` is used (an
   existing entry, a file to write, an entry to remove), and gives for each the path as asked,
@@ -342,11 +391,22 @@ process and on one its host connects:
 - `remove(path, recursive)` removes a file, a link itself or a directory.
 - `digest(files)` takes the SHA-256 of regular files where the root holds them, so only
   digests cross to the host, and names the first it cannot read.
+- `stage(path)` creates a directory beside the destination. Fill it with `write` and `copy`,
+  verify the files you need with `digest`, then call `publish(path, staged)`. The root removes
+  the **entire destination**, including edits and unrelated files, then renames the staged
+  directory into place. This is not atomic: a failure can leave a partial directory or none.
+  The root disposes of the stage once it knows the outcome. Remove it yourself if you abandon
+  it before publication.
+
+Once the root confirms publication, a journal failure stops the session but does not turn
+that success into a publication error. An otherwise refused change record returns a host
+`Save` error with `DestinationReplaced`.
 
 None of them is a tool call: they create no job and ask nobody, so a product's tool runs them
 on the capabilities its caller was admitted with, and it is the product that keeps them to its
-own directories. Each waits for a root that is being connected, and fails as a call on an
-unreachable target does.
+own directories. Each write, copy, removal or publication that may have changed its path is
+journaled as the host's change to it, beside the records of the agent it was handed for. Each
+waits for a root that is being connected, and fails as a call on an unreachable target does.
 
 ### Per-session views and actions
 
@@ -357,11 +417,21 @@ prompt awaiting an answer and the live agents: a column beside the page on a ter
 100 columns wide, the usual band below it on a narrower one.
 
 `refresh(view, SessionHandle, Disclosed) -> HookFuture<'_, Arc<page::Page>>` loads
-`views()[view]` off the UI thread, as the extension's own session sees it; returning the same
-`Arc` for an unchanged page spares the host laying it out again. A `Page` is a list of typed blocks:
-`Facts` (label and value pairs), a `Pipeline` of stages, `Panels` of labelled values and
-meters, and `Section`s, collapsible tables of records that each open to their detail, each
-column keeping its cells to the side its `Align` names (`Right` for numbers). Cells
+`views()[view]` off the UI thread, as the extension's own session sees it; a view `views()`
+does not offer is read once, for what its subscription answers first, and never again (the
+default answers `skyhook::product::unoffered()`). A page equal to the one last sent is not
+sent again, and
+returning the same `Arc` for an unchanged page also spares comparing it and laying it out
+again. A `Page` is a list of typed blocks: `Facts` (label and value pairs, a value a cell or a
+moment, which each front end shows with how long ago it was from its own clock, so the page
+stays the same as time passes), a `Pipeline` of stages, `Panels` of labelled
+values and meters, and `Section`s, collapsible tables of records that each open to their detail,
+each column keeping its cells to the side its `Align` names (`Right` for numbers). A panel row's
+`depth` places it under the nearest shallower row above it, and its meter is its share of the
+whole it is part of: that row's count, or the panel's `total` for a row at the top. A section's
+`summary` is a cell of its own, toned where it needs the person. A column with a `sort`
+(`Text`, `Number` or `Time`) is one the product orders its records by, as `Disclosed::sort`
+asks: ascending at its first `Toggle::Sort`, then the other way at each. Cells
 carry a `Tone` and a `Weight`, not a colour or a font. The host lays the page out with its own
 theme, reflowing panels
 and dropping section columns by priority as the width shrinks, and owns disclosure and
@@ -369,10 +439,13 @@ scrolling, so a product needs no terminal code. `Disclosed` says which sections 
 many of their records to supply (`Disclosed::PAGE` at a time), and which records are open,
 each with how many of its detail's continued entries to supply, likewise a page at a time: supply
 records and detail only for those, and mark a detail that has more entries than it shows. A
-front end reads a view through its viewer's `Paged` operation; the terminal reads the shown one
-about once a second and again at once when the viewer opens or closes something. One of a
-session's pages is read at a time, a read that takes longer than ten seconds is refused, and
-one its front end no longer waits for is dropped: futures must be cancellation-safe. Sanitize
+front end follows a view with its viewer's `subscribe_page`; the terminal follows the shown one,
+and subscribes afresh when the viewer opens or closes something. A followed page is read again
+once the product's tables are written or a job of the session moves, and pushed only when it is
+another page, so a page shows only what those move. One of a session's pages is read at a
+time, a read that takes longer than ten seconds supplies `Refusal::RefreshTimedOut` in place of
+the page, and one its front end no longer waits for is dropped: futures must be
+cancellation-safe. Sanitize
 untrusted text before returning it.
 
 ## The display interface
@@ -429,14 +502,34 @@ file as its name.
   policy decides them, or nobody attends it), every configured model (the model its provider
   is asked for, its context size, whether it takes images, and its provider's API root and
   codec where the launch's `Backends` disclose them), every configured mode (its
-  capabilities without what the draft blocks, and what a new session's root is granted in
-  it), each configured MCP server with what an agent must hold to use it and whether a new
-  session gets it unless its opening says otherwise (`default`, which only a host's own
-  layers turn `Off`; `default_mcp()` collects those `On`). Beside it the draft holds the
-  `model` the launch selected for a new session's root, the configured `default_mode` and
-  the product's scope `form`. It holds no provider settings. Across a connection the call is `Draft`, and a remote
+  capabilities without what the draft blocks, what a new session's root is granted in it,
+  and the text people choosing it are shown: its `description`, else its `hint`), each
+  configured MCP server with what an agent must hold to use it and whether a new session gets
+  it unless its opening says otherwise (`default`, which only a host's own layers turn `Off`;
+  `default_mcp()` collects those `On`). Beside it the draft holds the `choice` the launch
+  selected for a new session's root, a `ModelChoice` of a delegation or a model, the
+  `preselected` choice a form starts from, if the catalog lists any, the configured `default_mode`
+  and the product's scope `form`. It holds no provider settings. Across a connection the call is
+  `Draft`, and a remote
   client's `filled` form is applied to each catalog it answers.
-- `call(List)`, every saved session as a `SessionRow`: the product that created it, its
+- `call(List { query })`, a page of the saved sessions (`ListPage`): its rows, with a first
+  page how many of the sessions its search finds are in each `StateGroup` whatever its
+  filter (`FilterCounts`; a page after a cursor carries none), and the `Cursor` the next
+  page starts after while any row is left. A `ListQuery` names a filter (the groups it
+  holds, `Groups`, at least one; a host, or every one; one session, or every one; and which
+  sessions of a product presented as a chat it holds, `Chats`: as any other, none, only
+  those asking beside every other session, or chats alone), a `Search` (text, with no
+  control character, that a title or a session's first prompt holds, in any ASCII case),
+  where it starts (`Start::First` in an `Order`, a `SortKey` and a direction, or
+  `Start::After` a cursor, in that page's order) and how many rows a page holds at most
+  (`PageRows`, at least one; `PageRows::EVERY` every row). The groups are `NeedsYou`, a
+  session asking what nobody has answered, then `Working`, `Stopped` and `Idle` by its
+  root's turn, which a list sorted by state shows in that order; a list sorts by title,
+  product, place (as the list names where a row's root works, `Shelter`: its host's name,
+  then its directory there, `PlaceOrder`, in any case, accents counting), state or last
+  activity, rows alike in that by
+  last activity, then by id. `List::newest()` is every session, the newest first. Each row is a `SessionRow`:
+  the product that created it, its
   `Site` (where its root works: the own place, the scratch place, a machine by id, with its
   name while the account may use it, and the workspace there, a command line by id and name
   with the directory its terminal served, or `Deleted` with what was deleted, a machine or a
@@ -444,11 +537,30 @@ file as its name.
   open when the list was read (`Held::Here` for this process, while it is opened, live or
   closing, `Elsewhere` for another, `Free`, or `Unknown`). A session live here has its row as
   its session holds it now: its title, its mode, its root's `turn` as its activity says
-  (`Idle`, `Working`, or `Stopped` with how), not as its journal leaves it, which reads a
-  turn still running as one a resume would continue, and whether it is `asking`: a prompt
-  it asked stands unanswered. Any other session's root is `Idle` or `Stopped`, and it is
-  never asking. A session whose summary cannot be read, or that the product could not open as
-  its own, is left out.
+  (`Idle`, `Working` since its turn began, or `Stopped` with how), not as its journal leaves
+  it, which reads a turn still running as one a resume would continue, and how many
+  approvals and questions it is `asking` that stand unanswered. Any other session's root is
+  `Idle` or `Stopped`, and it asks nothing. Local discovery leaves out unreadable journals and
+  other products' sessions. For a session awaiting upgrade it reads just the title, entry count,
+  last activity and, for search, the first prompt; `Idle` stands in for the unknown turn. A
+  server lists from its index instead, even where it cannot read the journal.
+- `subscribe_list(query)`, a list kept current: the page `query` asks for, and a
+  `ListSubscription`
+  whose `recv` yields each `ListPush` after it. The subscriber holds every row the query
+  shows from where it starts up to the last row of its page, wherever rows go: a push
+  `Changed` names each row that comes among them or changes there (`RowDelta::Upsert`, in
+  its place by the order) and each session that leaves them, by its filter, its search, or
+  moving past that last row (`RowDelta::Removed`), with the counts as they change; `extend`
+  asks for more rows, which follow as `Extended`, read as the list stands then, so they
+  may hold a row it holds, which takes that row's place; and one that fell behind what
+  changed is pushed its first page as the list is then (`Lagged`), which answers every
+  extension asked before it. `SessionList::apply` keeps that range. For only the first page,
+  use `remote::ListSubscription::apply_newest` instead and never extend: when a row leaves
+  and another may replace it, the next `recv` subscribes afresh and yields `Lagged`.
+  The subscription holds no row, only where the rows its subscriber holds end and its
+  counts (`Window`), so each change costs it a few
+  comparisons; a host that tells nothing of its rows (`Host::subscribe_list` answering none)
+  pushes only what is extended.
 - `call(Stats { session })` and `call(StatsList)`, the `SessionStats` of one saved session,
   or of every one whose journal can be read, as `stats` reports them.
 - `call(Survey { product, open })` and `call(Inspect { session, view, open })`, a product's
@@ -458,24 +570,86 @@ file as its name.
   reads them when it shows them. `skyhook-security runs` prints the survey, or a run's
   inspection with `Disclosed::whole()`, as plain text. Each of these reads only a session the
   host lists for the front end, and refuses any other as one it does not keep.
-- `call(Machines)`, the machines a new session may be rooted on, each a `Machine` with its
-  id, name, owner, platform and whether it is connected now; none where the host links none.
-- `call(Account::Configuration { product })`, the configuration a new session of the product
-  launches with for the front end's account, as a YAML document in the form a configuration
-  dump takes, each entry and value the host's own layer defines named with no value;
+- `subscribe_hosts()`, the hosts kept current: every `Machine` the front end's account may
+  use, or for an admin every one, with whether the account uses it (`uses`), since when it
+  is connected, and whether a new session can be rooted on it now (`Machine::roots`, which
+  a picker offers by), and every `Client` of its own, or for an admin everyone's, with each
+  terminal connected now and what that terminal serves; and a
+  `HostsSubscription` whose `recv` yields each `HostsPush` after them: `Changed`, each row
+  that changed for the account as it is now, or that it left, and `Lagged`, every row
+  afresh, once it fell behind or its account's role changed. `Hosts::apply` applies them. A
+  host that links none (`Host::subscribe_hosts` answering none) lists none.
+- `subscribe_draft(draft)`, a draft's catalog kept current: the catalog `call(Draft)`
+  answers, and a `DraftSubscription` whose `recv` yields what the draft answers again, the
+  catalog or the refusal an opening would get, each time that is another as what new
+  sessions launch from changes, which the host tells (`Host::reconfigured`); a host whose
+  configuration does not change while it serves tells nothing, and its subscription yields
+  nothing more.
+- `subscribe_configuration(document, theirs)` on a connection's `remote::Sessions`, the
+  configuration of the shared document or a product's settings that the front end's account
+  runs its sessions with, kept current: a `Configuration`, saying whether it is read as a
+  signed-in admin reads it (`admin`), which a change of the account's role reads afresh, each
+  `EffectiveEntry` with the layer it comes from (`Origin`), whether it takes the place of one
+  beneath, of an MCP server whether the account's new sessions start it unless their opening
+  says otherwise (`starts`), and how it is `Shown`: as `Written` for the account's own rows,
+  built-in ones, and the system's to a signed-in admin, saying whether a secret may name a
+  source there and why sessions cannot use it, and of a central MCP server of the system's
+  whom it is granted to, or as what an account reads of a system entry (`Shared`); to a
+  signed-in admin, each entry of its own that takes the place of a system entry carries that
+  entry (`replaced`), which `Configuration::shown` lists in its place, and each other
+  account's own rows are entries of that account's (`Origin::Account`), as written, which it
+  changes none of; with each layer's
+  instruction text and skill directories for the shared document, to a signed-in admin each
+  other account's instruction text too, and its skills where `theirs` shows them
+  (`TheirSkills`), each of that account's (`account`), and, of
+  each layer the account writes, what a
+  target written there may name as the one its connection starts from and as a jump
+  (`Routes`), and for a product's settings the delegation the product makes for the account's
+  sessions (`Delegated`), its entries in the order `EffectiveEntry::place` gives; and a
+  `ConfigurationSubscription` whose `recv` yields each `ConfigurationPush`: `Changed`, each
+  entry that changed or left, each instruction text and skill that changed, what targets may name and
+  the delegation where they changed, and `Lagged`, all of it afresh. `Configuration::apply`
+  applies them, each entry in its place. A host that keeps no accounts refuses it
+  (`Host::subscribe_configuration`).
+- `call(Workspaces { machine, after })`, the workspaces the front end's sessions on that
+  machine were rooted in, each once, for a new session to start from. The newest session's
+  workspace comes first; of sessions created in the same millisecond the one recorded later
+  comes first. A `WorkspacesPage` holds its `workspaces`, the `total` there are, and `next`,
+  which a later call names as `after` to go on from it, none past the last. No workspaces
+  where the host links no machine or the front end roots nothing on one.
+- `call(Account::Configuration { product, workspace })`, the configuration a new session of
+  the product launches with for the front end's account, with what the workspace `workspace`,
+  where one is named, sets of it on the machine its sessions are rooted on, as
+  `Accounted::Configuration { document, skipped }`: a YAML document in the form a
+  configuration dump takes, each entry
+  the host's own layer defines as the account may read it and each value it defines named
+  with no value, and why the workspace's file was not used, where it was not;
   and `call(Account::Skills)`, the skills the host holds for the account, `Described` by name, each by
   the layer that holds it rather than a path on the host (`Shown::Held`). The account's
   provider logins are `Account` chores too. Hosts that keep nothing for an account, such as a
   terminal's own launch, refuse every one.
 - `open(Opening)`, which creates a session (`Opening::New`, with its product and place, the
-  root's model, one of the catalog's modes for it to start in, the scope form's answers, if
+  root's `choice`, one of the catalog's modes for it to start in, the scope form's answers, if
   any, the approval mode it starts in, the catalog's when it names none, and the catalog's
   MCP servers it gets, of which a name the catalog does not list is refused, a model as
-  `UnknownModel` and a mode as `UnknownMode`, as a draft whose configuration changed since its
-  catalog was asked may name them, and an approval mode where the catalog offers no choice, or nobody attends
+  `UnknownModel`, a delegation as `UnknownDelegation` and a mode as `UnknownMode`, as a draft
+  whose configuration changed since its catalog was asked may name them, and an approval mode
+  where the catalog offers no choice, or nobody attends
   the session, as `Unswitched`; a front end names a mode and never capabilities to grant) or
-  resumes one (`Opening::Resume`), and returns its `Viewer`. Either says whether anyone
-  attends the session. A new one names what it blocks, as a mode may list it: removed from
+  resumes one (`Opening::Resume`), and returns its `Viewer`. Reopening uses all MCP servers in
+  the current launch, regardless of the selection at creation. A new session may carry its
+  first `message` (`FirstMessage`, text and attachments on the opening's choice and mode):
+  opening it is one step, which either refuses and leaves nothing of the session, its journal
+  and files removed, or opens it holding the message. The message is refused as a request
+  boundary would refuse it, in the same words, before anything is journaled; it commits with
+  the session's first record, the session is begun as `Begin` with no choice would begin it,
+  and its host is asked to keep it, a refusal of either leaving nothing. Once the host keeps it,
+  the root's first turn is running on the message before anyone can view the session, so a
+  viewer observes it busy until it ends, and what goes wrong from then on fails that turn, as
+  any failed turn shows, and `Continue` tries it again with the message the session holds; a
+  front end that waits for the turn, as a batch job does, follows the root's activity in its
+  observation until the root is no longer busy. Either says whether anyone attends the session.
+  A new one names what it blocks, as a mode may list it: removed from
   every mode for its root and children, and journaled, so each resume, from any front end,
   blocks the same. Resuming a session already open through the same `Sessions` joins it, as
   another viewer of the one session, as it runs, whatever the joining opening says; opened
@@ -486,47 +660,54 @@ file as its name.
 `Viewer::facts()` is what never changes while the session stays open: its id, root agent, its
 own `catalog` (that of the launch that opened it, its product among it, its modes without
 what it blocks, renewed only as it is opened again, and none of a draft's starting values:
-its root runs on the model and mode its outline names), whether anyone attends it, as the
-opening that opened it said, what it blocks (`blocked`, as it was opened: the blocks its
-opening named, or that its journal holds as it is opened again), and the titles of the
-product's views. A viewer that joins it is
-told the same.
+its root runs on the model and mode its outline names). Each mode's `root_grants` reflect
+this session's ceiling and remaining depth. `AgentOutline::keeps_mode` checks whether the
+root's recorded mode can still be used implicitly. The facts also give attendance, what
+the session blocks (`blocked`, as its opening named or its journal holds on reopen),
+and the titles of the product's views. Where the host opened it without a root to run on, `read_only` says why
+it cannot run for the life of this opening. A viewer that joins it is told the same.
 `Viewer::entry()` says whether its opening launched the session (`Entry::Launched`) or joined it
 where it was open (`Entry::Joined`): a front end that roots the sessions it launches, such as a
 tethered terminal, stops only those as it quits.
 A viewer follows its session with `observe()`, its live part and the stream of what follows
-it (see [Host observation API](#host-observation-api)), and reads it with:
+it (see [Host observation API](#host-observation-api)). How many viewers the session has is in
+each snapshot's `views.viewers`, and the stream says `RuntimeEvent::Viewers(count)` as one
+joins or leaves. It follows a product's view of the session with `subscribe_page(view, open)`
+(see [Per-session views and actions](#per-session-views-and-actions)): the page as the product
+supplies it, or why it could not (`Supplied`), then the same again each time it is another.
+A viewer reads the session with:
 
 - `Outline`, `Load` and `Title`, which read the session's history (see
   [Reading history in pages](#reading-history-in-pages)), and `Output`, which inspects a
   job's output (see [Inspection and host records](#inspection-and-host-records)).
+- `Blob { blob }`, the bytes of an attachment or an image its records reference, read from
+  the session's own journal and checked against the reference, at most 8 MiB as a request's
+  blobs are: one the journal does not hold is refused as missing.
 - `Grants { agent }`, what an agent holds as the session holds it now: `running`, its
   journaled capabilities narrowed by the session's ceiling and depth limit, and, for the
   root, `sent`, what each mode the catalog offers would grant it, of those that sending its
   next message in would change what it runs (another mode, a configured redefinition of its
   own, or different grants). The answer stands until the agent starts or changes mode, so a
   front end asks once for each and looks a chosen mode up in what it holds.
-- `Paged { view, open, known }`, the product's view `view` of the session
-  (see [Per-session views and actions](#per-session-views-and-actions)) with what `open`
-  discloses. The reply is `PageRead::Changed { rev, page }`, or `Unchanged` when the page is
-  the one sent at revision `known`: a product that returns the same `Arc` for a page that
-  did not change has it sent once.
 
 and sends it its commands with:
 
-- `Begin { model }`, once the session is opened and before its first input. It runs a new
-  session's extension `opened` hook, once however many viewers begin, switches
-  the root to `model` if one is named, and answers with the extension's `scope` once what it
+- `Begin { choice }`, once the session is opened and before its first input. It runs a new
+  session's extension `opened` hook, once however many begin it, an opening that carried
+  its first message among them, switches the root to `choice`, a `ModelChoice` of a model or a
+  delegation, if one is named, and answers with the extension's `scope` once what it
   journaled is in the session. A root in the middle of a turn runs the next work it takes that
-  names no model on `model`, which `Begin` does not wait for: the turn may wait on a question
-  only a viewer can answer. Work that names a model runs on that one, as it was selected when
+  names no choice on `choice`, which `Begin` does not wait for: the turn may wait on a question
+  only a viewer can answer. Work that names a choice runs on that one, as it was selected when
   sent. The newest such choice stands until a prompt, queued prompt or `Continue` that names
-  its own model replaces it. One the session cannot take is the refusal of that next work, as
+  its own replaces it. One the session cannot take is the refusal of that next work, as
   for a prompt sent on it.
-  A viewer whose `Begin` fails leaves, and the next `Begin` runs the hook again. A front end opening a session calls `Begin`, then `observe()`, so its first
-  snapshot holds what beginning did, then reads `Outline` side by side with every page it shows
-  first.
-- `Prompt { text, attachments, model, mode }`, which submits a user message and waits for
+  A viewer whose `Begin` fails leaves, and the next `Begin` runs the hook again. A front end
+  opening a session calls `Begin`, then `observe()`, so its first snapshot holds what
+  beginning did, and the first message an opening carried, then reads `Outline` side by side
+  with every page it shows first, holding the outlines it read as `Outlines`, which folds only
+  the records that read did not cover.
+- `Prompt { text, attachments, choice, mode }`, which submits a user message and waits for
   the root's answer to it, and `StartScript { source }`, which starts a workflow and answers
   `Scripted { job }` once the session has taken it on, as `Enqueue` answers of a prompt: an
   `Interrupt` asked after that answer stops the script, and `Outcome` answers how it ended.
@@ -538,22 +719,27 @@ and sends it its commands with:
   a connection that went leaves it unanswered. A front end that must act on the end of a job
   it started asks this rather than inferring it from what it observed: updates it lost, or a
   job the session let go of before it knew the job's id, change nothing of the answer.
-- `Enqueue` and `Withdraw`, which queue prompts for the root's next request boundary and
-  take one back (see [Queued prompts](#queued-prompts)).
+- `Enqueue`, `EditRow`, `FinishEdit` and `Withdraw`, which queue, edit and remove prompts
+  for the root's next request boundary (see [Queued prompts](#queued-prompts)).
 - `Interrupt`, which answers how many turns, unbegun child agents, agents' scripts and
-  waiting calls it stopped, and `Continue { model, mode }`, which continues failed or interrupted work
-  for a front end whose next message would go out on that model in that mode: the root's
+  waiting calls it stopped, and `Continue { choice, mode }`, which continues failed or interrupted
+  work
+  for a front end whose next message would go out on that choice in that mode: the root's
   turn takes each only where the root runs another, and both where a stop holds what is
   queued, which it tries under them. It answers once the continuation is taken:
-  `Continued::Nothing` when no retained turn was failed or interrupted,
+  `Continued::Nothing` when there was no turn, held queue or child to continue,
   `Children { resumed, unapplied, revision }` when only child agents restarted (a root still running or waiting on them
   keeps its model and mode, which `unapplied` says the front end's differ from), and
-  `Root { revision }` when the root's turn went on; a viewer that has folded `revision` has
-  seen what it restarted run. How a continued turn ends, the session's updates say, as they
-  say of every turn.
-- `Activate { model }`, which runs the session with its root on `model`, as one whose root's
+  `Root { revision }` when the root's turn went on or its queue resumed. This includes
+  releasing a held wait on a child that answered but still has work open, even with no
+  prompts queued or children to restart. A viewer that has folded `revision` has seen
+  the continuation take effect. How a continued turn ends, the session's updates say,
+  as they say of every turn.
+- `Activate { choice }`, which runs the session with its root on `choice`, as one whose root's
   model is no longer configured must before the root runs again; a root in the middle of a
-  turn runs the next work it takes that names no model on it, as for `Begin`.
+  turn runs the next work it takes that names no choice on it, as for `Begin`. A change of
+  model or delegation through either command, like an available queued message, interrupts
+  model retry backoff: the turn prepares a fresh request without waiting for another prompt.
 - `Note { agent, message }`, a host status in an agent's conversation. It answers
   `Noted::Journaled`, or `Noted::Shown` when the session journals nothing, being only viewed
   or no longer running: the note is then the front end's to show. Where nobody attends the
@@ -580,36 +766,57 @@ or asks of it is an operation or the observation.
 
 ### Queued prompts
 
-A front end that takes input while its session works queues it: `Enqueue { prompts, seen }`
-queues each `Queued` (its text, attachments, and the model and mode to send it on, where
-named), in order, for the root's next request boundary, and answers `Enqueued { rows,
-revision }`: the rows they are, which the session's observation shows from `revision` until a
-boundary takes them. Everything queued when a boundary takes it is
-one submission, committed whole or not at all, and a root at rest starts a turn with it. A
-prompt that names a model or a mode the session does not have refuses the whole call,
-which queues nothing: the refusal is `UnknownModel` for a model and `UnknownMode` for a mode.
+`Enqueue { prompts, seen }` queues prompts in order for the root's next request boundary.
+Each `Queued` includes text, attachments and any model and mode the sender names. An unknown
+model or mode refuses the whole call (`UnknownModel` or `UnknownMode`). On success,
+`Enqueued { rows, revision }` identifies the rows and the first revision that shows them.
+The boundary commits all available prompts together or none at all. An idle root starts a
+turn with them.
+
+Sending a prompt leaves pending questions and approvals open. Use `Answer` to respond to them.
+
+A text attachment supplied directly or over the wire must fit the 8 MiB request blob
+limit. Importing a text file still accepts at most 1 MiB. Neither bound applies to the
+prompt text itself.
 
 What is queued is the session's, not the viewer's that sent it: the root's `activity` in the
 observation lists each prompt as a `QueuedRow`, with its `RowId`, its text, how many
-attachments it carries, the model and mode it names, and whether a boundary is taking it.
-Any viewer may take one back with `Withdraw { row }`, which answers the prompt as it was
-queued, or none where a boundary is already taking it or it is gone; a prompt taken back
-never enters the history. A viewer that leaves takes nothing back.
+attachments it carries, the model and mode it names, and its `QueueState`. Any viewer may
+take a `Waiting` row back with `Withdraw { row }`, which answers the original prompt or none
+if the row is gone, `Claimed` by a boundary, or `Editing`. A withdrawn prompt never enters
+the history.
 
-A stop holds what is queued: the root's own turn an interrupt or a failure stopped, or a
-link an interrupt held at any depth, even one a background agent holds while the root is at
-rest. The root's activity says so in `held`, to every viewer, and the stop lasts until a
-`Continue` or a new prompt takes it up; cancelling the last child a held agent waits on runs
-that agent on. `seen` says what the front end had seen when the prompts were written:
-`Seen::At(revision)`, the revision of the observation it had folded, or `Seen::Held` for
-prompts it took back from what a stop held, to edit. Prompts written before the front end saw
-the stop wait with what it holds, so input written behind a turn is never taken for new, and
-breaks no held link; prompts written after it are a new prompt, which runs what is held and
-then them as one submission, breaking the held links, and is refused up front, queueing
-nothing, where the session would refuse that, as a `Continue` would be. A `Prompt` runs
-ahead of what a stop holds, which joins its first request, and is refused up front where
-that request could not take what is held under the model and mode the prompt selects. What a
-stop holds keeps a session nobody views open; closing the session drops it.
+`EditRow { row }` answers the `Queued` prompt and holds the row for that viewer. A boundary
+can still take earlier submissions, but not this row's batch or anything behind it. If a
+boundary took it first or it is gone the call returns `RowTaken`; if already being edited,
+`RowEditing`. `FinishEdit { row, replacement }` saves a replacement in place, or cancels the
+edit with `None`, leaving the original unchanged. A replacement naming a model supersedes a
+choice made with `Activate` before the row was queued, not a later choice for messages
+naming no model. A different viewer gets `NoEdit`. A refused replacement leaves the edit
+open. Leaving cancels that viewer's edits. Ending an edit alone does not resume a stopped
+queue.
+
+The root's activity shows `held` when an interruption or failure stops its turn, or an
+interrupt holds a link at any depth, even while the root is idle. Cancelling the last child
+an agent is waiting on leaves that agent interrupted.
+
+`seen` determines whether queued prompts redirect the root. With `Seen::Held` or a
+`Seen::At(revision)` from before the front end saw the stop, prompts wait with the held
+rows. A later revision requests a redirect: run the prompts and earlier rows as one
+submission, breaking held links only if admitted. An immediate refusal queues nothing.
+Behind an edit, the prompts queue first. A later refusal appears as a status and leaves the
+queue and links stopped. Another interrupt cancels a waiting redirect but keeps the rows.
+
+A direct `Prompt` follows earlier rows and waits for edits ahead of it, even if an earlier
+submission was refused. It is checked with those rows before releasing links. A refusal goes
+back to its caller. `Continue` can resume a stopped turn without edited input. If only the
+queue was stopped and nothing is available, it resumes the queue without starting a turn;
+the selection waits for input.
+
+The last model and last mode named in a batch win independently. `Continue` selects after
+the prompts it resumes but before any later prompts. For a root waiting on a child, taking
+back all the resumed prompts also removes that selection. What a stop holds keeps a session
+nobody views open; closing the session drops it.
 
 ### What a session asks
 
@@ -624,21 +831,23 @@ and the stream says `RuntimeEvent::Asked { prompt, asked }` as one is asked and
 observes it again, is therefore shown what it still asks. A batch job's session asks nobody,
 and has no prompts.
 
-Whether it asks approval at all is the session's `interaction::ApprovalMode`: `Ask`, or `Allow`,
-in which the host's approval policy allows every call unasked. A session of a launch whose
-approvals are `Approvals::Mode` starts in the mode its opening names, or else in the
-configuration's `default_approvals`, which its catalog offers, when it is created, and in
-`default_approvals` whenever it is loaded again; it holds the mode in memory only, never in
-its journal. A front end that keeps one choice of mode for the sessions it opens, as the
-terminal does, starts it at the catalog's `approvals` and passes it in each opening: that is
-all it needs. Any viewer switches it with
-`skyhook_display::SetApprovals { mode }`, which allows and withdraws the approvals pending when it
-becomes `Allow`; every viewer observes it in `views.approvals`, and the stream says
-`RuntimeEvent::Approvals(mode)` as it changes. A session whose host's own policy approves its
-calls, or a batch job's, has none (`views.approvals` is `None`) and refuses `SetApprovals`.
+With `Approvals::Mode`, an attended session starts in the `interaction::ApprovalMode` named
+by its opening, otherwise the catalog's `default_approvals`. Reopening after unload restores
+that default. The mode is never journaled. Any viewer can switch it for the live session
+with `skyhook_display::SetApprovals { mode }`. Switching from `Ask` to `Allow` also approves
+pending calls. Every viewer sees the mode in `views.approvals` and changes as
+`RuntimeEvent::Approvals(mode)`. Unattended sessions and sessions with an explicit host policy
+have no switchable mode (`views.approvals` is `None`) and refuse `SetApprovals`.
+
+What approving a proposed scope granted is in each snapshot's `views.grants` while it stands,
+until the session unloads or a target on the approved route is redefined: the stream says
+`RuntimeEvent::Granted(grant)` as one is granted and `RuntimeEvent::Lapsed(grants)` as those
+end.
 
 A viewer answers with `Answer { prompt, answer }`, where the `PromptAnswer` is
-`Approval(ApprovalReply)` (`Allow`, `Deny`, or `Grant` for the scope the request proposes),
+`Approval(ApprovalReply)` (`Allow`; `Deny { reason }`, whose reason, if given, the agent
+that asked reads in the call's refusal: a `DenyReason`, not blank; or `Grant` for the
+scope the request proposes),
 `Questions(QuestionReply)`, or `Dismiss(Dismissed)`, which leaves the prompt unanswered for
 the reason whoever asked is told: a dismissed approval is denied. The first answer to reach
 the session is the prompt's answer, whichever viewer sent it, and the prompt is then
@@ -653,18 +862,20 @@ reaches the prompt it was written for or none.
 
 ### The display interface on a connection
 
-`display::serve(sessions, incoming, outgoing, departure, changes)` serves a `local::Sessions` to the
-client at the other end of one connection, until the connection ends or `departure` completes,
-telling it each `wire::Changed` that `changes` says, the kind of what of its account's changed
-and nothing more, and every kind where the connection fell behind; a client follows them
-with `remote::Sessions::changes()` and asks again what it shows. The connection is any
+`display::serve::<H, _, _>(sessions, told, incoming, outgoing, (departure, hushed))` serves a
+`local::Sessions` to the client at the other end of one connection, telling it `told` as it
+welcomes it, until the client leaves or `departure` completes with why the server ends the
+connection, which the client is told last; once `hushed` is cancelled, no subscription pushes
+anything more. What the client shows of its account it subscribes to. The connection is any
 transport of binary messages, which the host adapts: `incoming` is a stream of the messages
 received, as `bytes::Bytes`, and `outgoing` a sink that sends them; the library has no
-transport of its own. `remote::Sessions::connect(incoming, outgoing, versions)` is the client's
+transport of its own. `remote::Sessions::connect(incoming, outgoing, hello)` is the client's
 end: its `Sessions`, and every `Viewer` and `Updates` it opens, are `Remote` and are used as
-local ones are. It answers with those sessions and the work of the connection, a future that
-reads and writes it, which the host runs (the terminal spawns it) and which completes once the
-connection is lost or the last handle to it is gone; neither the client nor its work needs to
+local ones are. It answers with those sessions, what the server told it as it welcomed it
+(`Hello::Told`), and the work of the connection, a future that reads and writes it, which the
+host runs (the terminal spawns it) and which completes once the connection is lost or the last
+handle to it is gone, with why the server said it ended the connection, if it said; neither the
+client nor its work needs to
 be `Send` beyond what its transport is. Calls on one connection are performed side by side as they arrive, so the
 order they are sent in is not the order they take effect in: a front end that needs one call
 to take effect before another sends the second once the first has answered.
@@ -687,17 +898,29 @@ pieces begins only once those already begun leave room for it whole, in bytes an
 so many large messages at once wait their turn. A message large enough to carry an image is
 decoded off the async workers, or in place in a browser, which has no other thread.
 
-The client's first message is its `wire::Versions`: `wire::VERSION`, the display protocol's,
-and the product whose sessions it reads with the number they carry (`schema.versions(product)`),
-since their records cross. A server that offers that product at another number, or speaks
-another display protocol, answers with its own and ends the connection
-(`ServeError::Mismatch`), and the client stops with `ConnectError::Mismatch`; each message
-names the product and both ends' numbers, and there is no talking across versions. A product
-the server does not offer is compared by the display protocol alone, and the client is
-offered none of its sessions. A server that speaks the client's versions welcomes it with
-what it offers (`Greeting::Welcome { offered }`).
-`wire::VERSION` changes deliberately, with any change to what crosses. The encoding of
-`wire::Versions` and of `Greeting::Mismatch` never changes, and a test pins their bytes.
+The host chooses which first message the connection takes (`display::serve::<H, _, _>`,
+where `H` is a `display::Hello`) and supplies the extra information that client receives
+on welcome (`Hello::Told`).
+
+- A terminal sends `wire::TerminalHello::new(product)`: the display protocol version
+  (`wire::VERSION`) and the product's host name. The server requires `display` and
+  `product` but ignores unknown fields so it can report a version mismatch to a newer
+  terminal. Its welcome tells the terminal where the sessions it opens are rooted
+  (`wire::TerminalTold`): in its own process (`Roots::Own`) or on the machine whose
+  daemon serves them (`Roots::Machine`). A product the server does not offer yields no
+  sessions, not a version mismatch.
+- A signed-in front end such as a browser sends `wire::BrowserHello::SPOKEN`: the display
+  version alone. Its welcome identifies the page the server serves (`wire::ServedPage`)
+  by its `wire::Build`, a digest of the page's files. A page of another build loads the
+  server's in its place.
+
+A server of another display version answers with its own (`Greeting::Mismatch`) and ends
+the connection (`ServeError::Mismatch`). The client stops with `ConnectError::Mismatch`;
+both errors name both versions. Otherwise the server welcomes the client with what it
+offers and what the client is told (`Greeting::Welcome { offered, told }`), whose fields
+cross beside `offered`. `wire::VERSION` changes when an end would read what crosses
+differently, including serialized session records. The first messages and mismatch replies
+must remain readable across versions; a test pins their bytes.
 
 A viewer's updates are sent as the connection takes them. A stream whose connection is slower
 than its session stops taking the session's updates meanwhile, and lags as an in-process
@@ -708,14 +931,21 @@ viewer has not taken as the session would, and past that its stream lags too. `w
 remote stream returns nothing: the server reads what streamed of the newly watched agent and
 sends it as updates, after which the stream goes on as one in this process does.
 
+A subscription's pushes are sent the same way: one whose connection is slower than its list
+changes stops taking the changes meanwhile, and once it misses more than its host keeps for
+it, it is pushed its first page afresh as `Lagged` and goes on from there. A client keeps as
+many pushes as it keeps updates; one that falls behind them subscribes afresh and yields
+what it is answered as `Lagged` too, as it does a push it cannot read. Dropping the
+`ListSubscription` ends it at the server.
+
 A connection that ends refuses every call waiting on it as `Disconnected`, ends every stream
 with `Missed::Disconnected`, and refuses each call after it. Its server lets go of every viewer
 and stream the client opened, which leaves each session as its viewer leaving leaves it; a
 stream holds nothing of its viewer, so a client that leaves a viewer and keeps its stream has
 let go of the viewer. No viewer holds a session open, whatever its place: one nobody views
-finishes the turn it is in and closes once nothing of it runs and no stop holds what is queued
-for it. A session in its front end's
-own place (`Place::Own`) stops when that front end goes, as its host ends it.
+finishes the turn it is in and closes once nothing of it runs and no queued input remains.
+A session in its front end's own place (`Place::Own`) stops when that front end goes, as its
+host ends it.
 
 A connection's transport is the host's: `remote::Sessions::connect` and `display::serve` take
 any stream and sink of binary messages that carries a link's message whole.
@@ -729,22 +959,26 @@ its message is whole, or else cancelled.
 The configuration-backed entry point is:
 
 ```rust,ignore
-let model = config.into_runtime()?.select_model(&name)?;
-let config = HarnessConfig::configured(&model, Root::Local(workspace), sessions, host)?;
+let choice = config.into_runtime()?.select(&ModelChoice::Model(name))?;
+let config = HarnessConfig::configured(&choice, Root::Local(workspace), sessions, host);
 let harness = Harness::new(config).await?;
 let session = harness.new_session().await?;
 ```
 
 `into_runtime()` admits an immutable configuration generation, including any edits the host made
-to the `Config`; `select_model(&name)` binds the host's explicit choice, a `ModelRef` parsed from
-`provider/model`, to that generation. Admission and selection precede provider construction,
-credential lookup, and workspace access.
-`HarnessConfig::configured(&model, root, sessions, host)`
+to the `Config`; `select(&choice)` binds the host's explicit choice, a `ModelChoice` naming a
+`provider/model` or an offered delegation, to that generation, and `default_choice()` is the
+configured default delegation where it is offered, else the default model. Admission and selection
+precede provider construction, credential lookup, and workspace access. The harness builds each
+provider the first time it opens a conversation on one of its models. An initialization failure
+is a `HarnessError::Provider` then, not a configuration error.
+`HarnessConfig::configured(&choice, root, sessions, host)`
 returns what the sessions of the application `host` run with under that configuration, a
 struct whose fields the host edits before `Harness::new(config).await` checks it; hosts
 supplying their own providers and model profiles can instead start with
-`HarnessConfig::new(root, sessions, host, models, default_model)`. `Harness::new` refuses a
-default model it does not serve, a model's invalid limits, a starting mode the modes do not
+`HarnessConfig::new(root, sessions, host, models, starts)`, `starts` a `ModelChoice` or a
+`ModelRef`, beside `delegations`. `Harness::new` refuses a start choice, or a delegation's model
+or child, it does not serve, a model's invalid limits, a starting mode the modes do not
 declare, an undeclared host capability and a target unsound by itself, leaves each session the
 targets' routes, and warns of a model that reserves half its context for output. Each session is kept in a directory of its own
 under `sessions`, which is used as given: a relative path is relative to the process working
@@ -774,22 +1008,32 @@ configuration's one mode. A host selects others by setting `modes` (`Modes::of(m
 `Harness::new` rejects a starting mode the modes do not declare. A session's capability ceiling
 is every capability of the modes its root runs in, with `interactive` exactly when `questions` is
 set.
-A `Prompt`, a queued prompt and a `Continue` may name the `provider/model` and the mode the root
+A `Prompt`, a queued prompt and a `Continue` may name the `ModelChoice` and the mode the root
 takes them on; one the session does not have is refused before anything is stored, and an
-omitted one retains the active model or mode. The root of a product whose `RootMode` is
-`Fixed` has no mode but the default. A mode change applies to the root agent from the boundary that
-consumes it, not retroactively to children it already started. A session runs the harness's modes
-and the ceiling they make, whatever it ran under before. A reopened session reports modes the
-configuration redefined or removed among its observation's `warnings` and changes nothing while
-viewed, nor when calls such as `rename`, `record_status` or `cancel_job` activate it. The next
-work that runs
-the root (a prompt, continue, job delivery or `run_script`) decides its mode once: the selected
-one, else its own as configured now, or the default mode once its own is gone. A message's
-`ModelChanged` and `ModeChanged` are journaled in one transaction with its `MessageCommitted`; a
+omitted one retains the active model, delegation or mode. A delegation is what the root's agent
+tool offers for children; switching it rebuilds the root's tools under the prompt it holds, and
+the agents already running, and those they start, keep what they were offered. Naming the
+delegation the root already runs in keeps the model it runs on. A front end preselects a root by
+`AgentOutline::choice`, which preserves a missing delegation. `AgentOutline::keeps_mode`
+says whether the front end can send the recorded mode without a fresh choice. A product
+with a `Fixed` root offers only its default mode. A mode change applies to the root at the
+boundary that consumes it, not retroactively to children it already started.
+
+A reopened session uses the current harness's modes and capability ceiling. Its observation's
+`warnings` identify redefined or removed modes. Viewing the session or activating it with
+`rename`, `record_status` or `cancel_job` does not apply a change. The next prompt, continuation,
+job delivery or `run_script` uses the selected mode or the recorded mode as configured now.
+A removed mode requires a replacement. A mode that would add capabilities requires a fresh
+selection, which can name that same mode. This excludes `interactive`, which follows attendance.
+
+A message's `ModelChanged` and `ModeChanged` commit with its `MessageCommitted`; a
 script's precede the script. Each `ModeChanged` or `AgentStarted` whose definition
 differs from that mode's latest journaled one records a new edition, which the journal keeps for
-auditing. A viewer's `Grants` read says which modes the root's next message would change what
-it runs in.
+auditing, and so does each `ModelChanged` or `AgentStarted` offering a delegation defined
+otherwise than its latest edition. On its next work the root adopts the current definition
+of its delegation. If that delegation is gone, the root needs a new selection. The session
+warns of either change on open. A viewer's `Grants` read shows what the agent holds now and,
+for the root, what each mode that would change its configuration or grants would give it.
 
 Each `SessionEvent::TitleSet` records its `TitleSource`: `Prompt`, `User` or `Generated`.
 `SessionHandle::set_title(title)` gives an automatic title to a session that has neither a title
@@ -800,6 +1044,8 @@ leaves the session untitled. `rename(Some(title))` sets the user's title, and
 `SessionStore::title().await` reads the title the session list shows, as a `SessionTitle` with its text and
 `TitleSource`: the user's newest title unless cleared since, otherwise the newest `Prompt` or
 `Generated` title, otherwise the first text the user sent the root agent, as a `Prompt` title.
+A `Prompt` title is the prompt with each control character and line break a space
+(`SessionTitle::of`).
 
 Before building, hosts can supply policy and question handlers, additional tools, and an embedded
 shim catalog. A `Policy` answers `Approval::Decided` for what it settles by itself
@@ -820,7 +1066,7 @@ is a directory of the host's own machine, which the session serves in its own pr
 `Harness::new` makes it canonical and refuses one that is not text. `Root::Scratch` is a directory
 of each session's own in the host's process, `agent::SCRATCH` beside its journal, which the
 session makes, for the host's user alone, as it first opens. `Root::Remote(connector)` is
-wherever the host's `remote::RootConnector` reaches: its `connect()` hands over one byte stream
+wherever the host's `remote::RootConnector` reaches: its `connect` hands over one byte stream
 (a `skyhook_worker::origin::transport::Transport`) to a worker serving a directory there, from
 the worker's opening, as `skyhook_worker::protocol::serve::serve` writes it for a root's
 operations (`skyhook_root::Operations`, at `skyhook_root::VERSION`). A worker serving only
@@ -829,14 +1075,22 @@ workspace for such a root: the worker says which directory it serves, as it reso
 the session runs there from its first connection on. The library hands the connector that
 directory after each connection's handshake (`RootConnector::resolved`), so a host whose
 spelling of the root may resolve elsewhere later names it from then on.
-Dropping the `connect()` future, or the transport's `owner`, must release everything the stream
-holds. The machine serving the root hands over the targets of its own configuration file: a
-`skyhook_root::Root` made `From<Local>` has none, and `Root::configured(local, targets)` has the
-`skyhook_config::target::FileTargets` it decoded from its file as it started, which each
+Dropping the `connect` future, or the transport's `owner`, must release everything the stream
+holds. `connect` is told whether it may wait for an offline root (`remote::Caller`), not
+which calls the stream will carry. A pooled connection first asks without waiting (`Viewer`)
+so either caller can join it. Only a session asks again with `Session` if refused a stream;
+viewers never wait for an offline root (see [crate layout](architecture.md#crate-layout)).
+The machine serving the root hands over the targets of its own configuration file: a
+`skyhook_root::Root` made `From<Local>` has none, and `Root::configured(local, file)` has the
+`skyhook_config::file::RootFile` it decoded from its file as it started, its targets and MCP
+servers (a daemon's holds its `FileTargets` alone, converted with `RootFile::from`), which each
 session rooted there takes as a layer over the host's, replacing a host target of the same
 name whole. What a root hands over is checked as it is deserialized, as a file's targets are
 decoded, and judged beside the host's targets per session. A root in the host's process has
-none.
+none. A host that reads a workspace's configuration file for its sessions
+passes its hosted products' capability declarations to `config::workspace::laid`. It hands
+each session the file's targets and MCP servers as `HarnessConfig::workspace`, on both
+machines and terminals, as one more layer over the root's own file.
 
 An agent cannot tell the two apart. Its tools are the same, a call on the `root` target runs
 on the root wherever it is, and its workspace, operating system, shell and time zone, with the
@@ -844,8 +1098,9 @@ workspace's instruction file and skills, are the root's. A target that names no 
 connects from the root, so with a connector SSH and WinRM start on the root's machine, where
 the target's credentials are read too; the host's shim `catalog` still supplies the shims.
 The configured MCP servers run on the root as well: a server's command starts there, its
-endpoint is reached from there, and the values of its `headers` are read there, never by the
-host. A product's files are the root's too, reached through
+endpoint is reached from there, and the values of its `headers` are read there. A central one
+(`McpServerConfig::central`) is the exception: the host reaches it from its own process, and
+reads its `headers` there. A product's files are the root's too, reached through
 [`RootFiles`](#products-and-launching-their-sessions). The
 host's own skills and the user's instructions stay the host's: a skill it supplies is read on
 its machine, and the `skill` call that asks for one first brings the session's copy on the
@@ -857,7 +1112,7 @@ The session keeps one connection to such a root and asks the connector for anoth
 one failed. It needs the root:
 
 - to create a session, whose `new_session` fails with the connector's error, or waits while
-  `connect()` stays pending;
+  `connect` stays pending;
 - for the first work of a session it reopened (a prompt, queued prompts, a continuation or a
   script), which reads the workspace's instruction file and skills and the `targets` of the
   configuration file the root was given, and starts the MCP servers, and so fixes the tools
@@ -871,9 +1126,8 @@ one failed. It needs the root:
   configured, whenever the root agent adopts a selection (with input, a job delivery or
   `Activate`): its mode renders with what the root reports.
 
-`resume_session`, `rename`, `record_status`, `set_title` and `cancel_job` reach no root, except
-that activating a session whose root agent never made a request renders its prompt, which
-does. A wait for the root ends with the work that waits: an interrupt withdraws a call waiting
+`resume_session`, `rename`, `record_status`, `set_title` and `cancel_job` reach no remote root.
+A wait for the root ends with the work that waits: an interrupt withdraws a call waiting
 to begin work, and cancelling a job ends its call's. A connector that fails, fails that work: a
 call's job fails with a connection cause that names the connector, nothing started. Which root
 a saved session belongs to is the host's to keep: the journal records the workspace the root
@@ -897,7 +1151,9 @@ mode instructions. Templates are named by a `TemplateName`, the name they are re
 A mode whose `instructions` is `Instructions::Template(name)` is told that template; configuration spells only text, and `dump config` leaves a template out. Each template
 renders from the agent's context (`role`, `available_depth`, `mode`, `rooting`, `context`,
 `job_view`, and a flag per capability and per mode), when the agent's contract
-is fixed: `Prompts::edition` renders a mode's instructions for an agent entering it.
+is fixed: `Prompts::edition` renders a mode's instructions for an agent entering it. The role is
+`root` for a root with `Interactive` and `child` for an agent working an assigned task,
+including an unattended root. Only actual children receive the active-work completion rule.
 `capability_<name>` says whether the agent holds each built-in and declared capability
 (`capability_agents`, `capability_security_research` for `security.research`); `mode_<name>` says
 whether the agent tool offers the agent each mode, false for one its templates name that
@@ -905,8 +1161,10 @@ the session does not configure (`mode_sweep_part` for `sweep-part`). Each charac
 name but an ASCII letter or digit is spelt `_`.
 
 The journal keeps what rendered: a mode's edition records its instructions' text, and an
-agent's prompt as sent. A resumed agent keeps its recorded prompt until a mode change rebuilds
-it, and a reopened root whose mode now renders otherwise warns of a changed mode. One whose mode
+agent's prompt as sent. A resumed agent gets a fresh prompt with the current host and workspace
+instructions, and the tools now available under its grants. A child launched without a mode
+inherits the parent's mode; its template renders for the child. A reopened root whose mode now
+renders otherwise warns of a changed mode. One whose mode
 no longer renders for it opens all the same, warning with the error, which the work that next runs
 the root in that mode returns.
 
@@ -998,14 +1256,18 @@ observing. The snapshot holds:
   stop holds that (see [Queued prompts](#queued-prompts)); an agent that stops running, as a
   parked child does, gets an update with none.
 - `views`, what the records fold into beside the committed state: `responses`, the live
-  responses keyed by agent and logical request (their streamed blocks in arrival order, then the
-  authoritative blocks once the response has ended; an agent's responses are its latest turn's,
+  responses keyed by agent and logical request (their streamed blocks in arrival order, each
+  with when it began on the host's clock, then the authoritative blocks once the response has
+  ended; the `ResponseCompleted` record that commits one carries how long each reasoning item
+  of it streamed, its `ReasoningSpan`, as observers saw it; an agent's responses are its latest turn's,
   and one that settled without committing, failed or interrupted, stays until the agent's next
   agent request, as a reopened session also shows it); `context`, the context gauge, each agent's
   occupancy as its last committed response reported it, cleared by a checkpoint; `entries`,
-  how many entries each agent's transcript holds; and `prompts`, what the session asks whoever
-  attends it and nobody has answered (see [What a session asks](#what-a-session-asks)), which
-  no record carries.
+  how many entries each agent's transcript holds; `jobs`, how many jobs each agent created
+  that its list of jobs holds, nesting under no parent, and how many of them run a tool,
+  wherever they nest; and `prompts`, what the session asks whoever attends it and nobody has
+  answered (see [What a session asks](#what-a-session-asks)), `viewers`, how many viewers it
+  has, and `grants`, what approvals granted that stands, which no record carries.
 - `usage`, the usage each agent's requests reported.
 - `mcp`, what each MCP server the session gets came to on its root, and `warnings`, what
   starting the session warned of: until its root's tools are prepared, each server it will start
@@ -1014,7 +1276,9 @@ observing. The snapshot holds:
 
 `Updates::recv` yields each `Update` in the order the session published it, and `try_recv` one
 that is already waiting. Fold an `Update::Event` with `ObservationSnapshot::apply`, in the order
-it arrives. Once the session no longer runs
+it arrives. A failed journal replaces the session's state with what reopening shows, which no
+update carries: the stream ends there with `Missed::Lagged`, so a front end that observes again,
+as it does whenever its stream lags, holds what the session does. Once the session no longer runs
 (viewed, failed or closed), the snapshot reads every request, response, job and turn it left going
 as interrupted at its last activity. `apply` returns what an update changed beyond what it
 carries: `entry`, the ordinal its record took in its agent's transcript (none for a record the
@@ -1024,12 +1288,6 @@ request of its agent that a newer one replaced, as it left it; `fact`, what the 
 its record that presenting it reads (a `skyhook_display::session::Fact`: the request an assistant message
 committed under, the message whose call a result answered, or that a failed turn ended on its
 request's failure); and `unheld`, the jobs the session let go of, as they left them.
-
-`RuntimeEvent::OutputChanged { job, invocation }` reports that a run captured output after its
-output was last read, by any reader. It is a notice: it carries no output, folds to nothing and
-takes no revision of its own, so a snapshot that has folded every other update stands at the
-session's revision. Read it with the viewer's `Output`. No further one is posted for that run
-until its output is read again or the run finishes, whose job update reports the final output.
 
 Live response text arrives in the stream, for the one agent whose conversation the front end
 presents: `Updates::watch(agent)` names it, or none. Where a response of the watched agent
@@ -1068,28 +1326,44 @@ over ended.
 
 History is read in pages after observing, through the handle's `store()` (a `SessionStore`) and
 `jobs()` (a `JobManager`), each in one snapshot of the journal. A front end reads them through
-its viewer: `Outline` is `agents()` with the jobs that own those agents; `Load { agent, want,
-page, list }` is one page of an agent's history (`Want::Transcript`, `Requests`, `Roots`, or
-the `Children` of the parents it names) with what showing it reads, which is the jobs a
-transcript page's records show and a bounded number of child pages, nearest first, under each
-script among the jobs read; and `Title` is the session's title. A `Page` is the first or last of a list, or the entries after or before a key, which it
-never includes:
+its viewer: `Outline` is `agents()` with the jobs that own those agents; `JobViews(ids)`
+returns the jobs those IDs name, in ID order. `JobRows { agent, sorted, count }` returns
+one sorted page of root jobs with its continuation. Neither reads children. `Replies(job)`
+returns what a child told its owner in delivery order, each with when it was committed.
+`Load { agent, want, page, list }` reads an agent's history (`Want::Transcript`, `TranscriptAt` a record,
+such as a completed request's reply, `Requests`, `Roots`, or the `Children` of the parents it
+names) with what showing it reads, which is the jobs a transcript page's records show and a
+bounded number of child pages, nearest first, under each script among the jobs read.
+`Title` is the session's title. A `Page` is the first or
+last of a list, or the entries after or before a key, which it never includes. An agent's
+requests and root jobs are read as a `SortedPage`. Its `SortedStart` names the column
+(`RequestColumn`, `JobColumn`) at either end (`First`, `Last`). Where more rows follow, the
+read returns a bound (`RequestAt`, `JobAt`): the key and sort value the index read, not what
+the row shows now. Pass that bound to `After` to continue forward or `Before` to continue
+backward. The bound determines the column. Keep the same `Direction`, which applies to ties
+by key too. A `Page` by key converts to a `SortedPage` by number ascending:
 
 - `transcript(agent, page, limit)` returns consecutive entries of one agent's transcript by
-  ordinal, with their `facts`: what presenting them reads beyond them, as the journal leaves it
-  (the requests they make or answer, each answer's request and when its turn began, the result
-  of each call they made and the calls that started a job, and the failed turns a request's
-  failure reports), so a host can show any page on its own. `PageFacts::observe` folds an
-  update's record and its `fact` into them.
-- `jobs().page(JobScope::Roots(owner) | JobScope::Children(parent), page, limit)` returns an
-  owner's jobs that do not nest under a parent (`JobSpec::nests`: a job its owner's script
-  issued), or a parent's children whoever created them, in id order; `jobs().views(ids)` returns
-  jobs by id.
-- `requests(agent, page, limit)` returns an agent's requests as the journal leaves them.
+  ordinal, and `transcript_at(agent, record, limit)` those from a record's entry on, with the
+  page they are, with their `facts`: what presenting them reads beyond them, as the journal
+  leaves it (the requests they make or answer, each answer's request and when its turn began,
+  the result of each call they made and the calls that started a job, and the failed turns a
+  request's failure reports), so a host can show any page on its own. `PageFacts::observe`
+  folds an update's record and its `fact` into them. `PageFacts::merge` joins overlapping
+  pages, keeping the newest known phase of each request.
+- `jobs().roots(owner, sorted, limit)` returns an owner's jobs that do not nest under a parent
+  (`JobSpec::nests`: a job its owner's script issued) in the sorted page's order.
+  `jobs().children(parent, page, limit)` returns a parent's children whoever created them, in
+  id order; `jobs().views(ids)` returns jobs by id.
+- `requests(agent, sorted, limit)` returns an agent's requests as the journal leaves them, each
+  with the mode its agent ran in when it was made, the delay before each retried attempt, and,
+  once it completed, the message it committed.
+- `replies(job)` returns what the child a job runs told its owner.
 - `agents()` returns every agent the session started as the records that say what a host shows
-  of it (its start, latest model and mode changes, latest todos and the latest record that ended
-  a turn), when the turn that record ended began and ended, when its open turn began, and its
-  owner job, read through `through`: a summary's records repeat any update through it.
+  of it (its start, the first user message it was given with text, which is its brief,
+  latest model and mode changes, latest todos and the latest record that ended a turn), when
+  the turn that record ended began and ended, when its open turn began, and its owner job,
+  read through `through`: a summary's records repeat any update through it.
 
 A page sees at least what the observation applied. A host places an update's record at the
 ordinal `apply` reports, counted on from the snapshot's `views.entries`: a record at an ordinal a page
@@ -1100,9 +1374,34 @@ when the session lets a job go may have read it before its final view, which `ap
 
 ### Inspection and host records
 
-A viewer's `Output { job }` inspects a job's output for the host. It does not
-claim jobs or consume agent notifications. Its `files` name each file a field of the job is kept
-in and the machine holding it (`job::FilePlace`): the session host, or the job's target.
+A viewer's `Output` inspects a job's output for the host: the whole of it
+(`Output::whole(job)`), or a page of one field as a model's `jobs` read selects one (its
+`field`, `start`, `unit`, `offset`, `limit` and `pattern`). It does not claim jobs or consume
+agent notifications. Its `files` name each file a field of the job is kept in and the machine
+holding it (`job::FilePlace`): the session host, or the job's target. A page of a field kept on
+a target reads what the session holds of it from the session, and tells how many lines the
+field has. For a snapshot or command stream kept on the session's root, a viewer
+reads the rest on the root, on the session's connection to it, as any viewer's call there
+reaches it: where the root cannot be reached now, the read is answered at once with the
+host's reason. Its reply's `next_byte` says where in the
+field's bytes the page that follows begins, which that page passes as `Output::byte`, so it
+reads only its own. Past the held part of what a target beyond the root keeps, a page is
+refused `Refusal::Unheld`, which names where the rest is kept and how large it is. A finished
+job's `JobEnvelope.outcome` is what its result says of how it went, where its tool's hints
+name such a field: a command's exit status.
+
+`Viewer::follow_output(output)` follows what `output` selects: it answers that read, then an
+`OutputSubscription` whose `recv` yields an `OutputPush` each time the job writes output or
+moves, however often it did meanwhile. Following the whole, each push is the whole again
+(`Replaced`); following a page of a field, each is the page that follows the last one held,
+from where that page said the field goes on (`Followed`), until the job ends and the field with
+it. A read refused for good, of a job that has ended or past what the session holds of a field
+the viewer does not reach, is pushed as `Ended` with its refusal, after which nothing more is
+pushed. Its reads take their turn of the one a session's subscriptions make at a time. Across
+a connection, a subscription that falls behind follows afresh, its next push `Replaced` with
+the page it first asked for. Like `Updates`, it ends with `Missed::Closed` once
+what the viewer viewed of the session closes; as a product's page does, it holds nothing of
+the viewer where the session is served, and a client's keeps the viewer it was made by.
 `cancel_job` is the separate operation that requests
 cancellation, a viewer's `CancelJob`. The observation's `warnings` and `mcp` expose startup
 diagnostics and MCP discovery outcomes without inserting diagnostics into model context or writing directly to a
@@ -1118,8 +1417,8 @@ child-agent lists remain independent.
 
 ## Interruption, continuation, and shutdown
 
-A front end asks for these through its viewer's `Prompt`, `Enqueue`, `Withdraw`, `StartScript`, `Interrupt`, `Continue` and `Shutdown` (see
-[The display interface](#the-display-interface)); this is what the session does for each.
+A front end sends `Prompt`, [queue operations](#queued-prompts), `StartScript`, `Interrupt`,
+`Continue` and `Shutdown` through its [viewer](#the-display-interface).
 
 `Prompt` submits input and waits for its turn. `Interrupt` stops active
 turns while retaining child jobs for continuation, and returns how many turns and unstarted child
@@ -1134,8 +1433,10 @@ work to give up and runs on. If it stopped any turn, agent or script, job delive
 turn until
 `Continue` or new input: they stay pending for that request. An interrupt also hands
 back a pending `Prompt`, which returns `Interrupted`, and holds what is queued for the root
-(see [Queued prompts](#queued-prompts)); what a stopped child's owner sent it and it had yet
-to take goes with its turn. Queued prompts are checked when a request boundary takes them,
+(see [Queued prompts](#queued-prompts)). A stopped child keeps any input accepted from its
+owner that it had yet to take, even if a redirect stopped its call before it installed the
+child. In the same session it takes that input once, after its launch prompt and before any
+follow-up that restarts it. Queued prompts are checked when a request boundary takes them,
 all of them as one batch. A batch the session refuses fails the turn, whose `AgentFailed`
 record says why, and the stop holds it: each prompt can still be withdrawn until `Continue`
 takes the batch to try again under its selection, together with anything queued since. It
@@ -1149,15 +1450,18 @@ then or after a reopen; a cancelled child agent still resumes when it is sent in
 request is journaled as it is made, of a child still running too, so it holds whatever end
 the child then publishes, a failure its work met first included, and though the process stops
 before the cancellation settles. An interrupt or a closed process journals no cancellation,
-so it takes nothing from what `Continue` restarts: a child that had already failed under a
-script an interrupt cancelled is restarted like any other.
+so it takes nothing from what `Continue` restarts. `Continue` restarts a child a script launched
+only while that script still runs and only if it was interrupted, so never after a reopen, and
+nothing beneath such a child that it leaves ended. Otherwise it resumes when it is sent input.
 `Continue` continues failed or interrupted work without duplicating its input and can
-select a model or mode for the continued root turn. It always restarts the interrupted or failed
-children first; a root turn or batch refused afterwards returns why without undoing that. It
-returns once the root's turn has begun, before it ends, so an interrupt asked after it stops
-that turn. Its answer distinguishes a root that went on from resumed children alone: only a
-continued root turn applies the selection, and restarting children does not imply that a
-waiting or live root also ran.
+select a model or mode for the continued root turn. Before restarting children it checks the
+root selection it would apply, including on a reopened turn without queued prompts. A missing
+model or a model that cannot take the retained or incoming images refuses the continuation.
+A child-only continuation needs no root selection. A later failure, such as a provider failing
+to open, does not undo restarts. When the root takes a new turn, `Continue` returns once it
+has begun, before it ends, so a later interrupt stops it. The answer distinguishes that turn
+from resumed children alone. A root waiting on them can still take a selection with a held
+batch when the wait ends.
 
 The first prompt, queued prompts, continuation or script of a session reopened on a
 [root its host connects](#the-sessions-root) waits for what the session reads there;
@@ -1172,9 +1476,11 @@ nothing, and its observation reads it stopped at its last activity, until the fi
 changes it, such as a prompt, a continuation, a script, a status, a title or a job
 cancellation. That call first prepares the root agent; if that fails, for example because its
 provider cannot open a conversation, the call fails and the session stays viewed. Otherwise the
-runtime reconciles interrupted work in one transaction before starting agents. Shutting down a
-viewed session stops nothing and journals nothing: it closes the session, releasing it for another
-open, and later calls that would change it are refused. Work the previous process left open is
+runtime reconciles interrupted work in one transaction before starting agents. If a call
+still lacks a result but its job has a saved outcome, activation uses it to answer that call
+instead of also delivering a job event. Shutting down a viewed session stops nothing and
+journals nothing: it closes the session, releasing it for another open, and later calls that
+would change it are refused. Work the previous process left open is
 recorded as ending when that process last did something, so reopening a session is not activity;
 record times therefore need not increase with sequence. It opens fresh provider contexts and does
 not reuse old network resources.
@@ -1193,9 +1499,9 @@ commit that activates it. Job deliveries that would wake the root before then be
 fails as any failed turn does, journaled, and stay pending for the input that names a model. A child whose own model is gone restarts
 on the root's, journaled as a model change; with the root's gone too, its restart fails alone.
 
-Session database formats are clean breaks (`crates/schema/src/session.sql` sets the current
-one): earlier formats are not migrated and cannot be resumed; retain a
-compatible Skyhook version to inspect them, or start a new session.
+Opening a saved session upgrades a supported older database under the session's writer lock.
+On a launch this happens before the check of the recorded blocks and mode, before `prepare`.
+The upgrade adds no journal record and is durable even if the launch is later refused.
 
 Await `SessionHandle::shutdown()` before releasing the host's session owner. Shutdown stops runtime
 producers, drains accepted job and journal work, and closes MCP and remote resources. It interrupts
@@ -1251,11 +1557,12 @@ a session is not), and, in `turn`, the failed or interrupted turn that resuming 
 would continue, as `Stopped`, or else `Idle`. `turn` reads only the root's journaled turns, so a
 session that closed idle with job deliveries pending is `Idle`, yet resumes interrupted.
 `SessionStore::stats(root, id, host, schema).await` reads, the same way, the statistics `skyhook stats` reports:
-aggregates over the whole journal, its requests read a page at a time, so its memory does not grow
-with the session.
+aggregates over the whole journal, with memory for the agents, models and tools it reports, not
+for the requests it counts.
 
-The SQLite layout is versioned. Opening a database validates its identity and version; there is no
-migration or compatibility layer for earlier layouts.
+`read_records`, `summary`, `found` (the summary with the first prompt), `stats` and
+`ExtensionDb::inspect` require the current format and never upgrade a database. Use the
+display's `List` to find sessions awaiting upgrade.
 
 Before its first connection the library turns off SQLite's allocation statistics for the
 process, whose global mutex serialises parallel readers. That also disables SQLite memory
@@ -1274,8 +1581,11 @@ or authentication headers:
   settings, not the lifetime of a `ProviderContext` resource.
 - `model_requested` identifies one frozen logical request before its first invocation. It references
   the context record and stores the checkpoint it opens with, its history as the agent's commits
-  through a message sequence (a summary that overflowed resumes `from` a later one), `tail` as
-  exact inline messages, and `history_lifetime`. Retries refer back to this
+  through a message sequence, `tail` as exact inline messages, and `history_lifetime`. When a summary
+  records `from` after overflow, keep the opening exchange and all messages starting at `from`.
+  Between them keep only user and parent text and assistant text, in the original order and
+  roles. Omit messages left without content. The omission notice is part of `tail`.
+  Retries refer back to this
   request using `model_attempt_started`, with separate failure/interruption or completion outcomes.
   Ordinary requests reuse a context record while their settings remain applicable; summarization
   has a separate context with its structured response schema.

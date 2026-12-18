@@ -88,17 +88,6 @@ impl From<MachineName> for TargetName {
     }
 }
 
-/// Names a machine among those its host links to. An id is never given twice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct MachineId(pub i64);
-
-impl fmt::Display for MachineId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
 // An execution target: the session host running Skyhook, or a named target. A doc
 // comment would describe it, where its schema is exactly a string's.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash)]

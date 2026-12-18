@@ -215,6 +215,7 @@ mod tests {
             }
             .into(),
             TargetError::Unknown(named()),
+            TargetError::Unavailable(named(), crate::target::Unavailable::System),
             RouteError::UnknownReference {
                 target: named(),
                 edge: TargetEdge::Via,

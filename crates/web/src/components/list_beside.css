@@ -1,0 +1,15 @@
+/* ListBeside: the list beside the pane; narrow, the pane follows the list. */
+.list-beside { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: stretch; }
+.list-beside-list { flex: 0 1 var(--list-beside-width); min-width: 0; border-right: 1px solid var(--sk-hairline); }
+.list-beside-pane { flex: 999 1 560px; min-width: 0; }
+.list-beside-handled { flex-wrap: nowrap; }
+.list-beside-handled > .list-beside-list { flex: 0 0 var(--list-beside-width); border-right: 0; }
+.list-beside-handled > .list-beside-pane { flex: 1 1 0; }
+.list-beside-handle { flex: none; width: var(--sk-w-split); display: grid; }
+@container sk-screen (max-width: 600px) {
+  .list-beside, .list-beside-handled { flex-wrap: wrap; }
+  .list-beside-list, .list-beside-handled > .list-beside-list {
+    flex: 1 1 100%; border-right: 0; border-bottom: 1px solid var(--sk-hairline);
+  }
+  .list-beside-handle { display: none; }
+}

@@ -1,7 +1,6 @@
 //! Commands, from the palette, a shortcut or a typed `/command`.
 use super::line::Ask;
 use super::menus::{ConfirmAction, Item, MenuKind};
-use super::queue::RowState;
 use crate::tui::app::{App, HostRequest, Operation, Pane, Work};
 use crate::tui::commands::{COMMANDS, Command};
 use crate::tui::model::MAX_LOADS;
@@ -9,7 +8,7 @@ use crate::tui::model::{self, OutputStore, Tab, View};
 use futures_util::StreamExt;
 use skyhook_display::interaction::ApprovalMode;
 use skyhook_display::product::RootMode;
-use skyhook_display::{Continue, Output};
+use skyhook_display::{Continue, Listed, Output};
 
 impl App {
     pub fn command_available(&self, command: Command) -> bool {
@@ -38,13 +37,19 @@ impl App {
             }
             Command::Model => {
                 let catalog = self.catalog();
-                let models = catalog.models.iter();
-                let items: Vec<_> = models
-                    .map(|(name, model)| {
-                        Item::new(name.clone(), name.to_string(), model.served.clone())
+                // A delegation marked with the model it starts on.
+                let items: Vec<_> = (catalog.listed())
+                    .map(|listed| match listed {
+                        Listed::Delegation(name, delegation) => {
+                            let detail = format!("delegation · {}", delegation.model);
+                            Item::new(listed.choice(), name.as_str(), detail)
+                        }
+                        Listed::Model(name, model) => {
+                            Item::new(listed.choice(), name.to_string(), model.served.clone())
+                        }
                     })
                     .collect();
-                let selected = items.iter().position(|item| item.value == self.model);
+                let selected = items.iter().position(|item| item.value == self.choice);
                 self.open("Model", MenuKind::Models(items));
                 self.menu.as_mut().unwrap().select(selected.unwrap_or(0));
             }
@@ -65,12 +70,12 @@ impl App {
             }
             Command::Approvals => {
                 let items = vec![
-                    Item::new(ApprovalMode::Ask, "Ask", ""),
-                    Item::new(ApprovalMode::Allow, "Allow", ""),
+                    Item::new(ApprovalMode::Ask, "Ask", "Prompt when approval is needed"),
+                    Item::new(ApprovalMode::Allow, "Allow", "Approve pending and future calls without asking"),
                 ];
                 let current = self.approvals();
                 let selected = items.iter().position(|item| Some(item.value) == current);
-                self.open("Approvals", MenuKind::Approvals(items));
+                self.open("Approvals · this live session · all viewers", MenuKind::Approvals(items));
                 self.menu.as_mut().unwrap().select(selected.unwrap_or(0));
             }
             Command::Agents => self.open("Agents", MenuKind::Agents(self.agent_items())),
@@ -113,8 +118,8 @@ impl App {
             Command::Scope => self.focus_scope(None),
             Command::Resume => {
                 self.discard_edit();
-                let waiting = (self.queue.iter()).any(|row| matches!(row.state, RowState::Waiting));
-                let resumed = self.paused.take().is_some() && waiting;
+                let resumed = self.queue_stopped && !self.queue.is_empty();
+                self.queue_stopped = false;
                 self.deliver_queue();
                 self.toast(match resumed {
                     true => "Queued input resumed",
@@ -142,7 +147,9 @@ impl App {
                 }
             }
             Command::Exit => {
-                if self.active_work() || self.peers.iter().any(|peer| peer.working) {
+                let working = self.active_work() || self.peers.iter().any(|peer| peer.working);
+                // Work stops with the terminal only where its sessions are rooted.
+                if working && self.drafts.rooting.stops() {
                     self.confirm(ConfirmAction::Exit);
                 } else {
                     self.host = Some(HostRequest::Quit);
@@ -170,7 +177,7 @@ impl App {
                         "PageUp / PageDown: scroll\n",
                         "Ctrl+A/E: line start/end; Ctrl+W: delete word; Ctrl+U/K: delete to line boundary\n",
                         "Ctrl+- / Ctrl+.: undo/redo\n\n",
-                        "Footer: session output · total input(uncached) · reported context (current/capacity)\n",
+                        "Footer: session output · total input (uncached) · reported context (current/capacity)\n",
                         "Context belongs to the selected agent and includes system, tools and runtime state.\n",
                         "Messages always go to {}, including while viewing a child.\n",
                         "Model and mode changes apply from the next submitted message, or from continuing a failed root turn. Instruction changes apply to new sessions.\n",
@@ -189,11 +196,11 @@ impl App {
     }
 
     pub(super) fn retry(&mut self) {
-        // A viewed session reads its root as it closed; only activation, which
-        // continuing runs first, decides whether it resumes, as it does for
-        // deliveries pending at close.
+        if self.needs_mode() {
+            return;
+        }
         let viewed = self.snapshot.phase == skyhook_display::session::SessionPhase::Viewing;
-        let retryable = viewed || self.snapshot.continuable();
+        let retryable = self.snapshot.offers_continue();
         if self.creating() || self.stopping() {
             self.toast("No failed or interrupted turns to retry");
             return;
@@ -220,10 +227,10 @@ impl App {
         // A pending model or mode choice is otherwise captured only by a submitted
         // message. Forward it here too: a refusal repeats deterministically
         // on the same model, so "swap then continue" must actually swap.
-        let (model, mode) = (self.model.clone(), self.mode.clone());
-        self.remember_selection(&model, &mode);
+        let (choice, mode) = self.draft_selection();
+        self.remember_selection(&choice, &mode);
         self.toast("Continue requested");
-        let request = Continue { model, mode };
+        let request = Continue { choice, mode };
         self.ask(Ask::Continue { request, operation });
     }
 
@@ -266,7 +273,7 @@ impl App {
                 }
             }
             let loads = futures_util::stream::iter(unread).map(|job| {
-                let output = viewer.call(Output { job });
+                let output = viewer.call(Output::whole(job));
                 async move { (job, output.await) }
             });
             let read = loads.buffer_unordered(MAX_LOADS).collect::<Vec<_>>().await;
@@ -310,10 +317,10 @@ impl App {
 mod tests {
     use super::super::tests::*;
     use super::*;
-    use crate::tui::app::played::{observe_until, played_fixture};
+    use crate::tui::app::tests::{ask, call, observe_until, played_fixture};
     use crossterm::event::{KeyCode, KeyModifiers as M};
+    use skyhook_base::job::JobId;
     use skyhook_display::session::SessionEvent;
-    use skyhook_worker::job::JobId;
 
     /// A terminal failure, unlike a refused connection, which retries.
     fn rejected() -> skyhook_display::provider::ProviderError {
@@ -335,24 +342,31 @@ mod tests {
     #[tokio::test]
     async fn retry_children_without_selection_preserves_the_waiting_root_operation() {
         let (_root, mut app, mut model, session) = played_fixture().await;
-        // A foreground child has settled once the script returns, so retry finds it failed.
-        let script = "return await tool.agent({prompt:'Fail against the fixture provider'});";
-        let launched = tokio::spawn({
-            let session = session.clone();
-            async move { session.run_script(script).await }
-        });
+        // The root's foreground child has failed once the root's turn answers, so
+        // retry finds it failed.
+        let delegated = ask(app.viewer().unwrap(), "delegate");
+        let task = serde_json::json!({"prompt": "Fail against the fixture provider"});
+        model
+            .turn()
+            .await
+            .end(vec![call("agent", "agent", task, 0)]);
         model.turn().await.fail(rejected());
-        let launched = bounded(launched).await.unwrap().unwrap();
-        let child: JobId = serde_json::from_value(launched.value["value"]["id"].clone()).unwrap();
+        model.turn().await.answer("done");
+        bounded(delegated).await.unwrap().unwrap();
+        let created = |record: &skyhook_display::session::EventRecord| match &record.event {
+            SessionEvent::JobCreated { job, spec } if spec.tool == "agent" => Some(*job),
+            _ => None,
+        };
+        let child: JobId = observe_seen_find(&mut app, |_, seen| {
+            seen.iter().find_map(|record| created(record))
+        })
+        .await;
         let failed = |record: &skyhook_display::session::EventRecord| {
             matches!(record.event, SessionEvent::JobFinished {
                 job, state: skyhook_display::job::JobEnd::Failed, ..
             } if job == child)
         };
-        observe_until(&mut app, |app| {
-            app.journal.iter().any(|record| failed(record))
-        })
-        .await;
+        observe_seen_until(&mut app, |_, seen| seen.iter().any(|record| failed(record))).await;
         let mut updates = session.store().observe().updates;
         let root = session.root_agent().clone();
         let waiting = skyhook_display::session::ObservedActivity {
@@ -449,7 +463,11 @@ mod tests {
         };
         for (command, label, shortcut) in [
             (Command::New, "New session", "Ctrl+X N"),
-            (Command::Resume, "Resume queued input", ""),
+            (
+                Command::Resume,
+                "Resume queued input with original choices",
+                "",
+            ),
         ] {
             let item = items.iter().find(|item| item.value == command).unwrap();
             assert_eq!(
@@ -481,12 +499,12 @@ mod tests {
         }
         // Typing a command id runs that command.
         app.menu = None;
-        app.paused = Some(crate::tui::app::Paused::Stopped);
+        app.queue_stopped = true;
         key(&mut app, KeyCode::Char('/'), M::NONE);
         let typed: Vec<_> = "resume".chars().map(KeyCode::Char).collect();
         press(&mut app, &typed);
         key(&mut app, KeyCode::Enter, M::NONE);
-        assert!(!app.paused.is_some());
+        assert!(!app.queue_stopped);
         assert!(app.menu.is_none());
     }
 

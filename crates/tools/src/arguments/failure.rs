@@ -1,9 +1,13 @@
 //! Why arguments fail their schema, located and explained by what the schema declares.
 
 use serde_json::Value;
-use skyhook_worker::diagnostic::escape_pointer_segment;
+use skyhook_base::failure::escape_pointer_segment;
 
-use crate::{diagnostic::quoted, output::FieldPointer};
+use crate::{
+    diagnostic::quoted,
+    output::FieldPointer,
+    schema::navigate::{Node, Resolver},
+};
 
 /// Keep only declared expectations from a typed validation failure. Neither the
 /// rejected instance nor dynamic property names from its error kind are rendered.
@@ -86,7 +90,7 @@ struct Alternative<'e, 's> {
 impl<'e, 's> Alternative<'e, 's> {
     /// The alternatives of union `error`, or `None` when it is no union.
     fn of(
-        resolver: &crate::schema::navigate::Resolver<'s>,
+        resolver: &Resolver<'s>,
         error: &'e jsonschema::ValidationError<'_>,
     ) -> Option<Vec<Self>> {
         use jsonschema::error::ValidationErrorKind as Kind;
@@ -174,7 +178,7 @@ fn meant<'e, 'a, 's>(
     error: &'e jsonschema::ValidationError<'a>,
 ) -> Option<Failure<'e, 'a, 's>> {
     use jsonschema::error::ValidationErrorKind as Kind;
-    let resolver = crate::schema::navigate::Resolver::new(schema);
+    let resolver = Resolver::new(schema);
     let mut alternatives = Alternative::of(&resolver, error)?;
     let at = error.instance_path();
     let held = error.instance().as_object();
@@ -458,33 +462,27 @@ pub(crate) fn safe_argument_path<'a>(
     schema: &serde_json::Value,
     path: impl IntoIterator<Item = ArgumentPathSegment<'a>>,
 ) -> String {
-    let resolver = crate::schema::navigate::Resolver::new(schema);
+    let resolver = Resolver::new(schema);
     let mut node = Some(resolver.root());
     let mut rendered = String::new();
-    // The first alternative, through references, that declares what the segment takes.
-    let declaring = |node, keyword: &str, key: Option<&str>| {
-        declaring(&resolver, node, &|schema: &serde_json::Value| {
-            let declared = schema.get(keyword);
-            key.map_or(declared, |key| declared?.get(key))
-        })
-    };
     for segment in path {
         rendered.push('/');
         node = match segment {
-            ArgumentPathSegment::Property(key)
-                if let Some(child) =
-                    node.and_then(|node| declaring(node, "properties", Some(key))) =>
-            {
-                rendered.push_str(&escape_pointer_segment(key));
-                Some(child)
-            }
-            ArgumentPathSegment::Property(_) => {
-                rendered.push('*');
-                node.and_then(|node| declaring(node, "additionalProperties", None))
+            ArgumentPathSegment::Property(key) => {
+                let property = declaring(&resolver, node, &|node| node.property(key));
+                if property.is_some() {
+                    rendered.push_str(&escape_pointer_segment(key));
+                    property
+                } else {
+                    rendered.push('*');
+                    declaring(&resolver, node, &|node| {
+                        Some(node.child(node.schema.get("additionalProperties")?))
+                    })
+                }
             }
             ArgumentPathSegment::Index(index) => {
                 rendered.push_str(&index.to_string());
-                node.and_then(|node| declaring(node, "items", None))
+                declaring(&resolver, node, &|node| node.item(index))
             }
             ArgumentPathSegment::Unknown => {
                 rendered.push('*');
@@ -498,21 +496,19 @@ pub(crate) fn safe_argument_path<'a>(
 /// The subschema `select` picks from `node` or, failing that, from the first of its
 /// alternatives that has one, following references.
 fn declaring<'a>(
-    resolver: &crate::schema::navigate::Resolver<'a>,
-    node: crate::schema::navigate::Node<'a>,
-    select: &dyn Fn(&'a serde_json::Value) -> Option<&'a serde_json::Value>,
-) -> Option<crate::schema::navigate::Node<'a>> {
-    let node = resolver.resolve(node)?;
-    if let Some(selected) = select(node.schema) {
-        return Some(node.child(selected));
+    resolver: &Resolver<'a>,
+    node: Option<Node<'a>>,
+    select: &dyn Fn(Node<'a>) -> Option<Node<'a>>,
+) -> Option<Node<'a>> {
+    let node = resolver.resolve(node?)?;
+    if let Some(selected) = select(node) {
+        return Some(selected);
     }
-    let alternatives = ["oneOf", "anyOf", "allOf"].into_iter();
-    (alternatives.filter_map(|keyword| node.schema.get(keyword)?.as_array()))
-        .flatten()
+    node.branches(["oneOf", "anyOf", "allOf"])
         .find_map(|branch| {
             resolver
                 .spend()
-                .then(|| declaring(resolver, node.child(branch), select))?
+                .then(|| declaring(resolver, Some(branch), select))?
         })
 }
 
@@ -717,7 +713,10 @@ mod tests {
             }}},
             "properties": {
                 "map": {"additionalProperties": {"$ref": "#/$defs/entry~1name"}},
-                "array": {"items": {"$ref": "#/$defs/entry~1name"}},
+                "array": {
+                    "prefixItems": [{"properties": {"first": {}}}],
+                    "items": {"$ref": "#/$defs/entry~1name"}
+                },
                 "~a/b": {"properties": {"": {"properties": {"007": {}}}}},
                 "cycle": {"$ref": "#/properties/cycle"},
                 "external": {"$ref": "https://example.test/schema"},
@@ -728,6 +727,8 @@ mod tests {
         for (path, expected) in [
             (vec![], ""),
             (vec![P("map"), P("secret"), P("value")], "/map/*/value"),
+            (vec![P("array"), I(0), P("first")], "/array/0/first"),
+            (vec![P("array"), I(0), P("value")], "/array/0/*"),
             (
                 vec![P("array"), I(2), P("next"), P("value")],
                 "/array/2/next/value",

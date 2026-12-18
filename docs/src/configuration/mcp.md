@@ -38,18 +38,22 @@ agent workspace. Each server entry comes whole from one file, so a user server's
 the user file's directory and a workspace server's to `<workspace>/.skyhook`. Without `cwd`, the
 command runs in the session workspace, whichever file defines the server. Timeouts must be positive
 whole seconds. Unknown settings and invalid transport combinations are rejected. Environment
-values must be strings; quote numeric-looking values such as `WORKERS: "4"`.
+values must be strings; quote numeric-looking values such as `WORKERS: "4"`. A server never
+reads an `env` value back, to anyone: its configuration and a tethered `dump config` show each
+as set, and a save that leaves it so keeps the value held. `dump config` with no server prints
+the file's values as written.
 
-A server runs where the session's root agent works, never on another
-[execution target](../guide/execution-targets.md): its command starts on that machine, and its
-endpoint is reached from it, on its network, with its proxy settings and the certificates it
-trusts, so a `url` naming `localhost` means that machine. For a session the terminal
-applications run themselves, that is the machine they run on.
+MCP commands run on the session's root, never on an agent's selected
+[execution target](../guide/execution-targets.md). The root also connects to HTTP endpoints,
+using its own network, proxy settings and trusted certificates. The exception is a
+[central MCP server](../guide/server.md#central-mcp-servers): the Skyhook server makes that
+HTTP connection itself. In each case `localhost` means the machine making the connection.
 
 HTTP `headers` maps header names to [credentials](authentication.md#credentials): a literal,
 `{env: NAME}`, `{command: "..."}` or `{command: ["program", "arg"]}`, or `{file: path}`. The
 complete value is sent as the header (for example, `MY_MCP_AUTHORIZATION` can contain
-`Bearer ...`). Invalid or repeated header names, blank values and invalid literals are refused with
+`Bearer ...`); a `User-Agent` replaces [Skyhook's](../reference/http.md#request-options).
+Invalid or repeated header names, blank values and invalid literals are refused with
 the configuration. An environment value is read, a command run and a file read where the server
 runs, once, when the connection starts; a missing, blank or invalid value, or a failed command or
 unreadable file, prevents that server's connection from starting. Prefer `env`, `command` or `file` for secrets, and do not put
@@ -80,37 +84,52 @@ commands and endpoints remain trusted host configuration.
 
 ## Servers a session gets
 
-A session the terminal applications run themselves gets every configured server. On a
-[server](../guide/server.md#mcp-servers-per-session), each new session gets the servers its
-front end names, starting from those on for the account, and keeps them when it is resumed.
-A server a session does not get is no part of it: its tools, and its name, are never shown to
-the model. The keys that turn a server off for an account, `default` on a server entry and
-`mcp_defaults`, belong to the server's layers alone; a configuration file that sets either is
-refused where it does.
+A standalone terminal or batch session gets every configured server. On a
+[Skyhook server](../guide/server.md#mcp-servers-per-session), the front end selects servers
+for a new session, starting with the account's defaults. Reopening a closed session discovers
+tools from **all** servers currently available to that account, product and place, including
+new servers and those left out at creation.
+
+Top-level servers in the system and account layers are central. System servers are available
+only to admins and accounts granted access. A machine can have its own
+[per-machine entries](../guide/server.md#mcp-servers-per-machine). A tethered terminal also
+supplies the servers in its own file. On either root the
+[workspace file](overview.md#a-workspace-file-on-a-server) takes precedence. Each layer
+replaces same-named entries in full. All servers remain subject to the capability checks above.
+
+Only the Skyhook server's layers can set `default` and `mcp_defaults`. Standalone configuration
+files reject both. A tethered terminal's file rejects `default` on an MCP entry and ignores
+`mcp_defaults`; a daemon's file ignores both.
 
 ## Using imported tools
 
-Skyhook imports **tools only**, not MCP prompts or resources. At startup it initializes each server
-and discovers its tools, then freezes that catalog for the session lifetime; later catalog-change
-notifications do not add or replace tools. A server that fails startup/discovery is warned about and
-skipped rather than preventing the session from starting. The terminal
-interface's sidebar shows each server's startup status.
+Skyhook imports **tools only**, not MCP prompts or resources. It discovers tools when preparing
+the session for work, not just to view history. The catalog stays fixed until the session closes;
+later catalog-change notifications do not add or replace tools. If startup or discovery fails,
+Skyhook warns and skips that server. The terminal sidebar shows each server's startup status.
 
 Imported tools are available to the model and through `tool` builders inside `script`. Use the
 exact advertised name and schema rather than deriving them from the server's tool name. Names
 usually look like `mcp_filesystem_write_file`, but may have a suffix to avoid conflicts; each
 tool's description is the server's own. Arguments
 may appear at the top level or under an `arguments` object so they do not conflict with common
-Skyhook arguments such as `bg`. Tools with invalid or unsupported input schemas are warned about
-and skipped individually.
+Skyhook arguments such as `bg`.
+
+Skyhook warns and skips a tool if its input schema is invalid or unsupported or its JSON
+definition exceeds 256 KiB. Skipped tools count toward the limits of 1,024 tools and 8 MiB of
+definitions per server. Discovery accepts at most 1,000 pages and 4 KiB per cursor. Exceeding
+any of these catalog or pagination limits, repeating a tool name or repeating a cursor rejects
+the whole catalog.
 
 Call a tool with `tool[name](...)`. Calls return the
 [common JobView envelope](../reference/javascript.md#jobview-response-contract); the MCP payload
 (`content`, plus optional `structuredContent` and `isError`) is in `.result`. Images use the usual
-[saved-output image handling](../reference/javascript.md#saved-output-and-serialization), and server-reported errors retain their
-output in failed jobs.
+[saved-output image handling](../reference/javascript.md#saved-output-and-serialization).
+If an image cannot be imported, its block has an `imageError` instead of image data. The job
+fails but keeps its output, including later images that fit the remaining attachment budget.
+Server-reported errors also retain their output in failed jobs.
 
-Calls can be cancelled and run in the background as built-in tools can. Skyhook bounds the size
-of what discovery returns, and each message a server sends at 64 MiB; a larger stdio message is
-discarded, the call it answered ends at its call timeout, and the server keeps serving other
-calls. Skyhook does not replay a call with an uncertain outcome after a connection failure. Cancellation cannot undo effects that already occurred on the server.
+Like built-in tools, imported tools can run in the background and be cancelled. Skyhook
+limits incoming messages to 64 MiB. It discards a larger stdio message, leaving the call to
+time out without stopping other calls. Skyhook never replays a call with an uncertain outcome
+after a connection failure. Cancellation cannot undo effects on the server.

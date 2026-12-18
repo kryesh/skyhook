@@ -23,6 +23,8 @@ use crate::{
     target::TargetRouter,
     tool::authorization::AuthorizationSubject,
 };
+use skyhook_base::failure::{Effects, Operation, Subject};
+use skyhook_base::job::JobId;
 use skyhook_config::target::TargetRef;
 use skyhook_display::identity::AgentId;
 use skyhook_display::job::{JobSpec, JobState};
@@ -32,8 +34,6 @@ use skyhook_tools::{
     diagnostic,
     diagnostic::{Cause, FailureSite, PartialContext, PartialDiagnostic},
 };
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
-use skyhook_worker::job::JobId;
 
 use super::catalog::{ToolPlacement, ToolResultPolicy};
 use super::target_tools::ExecutionTarget;
@@ -61,7 +61,7 @@ struct PlannedCall {
     /// How much of a finished result the call's reads present: a script holds results whole.
     fit: crate::job::output::Fit,
     /// The schema the job's stored result follows.
-    output_schema: Option<Value>,
+    output_schema: Option<Arc<Value>>,
     /// What the call runs, admitted once; its paths resolve in place where it runs.
     work: super::catalog::Work,
 }
@@ -159,12 +159,13 @@ impl ToolExecutor {
         &self.shared.root_location
     }
 
-    /// Generate model and JavaScript tools for the receiving agent.
+    /// Generate model and JavaScript tools for the receiving agent, offered what its
+    /// contract offers it for its children.
     #[must_use]
     pub fn surface_for_agent(&self, agent: &AgentId) -> Arc<crate::tool::catalog::ToolSurface> {
-        self.shared
-            .registry
-            .surface_for_agent(&self.capabilities, agent)
+        let offer = self.shared.jobs.store().offered(agent);
+        let registry = &self.shared.registry;
+        registry.surface_for_agent(&self.capabilities, offer.as_ref(), agent)
     }
 
     pub fn registry(&self) -> &ToolRegistry {
@@ -323,16 +324,14 @@ impl ToolExecutor {
     ) -> futures_util::future::BoxFuture<'_, Reported> {
         Box::pin(async move {
             let CreatedInvocation { kind, plan, lease } = created;
-            let purpose = match kind {
-                InvocationKind::Model => return self.run_model_call(plan, lease, reader).await,
-                InvocationKind::Script => results::CollectionPurpose::Public,
-                InvocationKind::Host => results::CollectionPurpose::Native,
-            };
+            if matches!(kind, InvocationKind::Model) {
+                return self.run_model_call(plan, lease).await;
+            }
             let started = match self.start(plan, lease).await {
                 Ok(started) => started,
                 Err(error) => return Err(error).into(),
             };
-            self.collect_result(started, purpose, reader).await
+            self.collect_result(started, kind, reader).await
         })
     }
 
@@ -340,12 +339,7 @@ impl ToolExecutor {
     /// background while it is still starting, connecting to its target included: the
     /// start then goes on under the supervisor, which owns its lease, and the call
     /// returns the moved job at once.
-    async fn run_model_call(
-        &self,
-        plan: InvocationPlan,
-        lease: crate::job::JobLease,
-        reader: Option<JobId>,
-    ) -> Reported {
+    async fn run_model_call(&self, plan: InvocationPlan, lease: crate::job::JobLease) -> Reported {
         let started = match movable(&plan) {
             false => self.start(plan, lease).await,
             true => {
@@ -369,12 +363,10 @@ impl ToolExecutor {
             }
         };
         match started {
-            // Another job's view answers as that job does.
-            Ok(started) if started.policy() == ToolResultPolicy::JobView => {
-                let purpose = results::CollectionPurpose::Public;
-                self.collect_result(started, purpose, reader).await
+            Ok(started) => {
+                self.collect_result(started, InvocationKind::Model, None)
+                    .await
             }
-            Ok(started) => self.collect_model_started(started).await,
             Err(error) => Err(error).into(),
         }
     }

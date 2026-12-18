@@ -3,16 +3,17 @@
 use crate::identity::AgentId;
 use crate::interaction::{ApprovalMode, Asked, PromptId};
 use crate::mcp::McpServerStatus;
+use crate::tool::policy::ApprovalGrant;
 use crate::updates::{Change, Growth, Missed};
 use crate::{
     job::{JobEnvelope, JobState},
-    provider::protocol::{LiveBlock, LiveResponse, Step, UsageTotals},
+    provider::protocol::{LiveBlock, LiveResponse, ReasoningSpan, Step, UsageTotals},
     session::{
         EventRecord, Fact, MessageSeq, ModelPurpose, RecordSeq, RequestRecord, RequestSeq,
         ResidentLedger, SessionEvent, SessionPhase, TurnFailure, requests::Folded,
     },
 };
-use skyhook_worker::job::JobId;
+use skyhook_base::job::JobId;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -75,10 +76,18 @@ pub struct QueuedRow {
     pub id: crate::agent::RowId,
     pub text: String,
     pub attachments: usize,
-    pub model: Option<crate::provider::model::ModelRef>,
+    pub choice: Option<crate::config::delegation::ModelChoice>,
     pub mode: Option<crate::config::mode::ModeName>,
+    pub state: QueueState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum QueueState {
+    Waiting,
     /// A request boundary is taking it: it can no longer be taken back.
-    pub claimed: bool,
+    Claimed,
+    /// A viewer is editing this row in place.
+    Editing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -101,8 +110,8 @@ impl ContextGauge {
     }
 
     /// The gauge of each agent's `gauged` request.
-    pub fn opened(gauged: &[(RequestSeq, RequestRecord)]) -> Self {
-        let usage = gauged.iter().filter_map(|(_, request)| {
+    pub fn opened<'a>(gauged: impl Iterator<Item = &'a RequestRecord>) -> Self {
+        let usage = gauged.filter_map(|request| {
             let tokens = request.phase.completed_usage()?.occupancy()?;
             Some((request.agent.clone(), ContextUsage::of(request, tokens)))
         });
@@ -126,6 +135,12 @@ impl ContextUsage {
     fn of(request: &RequestRecord, tokens: u64) -> Self {
         let capacity = request.profile.profile.max_context.get();
         Self { tokens, capacity }
+    }
+
+    /// How much of its capacity it fills, to the whole per cent: `42%`; none where its
+    /// capacity is unknown.
+    pub fn share(&self) -> Option<String> {
+        crate::words::percent(self.tokens, self.capacity).map(|share| format!("{share}%"))
     }
 }
 
@@ -245,10 +260,43 @@ pub struct Views {
     /// How many entries each agent's transcript holds, for every agent the session
     /// started: the ordinal its next entry takes.
     pub entries: BTreeMap<AgentId, u64>,
+    /// How many jobs each agent created, for every agent whose jobs count any.
+    pub jobs: BTreeMap<AgentId, JobTally>,
     /// The prompts the session asks and nobody has answered, in the order asked.
     pub prompts: BTreeMap<PromptId, Arc<Asked>>,
     /// The approval mode its viewers switch; none where no viewer switches one.
     pub approvals: Option<ApprovalMode>,
+    /// How many viewers the session has where it is open.
+    pub viewers: u32,
+    /// What approving a proposed scope granted that still stands, until the session
+    /// closes: a grant lapses once a target it was approved for is redefined.
+    pub grants: Vec<ApprovalGrant>,
+}
+
+/// How many jobs an agent created: those its list of jobs holds, which nest under no
+/// parent, and those that run a tool, wherever they nest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JobTally {
+    pub roots: u64,
+    pub tools: u64,
+}
+
+impl JobTally {
+    /// What creating a job of `spec` counts, none where it counts nothing.
+    pub fn of(spec: &crate::job::JobSpec) -> Option<Self> {
+        let tally = Self {
+            roots: u64::from(!spec.nests()),
+            tools: u64::from(spec.role == crate::job::JobRole::Tool),
+        };
+        (tally != Self::default()).then_some(tally)
+    }
+}
+
+impl std::ops::AddAssign for JobTally {
+    fn add_assign(&mut self, counted: Self) {
+        self.roots += counted.roots;
+        self.tools += counted.tools;
+    }
 }
 
 type Responses = HashMap<(AgentId, RequestSeq), ObservedResponse>;
@@ -294,10 +342,39 @@ impl ObservationSnapshot {
     }
 
     /// Whether continuing the session has something to try again: a turn that stopped
-    /// short of its answer, prompts held for it, or a job it would restart.
+    /// short of its answer, a held wait or prompts, or a job it would restart.
     pub fn continuable(&self) -> bool {
-        (self.activity.values()).any(|activity| activity.state.is_retryable() || activity.holds())
-            || self.jobs.values().any(JobEnvelope::retryable)
+        // A continue goes on with the root's own turn and held prompts; a child it
+        // restarts only through its job. Held jobs are given in id order, so a
+        // parent before its children, and a job that still runs is held.
+        let jobs =
+            (self.jobs.iter()).map(|(id, job)| (*id, &*job.spec, job.state, job.retryable()));
+        let root = |agent: &&AgentId| agent.parent().is_none();
+        (self.activity.iter())
+            .filter(|(agent, _)| root(agent))
+            .any(|(_, activity)| {
+                activity.state.is_retryable()
+                    || activity.holds()
+                    || (activity.held && activity.state == AgentActivity::WaitingChildren)
+            })
+            || crate::job::continued(jobs).next().is_some()
+    }
+
+    /// Whether a person is offered continuing the session: it has something to try
+    /// again, or it is only viewed. A viewed session reads its root as it closed; only
+    /// activation, which continuing runs first, decides whether it resumes, as it does
+    /// for deliveries pending at close.
+    pub fn offers_continue(&self) -> bool {
+        self.phase == SessionPhase::Viewing || self.continuable()
+    }
+
+    /// The update that tells of the session closing, for a stream that ended on its close
+    /// without telling it: folded, what the session left going reads as reopening reads it.
+    pub fn closing(&self) -> ObservedEvent {
+        ObservedEvent {
+            revision: self.revision + 1,
+            event: RuntimeEvent::Phase(SessionPhase::Closed),
+        }
     }
 
     /// Fold `update`, once and in revision order.
@@ -466,6 +543,11 @@ impl Views {
                     response.settle(Settlement::Failed(failure.failure().into()));
                 }
             }
+            SessionEvent::JobCreated { spec, .. } => {
+                if let Some(counted) = JobTally::of(spec) {
+                    *self.jobs.entry(agent.clone()).or_default() += counted;
+                }
+            }
             SessionEvent::MessageCommitted { .. } => {
                 self.responses.retain(|_, response| {
                     !matches!(
@@ -481,18 +563,30 @@ impl Views {
     }
 }
 
-/// Fold `event`, streamed for `request`, into its response.
+/// Fold `event`, streamed for `request` and arrived at `now` on the host's clock (epoch
+/// milliseconds), into its response: the span of each reasoning item it streamed where
+/// the event ended it.
 pub fn stream(
     responses: &mut Responses,
     request: (AgentId, RequestSeq),
     event: crate::provider::protocol::ResponseEvent,
-) {
+    now: i64,
+) -> Option<Vec<ReasoningSpan>> {
     let response = responses.entry(request).or_default();
-    if let ObservedResponse::Streaming(live) = response {
-        *response = match std::mem::take(live).push(event) {
-            Step::Open(live) => ObservedResponse::Streaming(live),
-            Step::Ended { blocks, .. } => ObservedResponse::Ended(blocks),
-        };
+    let ObservedResponse::Streaming(live) = response else {
+        return None;
+    };
+    match std::mem::take(live).push(event, now) {
+        Step::Open(live) => {
+            *response = ObservedResponse::Streaming(live);
+            None
+        }
+        Step::Ended {
+            blocks, reasoning, ..
+        } => {
+            *response = ObservedResponse::Ended(blocks);
+            Some(reasoning)
+        }
     }
 }
 
@@ -510,7 +604,6 @@ pub fn live(
         | RuntimeEvent::Job(_)
         | RuntimeEvent::JobsUnheld(_)
         | RuntimeEvent::TurnCompleted { .. }
-        | RuntimeEvent::OutputChanged { .. }
         | RuntimeEvent::ResponseChanged { .. }
         | RuntimeEvent::Phase(_)
         | RuntimeEvent::Prepared { .. } => {}
@@ -545,6 +638,10 @@ pub fn live(
         RuntimeEvent::Asked { prompt, asked } => drop(views.prompts.insert(prompt, asked)),
         RuntimeEvent::Unasked(prompt) => drop(views.prompts.remove(&prompt)),
         RuntimeEvent::Approvals(mode) => views.approvals = Some(mode),
+        RuntimeEvent::Viewers(viewers) => views.viewers = viewers,
+        RuntimeEvent::Granted(grant) if !views.grants.contains(&grant) => views.grants.push(grant),
+        RuntimeEvent::Granted(_) => {}
+        RuntimeEvent::Lapsed(lapsed) => views.grants.retain(|grant| !lapsed.contains(grant)),
     }
 }
 
@@ -587,13 +684,6 @@ pub enum RuntimeEvent {
     TurnCompleted {
         agent: AgentId,
     },
-    /// A notice that run `invocation` of `job` captured output after its output was
-    /// last read. No further one is posted for that run until its output is read
-    /// again or the run finishes.
-    OutputChanged {
-        job: JobId,
-        invocation: crate::job::Invocation,
-    },
     /// The phase the session moved to.
     Phase(crate::session::SessionPhase),
     /// What the session's MCP servers came to and what starting it warned of, once its
@@ -613,6 +703,13 @@ pub enum RuntimeEvent {
     /// The prompt is no longer asked: it was answered, or whoever asked gave up.
     Unasked(PromptId),
     Approvals(ApprovalMode),
+    /// How many viewers the session has now.
+    Viewers(u32),
+    /// Approving a proposed scope granted this, which stands until it lapses or the
+    /// session closes.
+    Granted(ApprovalGrant),
+    /// These grants no longer stand: a target each was approved for was redefined.
+    Lapsed(Vec<ApprovalGrant>),
 }
 
 #[cfg(test)]
@@ -622,12 +719,92 @@ mod tests {
     use crate::provider::protocol::{BlockRef, ItemKind, ResponseEvent};
     use crate::session::Failure;
     use crate::session::{
-        AttemptFailure, AttemptRef, Message, ModelContext, ModelPurpose,
+        AttemptFailure, AttemptRef, Message, ModelPurpose,
         tests::{self, attempt, requested},
     };
 
     /// An observer fed updates one at a time.
     type Hub = std::cell::RefCell<ObservationSnapshot>;
+
+    /// A context's share of its capacity is told to the whole per cent, a half to the even
+    /// one, and not at all where its capacity is unknown.
+    #[test]
+    fn a_context_tells_its_share_of_its_capacity() {
+        let share = |tokens, capacity| ContextUsage { tokens, capacity }.share();
+        assert_eq!(share(54_000, 128_000).as_deref(), Some("42%"));
+        assert_eq!(share(1, 8).as_deref(), Some("12%"));
+        assert_eq!(share(3, 8).as_deref(), Some("38%"));
+        assert_eq!(share(1, 0), None);
+    }
+
+    /// A job counts under the agent that created it, as a root of its list only where
+    /// it nests under no parent, and as a tool's only where it runs one.
+    #[test]
+    fn a_created_job_counts_under_its_agent_as_a_root_only_when_it_does_not_nest() {
+        use crate::job::{JobRole, JobSpec};
+        let hub = Hub::default();
+        let agent = AgentId::root(SessionId::from_bytes([5; 16]));
+        let created = |job: u64, parent: Option<u64>, role| {
+            let spec = JobSpec {
+                parent: parent.map(|parent| JobId::new(parent).unwrap()),
+                role,
+                ..crate::job::tests::spec("exec")
+            };
+            let job = JobId::new(job).unwrap();
+            let spec = Arc::new(spec);
+            SessionEvent::JobCreated { job, spec }
+        };
+        record(&hub, &agent, 1, created(1, None, JobRole::Script));
+        record(&hub, &agent, 2, created(2, Some(1), JobRole::Tool));
+        record(&hub, &agent, 3, created(3, None, JobRole::Tool));
+        let tally = JobTally { roots: 2, tools: 2 };
+        assert_eq!(hub.borrow().views.jobs.get(&agent), Some(&tally));
+    }
+
+    /// A snapshot is continuable by the jobs a continue restarts: an ended script's
+    /// failed and interrupted agents give it none, though one parked stopped, and a
+    /// running script's interrupted agent one.
+    #[test]
+    fn a_snapshot_is_continuable_by_the_jobs_a_continue_restarts() {
+        use crate::job::{JobEnvelope, JobSpec, JobState};
+        let agent = AgentId::root(SessionId::from_bytes([5; 16]));
+        let mut snapshot = ObservationSnapshot::default();
+        // The ended script's interrupted agent parked stopped.
+        let stopped = ObservedActivity {
+            state: AgentActivity::Stopped(crate::session::TurnFailure::Interrupted),
+            since: 0,
+            queued: Vec::new(),
+            held: false,
+        };
+        snapshot.activity.insert(agent.child(3), stopped);
+        let mut hold = |job: u64, parent: Option<u64>, state, resumable| {
+            let id = JobId::new(job).unwrap();
+            let spec = JobSpec {
+                parent: parent.map(|parent| JobId::new(parent).unwrap()),
+                ..crate::job::tests::spec("agent")
+            };
+            let envelope = JobEnvelope {
+                id,
+                agent: agent.clone(),
+                spec: Arc::new(spec),
+                invocation: Default::default(),
+                timing: Default::default(),
+                state,
+                images: Vec::new(),
+                outcome: None,
+                diagnostic: None,
+                resumable,
+                moved: None,
+            };
+            snapshot.jobs.insert(id, envelope);
+            snapshot.continuable()
+        };
+        hold(1, None, JobState::Completed, false);
+        hold(2, Some(1), JobState::Failed, true);
+        assert!(!hold(3, Some(1), JobState::Interrupted, true));
+        hold(4, None, JobState::Running, false);
+        assert!(hold(5, Some(4), JobState::Interrupted, true));
+    }
 
     /// Apply `event` to `hub` as its next update.
     fn send(hub: &Hub, event: RuntimeEvent) -> ObservedEvent {
@@ -662,7 +839,7 @@ mod tests {
         request: u64,
         purpose: ModelPurpose,
     ) -> [ObservedEvent; 2] {
-        let context = ModelContext::test(purpose, tests::profile());
+        let context = crate::session::event::tests::context(purpose, tests::profile());
         let context = SessionEvent::ModelContext { context };
         [
             record(hub, agent, request - 1, context),
@@ -716,7 +893,7 @@ mod tests {
         let (kind, text) = (ItemKind::Text, text.into());
         let event = ResponseEvent::Delta { block, kind, text };
         let key = (agent.clone(), request.into());
-        stream(&mut hub.borrow_mut().views.responses, key, event);
+        stream(&mut hub.borrow_mut().views.responses, key, event, 0);
         let (agent, request) = (agent.clone(), request.into());
         ObservedEvent {
             revision: hub.borrow().revision,
@@ -749,6 +926,7 @@ mod tests {
             attempt,
             message: RecordSeq::from(message).message(),
             outcome: CompletedOutcome::Answer,
+            reasoning: Vec::new(),
         };
         request(&hub, &agent, 2, ModelPurpose::Agent);
         record(&hub, &agent, 3, attempt(2.into(), 1));
@@ -903,6 +1081,42 @@ mod tests {
         assert!(settlement(46).is_some());
     }
 
+    /// A stream that ended on its session's close folds the close it did not tell: what the
+    /// session left going reads interrupted at its last activity, as reopening reads it.
+    #[test]
+    fn a_closing_reads_what_was_going_as_interrupted() {
+        let agent = AgentId::root(SessionId::from_bytes([5; 16]));
+        let mut snapshot = ObservationSnapshot {
+            phase: SessionPhase::Running,
+            last_activity: Some(40),
+            ..ObservationSnapshot::default()
+        };
+        let id = JobId::new(1).unwrap();
+        let job = JobEnvelope {
+            id,
+            agent,
+            spec: Arc::new(crate::job::tests::spec("exec")),
+            invocation: Default::default(),
+            timing: crate::job::RunTiming::Since(10),
+            state: JobState::Running,
+            images: Vec::new(),
+            outcome: None,
+            diagnostic: None,
+            resumable: false,
+            moved: None,
+        };
+        snapshot.jobs.insert(id, job);
+        let applied = snapshot.apply(snapshot.closing());
+        assert_eq!(applied.stopped.jobs, [id]);
+        let job = &snapshot.jobs[&id];
+        let ended = (job.state, job.timing);
+        let took = crate::job::RunTiming::Took {
+            since: 10,
+            until: 40,
+        };
+        assert_eq!(ended, (JobState::Interrupted, took));
+    }
+
     /// A growth folds into the copy it was cut from; one cut from a copy holding other
     /// text, or with a piece that does not start where the copy ends, is refused as a
     /// stream out of step, which the viewer observes again for.
@@ -915,6 +1129,7 @@ mod tests {
             block: BlockRef::single(id),
             kind: ItemKind::Text,
             text: text.into(),
+            began: 0,
         };
         let held = || {
             let mut client = ObservationSnapshot::default();

@@ -54,7 +54,7 @@ impl Output {
     pub(super) fn spill_file(
         &self,
         part: impl std::fmt::Display,
-    ) -> Result<(std::fs::File, skyhook_worker::op::TargetPath), SpillError> {
+    ) -> Result<(std::fs::File, skyhook_base::path::TargetPath), SpillError> {
         let stem = format!("job{}-part{part}", self.job);
         let name = skyhook_worker::fs::spill::SpillName::unique(&self.session, &stem);
         skyhook_worker::fs::spill::create(self.spill.root.as_deref(), &name)
@@ -74,8 +74,6 @@ impl Product {
 pub(crate) struct Saved {
     pub(super) reads: crate::session::Reads,
     pub(super) product: Option<Product>,
-    /// Pointers the product references.
-    pub(super) fields: BTreeSet<FieldPointer>,
     pub(super) captures: BTreeMap<FieldPointer, CaptureRow>,
     /// Fields with a declared presentation, as saved with the result.
     pub(crate) presented: Presented,
@@ -91,7 +89,7 @@ pub(crate) struct Saved {
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 pub(super) enum Unreadable {
     #[error("{}", .0.as_str().replace('_', " "))]
-    Os(skyhook_worker::op::IoKind),
+    Os(skyhook_base::failure::IoKind),
     #[error("not a regular file")]
     NotRegular,
     #[error("shorter than was saved")]
@@ -115,10 +113,11 @@ impl Unreadable {
 
 impl Saved {
     pub(crate) fn load(output: &Output) -> Result<Self, ToolError> {
-        output.changes.read(output.run());
         let rows = output.reads.saved(output.run()).map_err(database)?;
         let mut saved = Self::of(output.reads.clone(), rows);
-        saved.following = output.changes.following();
+        if saved.product.is_none() && !saved.captures.is_empty() {
+            saved.following = output.changes.following();
+        }
         Ok(saved)
     }
 
@@ -129,14 +128,12 @@ impl Saved {
             captures,
             presented,
         } = rows;
-        let (product, fields) = product.unzip();
         let unreadable = captures
             .iter()
             .filter_map(|capture| Some((capture.pointer.clone(), Unreadable::of(capture)?)));
         Self {
             reads,
             product,
-            fields: fields.unwrap_or_default(),
             presented,
             following: Default::default(),
             unreadable: unreadable.collect(),
@@ -184,13 +181,17 @@ impl Saved {
         }
     }
 
-    /// The capture of a referenced field, which the document stores as a placeholder.
+    /// The captures the product references, in pointer order. Its finish publishes
+    /// any staged captures in the same transaction as their references.
+    pub(super) fn fields(&self) -> impl Iterator<Item = &CaptureRow> {
+        self.captures.values().filter(|capture| capture.referenced)
+    }
+
+    /// A referenced capture has a placeholder in the product.
     pub(super) fn referenced(&self, field: &FieldPointer) -> Option<&CaptureRow> {
-        (self
-            .fields
-            .contains(field)
-            .then(|| self.captures.get(field)))
-        .flatten()
+        self.captures
+            .get(field)
+            .filter(|capture| capture.referenced)
     }
 
     /// All the bytes of a referenced field's `capture`. A detected sequence reads as
@@ -218,7 +219,7 @@ pub(super) struct Stored<'a> {
     /// the document.
     pub(super) presented: Presented,
     /// Registered captures that hold the first bytes of a file on the job's target.
-    pub(super) files: Vec<(i64, skyhook_tools::output::CaptureFile)>,
+    pub(super) files: Vec<(i64, skyhook_worker::op::SpilledStream)>,
 }
 
 /// Prepare a compact product, so loading it never parses a large value. Captures
@@ -230,11 +231,13 @@ pub(super) struct Stored<'a> {
 pub(super) fn prepare_document(
     output: &Output,
     registered: &BTreeMap<FieldPointer, CaptureRow>,
-    (result, captures_complete): (Option<Value>, bool),
+    Product {
+        mut result,
+        captures_complete,
+        inspection,
+    }: Product,
     stored: Stored<'_>,
 ) -> std::io::Result<OutputRows> {
-    let has_result = result.is_some();
-    let mut document = json!({"result": result});
     let mut offload = Offload {
         output,
         registered,
@@ -242,7 +245,10 @@ pub(super) fn prepare_document(
         fields: Vec::new(),
         staged: Vec::new(),
     };
-    let visited = offload.visit(&FieldPointer::root(), &mut document);
+    let visited = result
+        .as_mut()
+        .map(|value| offload.visit(&FieldPointer::result(), value))
+        .transpose();
     let Offload { fields, staged, .. } = offload;
     if let Err(error) = visited {
         // Nothing keeps what was staged for a product that is not saved.
@@ -253,13 +259,12 @@ pub(super) fn prepare_document(
         }
         return Err(error);
     }
-    let result = has_result
-        .then(|| serde_json::to_string(&document["result"]))
-        .transpose()?;
+    let result = result.as_ref().map(serde_json::to_string).transpose()?;
     Ok(OutputRows {
         run: output.run(),
         result,
         captures_complete,
+        inspection,
         fields,
         staged,
         files: stored.files,
@@ -357,8 +362,7 @@ impl Offload<'_> {
                 _ => false,
             }
         }
-        !field.is_root()
-            && serialized_bytes(value, OFFLOAD_BYTES).is_err()
+        serialized_bytes(value, OFFLOAD_BYTES).is_err()
             && !(self.registered.keys())
                 .chain(self.stored.candidates)
                 .chain(self.stored.presented.complete())
@@ -415,7 +419,7 @@ fn clear(value: &mut Value) {
 }
 
 /// Count JSON bytes without retaining them, stopping on the first write over `limit`.
-pub(super) fn serialized_bytes(
+pub(in crate::job) fn serialized_bytes(
     value: &impl serde::Serialize,
     limit: usize,
 ) -> serde_json::Result<usize> {
@@ -438,42 +442,64 @@ pub(super) fn serialized_bytes(
 }
 
 impl Saved {
-    /// The saved result with its stored fields installed; none until the run saved one.
-    pub(crate) fn result(&self) -> Result<Option<Value>, ToolError> {
-        let Some(product) = &self.product else {
+    /// Take the result, replacing only the placeholders the saved product references.
+    /// The placeholder distinguishes plain text from JSON, including detected sequences.
+    pub(crate) fn result(&mut self) -> Result<Option<Value>, ToolError> {
+        let Some(mut result) = self
+            .product
+            .as_mut()
+            .and_then(|product| product.result.take())
+        else {
             return Ok(None);
         };
-        let mut document = hydrate(self, product.document())?;
-        Ok(product.result.is_some().then(|| document["result"].take()))
+        for capture in self.fields() {
+            let field = &capture.pointer;
+            let Some(slot) = result_slot(&mut result, field) else {
+                continue;
+            };
+            if matches!(capture.bytes, crate::session::CaptureBytes::Target(_)) {
+                return Err(files::unavailable(field));
+            }
+            let mut source = self.whole(capture)?;
+            if let Value::String(text) = slot {
+                source.read_to_string(text)?;
+            } else {
+                // Parse each JSON capture on its own; no inline field needs encoding again.
+                let mut bytes = Vec::new();
+                source.read_to_end(&mut bytes)?;
+                *slot = serde_json::from_slice(&bytes)?;
+            }
+        }
+        Ok(Some(result))
     }
 
     /// The result's fields at or under `within` that the job's target holds in files,
     /// of which the session holds only the first bytes.
     pub(super) fn on_target(&self, within: &FieldPointer) -> Held {
-        let held = |field: &FieldPointer| match &self.captures.get(field)?.bytes {
-            crate::session::CaptureBytes::Target(file) => Some((field.clone(), file.clone())),
-            _ => None,
-        };
-        let fields = self.fields.iter();
-        let fields = fields.filter(|field| *field == within || within.contains(field));
-        fields.filter_map(held).collect()
+        self.fields()
+            .filter(|capture| &capture.pointer == within || within.contains(&capture.pointer))
+            .filter_map(|capture| match &capture.bytes {
+                crate::session::CaptureBytes::Target(file) => {
+                    Some((capture.pointer.clone(), file.clone()))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// This with each of `texts` as its field's value, as if the session held it:
     /// what a read of a field its job's target holds read there.
     pub(super) fn holding(mut self, texts: Vec<(FieldPointer, String)>) -> Self {
-        let root = FieldPointer::result();
-        for (field, text) in texts {
-            self.fields.remove(&field);
-            self.captures.remove(&field);
-            let result = self
-                .product
-                .as_mut()
-                .and_then(|product| product.result.as_mut());
-            let within = field.as_str().strip_prefix(root.as_str());
-            if let Some(slot) = (result.zip(within)).and_then(|(result, at)| result.pointer_mut(at))
-            {
-                *slot = text.into();
+        let result = self
+            .product
+            .as_mut()
+            .and_then(|product| product.result.as_mut());
+        if let Some(result) = result {
+            for (field, text) in texts {
+                self.captures.remove(&field);
+                if let Some(slot) = result_slot(result, &field) {
+                    *slot = text.into();
+                }
             }
         }
         self
@@ -484,85 +510,12 @@ impl Saved {
 /// that hold them whole.
 pub(super) type Held = Vec<(FieldPointer, crate::session::TargetFile)>;
 
-/// Install referenced fields into the document.
-pub(super) fn hydrate(saved: &Saved, value: Value) -> Result<Value, ToolError> {
-    let root = FieldPointer::root();
-    let mut text = stream::json_text(saved, &root, &value, stream::Reading::Whole)?;
-    // Parsing bytes in memory is several times faster than through a reader, and
-    // the document is held whole either way.
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut text, &mut bytes)?;
-    Ok(serde_json::from_slice(&bytes)?)
+fn result_slot<'a>(result: &'a mut Value, field: &FieldPointer) -> Option<&'a mut Value> {
+    result.pointer_mut(within_result(field)?)
 }
 
-/// Automatic presentation's projection of this output, which its delivery presents,
-/// and the bytes that emits, which notification batching budgets: the previewed
-/// result, its shape and its truncation records; none, and a page's bytes, when it
-/// cannot be previewed.
-pub(crate) fn presented(output: &Output) -> (Option<Option<Preview>>, usize) {
-    let cancellation = crate::job::CancellationToken::new();
-    let project = |saved: Saved| projection::project(&saved, &cancellation);
-    let Ok(projected) = Saved::load(output).and_then(project) else {
-        return (None, PAGE_BYTES);
-    };
-    let bytes = projected
-        .as_ref()
-        .map_or(preview::json_bytes(&Value::Null), |preview| {
-            let truncated = (!preview.truncated.is_empty()).then_some(&preview.truncated);
-            preview::json_bytes(&preview.value)
-                + preview.shape.as_ref().map_or(0, preview::json_bytes)
-                + truncated.map_or(0, preview::json_bytes)
-        });
-    (Some(projected), bytes)
-}
-
-#[cfg(test)]
-impl Output {
-    /// What the run saved, read on the writer's connection, as a test reads it
-    /// outside the pool's readers.
-    pub(crate) fn test_saved(&self) -> Saved {
-        let reads = crate::session::Reads::writer(self.db.clone());
-        let output = Self {
-            reads,
-            ..self.clone()
-        };
-        Saved::load(&output).unwrap()
-    }
-
-    /// Register `field` holding `bytes`, as an unfinished producer leaves it,
-    /// replacing any capture already there.
-    pub(crate) fn test_capture(&self, field: &str, kind: CaptureKind, bytes: &[u8]) {
-        let field: FieldPointer = field.parse().unwrap();
-        if let Some(existing) = self.test_saved().captures.get(&field) {
-            self.db.delete_capture(existing.id).unwrap();
-        }
-        let mut capture = super::StoredCapture::reserve(self, &field, kind).unwrap();
-        capture.append(bytes).unwrap();
-    }
-
-    pub(crate) fn test_bytes(&self, field: &str) -> Option<Vec<u8>> {
-        let mut source = self.test_saved().held(&field.parse().unwrap())?;
-        let mut bytes = Vec::new();
-        source.read_to_end(&mut bytes).unwrap();
-        Some(bytes)
-    }
-
-    /// The compact saved product as `{"result": ...}`, if the job has finished.
-    pub(crate) fn test_document(&self) -> Option<Value> {
-        (self.test_saved().product).map(|product| product.document())
-    }
-
-    pub(crate) fn test_captures_complete(&self) -> Option<bool> {
-        (self.test_saved().product).map(|product| product.captures_complete)
-    }
-
-    pub(crate) fn test_fields(&self) -> Vec<FieldPointer> {
-        self.test_saved().fields.into_iter().collect()
-    }
-
-    pub(crate) fn test_delete_capture(&self, capture: &CompletedCapture) {
-        self.db.delete_capture(capture.capture_id()).unwrap();
-    }
+pub(super) fn within_result(field: &FieldPointer) -> Option<&str> {
+    field.as_str().strip_prefix("/result")
 }
 
 #[cfg(test)]
@@ -572,10 +525,66 @@ mod tests {
     use crate::tool::ToolOutput;
     use skyhook_tools::output::json::Detection;
 
-    /// The result `output`'s saved document holds.
-    fn value(output: &Output) -> Value {
-        let saved = output.test_saved();
-        hydrate(&saved, saved.product.as_ref().unwrap().document()).unwrap()["result"].take()
+    impl JobManager {
+        /// [`output`](Self::output), read on the writer's connection, as a test reads
+        /// it outside the pool's readers.
+        pub(in crate::job) async fn test_output(&self, id: JobId) -> Output {
+            let output = self.output(id).await;
+            let reads = crate::session::Reads::writer(output.db.clone());
+            Output { reads, ..output }
+        }
+    }
+
+    impl Output {
+        /// What the run saved, read on the writer's connection, as a test reads it
+        /// outside the pool's readers.
+        pub(crate) fn test_saved(&self) -> Saved {
+            let reads = crate::session::Reads::writer(self.db.clone());
+            let output = Self {
+                reads,
+                ..self.clone()
+            };
+            Saved::load(&output).unwrap()
+        }
+
+        /// Register `field` holding `bytes`, as an unfinished producer leaves it,
+        /// replacing any capture already there.
+        pub(crate) fn test_capture(&self, field: &str, kind: CaptureKind, bytes: &[u8]) {
+            let field: FieldPointer = field.parse().unwrap();
+            if let Some(existing) = self.test_saved().captures.get(&field) {
+                self.db.delete_capture(existing.id).unwrap();
+            }
+            let mut capture =
+                crate::job::output::tests::StoredCapture::reserve(self, &field, kind).unwrap();
+            capture.append(bytes).unwrap();
+        }
+
+        pub(crate) fn test_bytes(&self, field: &str) -> Option<Vec<u8>> {
+            let mut source = self.test_saved().held(&field.parse().unwrap())?;
+            let mut bytes = Vec::new();
+            source.read_to_end(&mut bytes).unwrap();
+            Some(bytes)
+        }
+
+        /// The compact saved product as `{"result": ...}`, if the job has finished.
+        pub(crate) fn test_document(&self) -> Option<Value> {
+            (self.test_saved().product).map(|product| product.document())
+        }
+
+        pub(crate) fn test_captures_complete(&self) -> Option<bool> {
+            (self.test_saved().product).map(|product| product.captures_complete)
+        }
+
+        pub(crate) fn test_fields(&self) -> Vec<FieldPointer> {
+            self.test_saved()
+                .fields()
+                .map(|capture| capture.pointer.clone())
+                .collect()
+        }
+
+        pub(crate) fn test_delete_capture(&self, capture: &CompletedCapture) {
+            self.db.delete_capture(capture.capture).unwrap();
+        }
     }
 
     /// Parts of a result past the saved-field limit are kept in files, text and JSON
@@ -594,8 +603,8 @@ mod tests {
         let result = json!({"log": log, "rows": rows, "trace": log, "note": "kept inline"});
         let completed = JobOutcome::Completed(ToolOutput::new(result.clone()).into());
         let id = fixture_with(manager, agent, None, Some(completed)).await;
-        let output = manager.output(id).await;
-        let saved = Saved::load(&output).unwrap();
+        let output = manager.test_output(id).await;
+        let mut saved = Saved::load(&output).unwrap();
         let spills = runtime.root.path().to_str().unwrap();
         let capabilities = CapabilitySet::default();
         let inspect = async || {
@@ -603,6 +612,7 @@ mod tests {
                 OutputArgs::new(id),
                 Default::default(),
                 &capabilities,
+                None,
             );
             inspected.await.unwrap()
         };
@@ -617,7 +627,11 @@ mod tests {
             assert!(file.path.as_str().starts_with(spills) && file.place == host);
         }
         for capture in saved.captures.values() {
-            let stored = output.reads.capture_window(capture.id, 0, 1).unwrap().1;
+            let stored = output
+                .reads
+                .capture_window(capture.id, 0, 1, None)
+                .unwrap()
+                .1;
             assert!(matches!(stored, crate::session::Stored::File(_)));
         }
         assert_eq!(saved.result().unwrap(), Some(result));
@@ -648,8 +662,6 @@ mod tests {
         let whole = whole.await.unwrap();
         let shown = json!({"log": "", "rows": [], "trace": "", "note": "kept inline"});
         assert_eq!(whole["result"], shown);
-        let emitted = serde_json::to_vec(&shown).unwrap().len();
-        assert_eq!(presented(&output).1, emitted);
         let lost = json!([{"field": "/result/log", "complete": false},
             {"field": "/result/rows", "complete": false},
             {"field": "/result/trace", "complete": false}]);
@@ -682,13 +694,13 @@ mod tests {
         let log: String = (0..2000).map(|line| format!("line {line}\n")).collect();
         let completed = JobOutcome::Completed(ToolOutput::new(json!({"log": log})).into());
         let id = fixture_with(&runtime.jobs, &runtime.agent, None, Some(completed)).await;
-        let saved = runtime.jobs.output(id).await.test_saved();
+        let mut saved = runtime.jobs.test_output(id).await.test_saved();
         let capture = saved.captures.values().next().unwrap();
         let crate::session::CaptureBytes::Spilled { path, .. } = &capture.bytes else {
             panic!("the log is kept in a file: {:?}", capture.bytes)
         };
         std::fs::remove_file(path).unwrap();
-        let read = super::projection::project(&saved, &Default::default());
+        let read = super::projection::project(&mut saved, &Default::default());
         let failed = saved.failed(read.map(drop).unwrap_err());
         let gone = "saved output for /result/log is no longer available";
         assert!(failed.to_string().ends_with(gone), "{failed}");
@@ -764,14 +776,18 @@ mod tests {
             ("42\n", false, None, json!("42\n")),
         ] {
             let id = fixture_with(&manager, &agent, Some(schema.clone()), None).await;
-            let output = manager.output(id).await;
+            let output = manager.test_output(id).await;
             // Candidate text is classified whether it streamed or returned inline;
             // other strings are never parsed.
             let mut result = json!({"note":"{\"x\":1}"});
             let mut receipts = Vec::new();
             if captured {
-                let mut capture =
-                    super::StoredCapture::reserve(&output, &stdout, CaptureKind::Text).unwrap();
+                let mut capture = crate::job::output::tests::StoredCapture::reserve(
+                    &output,
+                    &stdout,
+                    CaptureKind::Text,
+                )
+                .unwrap();
                 capture.append(text.as_bytes()).unwrap();
                 receipts.push(capture.finish().unwrap());
             } else {
@@ -779,7 +795,7 @@ mod tests {
             }
             let completed = ToolOutput::new(result).with_captures(receipts);
             manager.test_complete(id, completed).await;
-            let saved = Saved::load(&output).unwrap();
+            let mut saved = Saved::load(&output).unwrap();
             let classified = saved
                 .captures
                 .get(&stdout)
@@ -799,7 +815,7 @@ mod tests {
                     .contains_key(&FieldPointer::result().property("note"))
             );
             assert_eq!(
-                value(&output),
+                saved.result().unwrap().unwrap(),
                 json!({"note":"{\"x\":1}", "stdout": expected})
             );
             if detection == Some(Detection::Sequence) {
@@ -830,7 +846,7 @@ mod tests {
         }
         let outcome = crate::job::JobOutcome::Completed(output.into());
         let id = fixture_with(&manager, &agent, Some(schema.clone()), Some(outcome)).await;
-        let saved = Saved::load(&manager.output(id).await).unwrap();
+        let saved = Saved::load(&manager.test_output(id).await).unwrap();
         (root, manager, saved)
     }
 
@@ -844,9 +860,9 @@ mod tests {
         }});
         let result = json!({"stdout": "{\"a\":1}", "stderr": "[]"});
         for (finished, stdout) in [(true, json!({"a":1})), (false, json!("{\"a\":1}"))] {
-            let (_root, _manager, saved) = saved(&schema, result.clone(), finished).await;
+            let (_root, _manager, mut saved) = saved(&schema, result.clone(), finished).await;
             let cancellation = crate::job::CancellationToken::new();
-            let projected = super::projection::project(&saved, &cancellation);
+            let projected = super::projection::project(&mut saved, &cancellation);
             let projected = projected.unwrap().unwrap().value;
             assert_eq!(projected, json!({"stdout": stdout, "stderr": "[]"}));
         }
@@ -860,51 +876,20 @@ mod tests {
         let assets: Vec<_> = (0..400).map(|index| format!("asset-{index}")).collect();
         let instructions = "step\n".repeat(150);
         let details = json!({"instructions": instructions, "assets": assets});
-        let (_root, _manager, saved) = saved(&schema, json!({"details": details}), true).await;
+        let (_root, _manager, mut saved) = saved(&schema, json!({"details": details}), true).await;
         let details = FieldPointer::result().property("details");
-        assert!(!saved.fields.contains(&details));
+        assert!(saved.referenced(&details).is_none());
         let cancellation = crate::job::CancellationToken::new();
-        let projected = super::projection::project(&saved, &cancellation);
+        let projected = super::projection::project(&mut saved, &cancellation);
         let projected = projected.unwrap().unwrap().value;
         assert_eq!(projected["details"]["instructions"], instructions);
-    }
-
-    /// Notification sizing is exactly what automatic presentation emits: the
-    /// previewed result, its shape and its records, escapes included.
-    #[tokio::test]
-    async fn presentation_size_is_what_automatic_presentation_emits() {
-        let (_root, manager, agent) = runtime().await;
-        let text = "\u{1}".repeat(3 * CONTENT_BYTES);
-        let items: Vec<_> = (0..2000).map(|id| json!({"id": id})).collect();
-        let complete = json!({"properties":{"text":{"x-skyhook-preview":"complete"}}});
-        for schema in [json!(true), complete] {
-            let result = ToolOutput::new(json!({"text": text, "items": items}));
-            let outcome = crate::job::JobOutcome::Completed(result.into());
-            let id = fixture_with(&manager, &agent, Some(schema), Some(outcome)).await;
-            let args = OutputArgs::new(id);
-            let view = (manager.inspect_output(args, Default::default(), &Default::default()))
-                .await
-                .unwrap();
-            let presentation = &view["presentation"];
-            let emitted: usize = [
-                &view["result"],
-                &presentation["shape"],
-                &presentation["truncated"],
-            ]
-            .into_iter()
-            .filter(|value| !value.is_null())
-            .map(|value| serde_json::to_vec(value).unwrap().len())
-            .sum();
-            assert!(presentation["shape"].is_object());
-            assert_eq!(presented(&manager.output(id).await).1, emitted);
-        }
     }
 
     #[tokio::test]
     async fn large_containers_are_stored_whole_unless_something_inside_is_stored_alone() {
         let (_root, manager, agent) = runtime().await;
         let id = fixture_with(&manager, &agent, None, None).await;
-        let output = manager.output(id).await;
+        let output = manager.test_output(id).await;
         let items: Vec<_> = (0..400).map(|id| json!({"id":id,"name":"pod"})).collect();
         let result = json!({
             "items": items,
@@ -915,9 +900,12 @@ mod tests {
         manager
             .test_complete(id, ToolOutput::new(result.clone()))
             .await;
-        let saved = Saved::load(&output).unwrap();
-        let fields: Vec<_> = saved.fields.iter().map(FieldPointer::as_str).collect();
+        let mut saved = Saved::load(&output).unwrap();
+        let fields: Vec<_> = saved
+            .fields()
+            .map(|capture| capture.pointer.as_str())
+            .collect();
         assert_eq!(fields, ["/result/details/log", "/result/items"]);
-        assert_eq!(value(&output), result);
+        assert_eq!(saved.result().unwrap(), Some(result));
     }
 }

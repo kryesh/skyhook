@@ -1,23 +1,14 @@
 //! The prompts a viewer queues for its session's root agent, and takes back.
-use crate::agent::QueuedPrompt;
 use crate::display::local::Viewer;
-use skyhook_display::{Enqueue, Enqueued, Queued, Withdraw};
+use skyhook_display::{EditRow, Enqueue, Enqueued, FinishEdit, Queued, Withdraw};
 use skyhook_display::{Perform, Refusal};
 
+/// Each prompt admitted for what it names before anything of the session runs or is
+/// journaled for them, then all queued: from here the root may take them.
 impl Perform<Viewer> for Enqueue {
     async fn perform(self, on: &Viewer) -> Result<Enqueued, Refusal> {
         let session = on.session();
-        let mut prompts = Vec::with_capacity(self.prompts.len());
-        for queued in self.prompts {
-            let options = session.selection(queued.model.as_ref(), queued.mode.as_ref())?;
-            let (text, attachments) = (queued.text, queued.attachments);
-            prompts.push(QueuedPrompt {
-                text,
-                attachments,
-                options,
-            });
-        }
-        let rows = session.enqueue_prompts(prompts, self.seen).await?;
+        let rows = session.enqueue(self.prompts, self.seen).await?;
         let revision = session.store().revision();
         Ok(Enqueued { rows, revision })
     }
@@ -26,12 +17,21 @@ impl Perform<Viewer> for Enqueue {
 impl Perform<Viewer> for Withdraw {
     async fn perform(self, on: &Viewer) -> Result<Option<Queued>, Refusal> {
         let withdrawn = on.session().withdraw(self.row).await;
-        Ok(withdrawn.map(|input| Queued {
-            text: input.text(),
-            model: input.model(),
-            mode: input.mode(),
-            attachments: input.attachments,
-        }))
+        Ok(withdrawn.map(Queued::from))
+    }
+}
+
+impl Perform<Viewer> for EditRow {
+    async fn perform(self, on: &Viewer) -> Result<Queued, Refusal> {
+        on.session().edit_row(self.row, on.editor()).await
+    }
+}
+
+impl Perform<Viewer> for FinishEdit {
+    async fn perform(self, on: &Viewer) -> Result<(), Refusal> {
+        on.session()
+            .finish_edit(self.row, on.editor(), self.replacement)
+            .await
     }
 }
 
@@ -53,7 +53,7 @@ pub(in crate::display) mod tests {
         Queued {
             text: text.to_owned(),
             attachments: Vec::new(),
-            model: None,
+            choice: None,
             mode: None,
         }
     }
@@ -115,11 +115,45 @@ pub(in crate::display) mod tests {
         let opening = skyhook_display::Opening::resume(session, Attended);
         let second = bounded(sessions.open(opening)).await.unwrap();
         held(&first).await;
-        drop(first);
         let [row] = &rows(&second)[..] else {
             panic!("one row is held")
         };
-        assert_eq!((row.text.as_str(), row.attachments), ("look", 1));
+        let id = row.id;
+        let edit = || EditRow { row: id };
+        let cancel = || FinishEdit {
+            row: id,
+            replacement: None,
+        };
+        let mut original = bounded(first.call(edit())).await.unwrap();
+        assert_eq!(
+            rows(&second)[0].state,
+            skyhook_display::session::QueueState::Editing
+        );
+        assert!(matches!(
+            bounded(second.call(edit())).await,
+            Err(Refusal::RowEditing)
+        ));
+        assert!(
+            bounded(second.call(Withdraw { row: id }))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(bounded(second.call(cancel())).await, Err(Refusal::NoEdit));
+        original.mode = Some("gone".parse().unwrap());
+        let save = FinishEdit {
+            row: id,
+            replacement: Some(original),
+        };
+        assert!(matches!(
+            bounded(first.call(save)).await,
+            Err(Refusal::UnknownMode(_))
+        ));
+        bounded(first.clone().call(cancel())).await.unwrap();
+        let again = bounded(first.call(edit())).await.unwrap();
+        assert_eq!((again.text.as_str(), again.attachments.len()), ("look", 1));
+        drop(first);
+        // Departure releases the edit in order with the next viewer's call.
         let withdrawn = bounded(second.call(Withdraw { row: row.id }))
             .await
             .unwrap();
@@ -132,22 +166,69 @@ pub(in crate::display) mod tests {
         second.session().shutdown().await.unwrap();
     }
 
-    /// A batch with a prompt on a model the session does not have is refused whole,
-    /// as a front end tells apart, and queues none of its prompts.
+    /// A message leaves questions and approvals open, whether accepted or refused.
     #[tokio::test]
-    async fn a_batch_naming_an_unknown_model_queues_none_of_its_prompts() {
+    async fn queueing_a_message_leaves_every_prompt_answerable() {
+        use crate::display::ops::prompts::tests::{asked, command, unasked};
+        use skyhook_display::Answer;
+        use skyhook_display::agent::QuestionAnswer;
+        use skyhook_display::interaction::{Dismissed, PromptAnswer};
         let root = tempfile::tempdir().unwrap();
         let viewer = new(&sessions(root.path())).await;
+        let mut shown = viewer.observe().await.unwrap().updates;
+        let ask = || {
+            let session = viewer.session().clone();
+            let script = "return await tool.ask({header:'name',prompt:'Which name?'});";
+            tokio::spawn(async move { session.run_script(script).await.unwrap().value })
+        };
+        let waiting = ask();
+        let (first, _) = asked(&mut shown).await;
         let absent: ModelRef = "test/absent".parse().unwrap();
         let unknown = Queued {
-            model: Some(absent.clone()),
+            choice: Some(absent.clone().into()),
             ..queued("second")
         };
-        let prompts = vec![queued("first"), unknown];
-        let seen = Seen::At(0);
-        let refused = bounded(viewer.call(Enqueue { prompts, seen })).await;
+        let batch = |prompts| Enqueue {
+            prompts,
+            seen: Seen::At(0),
+        };
+        let refused = bounded(viewer.call(batch(vec![queued("first"), unknown]))).await;
         assert_eq!(refused.unwrap_err(), Refusal::UnknownModel(absent));
         assert!(rows(&viewer).is_empty());
+        bounded(viewer.call(batch(vec![]))).await.unwrap();
+        let pending = || viewer.session().store().observe().snapshot.views.prompts;
+        assert!(pending().contains_key(&first));
+
+        let ran = command(&viewer);
+        let (approval, _) = asked(&mut shown).await;
+        let later = ask();
+        let (second, _) = asked(&mut shown).await;
+        let send = batch(vec![queued("new prompt")]);
+        bounded(viewer.call(send)).await.unwrap();
+        let prompts = pending();
+        for prompt in [first, approval, second] {
+            assert!(prompts.contains_key(&prompt));
+        }
+
+        let reply = [("name".parse().unwrap(), QuestionAnswer::Text("Ada".into()))];
+        let answer = Answer {
+            prompt: first,
+            answer: PromptAnswer::Questions(reply.into()),
+        };
+        bounded(viewer.call(answer)).await.unwrap();
+        unasked(&mut shown, first).await;
+        let result = bounded(waiting).await.unwrap();
+        assert_eq!(result["value"]["result"], "Ada");
+        let dismiss = |prompt| Answer {
+            prompt,
+            answer: PromptAnswer::Dismiss(Dismissed::Dropped),
+        };
+        assert_eq!(viewer.call(dismiss(first)).await, Err(Refusal::Answered));
+        for prompt in [approval, second] {
+            bounded(viewer.call(dismiss(prompt))).await.unwrap();
+        }
+        bounded(ran).await.unwrap();
+        bounded(later).await.unwrap();
         viewer.session().shutdown().await.unwrap();
     }
 }

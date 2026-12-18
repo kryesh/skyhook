@@ -344,7 +344,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::store::tests::{component, fixture, in_function, location, text};
+    use crate::store::tests::{component, fixture, in_function, location, text, upserted};
 
     /// A location lies in the unit its kind names with every other location there: a code
     /// region's file and function, a binary range's image and symbol, an interface site's
@@ -448,7 +448,7 @@ mod tests {
                     location: location.clone(),
                     cwe: None,
                 };
-                let id = FlawId::of(
+                let id: FlawId = upserted(
                     store
                         .upsert(&actor, &Upsert::Create(NewNode::Flaw(new)))
                         .unwrap(),

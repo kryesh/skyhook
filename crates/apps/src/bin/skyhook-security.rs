@@ -4,7 +4,7 @@ use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
 use skyhook::product::Product;
-use skyhook_apps::args::{self, Invocation, ProductArgs, named};
+use skyhook_apps::args::{self, Invocation, Invoked, ProductArgs, named};
 use skyhook_apps::config::{Absent, ConfigFile};
 use skyhook_apps::pages::{self, Shown};
 use skyhook_apps::tether::{self, Mode};
@@ -38,9 +38,16 @@ const LOOK: Look = Look {
 
 fn main() {
     let profile = Security.profile();
-    let invocation = args::parse::<Args, Command, _>(&Security, ABOUT);
+    let Invoked { invocation, attach } = args::parse::<Args, Command, _>(&Security, ABOUT);
     let name = profile.name();
-    let mode = exit_on(name, Mode::of(invocation.config()));
+    let workspace = match &invocation {
+        Invocation::Product(Command::Runs { workspace, .. }) => Some(workspace.as_path()),
+        invocation => invocation.workspace(),
+    };
+    let workspace = workspace.unwrap_or(Path::new("."));
+    let (config, attach) = (invocation.config(), attach.as_deref());
+    let mode = Mode::of(config, workspace, attach, &profile.capabilities);
+    let mode = exit_on(name, mode);
     // SAFETY: no threads or runtime have been started.
     let runtime = unsafe { skyhook_apps::start(&profile, &mode) };
     runtime.block_on(async {
@@ -74,7 +81,7 @@ fn main() {
                 let (announce, warn) = (&mut io::stdout(), &mut io::stderr());
                 exit_on(
                     name,
-                    batch::run(&Security, job, STATE, &mode, announce, warn).await,
+                    batch::run(&Security, job, &mode, announce, warn).await,
                 )
             }
             // The Research tab and the scope form come with `Security`'s sessions: its

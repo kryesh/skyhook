@@ -29,8 +29,8 @@ Use `wait({timeout?: seconds})` (or `await tool.wait(...)` in scripts) to yield 
 event or a timeout, then inspect the relevant jobs. The returned view's `.result` is
 `{reason, waited_s}`: `reason` is `"event"`, `"timeout"` or `"cancelled"`, and `waited_s` counts the
 whole seconds waited. A cancelled wait is a failed view that still carries this result. A supplied
-timeout is a whole number of seconds from 1 through 1800 (30 minutes); an omitted or null `timeout`
-waits the full 1800, so an agent waiting on work that never reports regains control.
+timeout takes positive whole seconds within the host clock's range. Omitting it or passing
+`null` gives a 30-minute wait (1,800 seconds), not a limit on explicit timeouts.
 An event does not guarantee a particular job has completed; inspect its current status. See
 [waiting for background work](../scripting/jobs-and-agents.md#waiting-for-background-work) for when
 a wait resolves.
@@ -42,34 +42,39 @@ See the [JavaScript response contract](javascript.md#responseunwrap-and-native-r
 
 ## Reading and replacing text
 
-`read({path})` reads a regular file or lists a directory. A file is text when it is valid UTF-8 without NUL bytes;
-any other file is attached if it decodes as a supported image (PNG, JPEG, GIF or WebP) and
-rejected otherwise. A text file of at most 4 MiB is captured as it is read. A larger one is
-not copied: the result shows its first lines, and each later read of its content reads the file
-as it is then ([spill files](job-output.md#spill-files)).
-`replace({path, old, new, count?})` edits files of at most 64 MiB, both before and after the
-replacement; `old` and `new` together are at most 4 MiB, as is `write` content. In a file whose
-every line break is CRLF, each line break in `old` and `new`, `\n` or `\r\n`, stands for `\r\n`, so
-the file keeps its endings. Files with LF or mixed endings are matched and edited exactly as given,
-and `write` always stores its content exactly.
+`read({path, target?})` reads a regular file or lists a directory. A file is text when it is
+valid UTF-8 without NUL bytes. Other files are attached if they decode as a supported image
+(PNG, JPEG, GIF or WebP) and rejected otherwise. Text is captured as it is read. Past 4 MiB,
+the target keeps the snapshot in a [spill file](job-output.md#spill-files). Later pages
+show the captured text even if the source changes or is deleted.
+
+`replace({path, old, new, count?, target?})` edits files of at most 64 MiB, both before and after the
+replacement; `old` and `new` together are at most 4 MiB, as is `write` content. Both operands
+are literal, including line endings. For instance, `old: "a\nb"` does not match `"a\r\nb"`.
+To convert a file with exactly two CRLF endings to LF, use
+`replace({path, old: "\r\n", new: "\n", count: 2})`. `write` also stores its content exactly.
+
+`replace` requires exactly `count` matches (default `1`), even when `old` and `new` are
+identical. If no bytes change, as with `count: 0` when `old` is absent, the file and its
+hard links stay intact. An edit that changes bytes atomically replaces the named file;
+other hard links still point to the original.
 
 ## Creating files with `write`
 
-`write({path, content})` atomically creates or replaces a UTF-8 file, creating missing parent
+`write({path, content, target?})` atomically creates or replaces a UTF-8 file, creating missing parent
 directories first, for example `write({path: "reports/run/summary.md", content: "..."})`. As in the
 operating system, `..` cannot follow a directory that does not exist yet, so `missing/../file` fails.
 
-`write({path, source: {path, target?}})` copies another file's bytes exactly, including binary
-files of any size. Supply exactly one of `content` or `source`. The destination is always in the
-caller's target and workspace. The source is read on its own target: the caller's when `target`
-is omitted, or the named one, which requires the `targets` capability and follows the same
-workspace rules as any target selection. One approval covers reading the source, connecting to
-its target, and writing the destination, except that a remote source path outside that target's
-authorization root is approved separately when its target requests it. A copy between machines
-passes through the session host, and the destination is replaced only once the whole copy has
-arrived.
-For example, an agent on a remote target can copy a file from the root with
-`write({path: "tool.bin", source: {path: "/srv/tools/tool.bin", target: "root"}})`.
+With `read`, `write({path, source: {path, target?}, target?})` copies another file's bytes
+exactly, including binary files of any size. Supply exactly one of `content` or `source`.
+With `targets`, `target` selects the destination and `source.target` selects the source. Each
+defaults to the caller's own [target and workspace](../guide/execution-targets.md#using-targets).
+For example, `write({path: "tool.bin", source: {path: "out/tool.bin"}, target: "build"})`
+copies from the caller's workspace to the workspace on `build`.
+
+Skyhook requests approval for any required routes before connecting, then for reading the
+source and writing the destination together. A copy between machines passes through the
+session host, and the destination is replaced only once the whole copy has arrived.
 
 ## Further contracts
 

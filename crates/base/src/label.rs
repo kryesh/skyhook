@@ -1,6 +1,7 @@
 //! Labels: display text that something outside a program wrote, such as what a peer
 //! calls itself or what an OIDC provider calls an account's holder, kept to one short
-//! line that a log line or a listing shows as it is.
+//! line that a log line or a listing shows as it is; and any such text, of any length,
+//! with its controls escaped.
 
 use unicode_general_category::{GeneralCategory, get_general_category};
 
@@ -40,4 +41,18 @@ pub fn is_label(text: &str, most: usize) -> bool {
         && text.chars().count() <= most
         && text.chars().all(printable)
         && text.trim() == text
+}
+
+/// Show control characters as escapes, so untrusted names and messages can
+/// neither drive a terminal nor fake line structure.
+pub fn escape_controls(value: impl std::fmt::Display) -> String {
+    let mut output = String::new();
+    for character in value.to_string().chars() {
+        if character.is_control() {
+            output.extend(character.escape_default());
+        } else {
+            output.push(character);
+        }
+    }
+    output
 }

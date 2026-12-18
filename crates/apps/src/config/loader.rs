@@ -9,10 +9,10 @@ use skyhook::config::{
     Refused,
     layer::{Merged, Written},
 };
-use skyhook_base::decode::{Decode, Diagnostics, Fields, Layer, Reach, Value, named_keys};
-use skyhook_config::file::{self, Problem};
-use skyhook_config::paths::user_config_directories;
-use skyhook_tools::diagnostic::escape_controls;
+use skyhook_base::decode::{Decode, Diagnostics, Fields, Layer, Node, Reach, Value, named_keys};
+use skyhook_base::label::escape_controls;
+use skyhook_config::file::{self, Unread};
+use skyhook_config::paths::user_files;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ConfigFile {
@@ -33,10 +33,6 @@ pub enum Absent {
 
 #[derive(Debug, thiserror::Error)]
 enum LayerError {
-    #[error("file not found")]
-    Missing,
-    #[error(transparent)]
-    Unread(Problem),
     #[error("the file contains no settings")]
     Blank,
     #[error("invalid configuration: configuration is empty")]
@@ -65,13 +61,8 @@ impl LayerError {
     }
 }
 
-/// The settings `path` writes, each placed where the file writes it.
-async fn read_layer(path: &Path) -> Result<Written, LayerError> {
-    let file =
-        std::path::absolute(path).map_err(|error| LayerError::Unread(Problem::Read(error)))?;
-    let read = skyhook_base::blocking(move || file::read(&file)).await;
-    let node = read.map_err(|unread| LayerError::Unread(unread.problem))?;
-    let node = node.ok_or(LayerError::Missing)?;
+/// A file's settings, each placed where the file writes it.
+fn written(node: Node) -> Result<Written, LayerError> {
     match node.value {
         Value::Map(entries) => Ok(Written {
             entries,
@@ -88,7 +79,7 @@ pub enum ResolutionStage {
     Explicit,
     Workspace,
     WorkspaceLayer,
-    NoUsableLayer,
+    User,
     Effective,
 }
 
@@ -98,8 +89,8 @@ impl ResolutionStage {
         match self {
             Self::Explicit => "could not load the selected configuration file".into(),
             Self::Workspace => "could not resolve the workspace".into(),
-            Self::WorkspaceLayer => format!("could not load the workspace {file_name}"),
-            Self::NoUsableLayer => format!("no usable {file_name}; every file found was refused"),
+            Self::WorkspaceLayer => file::workspace_unloaded(file_name),
+            Self::User => format!("could not load the user {file_name}"),
             Self::Effective if report.sources.is_empty() => {
                 format!("the default {file_name} is invalid")
             }
@@ -112,7 +103,7 @@ impl ResolutionStage {
     }
 }
 
-/// A rejected candidate or fatal layer error. Never includes YAML source excerpts.
+/// A fatal layer error. Never includes YAML source excerpts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigDiagnostic {
     pub path: PathBuf,
@@ -133,7 +124,7 @@ impl fmt::Display for ConfigDiagnostic {
     }
 }
 
-/// Selected layers in merge order, plus rejected candidate diagnostics.
+/// Selected layers in merge order and the diagnostics that stopped loading.
 #[derive(Clone, Debug, Default)]
 pub struct ConfigReport {
     pub sources: Vec<PathBuf>,
@@ -149,11 +140,11 @@ impl fmt::Display for ConfigReport {
     }
 }
 
-/// A typed configuration and the selected and rejected files that produced it.
+/// A typed configuration and the files that produced it.
 #[derive(Clone, Debug)]
 pub struct ResolvedConfig<T> {
     pub config: T,
-    pub report: ConfigReport,
+    pub sources: Vec<PathBuf>,
 }
 
 /// Failure to discover or admit a schema's layered configuration.
@@ -175,11 +166,25 @@ pub enum LayerResolutionError {
 }
 
 impl LayerResolutionError {
-    /// Sources selected before failure and rejected-candidate diagnostics.
+    /// Sources selected before failure and what stopped loading.
     pub fn report(&self) -> &ConfigReport {
         match self {
             Self::Resolution { report, .. } | Self::Missing { report, .. } => report,
         }
+    }
+}
+
+/// Launches already have a canonical workspace. Discovery on its own resolves a
+/// named workspace only when it needs the workspace layer.
+#[derive(Clone, Copy)]
+pub(crate) enum Workspace<'a> {
+    Named(&'a Path),
+    Resolved(&'a Path),
+}
+
+impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for Workspace<'a> {
+    fn from(path: &'a P) -> Self {
+        Self::Named(path.as_ref())
     }
 }
 
@@ -196,10 +201,9 @@ impl<C> Layered<C> {
     /// Resolve the schema as `T` using Skyhook's shared configuration discovery rules.
     ///
     /// An explicit file disables discovery, including workspace resolution. Otherwise
-    /// the first usable user file wins: `$XDG_CONFIG_HOME/skyhook/<name>`, then
-    /// `$HOME/.config/skyhook/<name>`. Missing or invalid candidates are reported,
+    /// the first user file present wins: `$XDG_CONFIG_HOME/skyhook/<name>`, then
+    /// `$HOME/.config/skyhook/<name>`. All errors are fatal,
     /// and the workspace's `.skyhook/<name>` overlays the selected user file.
-    /// Invalid workspace files are fatal; explicit files are always required.
     ///
     /// YAML must be a mapping, with string keys and no duplicates. The files merge only
     /// the values they write, never defaults; the result is then decoded and checked.
@@ -207,31 +211,42 @@ impl<C> Layered<C> {
     /// layers may be partial: they are decoded only as part of the effective document.
     /// Decoding and checking must not read credentials, run commands, or otherwise
     /// perform external work.
-    pub(crate) async fn resolve<T: Decode + Fields>(
+    pub(crate) async fn resolve<'a, T: Decode + Fields>(
         &self,
-        workspace: &Path,
+        workspace: impl Into<Workspace<'a>>,
         explicit: Option<&Path>,
     ) -> Result<ResolvedConfig<T>, LayerResolutionError>
     where
         C: Fn(&T, bool) -> Vec<Refused>,
     {
-        // Do not even inspect environment roots or workspace for explicit selection.
-        let candidates = if explicit.is_some() {
-            Vec::new()
-        } else {
-            user_config_directories()
-                .into_iter()
-                .map(|directory| directory.join(self.file.name))
-                .collect()
-        };
-        self.resolve_paths(workspace, explicit, candidates).await
+        let candidates = explicit
+            .is_none()
+            .then(|| user_files(self.file.name).collect());
+        self.resolve_paths(workspace, explicit, candidates.unwrap_or_default())
+            .await
     }
 
-    pub(super) async fn resolve_paths<T: Decode + Fields>(
+    pub(crate) async fn resolve_paths<'a, T: Decode + Fields>(
         &self,
-        workspace: &Path,
+        workspace: impl Into<Workspace<'a>>,
         explicit: Option<&Path>,
         candidates: Vec<PathBuf>,
+    ) -> Result<ResolvedConfig<T>, LayerResolutionError>
+    where
+        C: Fn(&T, bool) -> Vec<Refused>,
+    {
+        let selected = explicit.map(Path::to_owned);
+        let read =
+            skyhook_base::blocking(move || file::discover(selected.as_deref(), candidates)).await;
+        self.resolve_read(workspace, explicit.is_some(), read).await
+    }
+
+    /// Use the same document that decided whether the command line tethers.
+    pub(crate) async fn resolve_read<'a, T: Decode + Fields>(
+        &self,
+        workspace: impl Into<Workspace<'a>>,
+        explicit: bool,
+        read: Result<Option<(PathBuf, Node)>, Unread>,
     ) -> Result<ResolvedConfig<T>, LayerResolutionError>
     where
         C: Fn(&T, bool) -> Vec<Refused>,
@@ -239,91 +254,76 @@ impl<C> Layered<C> {
         let named = named_keys::<T>();
         let mut report = ConfigReport::default();
         let mut merged = Merged::default();
-        if let Some(path) = explicit {
-            let explicit = |report: &mut ConfigReport, error: LayerError| {
-                self.failure(report, ResolutionStage::Explicit, error.diagnostics(path))
-            };
-            let layer = read_layer(path)
-                .await
-                .map_err(|error| explicit(&mut report, error))?;
-            merged.overlay(layer, &named);
-            let config = self
-                .decode(&merged, true)
-                .map_err(|error| explicit(&mut report, error))?;
-            report.sources.push(path.to_path_buf());
-            return Ok(ResolvedConfig { config, report });
-        }
-
-        let mut seen = Vec::new();
-        for path in candidates {
-            // Relative/absolute identical candidates must not duplicate diagnostics.
-            let identity = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
-            if seen.contains(&identity) {
-                continue;
-            }
-            seen.push(identity);
-            let loaded = match read_layer(&path).await {
-                Ok(layer) => {
-                    let mut candidate = Merged::default();
-                    candidate.overlay(layer, &named);
-                    self.decode::<T>(&candidate, false)
-                        .map(|_| candidate)
-                        .map_err(|error| error.diagnostics(&path))
-                }
-                // An absent candidate is the ordinary case, not a diagnostic.
-                Err(LayerError::Missing) => continue,
-                Err(error) => Err(error.diagnostics(&path)),
-            };
-            match loaded {
-                Ok(candidate) => {
-                    merged = candidate;
-                    report.sources.push(path);
-                    break;
-                }
-                Err(diagnostics) => report.diagnostics.extend(diagnostics),
+        let stage = if explicit {
+            ResolutionStage::Explicit
+        } else {
+            ResolutionStage::User
+        };
+        let selected = read.map_err(|error| {
+            self.failure(
+                &mut report,
+                stage,
+                vec![diagnostic(&error.path, error.problem.to_string())],
+            )
+        })?;
+        if let Some((path, document)) = selected {
+            let mut failed =
+                |error: LayerError| self.failure(&mut report, stage, error.diagnostics(&path));
+            merged.overlay(written(document).map_err(&mut failed)?, &named);
+            let config = self.decode(&merged, explicit).map_err(failed)?;
+            report.sources.push(path);
+            if explicit {
+                return Ok(ResolvedConfig {
+                    config,
+                    sources: report.sources,
+                });
             }
         }
 
-        let workspace = crate::workspace::resolve(workspace)
-            .await
-            .map_err(|error| {
-                let diagnostics = vec![diagnostic(workspace, error.problem.to_string())];
-                self.failure(&mut report, ResolutionStage::Workspace, diagnostics)
+        let resolved;
+        let workspace = match workspace.into() {
+            Workspace::Resolved(path) => path,
+            Workspace::Named(path) => {
+                resolved = crate::workspace::resolve(path).await.map_err(|error| {
+                    let diagnostics = vec![diagnostic(path, error.problem.to_string())];
+                    self.failure(&mut report, ResolutionStage::Workspace, diagnostics)
+                })?;
+                &resolved
+            }
+        };
+        let workspace_path = crate::workspace::directory(workspace).join(self.file.name);
+        let path = workspace_path.clone();
+        let read = skyhook_base::blocking(move || file::read(&path)).await;
+        let stage = ResolutionStage::WorkspaceLayer;
+        let document = read.map_err(|error| {
+            self.failure(
+                &mut report,
+                stage,
+                vec![diagnostic(&error.path, error.problem.to_string())],
+            )
+        })?;
+        if let Some(document) = document {
+            let layer = written(document).map_err(|error| {
+                self.failure(&mut report, stage, error.diagnostics(&workspace_path))
             })?;
-        let workspace_path = crate::workspace::directory(&workspace).join(self.file.name);
-        match read_layer(&workspace_path).await {
-            Ok(layer) => {
-                merged.overlay(layer, &named);
-                report.sources.push(workspace_path.clone());
-            }
-            Err(LayerError::Missing) => {}
-            Err(error) => {
-                let diagnostics = error.diagnostics(&workspace_path);
-                let stage = ResolutionStage::WorkspaceLayer;
-                return Err(self.failure(&mut report, stage, diagnostics));
-            }
+            merged.overlay(layer, &named);
+            report.sources.push(workspace_path.clone());
         }
-        if report.sources.is_empty() {
-            if !report.diagnostics.is_empty() {
-                return Err(LayerResolutionError::Resolution {
-                    file_name: self.file.name,
-                    stage: ResolutionStage::NoUsableLayer,
-                    report,
-                });
-            }
-            if self.file.absent == Absent::Refused {
-                return Err(LayerResolutionError::Missing {
-                    file_name: self.file.name,
-                    report,
-                });
-            }
+        if report.sources.is_empty() && self.file.absent == Absent::Refused {
+            return Err(LayerResolutionError::Missing {
+                file_name: self.file.name,
+                report,
+            });
         }
         let config = self.decode(&merged, true).map_err(|error| {
             let path = report.sources.last().unwrap_or(&workspace_path);
             let diagnostics = error.diagnostics(path);
             self.failure(&mut report, ResolutionStage::Effective, diagnostics)
         })?;
-        Ok(ResolvedConfig { config, report })
+        Ok(ResolvedConfig {
+            config,
+            sources: report.sources,
+        })
     }
 
     fn decode<T: Decode>(&self, merged: &Merged, complete: bool) -> Result<T, LayerError>
@@ -349,7 +349,7 @@ impl<C> Layered<C> {
         LayerResolutionError::Resolution {
             file_name: self.file.name,
             stage,
-            report: report.clone(),
+            report: std::mem::take(report),
         }
     }
 }
@@ -387,8 +387,7 @@ pub(super) mod tests {
         }
     }
 
-    #[derive(Debug, Decode)]
-    #[expect(dead_code, reason = "documents write the optional keys; none is read")]
+    #[derive(Debug, serde::Serialize, Decode)]
     struct Entry {
         value: usize,
         note: Option<String>,
@@ -473,9 +472,8 @@ pub(super) mod tests {
     async fn missing_files_use_admitted_defaults() {
         let f = Fixture::new(EXAMPLE);
         let resolved = f.resolve().await.unwrap();
-        assert!(resolved.report.sources.is_empty());
+        assert!(resolved.sources.is_empty());
         // Absent candidates are the ordinary case and raise no diagnostic.
-        assert!(resolved.report.diagnostics.is_empty());
         assert_eq!(resolved.config.limit, 1);
         write(&f.local, "{}");
         assert_eq!(f.resolve().await.unwrap().config.limit, 1);
@@ -596,61 +594,33 @@ pub(super) mod tests {
         );
     }
 
-    /// Discovery takes the first usable candidate: an absent one is silent, a
-    /// refused one is reported once, and with none usable the workspace file alone
-    /// configures.
+    /// Missing paths are the only candidates discovery passes over, even with a valid
+    /// fallback and a valid workspace layer.
     #[tokio::test]
-    async fn candidates_fall_back_past_refusals_once_each() {
+    async fn discovery_stops_at_the_first_file_present() {
         let f = Fixture::new(EXAMPLE);
-        write(&f.home, "models:\n  kept: {value: 1}\n");
-        let candidates = vec![f.xdg.clone(), f.xdg.clone(), f.home.clone()];
-        let example = example();
-        let resolve = || example.resolve_paths(&f.workspace, None, candidates.clone());
-        let refusals: [Option<&[u8]>; 8] = [
-            None,
-            Some(b"DIRECTORY"), // read failure, works even when tests run as root
-            Some(b"\xff\xfe"),  // invalid UTF-8
-            Some(b""),          // not a mapping
-            Some(b"malformed: ["), // YAML
-            Some(b"limit: bad"), // type
-            Some(b"unrecognized: 1"), // unknown field
-            Some(b"limit: 0\nmodels:\n  a: {value: 1}"), // check
-        ];
-        for refused in refusals {
-            if f.xdg.is_dir() {
-                std::fs::remove_dir(&f.xdg).unwrap();
-            }
-            match refused {
-                Some(b"DIRECTORY") => std::fs::create_dir(&f.xdg).unwrap(),
-                Some(bytes) => write(&f.xdg, bytes),
-                None => {}
-            }
-            let resolved = resolve()
-                .await
-                .unwrap_or_else(|error| panic!("{refused:?}: {error}"));
-            assert_eq!(resolved.report.sources, std::slice::from_ref(&f.home));
-            let diagnostics = &resolved.report.diagnostics;
-            assert_eq!(
-                diagnostics.len(),
-                usize::from(refused.is_some()),
-                "{refused:?}"
-            );
-            assert!(
-                diagnostics
-                    .iter()
-                    .all(|diagnostic| diagnostic.path == f.xdg)
-            );
-            let config = resolved.config;
-            assert_eq!(config.models.keys().collect::<Vec<_>>(), ["kept"]);
+        write(&f.home, "models: {kept: {value: 1}}");
+        let found = f.resolve().await.unwrap();
+        assert_eq!(found.sources, std::slice::from_ref(&f.home));
+        assert_eq!(found.config.models["kept"].value, 1);
+        write(&f.local, "limit: 2");
+        for bytes in [
+            &b"\xff\xfe"[..],
+            b"",
+            b"malformed: [",
+            b"limit: bad",
+            b"unrecognized: 1",
+            b"limit: 0\nmodels: {a: {value: 1}}",
+        ] {
+            write(&f.xdg, bytes);
+            let error = f.resolve().await.unwrap_err();
+            assert_eq!(error.report().diagnostics[0].path, f.xdg);
         }
-        std::fs::remove_file(&f.home).unwrap();
-        write(&f.local, "models:\n  local: {value: 2}\n");
-        for (candidates, diagnostics) in [(candidates.clone(), 1), (Vec::new(), 0)] {
-            let resolved = example.resolve_paths(&f.workspace, None, candidates);
-            let resolved = resolved.await.unwrap();
-            assert_eq!(resolved.report.sources, std::slice::from_ref(&f.local));
-            assert_eq!(resolved.report.diagnostics.len(), diagnostics);
-            assert_eq!(resolved.config.models["local"].value, 2);
-        }
+        std::fs::remove_file(&f.xdg).unwrap();
+        std::fs::create_dir(&f.xdg).unwrap();
+        assert_eq!(
+            f.resolve().await.unwrap_err().report().diagnostics[0].path,
+            f.xdg
+        );
     }
 }

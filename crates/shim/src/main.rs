@@ -7,12 +7,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use skyhook_base::host::{Os, Platform};
 use skyhook_worker::{
     protocol::{
         Operations, SELF_CHECK, SERVE,
         serve::{EXIT_GRACE, serve_standard_streams},
     },
-    target::{Os, Platform, ShimName, UPLOAD_PREFIX},
+    target::ShimName,
 };
 
 #[cfg(not(windows))]
@@ -21,9 +22,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    // Sized as a daemon's stream process is, for one connection: its calls' file and
-    // process work runs on the blocking pool, and two workers keep one call's async work
-    // from holding up the others.
+    // File and process work runs on the blocking pool; a second async worker
+    // keeps one call from holding up the connection.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -77,8 +77,8 @@ fn prune_installed() {
 /// run; one that runs longer is unaffected on unix, and cannot be removed on Windows.
 const UNUSED: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Remove every file in `directory` named as a shim built for `os`, except `own`, or
-/// as an upload, that was last marked used, or written, longer ago than [`UNUSED`].
+/// Remove shims and uploads for `os` in `directory`, except `own`, last marked
+/// used or written longer ago than [`UNUSED`].
 /// What cannot be removed, such as a directory or a file in use, stays.
 fn prune(directory: &Path, own: &OsStr, os: Os) {
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -86,12 +86,15 @@ fn prune(directory: &Path, own: &OsStr, os: Os) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let installed = (name.to_str()).is_some_and(|name| {
-            ShimName::parse(name, os).is_some() || name.starts_with(UPLOAD_PREFIX)
-        });
+        let cached = name
+            .to_str()
+            .is_some_and(|name| ShimName::is_cache_name(name, os));
+        if !cached || name == own {
+            continue;
+        }
         let modified = entry.metadata().and_then(|metadata| metadata.modified());
         let unused = modified.is_ok_and(|used| used.elapsed().is_ok_and(|age| age > UNUSED));
-        if installed && name != own && unused {
+        if unused {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -150,13 +153,21 @@ mod tests {
         let older = hash('b');
         let windows = format!("{}.exe", hash('c'));
         let checked = hash('9');
-        let uploading = format!("{UPLOAD_PREFIX}fedcba9876543210");
-        let abandoned = format!("{UPLOAD_PREFIX}0123456789abcdef.exe");
+        let uploading = ".upload-fedcba9876543210";
+        let abandoned = ShimName::of(b"old", Os::Linux).upload([0x0a; 8]);
+        let windows_upload = ".upload-0123456789abcdef.exe";
         let kept = [
             own.clone(),
             windows.clone(),
             checked.clone(),
-            uploading.clone(),
+            uploading.to_owned(),
+            windows_upload.to_owned(),
+            ".upload-notes".to_owned(),
+            ".upload-0123456789abcde".to_owned(),
+            ".upload-0123456789abcdef0".to_owned(),
+            ".upload-ABCDEF0000000000".to_owned(),
+            ".upload-0123456789abcdeg".to_owned(),
+            ".upload-0123456789abcdef.bak".to_owned(),
             "notes.txt".to_owned(),
             hash('D'),
             hash('e')[1..].to_owned(),
@@ -167,7 +178,7 @@ mod tests {
         }
         // Another client checked this one since, which marked it used, and wrote
         // this upload.
-        for recent in [&checked, &uploading] {
+        for recent in [&checked, uploading] {
             mark_used(&file(recent)).unwrap();
         }
         std::fs::create_dir(file(&hash('f'))).unwrap();
@@ -180,9 +191,12 @@ mod tests {
         let mut expected: Vec<_> = kept.into_iter().chain([hash('f')]).collect();
         expected.sort();
         assert_eq!(left, expected);
-        // A Windows shim keeps a bare digest and removes its own platform's form.
+        // Windows removes only the names with its executable suffix.
+        unused(uploading);
         prune(directory.path(), own.as_ref(), Os::Windows);
         assert!(!file(&windows).exists());
         assert!(file(&own).exists());
+        assert!(!file(windows_upload).exists());
+        assert!(file(uploading).exists());
     }
 }

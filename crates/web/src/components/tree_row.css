@@ -1,0 +1,35 @@
+/* TreeRow: indented by its depth; its actions show where it is picked or pointed at. */
+.tree-row {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; align-items: stretch;
+  min-height: max(var(--sk-h-table), var(--sk-h-toolbar)); padding-left: calc(var(--sk-pad-toolbar) * var(--tree-row-depth));
+  border-radius: var(--sk-radius-control); background: transparent; font-family: var(--sk-font-body);
+  font-size: var(--sk-text-toolbar); line-height: var(--sk-leading-body);
+}
+.tree-row-marked { background: var(--sk-current); }
+.tree-row-toggle {
+  flex: none; width: var(--sk-h-row); display: flex; align-items: center; justify-content: center; padding: 0;
+  background: transparent; border: 0; border-radius: var(--sk-radius-control); color: var(--sk-ink-muted); cursor: pointer;
+}
+.tree-row-open {
+  box-sizing: border-box; flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 2px;
+  background: transparent; border: 0; border-radius: var(--sk-radius-control); text-align: left; font-family: inherit;
+  font-size: inherit; line-height: inherit; color: var(--sk-ink); cursor: pointer;
+}
+a.tree-row-open { text-decoration: none; }
+.tree-row-still { cursor: default; }
+.tree-row-quiet { color: var(--sk-ink-muted); }
+.tree-row-marked .tree-row-open, .tree-row-open.tree-row-page { color: var(--sk-ink-strong); }
+.tree-row-page { font-weight: var(--sk-weight-selected); }
+.tree-row-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-row-directory .tree-row-title { font-weight: 600; }
+.tree-row-mono .tree-row-title { font-family: var(--sk-font-mono); font-size: var(--sk-text-code); }
+.tree-row-gap { flex: 1 1 0; }
+/* The note gives way before the name does. */
+.tree-row-note { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--sk-text-caption); }
+.tree-row-aside { flex: 0 0 auto; padding-left: 6px; white-space: nowrap; font-size: var(--sk-text-caption); color: var(--sk-ink-muted); }
+.tree-row-rename { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; padding: 0 4px 0 2px; }
+.tree-row-actions { flex: none; display: none; align-items: center; gap: 1px; padding-right: 3px; }
+.tree-row:hover .tree-row-actions, .tree-row-marked .tree-row-actions, .tree-row-asking .tree-row-actions,
+.tree-row:focus-within .tree-row-actions { display: flex; }
+.tree-row-glyph { flex: none; display: flex; align-items: center; padding-right: 8px; }
+.tree-row-refused { padding: 0 8px 4px calc(var(--sk-pad-toolbar) * var(--tree-row-depth) + var(--sk-h-row) + 2px); }

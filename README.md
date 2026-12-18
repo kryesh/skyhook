@@ -5,7 +5,7 @@ programmable JavaScript orchestration runtime. Use it interactively, run headles
 workflows, or embed its Rust core in your own application.
 
 [Documentation](https://kryesh.github.io/skyhook/) ·
-[Book source](docs/src/SUMMARY.md) ·
+[Documentation source](docs/src/SUMMARY.md) ·
 [GitHub](https://github.com/kryesh/skyhook)
 
 ## What makes it different?
@@ -43,8 +43,8 @@ config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/skyhook"
 mkdir -p "$config_dir"
 curl -fsSL https://raw.githubusercontent.com/kryesh/skyhook/main/config.example.yaml \
   -o "$config_dir/config.yaml"
-# Edit config.yaml: remove unused providers along with the models under them.
-# Set credentials for every remaining provider; for OpenAI:
+# Edit config.yaml to choose a model. Set credentials for the provider you use;
+# for OpenAI (the example's default):
 export OPENAI_API_KEY=...
 ~/.local/bin/skyhook --prompt "inspect this repository"
 ```
@@ -75,10 +75,12 @@ just lint
 just test
 ```
 
-For documentation changes, use `just docs` to build the book or `just docs-serve` to preview it.
+For documentation changes, use `just docs` to build the documentation site or `just docs-serve`
+to preview it.
 See [documentation and publishing](docs/src/development/documentation.md) for writing guidance
 and the separate, explicit GitHub Pages publishing step. Run `just` to list all recipes.
 
 ## License
 
-[AGPL-3.0-only](LICENSE).
+[AGPL-3.0-only](LICENSE), except the fonts under `crates/web/fonts`, which are under the SIL
+Open Font License 1.1, each family with its own `OFL.txt` beside it.

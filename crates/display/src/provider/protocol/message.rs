@@ -276,17 +276,6 @@ impl AssistantItem {
         }
     }
 
-    /// Concatenates a reasoning item's readable blocks; other kinds project none.
-    #[cfg(test)]
-    pub fn reasoning_text(&self) -> Option<String> {
-        match self {
-            Self::Reasoning { blocks, .. } => {
-                Some(blocks.iter().map(|block| block.text.as_str()).collect())
-            }
-            Self::Text { .. } | Self::ToolCall { .. } => None,
-        }
-    }
-
     /// Whether the item carries nothing a turn can stand on: text that says
     /// nothing, or reasoning, which accompanies an action but is never one.
     pub fn is_content_free(&self) -> bool {
@@ -439,7 +428,6 @@ mod tests {
         ];
         assert_eq!(visible_text(&items), " first\nsecond third");
         assert_eq!(items[1].text_content().as_deref(), Some(" first\nsecond "));
-        assert_eq!(items[0].reasoning_text().as_deref(), Some("private"));
         assert_eq!(items[0].text_content(), None);
     }
 

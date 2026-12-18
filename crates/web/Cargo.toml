@@ -1,0 +1,112 @@
+[package]
+name = "skyhook-web"
+description = "The Skyhook web client: the page the server serves, which signs in and connects to its display endpoint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# The client the server serves.
+[[bin]]
+name = "skyhook-web"
+path = "src/bin/skyhook-web.rs"
+
+# The documentation alone, built for a static host: the public site.
+[[bin]]
+name = "skyhook-docs"
+path = "src/bin/skyhook-docs/main.rs"
+
+# Its logic, which builds and is tested on any target.
+[dependencies]
+chrono.workspace = true
+indexmap.workspace = true
+pulldown-cmark.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+serde_json.workspace = true
+skyhook-base.workspace = true
+skyhook-config.workspace = true
+skyhook-display.workspace = true
+skyhook-media.workspace = true
+skyhook-root.workspace = true
+skyhook-tools.workspace = true
+thiserror.workspace = true
+
+# The reading of the documentation the library embeds, by the crate's own `markdown` and
+# `docs`.
+[build-dependencies]
+pulldown-cmark.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
+skyhook-display.workspace = true
+thiserror.workspace = true
+
+# Its page, which builds for the browser alone.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bytes.workspace = true
+# The reader's clock is the browser's.
+chrono = { workspace = true, features = ["clock", "wasmbind"] }
+futures-channel = { version = "0.3", features = ["sink"] }
+futures-util = { workspace = true, features = ["sink"] }
+js-sys = "0.3"
+leptos = { version = "0.8", features = ["csr"] }
+leptos_router = "0.8"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "BinaryType",
+    "Blob",
+    "BlobPropertyBag",
+    "CanvasRenderingContext2d",
+    "HtmlCanvasElement",
+    "ImageBitmap",
+    "ImageBitmapOptions",
+    "ResizeQuality",
+    "ClipboardEvent",
+    "CssStyleDeclaration",
+    "DataTransfer",
+    "File",
+    "FontFaceSet",
+    "FileList",
+    "HtmlInputElement",
+    "IntersectionObserver",
+    "IntersectionObserverEntry",
+    "IntersectionObserverInit",
+    "CloseEvent",
+    "Document",
+    "DomRect",
+    "Element",
+    "KeyboardEvent",
+    "MediaQueryList",
+    "MediaQueryListEvent",
+    "Navigator",
+    "Clipboard",
+    "PointerEvent",
+    "ResizeObserver",
+    "ResizeObserverEntry",
+    "Event",
+    "EventTarget",
+    "HtmlMetaElement",
+    "Location",
+    "MessageEvent",
+    "Notification",
+    "NotificationOptions",
+    "NotificationPermission",
+    "NodeList",
+    "Request",
+    "RequestCredentials",
+    "RequestInit",
+    "Response",
+    "Headers",
+    "Storage",
+    "Url",
+    "UrlSearchParams",
+    "History",
+    "HtmlDialogElement",
+    "HtmlTextAreaElement",
+    "WebSocket",
+    "Window",
+] }

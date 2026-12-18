@@ -4,7 +4,7 @@
 use crate::provider::codec::errors::{ErrorSignals, error_object};
 use serde::Deserialize;
 
-use super::{BaseUrl, Dialect, DialectConfig, DialectError, Wire};
+use super::{BaseUrl, Dialect, DialectConfig, Wire};
 use crate::provider::{
     codec::{
         CacheKey, Codec, Identity, Locations, SchemaConstraint, StateRole, ToolNames,
@@ -89,28 +89,24 @@ crate::provider::settings::settings! {
     pub struct Config => Patch {
         /// Sent as `OpenAI-Organization`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub organization: Option<HeaderText> => default,
+        pub organization: Option<HeaderText> => default, label = "Organization",
         /// Sent as `OpenAI-Project`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub project: Option<HeaderText> => default,
+        pub project: Option<HeaderText> => default, label = "Project",
     }
 }
 
 impl DialectConfig for Config {
+    const CODECS: &'static [CodecName] = &[CodecName::ChatCompletions, CodecName::Responses];
+
     fn base_url() -> BaseUrl {
         BaseUrl::Default("https://api.openai.com/v1")
     }
 
-    fn admit(&self, codec: CodecName) -> Result<Wire, DialectError> {
+    fn admit(&self, codec: CodecName) -> Wire {
         let mut codec = match codec {
             CodecName::ChatCompletions => Codec::ChatCompletions(chat()),
-            CodecName::Responses => Codec::Responses(responses()),
-            CodecName::Messages => {
-                return Err(DialectError::UnsupportedCodec {
-                    dialect: Dialect::Openai,
-                    codec,
-                });
-            }
+            _ => Codec::Responses(responses()),
         };
         conventions(&mut codec);
         let transport = Transport {
@@ -130,7 +126,7 @@ impl DialectConfig for Config {
                 wire.fixed(header, value.value());
             }
         }
-        Ok(wire)
+        wire
     }
 }
 

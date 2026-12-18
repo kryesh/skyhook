@@ -6,13 +6,13 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{RequestPhase, RequestRecord, agent_state::Outcome};
+use super::{agent_state::Outcome, requests::PhaseKind};
 use crate::identity::SessionId;
 use crate::{
     provider::{model::ModelRef, protocol::UsageTotals},
     session::FailureReport,
 };
-use skyhook_worker::job::JobId;
+use skyhook_base::job::JobId;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SessionStats {
@@ -153,17 +153,20 @@ pub struct Totals {
 }
 
 impl RequestStats {
-    /// Count `request` by its last outcome.
-    pub fn count(&mut self, request: &RequestRecord) {
-        self.requested += 1;
-        self.attempts += request.attempts;
-        match request.phase {
-            RequestPhase::Requested | RequestPhase::Open { .. } | RequestPhase::Retrying { .. } => {
-            }
-            RequestPhase::Completed { .. } => self.completed += 1,
-            RequestPhase::Failed { .. } => self.failed += 1,
-            RequestPhase::Interrupted { .. } => self.interrupted += 1,
+    /// Count one request by its last outcome, including all of its attempts.
+    pub fn of(phase: PhaseKind, attempts: u64) -> Self {
+        let mut counts = Self {
+            requested: 1,
+            attempts,
+            ..Self::default()
+        };
+        match phase {
+            PhaseKind::Requested | PhaseKind::Open | PhaseKind::Retrying => {}
+            PhaseKind::Completed => counts.completed = 1,
+            PhaseKind::Failed => counts.failed = 1,
+            PhaseKind::Interrupted => counts.interrupted = 1,
         }
+        counts
     }
 
     pub fn add(&mut self, other: Self) {

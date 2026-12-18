@@ -29,8 +29,9 @@ use crate::job::{Completion, output::PresentedOutput};
 use crate::remote::{Landed, PreparedConnection};
 use crate::tool::target_tools::{FlightSite, TargetCall};
 use crate::tool::{ToolContext, ToolError, ToolOutput};
+use skyhook_base::job::JobId;
 use skyhook_display::job::JobRole;
-use skyhook_display::tool::policy::{Capability, CapabilitySet, PermissionUse, ResourceId};
+use skyhook_display::tool::policy::{Capability, PermissionUse, ResourceId};
 use skyhook_tools::diagnostic::FailureSite;
 use skyhook_tools::target::{ExecutionLocation, TargetedPath};
 
@@ -41,18 +42,33 @@ use skyhook_tools::error::AdmissionError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolResultPolicy {
     Value,
-    JobView,
+    JobView(JobId),
     Nothing,
 }
 
-/// Where a tool runs: in the session's own process, on no machine, or on the machine
-/// where its caller works, or on the one its `target` selects.
+/// A host tool runs in the session's process. A workspace tool runs where its
+/// caller works unless `target` selects another location.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolPlacement {
     #[default]
     Host,
-    InheritWorkspace,
-    TargetedWorkspace,
+    Workspace(TargetInput),
+}
+
+/// The `target` argument a workspace tool offers with target selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetInput {
+    Execution,
+    Destination,
+}
+
+impl TargetInput {
+    fn schema(self) -> Value {
+        match self {
+            Self::Execution => skyhook_config::target::TargetRef::schema(),
+            Self::Destination => serde_json::json!({"type": "string"}),
+        }
+    }
 }
 
 impl ToolPlacement {
@@ -60,9 +76,7 @@ impl ToolPlacement {
     pub fn site(self, location: &ExecutionLocation) -> FailureSite {
         match self {
             Self::Host => FailureSite::Host,
-            Self::InheritWorkspace | Self::TargetedWorkspace => {
-                FailureSite::Execution(location.clone())
-            }
+            Self::Workspace(_) => FailureSite::Execution(location.clone()),
         }
     }
 }
@@ -73,8 +87,11 @@ pub fn serialized(value: impl serde::Serialize) -> Result<ToolOutput, ToolError>
 }
 
 pub struct RegisteredTool {
-    definition: surface::GeneratedToolDefinition,
-    execution: ToolExecution,
+    name: String,
+    description: String,
+    input_schema: Arc<Value>,
+    compile_on_offer: bool,
+    options: ToolOptions,
     admit: ArgumentAdmission,
 }
 
@@ -131,13 +148,17 @@ impl Invocation {
     }
 
     /// An invocation responding with another job's presented view.
-    pub(crate) fn job_view<Fut>(run: impl FnOnce(ToolContext) -> Fut + Send + 'static) -> Self
+    pub(crate) fn job_view<Fut>(
+        job: JobId,
+        run: impl FnOnce(ToolContext) -> Fut + Send + 'static,
+    ) -> Self
     where
         Fut: Future<Output = Result<PresentedOutput, ToolError>> + Send + 'static,
     {
-        let invocation =
-            Self::new(move |context| async move { Ok(run(context).await?.into_output()) });
-        invocation.with_policy(ToolResultPolicy::JobView)
+        let invocation = Self::completing(move |context| async move {
+            Ok(Completion::Inspection(Box::new(run(context).await?)))
+        });
+        invocation.with_policy(ToolResultPolicy::JobView(job))
     }
 
     /// An invocation producing nothing: its job completes without a result.
@@ -158,7 +179,7 @@ impl Invocation {
 }
 
 type ArgumentAdmission =
-    Arc<dyn Fn(&Arguments, &ExecutionLocation) -> Result<Admitted, AdmissionError> + Send + Sync>;
+    Box<dyn Fn(&Arguments, &ExecutionLocation) -> Result<Admitted, AdmissionError> + Send + Sync>;
 
 /// A call admitted before authorization: what it runs, and what its input decides
 /// beside that, once.
@@ -245,7 +266,7 @@ impl Work {
 /// target, and a workspace absolute or relative to the target's.
 pub struct JobLocation {
     pub target: Option<skyhook_config::target::TargetRef>,
-    pub workspace: Option<skyhook_worker::op::TargetPath>,
+    pub workspace: Option<skyhook_base::path::TargetPath>,
 }
 
 /// Who an invocation comes from: the host, a model's tool call, or a script.
@@ -256,33 +277,16 @@ pub enum InvocationKind {
     Script,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScriptBinding {
+    #[default]
     TopLevel,
     Unavailable,
 }
 
-#[derive(Clone, Default)]
-struct ToolExecution {
-    job_role: JobRole,
-    capabilities: Vec<Capability>,
-    accepts_input: bool,
-    supports_name: bool,
-    placement: ToolPlacement,
-    permission_resource: Option<ResourceId>,
-    managed_agent: bool,
-}
-
 impl RegisteredTool {
     pub const fn job_role(&self) -> JobRole {
-        self.execution.job_role
-    }
-
-    pub fn output_schema(&self, capabilities: &CapabilitySet) -> Option<Value> {
-        self.definition
-            .output_schema
-            .as_ref()
-            .map(|schema| schema.generate(capabilities))
+        self.options.job_role
     }
 
     /// Admit a call at `location` before allocating a job or requesting approval.
@@ -295,31 +299,31 @@ impl RegisteredTool {
     }
 
     pub fn capabilities(&self) -> Vec<Capability> {
-        self.execution.capabilities.clone()
+        self.options.capabilities.clone()
     }
 
     pub fn name(&self) -> &str {
-        &self.definition.name
+        &self.name
     }
 
     pub const fn placement(&self) -> ToolPlacement {
-        self.execution.placement
+        self.options.placement
     }
 
     pub const fn supports_background(&self) -> bool {
-        self.definition.supports_background
+        self.options.supports_background
     }
 
     pub const fn accepts_input(&self) -> bool {
-        self.execution.accepts_input
+        self.options.accepts_input
     }
 
     pub(crate) fn permission_resource(&self) -> Option<&ResourceId> {
-        self.execution.permission_resource.as_ref()
+        self.options.permission_resource.as_ref()
     }
 
     pub const fn managed_agent(&self) -> bool {
-        self.execution.managed_agent
+        self.options.managed_agent
     }
 }
 

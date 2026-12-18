@@ -60,6 +60,40 @@ impl<'a> Node<'a> {
         Self::within(schema, self.resource)
     }
 
+    /// A declared property, not a catch-all for dynamic keys.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn property(self, key: &str) -> Option<Self> {
+        Some(self.child(self.schema.get("properties")?.get(key)?))
+    }
+
+    /// Subschemas in the caller's keyword order, retaining their resource scope.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn branches(
+        self,
+        keys: impl IntoIterator<Item = &'static str>,
+    ) -> impl Iterator<Item = Self> {
+        keys.into_iter()
+            .filter_map(move |key| self.schema.get(key)?.as_array())
+            .flatten()
+            .map(move |schema| self.child(schema))
+    }
+
+    /// The schema at an array index: the tuple prefix, then the remaining items.
+    /// Earlier drafts put the tuple in `items` and its tail in `additionalItems`.
+    pub fn item(self, index: usize) -> Option<Self> {
+        let item = match self.schema.get("items") {
+            Some(Value::Array(tuple)) => tuple
+                .get(index)
+                .or_else(|| self.schema.get("additionalItems")),
+            items => self
+                .schema
+                .get("prefixItems")
+                .and_then(|tuple| tuple.get(index))
+                .or(items),
+        }?;
+        Some(self.child(item))
+    }
+
     /// Whether both nodes are the same schema object.
     pub fn is(self, other: Self) -> bool {
         std::ptr::eq(self.schema, other.schema)
@@ -200,23 +234,19 @@ mod tests {
                 "external": {"$ref": "https://example.test/schema"}
             }
         });
-        fn property<'a>(node: Node<'a>, name: &str) -> Node<'a> {
-            node.child(&node.schema["properties"][name])
-        }
         let resolver = Resolver::new(&schema);
         let root = resolver.root();
+        let property = |name| root.property(name).unwrap();
         let resolved = |node| {
             resolver
                 .resolve(node)
                 .map(|node| node.schema["const"].clone())
         };
-        assert_eq!(resolved(property(root, "local")), Some(json!("root")));
-        assert_eq!(
-            resolved(property(property(root, "embedded"), "inner")),
-            Some(json!("embedded"))
-        );
-        assert_eq!(resolved(property(root, "named")), Some(json!("embedded")));
-        assert!(resolved(property(root, "cycle")).is_none());
-        assert!(resolved(property(root, "external")).is_none());
+        let embedded = property("embedded").property("inner").unwrap();
+        assert_eq!(resolved(property("local")), Some(json!("root")));
+        assert_eq!(resolved(embedded), Some(json!("embedded")));
+        assert_eq!(resolved(property("named")), Some(json!("embedded")));
+        assert!(resolved(property("cycle")).is_none());
+        assert!(resolved(property("external")).is_none());
     }
 }

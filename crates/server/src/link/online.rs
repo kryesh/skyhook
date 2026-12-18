@@ -13,8 +13,9 @@ use skyhook::{
     display::local::OpenSessions,
     remote::{Closing, Lender},
 };
+use skyhook_base::host::HostTotals;
 use skyhook_display::{Closure, identity::SessionId};
-use skyhook_link::{Control, Refusal, Terminal};
+use skyhook_link::{Control, Parting, Refusal, Terminal};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -46,15 +47,17 @@ impl Default for Online {
 
 #[derive(Default)]
 struct Held {
-    /// The number of the connection or stream held last. No two were given the same.
+    /// The number of the last connection, stream or root admitted. A session reopened
+    /// under the same id gets a new number, out of reach of an earlier close.
     last: u64,
     peers: HashMap<PeerId, Present>,
     streams: HashMap<u64, Stream>,
     /// The sessions open rooted on a machine or a client's terminal, each with its root,
     /// from when it is opened until it is closed.
     rooted: HashMap<SessionId, Rooted>,
-    /// Each terminal a display connection names, until it is gone.
-    terminals: HashMap<(PeerId, Terminal), Gone>,
+    /// Each terminal a display connection names, under its client, as its first one
+    /// offered it, until it is gone.
+    terminals: HashMap<PeerId, HashMap<Terminal, Displayed>>,
     /// Whether the server is stopping: nothing is admitted from then on.
     stopping: bool,
     /// The machines whose daemons are stopping, each until its close is done: nothing is
@@ -71,6 +74,13 @@ struct Held {
 /// ended, or its display connection did while none was held, or its client was
 /// revoked. It never comes back.
 pub(crate) type Gone = Arc<OnceLock<Closure>>;
+
+/// A terminal a display connection names: whether it is gone, and how its client's
+/// listing shows it, kept for as long as it is not.
+struct Displayed {
+    gone: Gone,
+    shown: skyhook_display::Terminal,
+}
 
 /// What a close takes away: every root, as the server stops; what an account holds on
 /// any; a peer; or one account's use of one machine.
@@ -118,15 +128,21 @@ impl On {
 }
 
 struct Rooted {
+    number: u64,
     on: On,
     account: AccountId,
     open: OpenSessions,
 }
 
 /// A peer's connections, of which there is one at least. Dropping a connection's
-/// handle ends the connection, and fails as lost whatever stream is awaited on it.
+/// handle ends the connection, and fails as lost whatever stream is awaited on it. A
+/// connection is held until its [`Holding`] goes, however it ended, or a machine's newer
+/// connection replaces it in the turn that holds that one: nothing else lets one go.
 struct Present {
     owner: Owner,
+    /// When its first connection held began, in milliseconds since the Unix epoch: a
+    /// machine's one, which a replacement begins again.
+    since: i64,
     controls: Vec<(u64, Option<Terminal>, Arc<Control>)>,
 }
 
@@ -141,11 +157,25 @@ struct Stream {
 }
 
 /// How a stream, or whatever else ends a display connection, is ended, and what its
-/// client is told of why, once it is: the first reason given.
-#[derive(Clone, Default)]
+/// client is told of why, once it is: the first reason given. A display connection is
+/// hushed as it is ended, or before, in the turn that will end it: from then on it is
+/// pushed nothing.
+#[derive(Clone)]
 pub(crate) struct Cut {
     token: CancellationToken,
+    hushed: CancellationToken,
     why: Arc<OnceLock<skyhook_display::Refusal>>,
+}
+
+impl Default for Cut {
+    fn default() -> Self {
+        let token = CancellationToken::new();
+        Self {
+            hushed: token.child_token(),
+            token,
+            why: Arc::default(),
+        }
+    }
 }
 
 impl Cut {
@@ -180,7 +210,8 @@ pub(crate) enum Carries {
     /// A display connection a sign-in admitted, which carries no calls: it is cut as
     /// the sign-in ends.
     SignedIn(SignInId),
-    Session(Sought),
+    /// A stream to a peer, for a session's calls or for a listing without a session.
+    Stream(Sought),
 }
 
 impl Carries {
@@ -189,7 +220,7 @@ impl Carries {
         match self {
             Self::Display(client) => Some(*client),
             Self::SignedIn(_) => None,
-            Self::Session(sought) => Some(sought.peer()),
+            Self::Stream(sought) => Some(sought.peer()),
         }
     }
 }
@@ -203,19 +234,12 @@ impl Stream {
 }
 
 /// How a close parts with the peers it takes away as a whole, once what they carried
-/// has ended: each connection closed with the refusal a handshake answers the peer
-/// from then on, or closed saying nothing, for a daemon that is stopping and awaits that
-/// close to exit.
-enum Parting {
-    Refused(Refusal),
-    Closed,
-}
-
+/// has ended.
 fn parting(closure: Closure) -> Option<Parting> {
     match closure {
         Closure::MachineRevoked | Closure::Revoked => Some(Parting::Refused(Refusal::Revoked)),
         Closure::AccountDeleted => Some(Parting::Refused(Refusal::Unknown)),
-        Closure::MachineStopped => Some(Parting::Closed),
+        Closure::MachineStopped => Some(Parting::Stopped),
         _ => None,
     }
 }
@@ -253,8 +277,10 @@ impl Online {
     ) -> Result<Holding, Contested> {
         let mut guard = self.held();
         let held = &mut *guard;
+        let since = chrono::Utc::now().timestamp_millis();
         let present = held.peers.entry(peer.id).or_insert_with(|| Present {
             owner: peer.class.owner(),
+            since,
             controls: Vec::new(),
         });
         if peer.class.kind() == Role::Machine
@@ -262,9 +288,13 @@ impl Online {
         {
             let now = (Connection(*connection), old.clone());
             if Some(now.0) != silent {
-                return Err(Contested { control, held: now });
+                return Err(Contested {
+                    control: Box::new(control),
+                    held: now,
+                });
             }
             present.controls.clear();
+            present.since = since;
             now.1.close();
         }
         held.last += 1;
@@ -300,18 +330,37 @@ impl Online {
         match gone.or(closed) {
             Some(closure) => open.end(session, closure),
             None => {
-                let rooted = Rooted { on, account, open };
+                held.last += 1;
+                let rooted = Rooted {
+                    number: held.last,
+                    on,
+                    account,
+                    open,
+                };
                 drop(held.rooted.insert(session, rooted));
             }
         }
     }
 
-    pub(crate) fn displaying(self: &Arc<Self>, client: PeerId, terminal: Terminal) -> Displaying {
-        let terminal = (client, terminal);
-        let gone = self.held().terminals.entry(terminal).or_default().clone();
+    /// Keep `terminal` of `client`, which a display connection names, shown as `shown`
+    /// unless another of its display connections named it first, until it is gone.
+    pub(crate) fn displaying(
+        self: &Arc<Self>,
+        client: PeerId,
+        terminal: Terminal,
+        shown: skyhook_display::Terminal,
+    ) -> Displaying {
+        let mut held = self.held();
+        let displayed = held.terminals.entry(client).or_default();
+        let displayed = displayed.entry(terminal).or_insert_with(|| Displayed {
+            gone: Gone::default(),
+            shown,
+        });
+        let gone = displayed.gone.clone();
+        drop(held);
         Displaying {
             online: self.clone(),
-            terminal,
+            terminal: (client, terminal),
             gone,
         }
     }
@@ -330,11 +379,8 @@ impl Online {
         if held.halting.contains(&peer) {
             return None;
         }
-        let present = held.peers.get(&peer)?;
-        present
-            .controls
-            .last()
-            .map(|(_, _, control)| control.clone())
+        let (_, _, control) = held.peers.get(&peer)?.newest()?;
+        Some(control.clone())
     }
 
     pub(crate) fn terminal(&self, client: PeerId, terminal: Terminal) -> Option<Arc<Control>> {
@@ -378,18 +424,12 @@ impl Online {
         })
     }
 
-    /// Take away what `scope` covers, for `closure`: the one way the server removes any
-    /// part of a root, and the only one that cuts a stream. Admission ends at once:
-    /// from this call nothing in `scope` is admitted, no session rooted there is kept,
-    /// and every stream there is told it is closed, so its session starts nothing more
-    /// on it. Each session rooted in `scope` is ended through its own shutdown, as a
-    /// quit ends it, and the session holding each stream ends what runs on it through
-    /// its own jobs and then ends the stream in order. What this returns waits for all
-    /// of that: no timer cuts it short. A peer that answers nothing holds it until its
-    /// connection is lost, which the link's own liveness tells; nothing is admitted on
-    /// it meanwhile. Only then are what is left of `scope`'s streams, its display
-    /// connections, cut, and the peers `scope` takes away as a whole dropped, told the
-    /// refusal `closure` calls for.
+    /// End the sessions rooted in `scope` and tell every stream there to start nothing
+    /// more. A stopping server or daemon refuses admission here; for every other close
+    /// the caller holds the turn that committed the refusal. What this returns waits for
+    /// those sessions and streams to finish in order before cutting display connections
+    /// and parting with the peers taken as a whole. A later grant may admit new ones
+    /// meanwhile: the close neither waits for them nor ends them.
     pub(crate) fn close(
         self: &Arc<Self>,
         scope: Scope,
@@ -402,10 +442,12 @@ impl Online {
             (Scope::Peer(machine), Closure::MachineStopped) => drop(held.halting.insert(machine)),
             _ => {}
         }
-        if let Scope::Peer(client) = scope {
-            let terminals = held.terminals.keys().filter(|(of, _)| *of == client);
-            for terminal in terminals.copied().collect::<Vec<_>>() {
-                held.gone(terminal, closure);
+        let last = held.last;
+        if let Scope::Peer(client) = scope
+            && let Some(terminals) = held.terminals.remove(&client)
+        {
+            for displayed in terminals.into_values() {
+                let _ = displayed.gone.set(closure);
             }
         }
         for (session, rooted) in &held.rooted {
@@ -413,16 +455,21 @@ impl Online {
                 rooted.open.end(*session, closure);
             }
         }
-        let streams = held
-            .streams
-            .iter()
-            .filter_map(|(number, stream)| match &stream.carries {
-                Carries::Session(sought) if stream.in_scope(scope) => {
-                    Some((*number, sought.clone(), stream.account))
+        let mut streams = Vec::new();
+        for (&number, stream) in &held.streams {
+            match &stream.carries {
+                Carries::Stream(sought) if stream.in_scope(scope) => {
+                    streams.push((number, sought.clone(), stream.account));
                 }
-                _ => None,
-            });
-        let streams: Vec<_> = streams.collect();
+                // Hush a deleted account's displays before any notice of its deletion.
+                Carries::Display(_) | Carries::SignedIn(_)
+                    if scope == Scope::Account(stream.account) =>
+                {
+                    stream.cut.hushed.cancel();
+                }
+                _ => {}
+            }
+        }
         drop(held);
         // `why` may read the store, and reads the peers online: not while they are locked.
         // Nothing in scope is admitted meanwhile, by the turn the caller holds or by what
@@ -445,30 +492,27 @@ impl Online {
         };
         async move {
             let online = &closing.online;
-            online.drained(scope, closure).await;
-            let mut held = online.held();
+            online.drained(scope, closure, last).await;
+            let held = online.held();
             if let Some(parting) = parting(closure) {
-                held.peers.retain(|peer, present| {
-                    let taken = scope.takes(*peer, present.owner);
-                    if taken {
-                        present.part(&parting);
-                    }
-                    !taken
-                });
+                let peers = held.peers.iter();
+                let taken = peers.filter(|(peer, present)| scope.takes(**peer, present.owner));
+                taken.for_each(|(_, present)| present.part(parting, last));
             }
-            let streams = held.streams.values();
-            let left = streams.filter(|stream| stream.in_scope(scope));
-            left.for_each(|stream| stream.cut.end(departed(closure)));
+            for (&number, stream) in &held.streams {
+                if number <= last && stream.in_scope(scope) {
+                    stream.cut.end(departed(closure));
+                }
+            }
         }
     }
 
-    /// Once nothing `scope` covers is held but display connections: every session
-    /// rooted there has closed, and every session's stream there has been let go of.
-    async fn drained(&self, scope: Scope, closure: Closure) {
+    /// Once every root and session stream taken by this close has gone.
+    async fn drained(&self, scope: Scope, closure: Closure, last: u64) {
         let mut told = false;
         loop {
             let mut released = self.released.subscribe();
-            let (sessions, streams) = self.held().holding(scope);
+            let (sessions, streams) = self.held().holding(scope, last);
             if sessions == 0 && streams == 0 {
                 return;
             }
@@ -489,7 +533,7 @@ impl Online {
     pub(crate) fn bar(&self, machine: PeerId) {
         let held = self.held();
         for stream in held.streams.values() {
-            if let Carries::Session(Sought::Target {
+            if let Carries::Stream(Sought::Target {
                 machine: on,
                 target,
                 ..
@@ -524,19 +568,60 @@ impl Online {
     pub(crate) fn present(&self, peer: PeerId) -> bool {
         self.held().peers.contains_key(&peer)
     }
+
+    /// When the connection held of `peer` longest began, in milliseconds since the Unix
+    /// epoch: a machine's one; none while it is offline.
+    pub(crate) fn connected(&self, peer: PeerId) -> Option<i64> {
+        self.held().peers.get(&peer).map(|present| present.since)
+    }
+
+    /// The totals of its host that the connection of `peer` its row shows
+    /// ([`Held::reporting`]) told last; none while it has none, or that connection has
+    /// told none.
+    pub(crate) fn totals(&self, peer: PeerId) -> Option<HostTotals> {
+        let held = self.held();
+        let (_, _, control) = held.reporting(peer)?;
+        control.told()
+    }
+
+    /// The terminals of `client` connected now, in the order their display connections
+    /// began.
+    pub(crate) fn terminals(&self, client: PeerId) -> Vec<skyhook_display::Terminal> {
+        let held = self.held();
+        let displayed = held
+            .terminals
+            .get(&client)
+            .into_iter()
+            .flat_map(HashMap::values);
+        let mut terminals: Vec<_> = displayed.map(|displayed| displayed.shown.clone()).collect();
+        drop(held);
+        terminals.sort_by_key(|terminal| terminal.connected);
+        terminals
+    }
 }
 
 impl Held {
+    /// The connection of `peer` whose totals its row shows, only while the row shows it
+    /// online: a machine's one, and a client's newest whose terminal is listed.
+    fn reporting(&self, peer: PeerId) -> Option<&(u64, Option<Terminal>, Arc<Control>)> {
+        let listed = self.terminals.get(&peer);
+        let shown =
+            |terminal: &Terminal| listed.is_some_and(|listed| listed.contains_key(terminal));
+        let mut controls = self.peers.get(&peer)?.controls.iter().rev();
+        controls.find(|(_, terminal, _)| terminal.as_ref().is_none_or(shown))
+    }
+
     fn holds(&self, (client, terminal): (PeerId, Terminal)) -> bool {
         let controls = self.peers.get(&client).map(|present| &present.controls);
         controls.is_some_and(|controls| controls.iter().any(|(_, of, _)| *of == Some(terminal)))
     }
 
-    fn holding(&self, scope: Scope) -> (usize, usize) {
-        let rooted = self.rooted.values();
-        let sessions = rooted.filter(|rooted| scope.covers(rooted.on.peer(), rooted.account));
-        let streams = self.streams.values().filter(|stream| {
-            stream.in_scope(scope) && matches!(stream.carries, Carries::Session(_))
+    fn holding(&self, scope: Scope, last: u64) -> (usize, usize) {
+        let sessions = self.rooted.values().filter(|rooted| {
+            rooted.number <= last && scope.covers(rooted.on.peer(), rooted.account)
+        });
+        let streams = self.streams.iter().filter(|&(&number, stream)| {
+            number <= last && stream.in_scope(scope) && matches!(stream.carries, Carries::Stream(_))
         });
         (sessions.count(), streams.count())
     }
@@ -555,8 +640,14 @@ impl Held {
     /// `terminal` is gone, for `closure`: each session it roots ends, and so does one
     /// rooted on it from now on.
     fn gone(&mut self, terminal: (PeerId, Terminal), closure: Closure) {
-        if let Some(gone) = self.terminals.remove(&terminal) {
-            let _ = gone.set(closure);
+        let (client, of) = terminal;
+        if let Some(displayed) = self.terminals.get_mut(&client) {
+            if let Some(displayed) = displayed.remove(&of) {
+                let _ = displayed.gone.set(closure);
+            }
+            if displayed.is_empty() {
+                self.terminals.remove(&client);
+            }
         }
         for (session, rooted) in &self.rooted {
             if let On::Terminal(client, of, _) = &rooted.on
@@ -570,12 +661,17 @@ impl Held {
 }
 
 impl Present {
-    fn part(&self, parting: &Parting) {
-        for (_, _, control) in &self.controls {
-            match parting {
-                Parting::Refused(refusal) => control.refuse(*refusal),
-                Parting::Closed => control.close(),
+    /// Its newest connection, which is asked for streams.
+    fn newest(&self) -> Option<&(u64, Option<Terminal>, Arc<Control>)> {
+        self.controls.last()
+    }
+
+    fn part(&self, parting: Parting, last: u64) {
+        for (number, _, control) in &self.controls {
+            if *number > last {
+                break;
             }
+            control.part(parting);
         }
     }
 }
@@ -603,15 +699,26 @@ pub(crate) struct Connection(u64);
 
 /// A machine's control connection not held, as another of the machine's is: `held`.
 pub(crate) struct Contested {
-    pub(crate) control: Control,
+    pub(crate) control: Box<Control>,
     pub(crate) held: (Connection, Arc<Control>),
 }
 
+/// A control connection held, until this goes. Its holder lets it go in the turn that
+/// pushes what that changed of its peer's rows.
 pub(crate) struct Holding {
     online: Arc<Online>,
     peer: PeerId,
     terminal: Option<Terminal>,
     connection: u64,
+}
+
+impl Holding {
+    /// Whether its peer's row shows the totals its connection tells.
+    pub(crate) fn shown(&self) -> bool {
+        let held = self.online.held();
+        let reporting = held.reporting(self.peer);
+        reporting.is_some_and(|(connection, ..)| *connection == self.connection)
+    }
 }
 
 /// A display connection of a client's terminal, for as long as this is kept: once it
@@ -639,6 +746,11 @@ impl Carried {
     /// What its client is told of why it ends, once it is to.
     pub(crate) fn ended(&self) -> impl Future<Output = skyhook_display::Refusal> + use<> {
         self.cut.ended()
+    }
+
+    /// Cancelled once a display connection it carries is to be pushed nothing more.
+    pub(crate) fn hushed(&self) -> CancellationToken {
+        self.cut.hushed.clone()
     }
 
     pub(crate) fn closing(&self) -> watch::Receiver<Option<Closing>> {
@@ -684,8 +796,11 @@ mod tests {
     use skyhook_display::Attendance::Attended;
     use std::pin::Pin;
 
+    use crate::account::SignInId;
+
     use futures_util::FutureExt as _;
     use skyhook_link::{Identity, Tickets};
+    use tokio_util::task::AbortOnDropHandle;
 
     use super::*;
     use crate::{
@@ -694,10 +809,57 @@ mod tests {
         tests::bounded,
     };
 
+    /// A machine's row shows the totals of its one connection; a client's those of its
+    /// newest connection whose terminal is listed, and none while it lists no terminal,
+    /// as it is then offline: its terminals' control connections come before their
+    /// display connections.
+    #[tokio::test]
+    async fn a_row_shows_the_totals_of_its_newest_connection_it_shows_online() {
+        let online = Arc::new(Online::default());
+        let tickets = Tickets::default();
+        let mut kept = Vec::new();
+        let mut connect = async |peer: &Admitted, terminal: Option<Terminal>| {
+            let (staying, server) = sockets().await;
+            let key = Identity::generate().public_key();
+            let (control, connection) = tickets.control(key, server);
+            kept.push((staying, AbortOnDropHandle::new(tokio::spawn(connection))));
+            let held = online.hold(peer, terminal, control, None);
+            held.unwrap_or_else(|_| panic!("another connection was held"))
+        };
+        let admitted = |id, class| Admitted {
+            id: PeerId(id),
+            class,
+            name: MachineName::reported("peer"),
+        };
+        let machine = admitted(1, Class::Machine(Owner::System));
+        assert!(connect(&machine, None).await.shown());
+
+        let client = admitted(2, Class::Client(AccountId(7)));
+        let [older, newer] = [(); 2].map(|()| Terminal::generate());
+        let first = connect(&client, Some(older)).await;
+        let second = connect(&client, Some(newer)).await;
+        assert!(!first.shown() && !second.shown());
+        let displayed = || skyhook_display::Terminal {
+            connected: 0,
+            serving: None,
+        };
+        let shown_older = online.displaying(client.id, older, displayed());
+        assert!(first.shown() && !second.shown());
+        let shown_newer = online.displaying(client.id, newer, displayed());
+        assert!(!first.shown() && second.shown());
+        // A terminal stays listed while its control connection is held.
+        drop(shown_newer);
+        assert!(!first.shown() && second.shown());
+        drop(second);
+        assert!(first.shown());
+        drop(shown_older);
+        assert!(first.shown());
+    }
+
     /// A machine's control connection is held only in place of the one held before it
     /// that its caller found silent, which then ends; while another is held it is handed
-    /// back. A client's are held together, each until it ends by itself or the client's
-    /// connections are dropped.
+    /// back. A client's are held together, each until it goes; a close of the client's
+    /// account ends them, and no other account's.
     #[tokio::test]
     async fn a_machines_connection_replaces_only_one_found_silent_and_a_clients_are_held_together()
     {
@@ -738,7 +900,7 @@ mod tests {
         let machine = admitted(1, Class::Machine(Owner::System));
         let (first, mut replaced) = connect(&machine).await;
         let first = held_now(first);
-        let (contested, _connection) = connect(&machine).await;
+        let (contested, mut replacement) = connect(&machine).await;
         let Err(Contested {
             control,
             held: silent,
@@ -748,8 +910,13 @@ mod tests {
         };
         assert!(running(&mut replaced));
         assert_eq!(held(&machine), 1);
-        let second = held_now(online.hold(&machine, None, control, Some(silent.0)));
+        // A close begun by the old daemon must not part with its replacement.
+        let lost = |_: &Sought, _| Closing::Lost;
+        let stopping = online.close(Scope::Peer(machine.id), Closure::MachineStopped, &lost);
+        let second = held_now(online.hold(&machine, None, *control, Some(silent.0)));
         bounded(replaced).await;
+        bounded(stopping).await;
+        assert!(running(&mut replacement));
         assert_eq!(held(&machine), 1);
         // The one that was replaced leaves its replacement held when it goes.
         drop(first);
@@ -767,11 +934,46 @@ mod tests {
         drop(second);
         assert_eq!(held(&client), 1);
         let other = admitted(3, Class::Client(AccountId(8)));
-        let (_other, _connection) = connect(&other).await;
-        let lost = |_: &Sought, _| Closing::Lost;
+        let (_other, mut others) = connect(&other).await;
         bounded(online.close(Scope::Account(account), Closure::AccountDeleted, &lost)).await;
         bounded(kept).await;
-        assert_eq!(online.peers(), HashSet::from([other.id]));
+        assert!(running(&mut others));
+    }
+
+    /// A terminal is held as its display connection offered it, the directory it serves
+    /// among it, from when that connection begins until the terminal is gone: its display
+    /// connection ending while a control connection of it is held leaves it, and that
+    /// control connection ending then takes it away.
+    #[tokio::test]
+    async fn a_terminal_is_held_with_the_directory_it_serves_until_gone() {
+        let online = Arc::new(Online::default());
+        let client = Admitted {
+            id: PeerId(2),
+            class: Class::Client(AccountId(7)),
+            name: MachineName::reported("laptop"),
+        };
+        let terminal = Terminal::generate();
+        let shown = skyhook_display::Terminal {
+            connected: 1,
+            serving: Some(skyhook_display::Serving {
+                root: "/work".to_owned(),
+                file: skyhook_config::shown::Shown::default(),
+            }),
+        };
+        let held = || online.terminals(client.id);
+        let displaying = online.displaying(client.id, terminal, shown.clone());
+        assert_eq!(held(), std::slice::from_ref(&shown));
+        let (_staying, server) = sockets().await;
+        let key = Identity::generate().public_key();
+        let (control, _connection) = Tickets::default().control(key, server);
+        let holding = online.hold(&client, Some(terminal), control, None);
+        let Ok(holding) = holding else {
+            panic!("a client's connection was refused");
+        };
+        drop(displaying);
+        assert_eq!(held(), [shown]);
+        drop(holding);
+        assert!(held().is_empty());
     }
 
     /// A session waiting for a peer is told of what changes there for its own account
@@ -837,7 +1039,7 @@ mod tests {
             machine: machine.id,
             workspace: "/work".into(),
         };
-        let stream = online.stream(account, Carries::Session(sought));
+        let stream = online.stream(account, Carries::Stream(sought));
         assert!(stream.is_none());
         let late = SessionId::from_bytes([2; 16]);
         online.root(late, on(), account, open);
@@ -846,27 +1048,54 @@ mod tests {
         bounded(closing).await;
     }
 
-    /// An account's close takes in its sessions rooted on a machine it does not own, and
-    /// is done only once they have closed; another account's session rooted there is no
-    /// part of it.
+    /// A close waits for the roots and streams it ended, not another account's or
+    /// those a new grant admits, even when the same session reopens on the same machine.
     #[tokio::test]
-    async fn an_accounts_close_waits_for_its_own_sessions_alone() {
-        let online = Arc::new(Online::default());
-        let on = || On::Machine(PeerId(1));
-        let (account, other, open) = (AccountId(7), AccountId(8), OpenSessions::default());
-        let (rooted, theirs) = (
-            SessionId::from_bytes([1; 16]),
-            SessionId::from_bytes([2; 16]),
-        );
-        online.root(rooted, on(), account, open.clone());
-        online.root(theirs, on(), other, open);
+    async fn a_close_waits_only_for_the_instances_it_ended() {
+        let (machine, account, other) = (PeerId(1), AccountId(7), AccountId(8));
+        let rooted = SessionId::from_bytes([1; 16]);
+        let theirs = SessionId::from_bytes([2; 16]);
+        let on = || On::Machine(machine);
+        let sought = || {
+            Carries::Stream(Sought::Root {
+                machine,
+                workspace: "/work".into(),
+            })
+        };
         let lost = |_: &Sought, _| Closing::Lost;
-        let closing = online.close(Scope::Account(account), Closure::AccountDeleted, &lost);
-        let mut closing = Box::pin(closing);
-        assert!((&mut closing).now_or_never().is_none());
-        online.unroot(rooted);
-        bounded(closing).await;
-        assert!(online.held().rooted.contains_key(&theirs));
+        for (scope, closure) in [
+            (Scope::Account(account), Closure::AccountDeleted),
+            (Scope::Use(machine, account), Closure::MachineWithdrawn),
+        ] {
+            let online = Arc::new(Online::default());
+            let open = OpenSessions::default();
+            online.root(rooted, on(), account, open.clone());
+            online.root(theirs, on(), other, open.clone());
+            let stream = online.stream(account, sought()).unwrap();
+            let display = online.stream(account, Carries::Display(machine)).unwrap();
+            let mut closing = Box::pin(online.close(scope, closure, &lost));
+            assert!(stream.closing().borrow().is_some());
+            assert!((&mut closing).now_or_never().is_none());
+            // Release the root and stream in either order. Both must go before the cut.
+            if closure == Closure::MachineWithdrawn {
+                online.unroot(rooted);
+                assert!((&mut closing).now_or_never().is_none());
+                online.root(rooted, on(), account, open);
+                let later = [sought(), Carries::Display(machine)]
+                    .map(|what| online.stream(account, what).unwrap());
+                drop(stream);
+                bounded(closing).await;
+                for stream in later {
+                    assert!(stream.cut().now_or_never().is_none());
+                }
+            } else {
+                drop(stream);
+                assert!((&mut closing).now_or_never().is_none());
+                online.unroot(rooted);
+                bounded(closing).await;
+            }
+            assert!(display.cut().now_or_never().is_some());
+        }
     }
 
     /// A creation waiting for its terminal's control connection, which never arrives,
@@ -906,7 +1135,13 @@ mod tests {
         assert_eq!(refused, Refusal::Closed(Closure::Left));
         bounded(held_open(&hosted, "alice").await.stopped()).await;
         let web = hosted.connect("alice").await;
-        assert!(bounded(web.call(List)).await.unwrap().is_empty());
+        assert!(
+            bounded(web.call(List::newest()))
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
         let sessions = hosted.sessions("alice").await;
         assert!(SessionStore::ids(&sessions).await.unwrap().is_empty());
     }
@@ -931,11 +1166,39 @@ mod tests {
         bounded(viewer.call(Shutdown)).await.unwrap();
         let kept = hosted.sessions("alice").await;
         let host = Skyhook.profile().host;
-        let held = SessionStore::open(&kept, session, &host, Skyhook.schema());
+        let held = SessionStore::open(&kept, session, &host, skyhook::product::schema(&Skyhook));
         let _held = bounded(held).await.unwrap();
         let resumed = bounded(terminal.sessions.open(Opening::resume(session, Attended))).await;
         assert_eq!(resumed.err().unwrap(), Refusal::AlreadyOpen(session));
         let online = &hosted.app.links.online;
         assert!(!online.held().rooted.contains_key(&session));
+    }
+
+    /// A sign-out hushes that sign-in's display connection alone, not the account's other
+    /// ones nor its terminals'; an account's deletion hushes every display connection of
+    /// the account, signed-in and terminal, and nobody else's.
+    #[test]
+    fn a_cut_hushes_the_connections_it_ends_alone() {
+        let online = Arc::new(Online::default());
+        let sign_in = |id: i64| serde_json::from_value::<SignInId>(serde_json::json!(id)).unwrap();
+        let (alice, bob) = (AccountId(1), AccountId(2));
+        let streams = [
+            (alice, Carries::SignedIn(sign_in(1))),
+            (alice, Carries::SignedIn(sign_in(2))),
+            (alice, Carries::Display(PeerId(7))),
+            (bob, Carries::SignedIn(sign_in(3))),
+            (bob, Carries::Display(PeerId(8))),
+        ];
+        let carried = streams.map(|(account, carries)| online.stream(account, carries).unwrap());
+        let hushed = || {
+            carried
+                .each_ref()
+                .map(|carried| carried.hushed().is_cancelled())
+        };
+        online.signed_out(&[sign_in(1)]);
+        assert_eq!(hushed(), [true, false, false, false, false]);
+        let lost = |_: &Sought, _| Closing::Lost;
+        let _closing = online.close(Scope::Account(bob), Closure::AccountDeleted, &lost);
+        assert_eq!(hushed(), [true, false, false, true, true]);
     }
 }

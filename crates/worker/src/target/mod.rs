@@ -6,21 +6,23 @@ mod facts;
 mod settings;
 mod shim;
 
-#[cfg(not(target_family = "wasm"))]
-pub use facts::computer_name;
-pub use facts::{Arch, Facts, Os, Platform, TimeZone};
+pub use facts::{Facts, TimeZone, computer_name};
 pub use settings::{Settings, SettingsError};
-pub use shim::{ShimName, UPLOAD_PREFIX};
+pub use shim::ShimName;
 
-#[cfg(not(target_family = "wasm"))]
 use crate::{
-    op::{Answer, Never, Running},
+    op::{self, Answer, Never, Running},
     protocol::Wire,
+};
+
+use skyhook_base::{
+    failure::Failure,
+    files::{Entry, ReadFrom},
+    path::TargetPath,
 };
 
 /// A machine tools run on: the session's own ([`Local`](crate::local::Local)) or
 /// one reached over the protocol. Every operation runs there whole.
-#[cfg(not(target_family = "wasm"))]
 pub trait Target: Send + Sync {
     /// Why an operation could not reach the target, or its answer come back.
     type Unreachable: std::error::Error + Send + Sync + 'static;
@@ -37,4 +39,25 @@ pub trait Target: Send + Sync {
     ) -> impl Future<Output = Answer<O::End, O::Error, Self::Unreachable>> + Send {
         async move { self.run(operation).await?.end().await }
     }
+}
+
+/// The entries of the resolved `directory`, each classified by its own metadata.
+pub async fn list<T: Target>(
+    target: &T,
+    directory: &TargetPath,
+) -> Answer<Vec<Entry>, Failure, T::Unreachable> {
+    let read = op::Read {
+        path: directory.clone(),
+        workspace: directory.clone(),
+        mode: op::ReadMode::Directory,
+        from: ReadFrom::Start,
+    };
+    let mut running = target.run(read).await?;
+    let mut entries = Vec::new();
+    while let Some(event) = running.event().await {
+        if let op::ReadEvent::Entries(listed) = event {
+            entries.extend(listed);
+        }
+    }
+    Ok(running.end().await?.map(|_| entries))
 }

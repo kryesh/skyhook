@@ -9,22 +9,36 @@ use skyhook_worker::secret::Secret;
 pub(crate) const SERVER: &str = "SKYHOOK_SERVER";
 pub(crate) const ENROLMENT_TOKEN: &str = "SKYHOOK_ENROLMENT_TOKEN";
 pub(crate) const NAME: &str = "SKYHOOK_NAME";
+#[cfg(target_os = "linux")]
+const AUTO_UPDATE: &str = "SKYHOOK_AUTO_UPDATE";
 const STATE_DIR: &str = "SKYHOOK_STATE_DIR";
+const CONFIG: &str = "SKYHOOK_CONFIG";
 
 pub(crate) struct Config {
     pub server: ServerUrl,
+    #[cfg(target_os = "linux")]
+    pub auto_update: bool,
     /// What enrols this machine with the server, until it has.
     pub token: Option<Secret>,
     /// The name the server lists this machine by.
     pub name: MachineName,
     /// The directory the daemon keeps its key in.
     pub state: PathBuf,
+    /// The required configuration file, if the environment selects one.
+    pub file: Option<PathBuf>,
+    /// Its user's runtime directory, `$XDG_RUNTIME_DIR`, where it tells that user's command
+    /// lines it runs, if the user has one of its own (`skyhook_link::attach::runtime_of`).
+    #[cfg(unix)]
+    pub runtime: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ConfigError {
     #[error("{SERVER} is not set: set it to the URL of the Skyhook server this machine serves")]
     NoServer,
+    #[cfg(target_os = "linux")]
+    #[error("{AUTO_UPDATE} must be true or false")]
+    AutoUpdate,
     #[error("{SERVER} is {value:?}, which names no server: {problem}")]
     Server {
         value: String,
@@ -74,9 +88,18 @@ impl Config {
         };
         Ok(Self {
             server,
+            #[cfg(target_os = "linux")]
+            auto_update: match text(AUTO_UPDATE)?.as_deref() {
+                None | Some("true") => true,
+                Some("false") => false,
+                Some(_) => return Err(ConfigError::AutoUpdate),
+            },
             token: text(ENROLMENT_TOKEN)?.map(Secret::new),
             name,
             state,
+            file: set(CONFIG).map(PathBuf::from),
+            #[cfg(unix)]
+            runtime: skyhook_link::attach::runtime_of(set("XDG_RUNTIME_DIR")),
         })
     }
 }
@@ -125,6 +148,15 @@ mod tests {
         assert_eq!(defaults.server, "https://skyhook.example/".parse().unwrap());
         assert_eq!(defaults.name.as_str(), "host");
         assert!(defaults.token.is_none());
+        #[cfg(target_os = "linux")]
+        {
+            assert!(defaults.auto_update);
+            let configured =
+                |value| read(&[SERVER_URL, (AUTO_UPDATE, value)]).map(|c| c.auto_update);
+            assert_eq!(configured("false"), Ok(false));
+            assert_eq!(configured("true"), Ok(true));
+            assert_eq!(configured("no"), Err(ConfigError::AutoUpdate));
+        }
 
         let named = read(&[
             SERVER_URL,
@@ -145,6 +177,20 @@ mod tests {
             Some("enrol")
         );
         assert_eq!(named.state, Path::new("/srv/daemon"));
+    }
+
+    /// The configuration file the environment names is the one the daemon reads, and
+    /// otherwise the user's.
+    #[test]
+    fn the_environment_may_name_the_configuration_file() {
+        let file = |variables: &[(&str, &str)]| {
+            let variables = [&[SERVER_URL][..], variables].concat();
+            read(Some("/home/user"), &variables).unwrap().file
+        };
+        let named = file(&[(CONFIG, "/srv/daemon.yaml")]);
+        assert_eq!(named.as_deref(), Some(Path::new("/srv/daemon.yaml")));
+        assert_eq!(file(&[]), None);
+        assert_eq!(file(&[(CONFIG, "")]), None);
     }
 
     /// Unless the environment names the state directory, it is `skyhook` in the

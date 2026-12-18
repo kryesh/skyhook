@@ -13,7 +13,7 @@ use super::tree::draw_tree;
 use crate::tui::app::{App, Hit, InputTarget, Pane};
 use crate::tui::commands::{self, Command};
 use crate::tui::format;
-use crate::tui::format::model_label;
+use crate::tui::format::{choice_label, model_label};
 use crate::tui::model::Tab;
 use crate::tui::theme::theme;
 use crate::tui::wrapping::{clipped, wrap_plain};
@@ -80,12 +80,13 @@ fn notice(app: &App, prompt_shown: bool) -> Option<(String, Option<Hit>)> {
         let hint = hint.unwrap_or("/sessions".into());
         let message = format!("{waiting} other session(s) need attention · {hint}");
         Some((message, Some(Hit::Sessions)))
+    } else if app.editing() {
+        Some((
+            "Editing queued message · Enter save · empty Enter cancel".into(),
+            None,
+        ))
     } else if app.waiting_here() > 0 {
-        let paused = if app.paused.is_some() {
-            " · paused"
-        } else {
-            ""
-        };
+        let paused = if app.queue_stopped { " · paused" } else { "" };
         let message = format!("{} prompt(s) not sent{paused} · /queue", app.waiting_here());
         Some((message, Some(Hit::Queue)))
     } else if app.follow_ups() > 0 {
@@ -119,12 +120,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     let width = area.width;
     let height = area.height;
-    let context = app
-        .snapshot
-        .views
-        .context
-        .get(&app.selected)
-        .map(|c| (c.tokens, c.capacity));
+    let context = app.snapshot.views.context.get(&app.selected);
     let mut usage = skyhook_display::provider::protocol::UsageTotals::default();
     app.snapshot
         .usage
@@ -246,6 +242,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     draw_header(frame, app, width);
     let navigation_active = matches!(target, InputTarget::Pane(_));
+    app.follow_extension();
     let latest_width = match app.panel {
         super::super::app::Shown::Transcript => {
             app.watch_presented();
@@ -259,7 +256,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             draw_scrollbar(frame, app)
         }
         super::super::app::Shown::Extension(_) => {
-            app.refresh_extension();
             page::draw_extension(frame, app, navigation_active);
             0
         }
@@ -357,7 +353,7 @@ fn draw_footer(frame: &mut Frame, app: &App, rect: Rect, stats: &str, stat_lines
     let model = footer_model(app);
     let session = app.session_id();
     let session = session.map_or_else(|| "new session".to_owned(), |id| id.to_string());
-    let workspace = app.workspace.display().to_string();
+    let workspace = format!("{}{}", app.workspace.display(), app.rooting());
     let (width, y) = (rect.width, rect.y);
     if rect.height > 1 {
         let metadata = footer_metadata(&model, &workspace, &session, width.saturating_sub(2));
@@ -397,18 +393,20 @@ fn draw_footer(frame: &mut Frame, app: &App, rect: Rect, stats: &str, stat_lines
     }
 }
 
-/// The viewed agent's model. The root composer's next message goes out in the
+/// The viewed agent's model: a child's own, the root composer's choice for its next
+/// message, a delegation by its name before its model. That message goes out in the
 /// chosen mode, under the session's approval mode; a child's mode is fixed.
 fn footer_model(app: &App) -> Label<'_> {
     let child = !app.selected.path().is_empty();
-    let agent = app.projection.agents.iter().find(|a| a.id == app.selected);
-    let model = match agent {
-        Some(agent) if child => &agent.outline.model,
-        _ => &app.model,
-    };
+    let outline = app.projection.outline(&app.selected);
     let catalog = app.catalog();
-    let served = catalog.models.get(model);
-    let model = model_label(model, served.map(|model| &model.served));
+    let model = match outline {
+        Some(outline) if child => {
+            let served = catalog.model(&outline.model);
+            model_label(&outline.model, served.map(|model| &model.served))
+        }
+        _ => choice_label(&catalog, &app.choice),
+    };
     let root = (!child).then_some((&app.mode, app.approvals()));
     Label { root, model }
 }
@@ -469,11 +467,12 @@ fn footer_metadata(label: &Label, workspace: &str, session: &str, width: u16) ->
 mod tests {
     use super::super::painting::spinner;
     use super::*;
+    use crate::tui::app::tests::observe_seen_until;
     use crate::tui::render::cache::RenderState;
     use crate::tui::{
         app::{
             Work,
-            played::{
+            tests::{
                 Model, activity, answered, ask, asking_child, call, committed, exchange,
                 failing_call, observe_find, observe_record, observe_until, played_fixture,
                 recorded, sleeping_script, spawn_children, user,
@@ -598,7 +597,7 @@ mod tests {
         let text = "right-aligned user text ".repeat(12);
         let asked = ask(app.viewer().unwrap(), &text);
         observe_record(&mut app, committed(user)).await;
-        let screen = |app: &mut App, width| draw_sized(app, width, 24);
+        let screen = |app: &mut App, width| draw_sized(app, width, 25);
         // Sections with nothing to list are left out, title included.
         let bare = screen(&mut app, 120);
         assert!(bare.contains("Capabilities") && bare.contains("· Read files"));
@@ -677,7 +676,7 @@ mod tests {
         }
         model.turn().await.answer("done");
         app.tab = Tab::Requests;
-        observe_until(&mut app, |app| recorded(&app.journal, answered)).await;
+        observe_seen_until(&mut app, |_, seen| recorded(seen, answered)).await;
         settled(&mut app).await;
         for (width, header) in [(140, true), (40, false)] {
             for scroll in [0, 5] {
@@ -938,7 +937,7 @@ mod tests {
             roomy.starts_with(" general · ask · test/first (fixture) · "),
             "{roomy}"
         );
-        let narrow = footer(80);
+        let narrow = footer(81);
         assert!(
             narrow.starts_with(" general · test/first (fixtur… · "),
             "{narrow}"

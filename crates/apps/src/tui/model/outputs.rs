@@ -1,34 +1,33 @@
-//! One owner for a job's cached presentation and asynchronous refresh.
-use skyhook_display::Refusal;
-use skyhook_display::job::{FieldFile, JobView};
-use skyhook_worker::job::JobId;
+//! One owner for a job's cached presentation and the subscription that keeps it.
+use skyhook_base::job::JobId;
+use skyhook_display::{Inspected, Refusal};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio_util::task::AbortOnDropHandle;
 
 /// A job's presented output with the files holding its fields, or why it could not
 /// be loaded: the same failure loaded again is unchanged.
-pub type LoadedOutput = Result<(JobView, Vec<FieldFile>), Refusal>;
+pub type LoadedOutput = Result<Inspected, Refusal>;
 
-/// Loads in flight at once; the cards shown first take the slots.
+/// Subscriptions waiting on their first read at once; the cards shown first take the
+/// slots.
 pub const MAX_LOADS: usize = 6;
 
 /// The outputs of the cards the window shows; the window bounds which those are.
 #[derive(Default)]
 pub struct OutputStore {
     entries: HashMap<JobId, OutputEntry>,
-    /// The jobs whose output is to be read again, in the order it changed: a card
-    /// that keeps changing waits behind the others.
-    wanted: Vec<JobId>,
-    /// Held by each load in flight, until its completion is handled.
+    /// Held by each subscription waiting on its first read, until that is handled.
     loads: Arc<()>,
 }
 #[derive(Default)]
 struct OutputEntry {
     cached: Option<LoadedOutput>,
-    /// Whether a load of it is in flight.
-    loading: bool,
+    /// What keeps it as the job goes on, from when it is asked for until the card is
+    /// let go of.
+    following: Option<AbortOnDropHandle<()>>,
 }
-/// A job's load in flight, which holds its slot until its completion is handled.
+/// A job's first read in flight, which holds its slot until its completion is handled.
 pub struct OutputAttempt {
     job: JobId,
     _load: Arc<()>,
@@ -44,66 +43,48 @@ impl OutputStore {
             .filter_map(|(job, entry)| Some((*job, entry.cached.clone()?)))
             .collect()
     }
-    fn want(&mut self, job: JobId) {
-        if !self.wanted.contains(&job) {
-            self.wanted.push(job);
-        }
+    fn following(&self, job: &JobId) -> bool {
+        (self.entries.get(job)).is_some_and(|entry| entry.following.is_some())
     }
-    /// `job`'s output may have changed since it was loaded. Returns whether
-    /// any of it was.
-    pub fn changed(&mut self, job: JobId) -> bool {
-        let known = self.entries.contains_key(&job);
-        known.then(|| self.want(job)).is_some()
-    }
-    /// Every loaded output may have changed, unnoticed.
-    pub fn changed_all(&mut self) {
-        let jobs: Vec<_> = self.entries.keys().copied().collect();
-        jobs.into_iter().for_each(|job| self.want(job));
-    }
-    /// The jobs among `shown` whose output is to be read, in the order they are
-    /// wanted; one never read is wanted from now.
-    pub fn wanted(&mut self, shown: &[JobId]) -> Vec<JobId> {
-        for &job in shown {
-            let entry = self.entries.entry(job).or_default();
-            if entry.cached.is_none() && !entry.loading {
-                self.want(job);
-            }
-        }
-        let wanted = self.wanted.iter().filter(|job| shown.contains(job));
+    /// The jobs among `shown` that nothing follows yet, in the order shown.
+    pub fn wanted(&self, shown: &[JobId]) -> Vec<JobId> {
+        let wanted = shown.iter().filter(|job| !self.following(job));
         wanted.copied().collect()
     }
-    /// Let go of the outputs of jobs no longer `shown`.
+    /// Let go of the outputs of jobs no longer `shown`, and what follows them.
     pub fn retain(&mut self, shown: impl Fn(&JobId) -> bool) {
-        self.entries.retain(|job, entry| {
-            let shown = shown(job);
-            if !shown {
-                entry.cached = None;
-            }
-            shown || entry.loading
-        });
-        let entries = &self.entries;
-        self.wanted.retain(|job| entries.contains_key(job));
+        self.entries.retain(|job, _| shown(job));
     }
+    /// A slot for `job`'s first read, none while every slot is taken or something
+    /// follows it already.
     pub fn begin(&mut self, job: JobId) -> Option<OutputAttempt> {
-        if Arc::strong_count(&self.loads) > MAX_LOADS {
+        if Arc::strong_count(&self.loads) > MAX_LOADS || self.following(&job) {
             return None;
         }
-        let entry = self.entries.entry(job).or_default();
-        if std::mem::replace(&mut entry.loading, true) {
-            return None;
-        }
-        self.wanted.retain(|wanted| *wanted != job);
         let _load = self.loads.clone();
         Some(OutputAttempt { job, _load })
     }
-    /// Install a load's result. Returns the job when its shown output changed.
+    /// `job` is followed by `following` until its card is let go of.
+    pub fn follow(&mut self, job: JobId, following: AbortOnDropHandle<()>) {
+        self.entries.entry(job).or_default().following = Some(following);
+    }
+    /// Install a first read. Returns the job when its shown output changed.
     pub fn complete(&mut self, attempt: OutputAttempt, output: LoadedOutput) -> Option<JobId> {
         let entry = self.entries.entry(attempt.job).or_default();
-        entry.loading = false;
-        let changed = entry.cached.as_ref() != Some(&output);
-        entry.cached = Some(output);
-        changed.then_some(attempt.job)
+        install(entry, output).then_some(attempt.job)
     }
+    /// Install what a subscription read since, unless its card was let go of. Returns
+    /// the job when its shown output changed.
+    pub fn followed(&mut self, job: JobId, output: LoadedOutput) -> Option<JobId> {
+        install(self.entries.get_mut(&job)?, output).then_some(job)
+    }
+}
+
+/// Whether installing `output` changed what `entry` shows.
+fn install(entry: &mut OutputEntry, output: LoadedOutput) -> bool {
+    let changed = entry.cached.as_ref() != Some(&output);
+    entry.cached = Some(output);
+    changed
 }
 
 /// A store holding exactly these outputs, as if each had loaded.
@@ -112,7 +93,7 @@ impl FromIterator<(JobId, LoadedOutput)> for OutputStore {
         let entries = outputs.into_iter().map(|(job, output)| {
             let entry = OutputEntry {
                 cached: Some(output),
-                loading: false,
+                following: None,
             };
             (job, entry)
         });
@@ -146,41 +127,37 @@ mod tests {
         JobId::new(1).unwrap()
     }
     fn value(s: &str) -> LoadedOutput {
-        Ok((view(json!({"result": s})), Vec::new()))
+        Ok(skyhook_display::Inspected {
+            view: view(json!({"result": s})),
+            files: Vec::new(),
+            next_byte: None,
+        })
     }
-    #[test]
-    fn cache_survives_refresh_equal_results_do_not_repaint_and_errors_are_shown() {
+    /// What a job's subscription reads is kept, a read equal to it does not repaint,
+    /// a failure is shown, and a followed job is not asked for again until its card is
+    /// let go of.
+    #[tokio::test]
+    async fn reads_are_kept_equal_ones_do_not_repaint_and_errors_are_shown() {
         let mut store = OutputStore::default();
         let first = store.begin(job()).unwrap();
-        assert!(store.begin(job()).is_none() && store.get(&job()).is_none());
+        let following = tokio::spawn(std::future::pending());
+        store.follow(job(), AbortOnDropHandle::new(following));
+        assert!(store.begin(job()).is_none() && store.wanted(&[job()]).is_empty());
         assert_eq!(store.complete(first, value("cached")), Some(job()));
-        let refresh = store.begin(job()).unwrap();
+        assert!(store.followed(job(), value("cached")).is_none());
         assert_eq!(store.get(&job()), Some(&value("cached")));
-        assert!(store.complete(refresh, value("cached")).is_none());
-        assert!(store.wanted(&[job()]).is_empty());
-        store.changed(job());
-        assert_eq!(store.wanted(&[job()]), [job()]);
-        assert_eq!(store.get(&job()), Some(&value("cached")));
-        let failed = store.begin(job()).unwrap();
         let failure = |message| -> LoadedOutput {
             Err(Refusal::Said(
                 skyhook::tool::ToolError::failed(message).to_string(),
             ))
         };
-        assert_eq!(store.complete(failed, failure("unavailable")), Some(job()));
-        assert!(store.wanted(&[job()]).is_empty());
+        assert_eq!(store.followed(job(), failure("unavailable")), Some(job()));
         assert_eq!(store.get(&job()), Some(&failure("unavailable")));
         // The same failure again does not repaint; another does.
-        let again = store.begin(job()).unwrap();
-        assert!(store.complete(again, failure("unavailable")).is_none());
-        let other = store.begin(job()).unwrap();
-        assert_eq!(store.complete(other, failure("gone")), Some(job()));
-        // Changes are read in the order they came.
-        let other = JobId::new(2).unwrap();
-        let loaded = store.begin(other).unwrap();
-        store.complete(loaded, value("other"));
-        store.changed(job());
-        store.changed(other);
-        assert_eq!(store.wanted(&[other, job()]), [job(), other]);
+        assert!(store.followed(job(), failure("unavailable")).is_none());
+        assert_eq!(store.followed(job(), failure("gone")), Some(job()));
+        store.retain(|_| false);
+        assert_eq!(store.wanted(&[job()]), [job()]);
+        assert!(store.followed(job(), value("gone")).is_none());
     }
 }

@@ -14,7 +14,7 @@ pub const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 pub const WHOLE_VALUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The most bytes of one saved result field a session's database or a tool's result
-/// holds: a larger one is kept in a file, and a larger text file is read where it is.
+/// holds: a larger one is kept in a spill file.
 pub const SAVED_FIELD_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The most bytes one message of a link carries.

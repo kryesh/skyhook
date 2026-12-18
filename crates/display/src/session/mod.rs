@@ -7,6 +7,7 @@ mod pages;
 mod phase;
 pub mod requests;
 pub mod stats;
+mod status;
 mod summary;
 mod todo;
 
@@ -21,40 +22,47 @@ pub use content::{
 };
 pub use event::EntryKind;
 pub use event::{
-    AttemptFailure, AttemptRef, CompactionCheckpoint, CompactionFailure, CompactionTrigger,
-    CompletedOutcome, EventRecord, MessageSeq, ModeSelection, ModelCallOrigin, ModelContext,
+    AttemptFailure, AttemptRef, ChangeAuthor, ChangeAuthorKind, ChangeKind, CompactionCheckpoint,
+    CompactionFailure, CompactionTrigger, CompletedOutcome, DelegationSelection, Edited,
+    EventRecord, FileChange, MessageSeq, ModeSelection, ModelCallOrigin, ModelContext,
     ModelPurpose, ProfileSnapshot, RecordSeq, Refused, RequestSeq, ResponseOutcome, RetryDelay,
     SessionEvent, TitleSource, Truncation,
 };
 pub use failure::FaultKind;
 pub use failure::{
     CheckpointError, CompactionFault, Failure, FailureKind, FailureReport, TurnFailure,
+    TurnFailureKind,
 };
 pub use observation::{
-    AgentActivity, Applied, ContextGauge, ContextUsage, ObservationSnapshot, ObservedActivity,
-    ObservedEvent, ObservedResponse, QueuedRow, RuntimeEvent, Settlement, StoppedReading, Views,
+    AgentActivity, Applied, ContextGauge, ContextUsage, JobTally, ObservationSnapshot,
+    ObservedActivity, ObservedEvent, ObservedResponse, QueueState, QueuedRow, RuntimeEvent,
+    Settlement, StoppedReading, Views,
 };
 pub use observation::{ViewRead, live, stream};
-pub use pages::{AgentOutline, AgentSummary, AgentsPage, Answer, Page, PageFacts, TranscriptPage};
+pub use pages::{
+    AgentOutline, AgentSummary, AgentsPage, Answer, Folded, Outlines, Page, PageFacts, RequestRow,
+    SortedPage, SortedStart, TranscriptPage,
+};
 pub use phase::{JournalFailure, SessionPhase};
 pub use requests::{
     Fact, FailureRun, RequestFailure, RequestNumber, RequestPhase, RequestRecord, ResidentLedger,
 };
-pub use summary::{RootTurn, SessionSummary, SessionTitle};
+pub use status::{AgentDisplayState, WaitReason};
+pub use summary::{
+    Asking, FirstPrompt, NotAFirstPrompt, NotALine, ReplyLine, RootTurn, SessionSummary,
+    SessionTitle, TurnKind,
+};
 pub use todo::{TodoItem, TodoStatus};
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::provider::{model::ModelProfile, protocol::Usage};
+    use crate::provider::protocol::Usage;
 
     pub(crate) fn profile() -> ProfileSnapshot {
         ProfileSnapshot {
             name: "test/test".parse().unwrap(),
-            profile: ModelProfile {
-                hint: Some("Test model.".parse().unwrap()),
-                ..crate::tests::profile("test", false)
-            },
+            profile: crate::tests::profile("test", false),
         }
     }
 

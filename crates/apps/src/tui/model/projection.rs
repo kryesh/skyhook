@@ -1,93 +1,21 @@
 //! Incremental journal indexes, agent lifecycle state, and usage totals.
 
 use super::entries::Dep;
-use super::state_name;
 use crate::tui::format::Timing;
 use serde_json::Value;
+use skyhook_base::job::JobId;
 use skyhook_config::target::TargetRef;
 use skyhook_display::identity::AgentId;
-use skyhook_display::job::JobRole;
-use skyhook_display::job::{JobEnvelope, JobState, RunTiming};
-use skyhook_display::session::{AgentActivity, AgentOutline, ObservationSnapshot, SessionEvent};
-use skyhook_display::session::{AgentsPage, EventRecord, RecordSeq, ResidentLedger, Turns};
-use skyhook_display::session::{StoppedReading, TurnFailure};
-use skyhook_worker::job::JobId;
+use skyhook_display::job::{JobEnvelope, JobRole, JobState, RunTiming};
+use skyhook_display::session::{AgentOutline, ObservationSnapshot, SessionEvent};
+use skyhook_display::session::{AgentsPage, EventRecord, RecordSeq, Turns};
+use skyhook_display::session::{Folded, Outlines};
+use skyhook_display::session::{RequestSeq, StoppedReading};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Keep newly completed agents discoverable briefly in the live tree.
 pub const COMPLETED_AGENT_GRACE: Duration = Duration::from_secs(2);
-
-/// Semantic agent presentation state. Labels are output, never state discriminants.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WaitReason {
-    ParentInput,
-    Permission,
-    Input,
-    Child,
-    Event,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AgentDisplayState {
-    Ready,
-    Working,
-    Reconnecting { attempt: u64 },
-    Compacting,
-    RunningTools,
-    Waiting(WaitReason),
-    Job(JobState),
-}
-
-impl AgentDisplayState {
-    /// A turn that ended without its answer, as its job would have ended.
-    pub fn stopped(failure: &TurnFailure) -> Self {
-        match failure {
-            TurnFailure::Interrupted => Self::Job(JobState::Interrupted),
-            TurnFailure::Cancelled => Self::Job(JobState::Cancelled),
-            TurnFailure::Failed(_) => Self::Job(JobState::Failed),
-        }
-    }
-
-    /// What the agent's own activity shows, when that alone settles it: idle or tool
-    /// work reads from its jobs instead.
-    pub(super) fn of_activity(activity: &AgentActivity) -> Option<Self> {
-        Some(match activity {
-            AgentActivity::Working => Self::Working,
-            AgentActivity::Reconnecting { attempt } => Self::Reconnecting { attempt: *attempt },
-            AgentActivity::Compacting => Self::Compacting,
-            AgentActivity::Stopped(failure) => Self::stopped(failure),
-            AgentActivity::WaitingChildren => Self::Waiting(WaitReason::Child),
-            AgentActivity::Idle | AgentActivity::Tools => return None,
-        })
-    }
-
-    pub fn running(self) -> bool {
-        matches!(
-            self,
-            Self::Working | Self::Reconnecting { .. } | Self::Compacting | Self::RunningTools
-        )
-    }
-
-    pub fn label(self) -> String {
-        match self {
-            Self::Ready => "Ready".into(),
-            Self::Working => "Working".into(),
-            Self::Reconnecting { attempt } => format!("Retrying · attempt {attempt}"),
-            Self::Compacting => "Compacting".into(),
-            Self::RunningTools => "Running tools".into(),
-            Self::Waiting(reason) => match reason {
-                WaitReason::ParentInput => "Waiting for parent input",
-                WaitReason::Permission => "Waiting for permission",
-                WaitReason::Input => "Waiting for input",
-                WaitReason::Child => "Waiting for child",
-                WaitReason::Event => "Waiting",
-            }
-            .into(),
-            Self::Job(state) => state_name(state).into(),
-        }
-    }
-}
 
 /// Terminality and its optional live-tree grace cannot disagree.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -140,23 +68,17 @@ impl AgentLifecycle {
 pub struct AgentInfo {
     pub id: AgentId,
     pub name: String,
-    pub outline: AgentOutline,
     pub lifecycle: AgentLifecycle,
 }
 impl AgentInfo {
-    /// `agent`, started with `outline`: named after the product when it is the root.
-    fn started(
-        agent: AgentId,
-        outline: AgentOutline,
-        host: &skyhook_display::identity::HostName,
-    ) -> Self {
+    /// `agent`, just started: named after the product when it is the root.
+    fn started(agent: AgentId, host: &skyhook_display::identity::HostName) -> Self {
         Self {
             name: match agent.path().is_empty() {
                 true => host.to_string(),
                 false => agent.default_name(),
             },
             id: agent,
-            outline,
             lifecycle: AgentLifecycle::Active,
         }
     }
@@ -169,14 +91,12 @@ impl AgentInfo {
 #[derive(Clone)]
 pub struct Projection {
     host: skyhook_display::identity::HostName,
+    /// Presentation rows in outline order, keeping each completion clock by agent id.
     pub agents: Vec<AgentInfo>,
-    /// The newest record the agents' summaries read: updates through it repeat them.
-    through: RecordSeq,
+    outlines: Outlines,
     /// What records and job views folded since the last `take_changes` touched.
     changes: HashSet<Dep>,
     turns: Turns,
-    /// Each agent's most recently finished turn.
-    last_turn: HashMap<AgentId, Timing>,
     /// Jobs as the session last showed them beside the live slice: as it let go of
     /// them, as the agents' summaries read their owners, or as the view's pages read
     /// them; kept while an agent or the view shows them.
@@ -190,10 +110,9 @@ impl Projection {
         Self {
             host: host.clone(),
             agents: Vec::new(),
-            through: RecordSeq::default(),
+            outlines: Outlines::default(),
             changes: HashSet::new(),
             turns: Turns::default(),
-            last_turn: HashMap::new(),
             seen: HashMap::new(),
             contract: RecordSeq::default(),
         }
@@ -209,20 +128,11 @@ impl Projection {
     ) -> Self {
         let mut projection = Self {
             seen: owners.into_iter().map(|job| (job.id, job)).collect(),
+            turns: Turns::read(&summaries),
             ..Self::empty(host)
         };
-        let mut turns = Vec::new();
-        for summary in summaries.agents {
-            let agent = AgentInfo::started(summary.agent.clone(), summary.outline, host);
-            projection.agents.push(agent);
-            if let Some((since, until)) = summary.finished {
-                let finished = Timing::Took { since, until };
-                (projection.last_turn).insert(summary.agent.clone(), finished);
-            }
-            turns.extend(summary.turn.map(|turn| (summary.agent, turn)));
-        }
-        projection.turns = turns.into_iter().collect();
-        (projection.through, projection.contract) = (summaries.through, summaries.through);
+        projection.outlines = Outlines::read(summaries);
+        projection.contract = projection.outlines.through();
         projection.reconcile(live);
         projection
     }
@@ -256,8 +166,8 @@ impl Projection {
     /// Let go of the jobs kept beside the live slice that neither an agent nor `shown`
     /// shows.
     pub fn retain_seen(&mut self, shown: &HashSet<JobId>) {
-        let owners: HashSet<_> = (self.agents.iter())
-            .filter_map(|agent| agent.outline.owner_job)
+        let owners: HashSet<_> = (self.outlines.iter())
+            .filter_map(|(_, outline)| outline.owner_job)
             .collect();
         (self.seen).retain(|job, _| shown.contains(job) || owners.contains(job));
     }
@@ -272,25 +182,19 @@ impl Projection {
         self.changes.insert(Dep::Job(job));
     }
 
-    /// Fold the requests the session's stopped reading changed, which no record
-    /// reports. Returns whether it changed anything: the projection then
-    /// rebuilds as for a record, so agents reconcile with their owner jobs.
-    pub fn observe_stopped(&mut self, reading: StoppedReading) -> bool {
-        let changed = !(reading.jobs.is_empty() && reading.requests.is_empty());
-        self.changes
-            .extend(reading.requests.into_iter().map(Dep::Request));
-        changed
-    }
-
-    /// Note the requests an update changed, which history shows.
-    pub fn observe_requests(&mut self, requests: &[skyhook_display::session::RequestSeq]) {
-        self.changes
-            .extend(requests.iter().copied().map(Dep::Request));
+    /// A stop interrupts jobs and requests without their own updates. Treat it as a
+    /// record for reconciliation when it changed anything.
+    pub fn changed(&mut self, requests: Vec<RequestSeq>, stopped: StoppedReading) -> bool {
+        let interrupted = !stopped.jobs.is_empty() || !stopped.requests.is_empty();
+        self.changes.extend(stopped.jobs.into_iter().map(Dep::Job));
+        let requests = requests.into_iter().chain(stopped.requests);
+        self.changes.extend(requests.map(Dep::Request));
+        interrupted
     }
 
     pub(super) fn agent_name(&self, agent: &AgentId) -> &str {
-        let info = self.agents.iter().find(|info| &info.id == agent);
-        info.map_or("Agent", |info| info.name.as_str())
+        let index = self.agents.binary_search_by(|row| row.id.cmp(agent));
+        index.map_or("Agent", |i| self.agents[i].name.as_str())
     }
 
     /// Returns true once when grace is retired, so idle UI ticks stop redrawing.
@@ -308,48 +212,61 @@ impl Projection {
         std::mem::take(&mut self.changes)
     }
 
-    /// An agent's clock: its turn while busy and not terminal, otherwise its owner
-    /// job's run, or for an agent no job owns (the root) its last finished turn.
-    /// Replay can leave a terminal agent busy after a crash.
+    fn owner<'a>(
+        &'a self,
+        agent: &AgentId,
+        live: &'a ObservationSnapshot,
+    ) -> Option<&'a JobEnvelope> {
+        let job = self.outline(agent)?.owner_job?;
+        self.outlines.owner(live, &self.seen, &job)
+    }
+
+    /// The job running this child, falling back to its recorded end if no longer held.
+    pub fn owner_state(
+        &self,
+        agent: &AgentInfo,
+        snapshot: &ObservationSnapshot,
+    ) -> Option<JobState> {
+        self.owner(&agent.id, snapshot)
+            .map(|job| job.state)
+            .or_else(|| agent.terminal().then_some(JobState::Completed))
+    }
+
     pub fn timing(&self, agent: &AgentInfo, snapshot: &ObservationSnapshot) -> Timing {
-        match snapshot.activity.get(&agent.id) {
-            Some(activity) if !agent.terminal() && activity.state.is_busy() => {
-                Timing::Since(activity.since)
-            }
-            _ => match agent
-                .outline
-                .owner_job
-                .and_then(|job| self.job(snapshot, &job))
-            {
-                Some(job) => job.timing.into(),
-                None => (self.last_turn.get(&agent.id).copied()).unwrap_or(Timing::Untimed),
-            },
-        }
+        let owner = self.owner(&agent.id, snapshot);
+        snapshot.agent_timing(&agent.id, owner, &self.turns).into()
     }
 
-    /// Fold an update's record, after `snapshot` has; one a summary read is skipped.
+    /// What `agent` runs on and in, as the outlines hold it.
+    pub fn outline(&self, agent: &AgentId) -> Option<&AgentOutline> {
+        self.outlines.get(agent)
+    }
+
+    /// The target `agent` runs on, as its row names it after its name.
+    pub fn target_suffix(&self, agent: &AgentId) -> String {
+        (self.outline(agent)).map_or_else(String::new, |outline| {
+            super::target_suffix(&outline.location.target)
+        })
+    }
+
+    /// Fold an update's record, after `snapshot` has: one the outlines' read covers folds
+    /// nothing.
     pub fn observe(&mut self, record: &EventRecord, snapshot: &ObservationSnapshot) {
-        if record.sequence > self.through {
-            self.fold(record, &snapshot.requests);
-        }
-    }
-
-    fn fold(&mut self, record: &EventRecord, requests: &ResidentLedger) {
-        if let Some(since) = self.turns.observe(record, requests) {
-            let until = record.timestamp_millis;
-            (self.last_turn).insert(record.agent.clone(), Timing::Took { since, until });
-        }
-        if let Some(outline) = AgentOutline::started(&record.event) {
-            self.contract = record.sequence;
-            // The owner job's card shows where its agent runs.
-            self.changes.extend(outline.owner_job.map(Dep::Job));
-            self.agents.retain(|agent| agent.id != record.agent);
-            let agent = AgentInfo::started(record.agent.clone(), outline, &self.host);
-            self.agents.push(agent);
-        } else if let Some(agent) = self.agents.iter_mut().find(|a| a.id == record.agent) {
-            agent.outline.apply(&record.event);
-            if matches!(record.event, SessionEvent::ModeChanged { .. }) {
+        let Some(folded) = self.outlines.fold(record) else {
+            return;
+        };
+        self.turns.observe(record, &snapshot.requests);
+        let held = self.outlines.get(&record.agent);
+        match folded {
+            Folded::Started => {
                 self.contract = record.sequence;
+                // The owner job's card shows where its agent runs.
+                (self.changes).extend(held.and_then(|outline| outline.owner_job).map(Dep::Job));
+            }
+            Folded::Later => {
+                if held.is_some() && matches!(record.event, SessionEvent::ModeChanged { .. }) {
+                    self.contract = record.sequence;
+                }
             }
         }
     }
@@ -358,23 +275,22 @@ impl Projection {
     /// are, and running again once they run. A child ends with its owner job, never
     /// with what records happened to be seen; the root, which none owns, never ends.
     pub fn reconcile(&mut self, live: &ObservationSnapshot) {
-        // The owner jobs read with the summaries are newer than a live slice that has
-        // not yet applied what the summaries read; once it has, it is the newer.
-        let caught_up = live.applied >= self.through;
-        let mut agents = std::mem::take(&mut self.agents);
-        for agent in &mut agents {
-            let Some(id) = agent.outline.owner_job else {
+        // Outlines only grow between reads. A new id can sort before an old one;
+        // insert there without giving the newcomer its neighbour's grace.
+        for (index, (id, outline)) in self.outlines.iter().enumerate() {
+            if self.agents.get(index).is_none_or(|row| &row.id != id) {
+                self.agents
+                    .insert(index, AgentInfo::started(id.clone(), &self.host));
+            }
+            let Some(owner) = outline.owner_job else {
                 continue;
             };
-            let (live, read) = (live.jobs.get(&id), self.seen.get(&id));
-            let job = if caught_up {
-                live.or(read)
-            } else {
-                read.or(live)
+            let Some(job) = self.outlines.owner(live, &self.seen, &owner) else {
+                continue;
             };
-            let Some(job) = job else { continue };
+            let agent = &mut self.agents[index];
             if let Some(name) = &job.spec.name {
-                agent.name = name.to_string();
+                name.as_str().clone_into(&mut agent.name);
             }
             let until = match job.timing {
                 RunTiming::Took { until, .. } => Some(until),
@@ -383,14 +299,9 @@ impl Projection {
             match (job.state.is_terminal(), agent.lifecycle) {
                 (true, AgentLifecycle::Terminal { until: ended, .. }) if ended == until => {}
                 (true, _) => agent.lifecycle = AgentLifecycle::ended(until),
-                (false, AgentLifecycle::Terminal { .. }) => {
-                    agent.lifecycle = AgentLifecycle::Active;
-                }
-                (false, AgentLifecycle::Active) => {}
+                (false, _) => agent.lifecycle = AgentLifecycle::Active,
             }
         }
-        agents.sort_by(|a, b| a.id.path().cmp(b.id.path()));
-        self.agents = agents;
     }
     pub fn has_active_children(&self) -> bool {
         self.agents
@@ -407,17 +318,15 @@ impl Projection {
         match target.and_then(Value::as_str) {
             Some(requested) => requested.parse().map_err(|_| requested),
             None => Ok(self
-                .agents
-                .iter()
-                .find(|agent| &agent.id == caller)
-                .map_or(TargetRef::Root, |agent| agent.outline.target.clone())),
+                .outline(caller)
+                .map_or(TargetRef::Root, |outline| outline.location.target.clone())),
         }
     }
     pub(super) fn job_target<'a>(&self, job: &'a JobEnvelope) -> Result<TargetRef, &'a str> {
         if job.spec.role == JobRole::Agent {
-            self.agents
+            self.outlines
                 .iter()
-                .find(|agent| agent.outline.owner_job == Some(job.id))
+                .find(|(_, outline)| outline.owner_job == Some(job.id))
                 .map_or_else(
                     || {
                         self.child_target(
@@ -425,7 +334,7 @@ impl Projection {
                             job.spec.arguments.get(skyhook::tool::catalog::TARGET),
                         )
                     },
-                    |agent| Ok(agent.outline.target.clone()),
+                    |(_, outline)| Ok(outline.location.target.clone()),
                 )
         } else {
             Ok(job.spec.location.target.clone())
@@ -433,14 +342,16 @@ impl Projection {
     }
     /// Why `job` failed, as its agent's capabilities render it.
     pub(super) fn job_error(&self, job: &JobEnvelope) -> Option<String> {
-        let agent = self.agents.iter().find(|agent| agent.id == job.agent);
-        job.error_text(agent.map(|agent| &agent.outline.capabilities))
+        job.error_text(
+            self.outline(&job.agent)
+                .map(|outline| &outline.capabilities),
+        )
     }
     /// An agent's footer statistics.
     pub fn agent_stats(&self, snapshot: &ObservationSnapshot, agent: &AgentId) -> [String; 3] {
         let usage = snapshot.usage.get(agent).copied().unwrap_or_default();
         let context = snapshot.views.context.get(agent);
-        super::super::format::footer_stats(usage, context.map(|c| (c.tokens, c.capacity)))
+        super::super::format::footer_stats(usage, context)
     }
     /// Indices of the agents a tree lists: the root, every unfinished agent and those in their
     /// completion grace, and the `viewed` agent with its ancestors when there is one.
@@ -454,103 +365,38 @@ impl Projection {
         let agents = self.agents.iter().enumerate();
         agents.filter_map(move |(index, agent)| shown(agent).then_some(index))
     }
-    pub fn status(&self, agent: &AgentInfo, snapshot: &ObservationSnapshot) -> AgentDisplayState {
-        use AgentDisplayState as State;
-        let owner = agent
-            .outline
-            .owner_job
-            .and_then(|id| self.job(snapshot, &id));
-        if agent.terminal() {
-            return State::Job(owner.map_or(JobState::Completed, |job| job.state));
-        }
-        if let Some(owner) = owner
-            && owner.state == JobState::WaitingInput
-        {
-            return State::Waiting(WaitReason::ParentInput);
-        }
-        let activity = (snapshot.activity.get(&agent.id)).map(|activity| &activity.state);
-        match activity.and_then(State::of_activity) {
-            Some(state) => state,
-            None => {
-                let jobs: Vec<_> = (snapshot.jobs.values())
-                    .filter(|job| job.agent == agent.id && !job.state.is_terminal())
-                    .collect();
-                if jobs
-                    .iter()
-                    .any(|j| j.spec.role == JobRole::Question || j.state == JobState::WaitingInput)
-                {
-                    State::Waiting(WaitReason::Input)
-                } else if jobs
-                    .iter()
-                    .any(|j| j.spec.role == JobRole::Wait && j.state == JobState::Running)
-                {
-                    // A wait pauses the agent even while its background jobs keep running.
-                    State::Waiting(WaitReason::Event)
-                } else if !jobs.is_empty() && jobs.iter().all(|j| j.spec.role == JobRole::Agent) {
-                    State::Waiting(WaitReason::Child)
-                } else if matches!(activity, Some(AgentActivity::Tools)) || !jobs.is_empty() {
-                    State::RunningTools
-                } else {
-                    State::Ready
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::bounded;
+    use crate::tui::app::tests::{observe_seen_find, observe_seen_until, seen};
     use crate::tui::app::{
         App,
-        played::{
-            activity, answer_child, answered, ask, asking, at, attended_fixture, call, children,
-            completed, count, delegate, exchange, job_finished, job_of_call, job_state, next_turn,
-            observe_find, observe_record, observe_until, played_fixture, reached, recorded,
-            requested, spawn_children,
-        },
         tests::viewing,
+        tests::{
+            activity, answer_child, answered, ask, at, call, children, completed, count, exchange,
+            job_finished, job_state, next_turn, observe_find, observe_record, observe_until,
+            played_fixture, recorded, requested,
+        },
     };
     use crate::tui::model::Tab;
     use serde_json::json;
-    use skyhook_display::Answer;
-    use skyhook_display::interaction::{ApprovalReply, PromptAnswer};
     use skyhook_display::job::JobTransition;
     use skyhook_display::provider::protocol::{AssistantItem, ContextId};
-    use skyhook_display::session::ObservedActivity;
+    use skyhook_display::session::{AgentActivity, AgentDisplayState, TurnFailure, WaitReason};
+    use std::sync::Arc;
 
     fn agent(projection: &Projection, id: &AgentId) -> AgentInfo {
         let mut agents = projection.agents.iter();
         agents.find(|agent| &agent.id == id).unwrap().clone()
     }
 
-    /// What `app` shows agent `id` doing, as a fresh projection of the agents'
-    /// summaries, as a resubscription builds, agrees.
-    async fn status(app: &App, id: &AgentId) -> AgentDisplayState {
-        let state = (app.projection).status(&agent(&app.projection, id), &app.snapshot);
-        let viewer = app.viewer().unwrap();
-        let outlined = bounded(viewer.call(skyhook_display::Outline)).await;
-        let skyhook_display::Outlined { agents, owners } = outlined.unwrap();
-        let host = &viewer.facts().catalog.profile.host;
-        let fresh = Projection::new(agents, owners, &app.snapshot, host);
-        assert_eq!(fresh.status(&agent(&fresh, id), &app.snapshot), state);
-        state
-    }
-
     /// The job `app` last saw created for `tool`, once there is one.
     fn job_for(app: &App, tool: &str) -> Option<JobId> {
         let mut jobs = app.snapshot.jobs.values().rev();
         jobs.find(|job| job.spec.tool == tool).map(|job| job.id)
-    }
-
-    /// Allow once the first approval `app`'s session asks for.
-    async fn allow(app: &mut App) {
-        let asked = |app: &App| app.snapshot.views.prompts.keys().next().copied();
-        let prompt = observe_find(app, asked).await;
-        let answer = PromptAnswer::Approval(ApprovalReply::Allow);
-        let allowed = app.viewer().unwrap().call(Answer { prompt, answer });
-        bounded(allowed).await.unwrap();
     }
 
     /// An agent no job owns (the root) shows its last finished turn once idle.
@@ -560,52 +406,22 @@ mod tests {
         let root = app.root_agent().clone();
         let answer = vec![AssistantItem::text("text", 0, "done")];
         exchange(&mut app, &mut model, "question", answer).await;
-        observe_until(&mut app, |app| {
-            activity(&app.snapshot, &root) == Some(&AgentActivity::Idle)
-                && recorded(&app.journal, completed)
+        let took = observe_seen_find(&mut app, |app, seen| {
+            if activity(&app.snapshot, &root) != Some(&AgentActivity::Idle) {
+                return None;
+            }
+            Some(Timing::Took {
+                since: at(seen, requested)?,
+                until: at(seen, completed)?,
+            })
         })
         .await;
-        let since = at(&app.journal, requested, 0);
-        let until = at(&app.journal, completed, 0);
-        let took = Timing::Took { since, until };
         let shown = agent(&app.projection, &root);
         assert_eq!(app.projection.timing(&shown, &app.snapshot), took);
         // An app opening the session later reads it from the root's summary.
-        let (_viewer, opened) = viewing(app.viewer().unwrap(), Tab::Conversation).await;
+        let opened = viewing(&app, Tab::Conversation).await;
         let shown = agent(&opened.projection, &root);
         assert_eq!(opened.projection.timing(&shown, &opened.snapshot), took);
-    }
-
-    /// A child shows its turn while busy and its owner job's run otherwise, also
-    /// once a crash before its completion record leaves it busy though finished.
-    #[tokio::test]
-    async fn a_child_shows_its_turn_while_busy_and_its_owner_jobs_run_otherwise() {
-        let (_root, mut app, mut model, _session) = played_fixture().await;
-        let (children, mut turns) = spawn_children(&mut app, &mut model, 1).await;
-        turns.remove(0).answer("done");
-        let owner = observe_find(&mut app, |app| job_of_call(&app.journal, "agent-0")).await;
-        observe_record(&mut app, job_finished(owner)).await;
-        // As it shows before its completion record lands.
-        let mut child = AgentInfo {
-            lifecycle: AgentLifecycle::Active,
-            ..agent(&app.projection, &children[0])
-        };
-        let mut snapshot = app.snapshot.clone();
-        let ran = Timing::from(snapshot.jobs[&owner].timing);
-        assert_eq!(app.projection.timing(&child, &snapshot), ran);
-        let working = ObservedActivity {
-            state: AgentActivity::Working,
-            since: 7,
-            queued: Vec::new(),
-            held: false,
-        };
-        snapshot.activity.insert(child.id.clone(), working);
-        assert_eq!(app.projection.timing(&child, &snapshot), Timing::Since(7));
-        child.lifecycle = AgentLifecycle::Terminal {
-            until: None,
-            grace_started: None,
-        };
-        assert_eq!(app.projection.timing(&child, &snapshot), ran);
     }
 
     /// Stopping a session stops its root mid-turn, and what it runs: a reopen
@@ -615,8 +431,8 @@ mod tests {
     async fn a_stopped_root_resumes_rather_than_completing() {
         use crate::tui::app::{
             SlotKey,
-            played::{played_fixture, sleeping_script},
             tests::{attach, shut_down},
+            tests::{played_fixture, sleeping_script},
         };
         let (_root, mut app, mut model, session) = played_fixture().await;
         let _asked = ask(app.viewer().unwrap(), "question");
@@ -636,164 +452,6 @@ mod tests {
         observe_record(&mut app, reopened).await;
         assert_eq!(app.peer(SlotKey::default(), true).state, stopped);
         shut_down(&app).await;
-    }
-
-    /// A finished child shows its owner job's state; a child whose owner waits
-    /// for its parent's input shows that over its own activity; recovery shows
-    /// without any job, and an approval asked of it that it waits for permission.
-    /// Otherwise an agent's jobs say what it waits on, over its running tools:
-    /// input, an event or its children, as does an answered child whose own work
-    /// still runs.
-    #[tokio::test]
-    async fn display_precedence_preserves_terminal_owner_activity_and_job_order() {
-        use AgentDisplayState as State;
-        let (_root, mut app, mut model, session) = attended_fixture().await;
-        let root = app.root_agent().clone();
-        let mut turns = delegate(
-            app.viewer().unwrap(),
-            &mut model,
-            &[json!({"prompt": "ask"})],
-        )
-        .await;
-        observe_until(&mut app, |app| !children(&app.journal).is_empty()).await;
-        let child = children(&app.journal).remove(0);
-        let doing = |app: &mut App, state| {
-            let activity = ObservedActivity {
-                state,
-                since: 0,
-                queued: Vec::new(),
-                held: false,
-            };
-            app.snapshot.activity.insert(child.clone(), activity);
-        };
-        doing(&mut app, AgentActivity::Reconnecting { attempt: 2 });
-        assert_eq!(
-            status(&app, &child).await,
-            State::Reconnecting { attempt: 2 }
-        );
-        assert_eq!(status(&app, &root).await, State::Waiting(WaitReason::Child));
-
-        let sleep = json!({"command": ["sleep", "60"]});
-        turns.remove(0).end(vec![
-            call("exec-0", "exec", sleep.clone(), 0),
-            call("exec-1", "exec", sleep, 1),
-        ]);
-        let mut execs = Vec::new();
-        for id in ["exec-0", "exec-1"] {
-            let exec = observe_find(&mut app, |app| job_of_call(&app.journal, id)).await;
-            reached(&mut app, exec, JobTransition::Pending).await;
-            execs.push(exec);
-        }
-        observe_until(&mut app, |app| !app.snapshot.views.prompts.is_empty()).await;
-        let asked = app.agent_status(&agent(&app.projection, &child));
-        assert_eq!(asked, State::Waiting(WaitReason::Permission));
-        // Allowed once, one call runs while the other still awaits approval.
-        allow(&mut app).await;
-        let running = |app: &App| {
-            let ran =
-                |exec: &JobId| recorded(&app.journal, job_state(*exec, JobTransition::Running));
-            execs.iter().any(ran)
-        };
-        observe_until(&mut app, running).await;
-        assert_eq!(status(&app, &child).await, State::RunningTools);
-        for exec in execs {
-            session.cancel_job(exec).await.unwrap();
-        }
-
-        let turn = next_turn(&mut model, &child).await;
-        let work = json!({"source": "return await receive();", "bg": true});
-        turn.end(vec![
-            call("work", "script", work, 0),
-            call("wait", "wait", json!({}), 1),
-        ]);
-        let work = observe_find(&mut app, |app| job_for(app, "script")).await;
-        let wait = observe_find(&mut app, |app| job_for(app, "wait")).await;
-        reached(&mut app, wait, JobTransition::Running).await;
-        assert_eq!(
-            status(&app, &child).await,
-            State::Waiting(WaitReason::Event)
-        );
-        session.cancel_job(wait).await.unwrap();
-
-        let turn = next_turn(&mut model, &child).await;
-        turn.end(vec![asking()]);
-        let owner = agent(&app.projection, &child).outline.owner_job.unwrap();
-        reached(&mut app, owner, JobTransition::WaitingInput).await;
-        // The root waits on with the question open: input over an event.
-        model
-            .turn()
-            .await
-            .end(vec![call("hold", "wait", json!({}), 0)]);
-        let hold = observe_find(&mut app, |app| job_of_call(&app.journal, "hold")).await;
-        reached(&mut app, hold, JobTransition::Running).await;
-        doing(&mut app, AgentActivity::Working);
-        assert_eq!(
-            status(&app, &child).await,
-            State::Waiting(WaitReason::ParentInput)
-        );
-        assert_eq!(status(&app, &root).await, State::Waiting(WaitReason::Input));
-
-        answer_child(app.viewer().unwrap(), owner, "{pick: 'this'}").await;
-        let turn = next_turn(&mut model, &child).await;
-        turn.answer("progress");
-        let waiting =
-            |app: &App| activity(&app.snapshot, &child) == Some(&AgentActivity::WaitingChildren);
-        observe_until(&mut app, waiting).await;
-        assert_eq!(
-            status(&app, &child).await,
-            State::Waiting(WaitReason::Child)
-        );
-
-        session.cancel_job(work).await.unwrap();
-        let turn = next_turn(&mut model, &child).await;
-        turn.answer("done");
-        observe_record(&mut app, job_finished(owner)).await;
-        doing(&mut app, AgentActivity::Working);
-        assert_eq!(status(&app, &child).await, State::Job(JobState::Completed));
-    }
-
-    /// A wait pauses the agent even with other owned work still running; any
-    /// other running tool leaves it running tools.
-    #[tokio::test]
-    async fn wait_tool_status_tracks_classification_and_settlement() {
-        use AgentDisplayState as State;
-        let (_root, mut app, mut model, session) = played_fixture().await;
-        let root = app.root_agent().clone();
-        let _asked = ask(app.viewer().unwrap(), "work");
-        let (sleep, background) = (
-            json!({"command": ["sleep", "60"]}),
-            json!({"command": ["sleep", "60"], "bg": true}),
-        );
-        model.turn().await.end(vec![
-            call("background", "exec", background, 0),
-            call("wait", "wait", json!({}), 1),
-            call("foreground", "exec", sleep, 2),
-        ]);
-        let mut jobs = vec![];
-        for name in ["wait", "foreground", "background"] {
-            let job = observe_find(&mut app, |app| job_of_call(&app.journal, name)).await;
-            reached(&mut app, job, JobTransition::Running).await;
-            jobs.push(job);
-        }
-        let [wait, foreground, background] = jobs[..] else {
-            unreachable!()
-        };
-        assert_eq!(status(&app, &root).await, State::Waiting(WaitReason::Event));
-        session.cancel_job(wait).await.unwrap();
-        observe_record(&mut app, job_finished(wait)).await;
-        assert_eq!(status(&app, &root).await, State::RunningTools);
-        session.cancel_job(foreground).await.unwrap();
-        observe_record(&mut app, job_finished(foreground)).await;
-        // The root may already be requesting its next turn: its jobs alone decide.
-        let idle = ObservedActivity {
-            state: AgentActivity::Idle,
-            since: 0,
-            queued: Vec::new(),
-            held: false,
-        };
-        app.snapshot.activity.insert(root.clone(), idle);
-        assert_eq!(status(&app, &root).await, State::RunningTools);
-        session.cancel_job(background).await.unwrap();
     }
 
     /// A completed child stays briefly in the tree and retires once. Input to its
@@ -819,17 +477,18 @@ mod tests {
         let agent_completed = |event: &SessionEvent| matches!(event, SessionEvent::AgentCompleted);
         let settled = |answers| {
             let root = &root;
-            move |app: &App| {
-                count(&app.journal, answered) == answers
+            move |app: &App, seen: &[Arc<EventRecord>]| {
+                count(seen, answered) == answers
                     && activity(&app.snapshot, root) == Some(&AgentActivity::Idle)
             }
         };
-        observe_until(&mut app, settled(1)).await;
+        observe_seen_until(&mut app, settled(1)).await;
         child_turn.answer("done");
         model.turn().await.answer("noted");
-        observe_until(&mut app, settled(3)).await;
-        assert!(recorded(&app.journal, agent_completed));
-        let child = children(&app.journal).remove(0);
+        observe_seen_until(&mut app, settled(3)).await;
+        let journal = seen(&app).await;
+        assert!(recorded(&journal, agent_completed));
+        let child = children(&journal).remove(0);
         let index = |app: &App| {
             let mut agents = app.projection.agents.iter();
             agents.position(|agent| agent.id == child).unwrap()
@@ -848,10 +507,7 @@ mod tests {
         assert!(!visible(&app.projection, at, &root));
         // A retired agent stays in the tree while a descendant is selected.
         assert!(visible(&app.projection, at, &child.child(2)));
-        let owner = app.projection.agents[index(&app)]
-            .outline
-            .owner_job
-            .unwrap();
+        let owner = app.projection.outline(&child).unwrap().owner_job.unwrap();
         // A whole later run folded into one update, never seen running, still shows its
         // own ending.
         let mut burst = app.snapshot.clone();
@@ -867,15 +523,22 @@ mod tests {
         let subscribed = app.snapshot.clone();
         answer_child(app.viewer().unwrap(), owner, "'more'").await;
         let running = job_state(owner, JobTransition::Running);
-        observe_until(&mut app, |app| count(&app.journal, &running) == 2).await;
+        observe_seen_until(&mut app, |_, seen| count(seen, &running) == 2).await;
         // Subscribed before it ran again and summarised after: the updates since the
         // subscription leave it running.
         let agents = bounded(session.store().agents()).await.unwrap();
         let owners = bounded(session.jobs().views(vec![owner])).await.unwrap();
         let mut fresh = Projection::new(agents, owners, &subscribed, session.host());
         fresh.reconcile(&subscribed);
-        let since = app.journal.iter();
-        for record in since.filter(|record| record.sequence > subscribed.applied) {
+        // The clock reads the copy of the owner the shared rule chooses, as reconcile does.
+        let chosen = fresh.outlines.owner(&subscribed, &fresh.seen, &owner);
+        let chosen = Timing::from(chosen.unwrap().timing);
+        assert_eq!(fresh.timing(&agent(&fresh, &child), &subscribed), chosen);
+        let journal = seen(&app).await;
+        for record in journal
+            .iter()
+            .filter(|record| record.sequence > subscribed.applied)
+        {
             fresh.observe(record, &app.snapshot);
         }
         fresh.reconcile(&app.snapshot);
@@ -884,19 +547,21 @@ mod tests {
         observe_record(&mut app, job_finished(sent)).await;
         assert!(!app.projection.agents[index(&app)].terminal());
         // As an app opening the session now shows it.
-        status(&app, &child).await;
+        let viewer = app.viewer().unwrap();
+        let outlined = bounded(viewer.call(skyhook_display::Outline)).await;
+        let skyhook_display::Outlined { agents, owners } = outlined.unwrap();
+        let fresh = Projection::new(agents, owners, &app.snapshot, session.host());
+        let state = |projection: &Projection| {
+            projection.owner_state(&agent(projection, &child), &app.snapshot)
+        };
+        assert_eq!(state(&app.projection), state(&fresh));
         assert!(app.projection.has_active_children() && app.snapshot.open_jobs());
-        let waiting = app
-            .projection
-            .status(&agent(&app.projection, &root), &app.snapshot);
+        let waiting = app.agent_status(&agent(&app.projection, &root));
         assert_eq!(waiting, AgentDisplayState::Waiting(WaitReason::Child));
 
         next_turn(&mut model, &child).await.answer("done again");
         // The row ends with its owner job, which ends after the agent's completion.
-        observe_until(&mut app, |app| {
-            count(&app.journal, job_finished(owner)) == 2
-        })
-        .await;
+        observe_seen_until(&mut app, |_, seen| count(seen, job_finished(owner)) == 2).await;
         assert!(app.projection.agents[index(&app)].terminal());
         assert!(visible(&app.projection, index(&app), &root));
     }

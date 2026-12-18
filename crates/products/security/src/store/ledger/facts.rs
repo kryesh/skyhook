@@ -150,8 +150,8 @@ macro_rules! state {
         concat!(
             "CASE WHEN s.merged_into IS NOT NULL THEN 'merged' WHEN NOT s.assessed_current THEN \
              'identified' WHEN NOT s.shortlisted THEN 'below_threshold' WHEN NOT \
-             s.reviewed_current THEN 'shortlisted' WHEN s.conditional AND s.demonstrated THEN \
-             'conditional' WHEN s.verdict!='validated' THEN s.verdict WHEN NOT s.demonstrated AND ",
+             s.reviewed_current THEN 'shortlisted' WHEN s.conditional THEN 'conditional' WHEN \
+             s.verdict!='validated' THEN s.verdict WHEN NOT s.demonstrated AND ",
             $noted,
             " THEN 'noted' ELSE 'validated' END"
         )
@@ -166,8 +166,8 @@ macro_rules! standing_state {
         concat!(
             "CASE WHEN s.merged_into IS NOT NULL THEN 'merged' WHEN s.severity IS NULL THEN \
              'identified' WHEN NOT s.shortlisted THEN 'below_threshold' WHEN s.verdict IS NULL \
-             THEN 'shortlisted' WHEN s.conditional AND s.demonstrated THEN 'conditional' WHEN \
-             s.verdict!='validated' THEN s.verdict WHEN NOT s.demonstrated AND ",
+             THEN 'shortlisted' WHEN s.conditional THEN 'conditional' WHEN s.verdict!='validated' \
+             THEN s.verdict WHEN NOT s.demonstrated AND ",
             $noted,
             " THEN 'noted' ELSE 'validated' END"
         )

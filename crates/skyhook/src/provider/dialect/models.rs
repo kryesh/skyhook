@@ -2,20 +2,23 @@
 
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
-use skyhook_base::decode::Decode;
+use skyhook_base::decode::{Applies, Decode, Named, Record, Shape};
 
 use super::{ModelError, Placements, Wire};
 use crate::config::object;
 use crate::provider::{
-    codec::{Cache, Codec, CyberAccessProgram, ReasoningSummary, path},
-    settings::{Nullable, Patch},
+    codec::{Cache, Codec, CyberAccessProgram, ReasoningSummary, effort_levels, path},
+    settings::{Carriers, Nullable, Patch},
 };
 use skyhook_base::{
     enums::NamedEnum,
     newtype::{Blank, nonblank},
     string_newtype,
 };
-use skyhook_display::provider::{CodecName, model::ModelProfile};
+use skyhook_display::provider::{
+    CodecName,
+    model::{Effort, ModelProfile},
+};
 use skyhook_media::{ImageBytes, ImageEdge, ImageLimits};
 
 string_newtype! {
@@ -26,25 +29,28 @@ string_newtype! {
 crate::provider::settings::settings! {
     /// The request settings every dialect shares.
     pub struct Request => RequestPatch {
-        @flatten { pub placements: Placements }
-        pub codec: CodecName => required,
+        @flatten { pub placements: Placements => "Placements" }
+        pub codec: CodecName => required, group = "Connection", label = "Codec",
         /// The wire tier ID.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub service_tier: Option<ServiceTier> => default,
-        /// Responses only: the summary detail requested in place of the dialect's
-        /// default; null requests none.
+        pub service_tier: Option<ServiceTier> => default, label = "Service tier",
+        /// The summary detail requested in place of the dialect's default; null
+        /// requests none.
         #[serde(default, skip_serializing_if = "Nullable::is_default")]
-        pub reasoning_summary: Nullable<ReasoningSummary> => default,
-        /// Responses only.
+        pub reasoning_summary: Nullable<ReasoningSummary> => default for ReasoningSummary,
+            label = "Reasoning summary",
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub access_programs: Option<AccessPrograms> => object(AccessPrograms),
-        /// Chat and Responses: cache only at marked stable-prefix breakpoints instead of
-        /// leaving placement to the backend.
+        pub access_programs: Option<AccessPrograms> => object(AccessPrograms) for AccessPrograms,
+            label = "Access programs",
+        /// Cache only at marked stable-prefix breakpoints instead of leaving placement
+        /// to the backend.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub explicit_caching: Option<bool> => default,
+        pub explicit_caching: Option<bool> => default for ExplicitCaching,
+            label = "Explicit caching",
         /// What the model accepts of each image, in place of the dialect's limits.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub image_limits: Option<ImageLimitSettings> => object(ImageLimitSettings),
+            label = "Image limits",
     }
 }
 
@@ -52,7 +58,7 @@ crate::provider::settings::settings! {
     #[derive(Default)]
     pub struct AccessPrograms => AccessProgramsPatch {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub cyber: Option<CyberAccessProgram> => default,
+        pub cyber: Option<CyberAccessProgram> => default, label = "Cyber access program",
     }
 }
 
@@ -62,28 +68,64 @@ crate::provider::settings::settings! {
     pub struct ImageLimitSettings => ImageLimitSettingsPatch {
         /// The longest edge in pixels.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub max_edge: Option<ImageEdge> => optional(ImageEdge),
+        pub max_edge: Option<ImageEdge> => optional(ImageEdge), label = "Max image edge",
         /// The encoded size in bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub max_bytes: Option<ImageBytes> => optional(ImageBytes),
+        pub max_bytes: Option<ImageBytes> => optional(ImageBytes), label = "Max image bytes",
     }
 }
 
-/// A setting only the Responses codec can send.
+/// A request setting that only some codecs carry, spelled as its field.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum)]
 #[serde(rename_all = "snake_case")]
-pub enum ResponseSetting {
+pub enum CodecSetting {
     ReasoningSummary,
     AccessPrograms,
+    ExplicitCaching,
+    OutputLimit,
+    ReasoningReplay,
+    ToolStream,
+}
+
+impl CodecSetting {
+    /// The codecs that carry this setting's values and its null.
+    pub const fn carriers(self) -> Carriers {
+        use CodecName::*;
+        match self {
+            Self::ReasoningSummary | Self::AccessPrograms => Carriers::on(&[Responses]),
+            Self::ExplicitCaching => Carriers::on(&[ChatCompletions, Responses]),
+            // Messages always sends an output limit.
+            Self::OutputLimit => Carriers::null(&[ChatCompletions, Responses]),
+            Self::ReasoningReplay | Self::ToolStream => Carriers::on(&[ChatCompletions]),
+        }
+    }
+}
+
+/// The key a setting only some codecs carry applies by: the model's codec.
+pub(crate) const CODEC: &str = "codec";
+
+/// Where a setting applies: under the codecs that carry it.
+impl From<CodecSetting> for Applies {
+    fn from(setting: CodecSetting) -> Self {
+        let Carriers { values, null } = setting.carriers();
+        let names = |codecs: &[CodecName]| Vec::from_iter(codecs.iter().map(|c| c.as_str().into()));
+        Self {
+            key: CODEC.into(),
+            values: names(values),
+            null: (null != values).then(|| names(null)),
+        }
+    }
 }
 
 impl Request {
-    /// The wire conventions with the shared selections applied, or the first one
-    /// the codec cannot send.
-    pub(crate) fn apply(&self, mut wire: Wire) -> Result<Wire, ModelError> {
-        wire.codec = self.placements.apply(wire.codec)?;
-        if self.explicit_caching == Some(true) {
-            *wire.codec.cache_mut().ok_or(ModelError::ExplicitCaching)? = Cache::Explicit;
+    /// The wire conventions with the shared selections applied. Admission has left
+    /// out what the codec cannot carry.
+    pub(crate) fn apply(&self, mut wire: Wire) -> Wire {
+        wire.codec = self.placements.apply(wire.codec);
+        if self.explicit_caching == Some(true)
+            && let Some(cache) = wire.codec.cache_mut()
+        {
+            *cache = Cache::Explicit;
         }
         if let Some(limits) = &self.image_limits {
             let images = ImageLimits {
@@ -107,19 +149,8 @@ impl Request {
         if let Codec::Responses(dialect) = &mut wire.codec {
             dialect.reasoning_summary = self.reasoning_summary.or(dialect.reasoning_summary);
             dialect.cyber_access_program = cyber;
-        } else if let Some(setting) = [
-            (
-                ResponseSetting::ReasoningSummary,
-                matches!(self.reasoning_summary, Nullable::Value(_)),
-            ),
-            (ResponseSetting::AccessPrograms, cyber.is_some()),
-        ]
-        .into_iter()
-        .find_map(|(setting, selected)| selected.then_some(setting))
-        {
-            return Err(ModelError::ResponsesOnly(setting));
         }
-        Ok(wire)
+        wire
     }
 }
 
@@ -127,20 +158,13 @@ impl Request {
 #[derive(Clone, Debug, Default, Decode)]
 #[decode(bound = "P: Patch")]
 pub struct RequestSettings<P> {
-    #[decode(flatten)]
+    #[decode(flatten, group = "Requests")]
     pub request: RequestPatch,
-    #[decode(flatten)]
+    #[decode(flatten, group = "Requests")]
     pub dialect: P,
 }
 
 impl<P: Patch> RequestSettings<P> {
-    pub(crate) fn overlay(&self, model: &Self) -> Self {
-        Self {
-            request: self.request.overlay(&model.request),
-            dialect: self.dialect.overlay(&model.dialect),
-        }
-    }
-
     pub(crate) fn fields(&self) -> Map<String, Value> {
         let mut fields = object(&self.dialect);
         fields.extend(object(&self.request));
@@ -155,9 +179,9 @@ impl<P: Patch> Serialize for RequestSettings<P> {
 }
 
 #[derive(Clone, Debug, Decode)]
-#[decode(bound = "P: Patch")]
+#[decode(bound = "P: Patch", describe = "Self::described")]
 pub struct ModelSpec<P> {
-    #[decode(flatten)]
+    #[decode(flatten, group = "Model")]
     pub profile: ModelProfile,
     #[decode(flatten)]
     pub settings: RequestSettings<P>,
@@ -174,6 +198,32 @@ impl<P: Patch> Serialize for ModelSpec<P> {
 }
 
 impl<P> ModelSpec<P> {
+    /// Each reasoning effort applies under the codecs that accept it; `reasoning` is the
+    /// profile's. A model is a row of its provider's table, its profile and codec the
+    /// columns; any other setting it writes overrides its provider's.
+    fn described(record: &mut Record) {
+        record.columns = ["model", "codec", "max_context", "max_output", "reasoning"]
+            .into_iter()
+            .chain(["supports_images"])
+            .map(String::from)
+            .collect();
+        record.inherits = Some("Provider".into());
+        let accepting = |effort: Effort| Applies {
+            key: CODEC.into(),
+            values: Vec::from_iter(
+                (CodecName::ALL.into_iter())
+                    .filter(|&codec| effort_levels(codec).accepts(effort))
+                    .map(|codec| codec.as_str().into()),
+            ),
+            null: None,
+        };
+        let named = |effort: Effort| Named {
+            applies: Some(accepting(effort)),
+            ..Named::new(effort.as_str())
+        };
+        record.field_mut("reasoning").shape = Shape::Enum(Effort::ALL.map(named).into());
+    }
+
     pub(crate) fn validate(&self, wire: &Wire) -> Result<(), ModelError> {
         self.profile.validate_limits()?;
         super::placements::check(&wire.codec, &wire.transport.fields)?;
@@ -190,40 +240,6 @@ impl<P> ModelSpec<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::dialect::{DialectConfig, compatible};
-
-    fn apply(text: &str) -> Result<Wire, ModelError> {
-        let request: Request = skyhook_config::yaml::parse(text).unwrap();
-        request.apply(compatible::Config::default().admit(request.codec).unwrap())
-    }
-
-    #[test]
-    fn codecs_refuse_selections_they_cannot_send_but_accept_empty_ones() {
-        for codec in ["chat_completions", "messages"] {
-            for (selection, setting) in [
-                ("reasoning_summary: auto", ResponseSetting::ReasoningSummary),
-                (
-                    "access_programs: {cyber: standard}",
-                    ResponseSetting::AccessPrograms,
-                ),
-            ] {
-                assert_eq!(
-                    apply(&format!("codec: {codec}\n{selection}")).unwrap_err(),
-                    ModelError::ResponsesOnly(setting)
-                );
-            }
-            assert!(
-                apply(&format!(
-                    "codec: {codec}\nreasoning_summary: null\naccess_programs: {{}}\nexplicit_caching: false"
-                ))
-                .is_ok()
-            );
-        }
-        assert_eq!(
-            apply("codec: messages\nexplicit_caching: true").unwrap_err(),
-            ModelError::ExplicitCaching
-        );
-    }
 
     #[test]
     fn responses_selections_are_parsed_at_the_boundary() {

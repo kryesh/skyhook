@@ -134,8 +134,8 @@ fn open_guarded(
         probe.file.as_ref().map(|file| registry.hold(file.identity))
     };
     let file = open()?;
-    let hold = match (held, identity(&file)) {
-        (Some(hold), Ok(reached)) if hold.file() == reached => hold,
+    let (file, hold) = match (held, identity(&file)) {
+        (Some(hold), Ok(reached)) if hold.file() == reached => (file, hold),
         (stale, reached) => {
             drop(stale);
             let probe = Probe {
@@ -147,12 +147,11 @@ fn open_guarded(
                 name: probe.name.clone(),
             };
             let mut registry = lock();
-            if registry.holds(&probe) {
-                registry.park(&probe, file);
+            let Some(file) = registry.admit(&probe, file) else {
                 return Err(LiveDatabase.into());
-            }
+            };
             match reached {
-                Ok(identity) => registry.hold(identity),
+                Ok(identity) => (file, registry.hold(identity)),
                 Err(error) => {
                     // Closed under the lock: its file is unknown, so no database may
                     // become live around it first.
@@ -172,6 +171,46 @@ fn open_guarded(
 /// early filter; readers still bound what they consume. Whatever the file is, it opens and
 /// its metadata decides: Windows opens a directory only with backup semantics.
 pub fn open_regular_blocking(path: &Path, limit: u64) -> Result<OpenFile, FsError> {
+    let probe = crate::fs::live::Probe::path(path);
+    let (file, metadata) = open_guarded(&probe, || reading().open(path))?;
+    admit_regular(metadata, limit)?;
+    Ok(file)
+}
+
+/// Whether `path` is itself a directory, never a link to one or anything else: what a walk
+/// from a directory it trusts down to a path checks of each directory on the way, so
+/// nothing outside where it starts is reached through a link.
+pub fn unlinked_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|found| found.is_dir())
+}
+
+/// The regular file `path` of at most `limit` bytes, opened as the file `looked`, its
+/// metadata as a look at `path` that follows no link found it: none where what opened is
+/// another, as a link that stood there, or a link or file put in its place since, makes
+/// it.
+pub fn open_as_looked(
+    path: &Path,
+    looked: &fs::Metadata,
+    limit: u64,
+) -> Result<Option<OpenFile>, FsError> {
+    let file = open_regular_blocking(path, limit)?;
+    Ok(same_file(looked, &file.metadata()?).then_some(file))
+}
+
+#[cfg(unix)]
+fn same_file(looked: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    (looked.dev(), looked.ino()) == (opened.dev(), opened.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(looked: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    !looked.is_symlink() && opened.is_file()
+}
+
+/// Options that open whatever is at a path for reading, never blocking on a FIFO or
+/// device, for its metadata to decide what it is.
+pub(crate) fn reading() -> fs::OpenOptions {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -181,10 +220,7 @@ pub fn open_regular_blocking(path: &Path, limit: u64) -> Result<OpenFile, FsErro
         &mut options,
         windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS,
     );
-    let probe = crate::fs::live::Probe::path(path);
-    let (file, metadata) = open_guarded(&probe, || options.open(path))?;
-    admit_regular(metadata, limit)?;
-    Ok(file)
+    options
 }
 
 /// Whether `path` is one of the open databases' files, as of now.
@@ -209,15 +245,20 @@ pub fn remove_file_unless_live(path: &Path) -> Result<(), FsError> {
     Ok(fs::remove_file(path)?)
 }
 
-/// Remove the directory `path` with everything below it unless a live database lives
-/// there; nothing is removed when one does. The tree is reserved across the removal, so
-/// no database opens inside it meanwhile, while other files open and close beside it.
-pub fn remove_tree_unless_live(path: &Path) -> Result<(), FsError> {
+/// Keep databases out of a tree while removing or moving it. Refuse the
+/// reservation if a live database already lives there.
+pub fn reserve_tree(path: &Path) -> Result<super::live::Reservation, FsError> {
     let tree = fs::canonicalize(path)?;
-    let reservation = crate::fs::live::lock().reserve(tree).ok_or(LiveDatabase)?;
-    fs::remove_dir_all(path)?;
-    drop(reservation);
-    Ok(())
+    crate::fs::live::lock()
+        .reserve(tree)
+        .ok_or(LiveDatabase.into())
+}
+
+/// Remove the directory `path` with everything below it unless a live database lives
+/// there; nothing is removed when one does.
+pub fn remove_tree_unless_live(path: &Path) -> Result<(), FsError> {
+    let _reservation = reserve_tree(path)?;
+    Ok(fs::remove_dir_all(path)?)
 }
 
 /// Require that a file opened with `O_NONBLOCK`, as `metadata` describes it, is regular
@@ -241,23 +282,30 @@ pub async fn open_regular(path: &Path, limit: u64) -> Result<OpenFile, FsError> 
 
 /// Read a whole regular file of at most `limit` bytes, bounded while reading so
 /// a file that grows after its length check still cannot exceed the limit.
+pub fn read_regular_blocking(path: &Path, limit: u64) -> Result<Vec<u8>, FsError> {
+    read_to_limit_blocking(&open_regular_blocking(path, limit)?, limit)
+}
+
+/// [`read_regular_blocking`] off the async runtime.
 pub async fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, FsError> {
-    read_to_limit(open_regular(path, limit).await?, limit).await
+    let path = path.to_owned();
+    skyhook_base::blocking(move || read_regular_blocking(&path, limit)).await
 }
 
 /// The rest of a file admitted by [`open_regular`], under the same bound.
 pub async fn read_to_limit(file: OpenFile, limit: u64) -> Result<Vec<u8>, FsError> {
-    skyhook_base::blocking(move || {
-        let mut bytes = Vec::new();
-        (&*file)
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(FsError::TooLarge { limit });
-        }
-        Ok(bytes)
-    })
-    .await
+    skyhook_base::blocking(move || read_to_limit_blocking(&file, limit)).await
+}
+
+fn read_to_limit_blocking(file: &OpenFile, limit: u64) -> Result<Vec<u8>, FsError> {
+    let mut bytes = Vec::new();
+    (&**file)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(FsError::TooLarge { limit });
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -284,7 +332,7 @@ mod tests {
         staged.write(b"replacement").unwrap();
         let opened = connect(&later);
         let committed = staged.commit(CommitMode::Replace);
-        assert!(committed.is_err_and(|error| error.stage == AtomicWriteStage::Commit));
+        assert!(committed.is_err_and(|error| error.stage == AtomicWriteStage::Unmoved));
         // A tree holding a live database is removed not at all.
         let tree = root.path().join("tree");
         fs::create_dir_all(tree.join("session")).unwrap();

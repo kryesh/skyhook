@@ -78,13 +78,26 @@ pub(super) struct Stored {
 pub(super) type Turn = Box<dyn LoginTurn>;
 
 impl AuthManager {
+    /// The saved login as it is now, read with no turn taken: a read that changes nothing
+    /// waits for no refresh.
     pub(in crate::provider::dialect) async fn status(&self) -> Result<Kept, ProviderError> {
-        Ok(match self.usable(self.read().await?) {
-            Ok((_, stored)) => Kept::LoggedIn {
-                expires_at: stored.expires_at,
+        let provider = &self.inner.command.provider;
+        let saved = self.inner.logins.peek(provider).await?;
+        let stored = saved.map(|login| decode(&login)).transpose()?;
+        Ok(match stored {
+            Some(stored) => match self.unusable(&stored) {
+                None => Kept::LoggedIn {
+                    expires_at: stored.expires_at,
+                },
+                Some(reason) => Kept::Required(reason),
             },
-            Err(required) => Kept::Required(required.reason),
+            None => Kept::Required(LoginReason::LoggedOut),
         })
+    }
+
+    /// Why `stored` cannot be used, where it cannot: another issuer granted it.
+    fn unusable(&self, stored: &Stored) -> Option<LoginReason> {
+        (stored.issuer != self.inner.issuer).then_some(LoginReason::OtherIssuer)
     }
 
     /// The saved credentials under their turn, unless absent or another issuer granted
@@ -94,8 +107,10 @@ impl AuthManager {
         saved: Option<(Turn, Stored)>,
     ) -> Result<(Turn, Stored), LoginRequired> {
         match saved {
-            Some((turn, stored)) if stored.issuer == self.inner.issuer => Ok((turn, stored)),
-            Some(_) => Err(self.required(LoginReason::OtherIssuer)),
+            Some((turn, stored)) => match self.unusable(&stored) {
+                None => Ok((turn, stored)),
+                Some(reason) => Err(self.required(reason)),
+            },
             None => Err(self.required(LoginReason::LoggedOut)),
         }
     }

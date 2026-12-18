@@ -8,12 +8,14 @@ use std::{
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
 use ignore::{WalkBuilder, overrides::OverrideBuilder};
 
-use crate::diagnostic::{Effects, Failure, Fault, Operation, Subject};
 use crate::op::Case;
 use crate::op::{
     Events, Glob, MATCH_CONTEXT_BYTES, MatchLine, Search, SearchEvent, SkipReason, Skipped,
-    TargetPath, excerpt, line_matcher,
+    excerpt, line_matcher,
 };
+use skyhook_base::failure::{Effects, Operation, Subject};
+use skyhook_base::failure::{Failure, Fault};
+use skyhook_base::path::TargetPath;
 
 impl crate::op::Operation for Search {
     type On = crate::local::Local;
@@ -289,13 +291,12 @@ impl Worker<'_> {
         let mut sink = SearchSink {
             matcher: &self.matcher,
             lines: Vec::new(),
-            binary: false,
             events: search.events,
         };
         let searched = self.searcher.search_file(&self.matcher, &file, &mut sink);
-        // A file that stopped partway keeps none of its matches, like a binary one.
+        // Only a complete search can publish matches: even a late NUL excludes the file.
         match searched {
-            Ok(()) if sink.binary || sink.lines.is_empty() => {}
+            Ok(()) if sink.lines.is_empty() => {}
             Ok(()) => {
                 let path = relative_path(search.workspace, path);
                 let mut lines = super::Batch::default();
@@ -310,7 +311,7 @@ impl Worker<'_> {
                 let lines = lines.take();
                 let _ = (search.events).send_blocking(SearchEvent::File { path, lines });
             }
-            Err(SearchStop::Read) => search.skip(path, SkipReason::Unread),
+            Err(SearchStop::Skip(reason)) => search.skip(path, reason),
             Err(SearchStop::Cancelled) => {}
         }
     }
@@ -381,20 +382,16 @@ fn walk_error(error: ignore::Error, root: &Path) -> Failure {
     failed(root, fault)
 }
 
-/// Why a file's search stopped: its consumer left, or a read failed, which only
-/// skips the file.
+/// Why a file's search stopped before reaching the end.
 #[derive(Debug)]
 enum SearchStop {
     Cancelled,
-    Read,
+    Skip(SkipReason),
 }
 
 impl grep_searcher::SinkError for SearchStop {
     fn error_message<T: std::fmt::Display>(_message: T) -> Self {
-        Self::Read
-    }
-    fn error_io(_error: std::io::Error) -> Self {
-        Self::Read
+        Self::Skip(SkipReason::Unread)
     }
 }
 
@@ -402,7 +399,6 @@ impl grep_searcher::SinkError for SearchStop {
 struct SearchSink<'a> {
     matcher: &'a grep_regex::RegexMatcher,
     lines: Vec<MatchLine>,
-    binary: bool,
     events: &'a Events<SearchEvent>,
 }
 
@@ -436,16 +432,16 @@ impl Sink for SearchSink<'_> {
         Ok(true)
     }
     fn binary_data(&mut self, _searcher: &Searcher, _offset: u64) -> Result<bool, Self::Error> {
-        self.binary = true;
-        Ok(false)
+        Err(SearchStop::Skip(SkipReason::Binary))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{op::OsError, target::Target as _};
+    use crate::target::Target as _;
     use serde_json::{Value, json};
+    use skyhook_base::failure::OsError;
     use std::collections::BTreeMap;
 
     fn flag(args: &Value, name: &str) -> bool {
@@ -525,22 +521,20 @@ mod tests {
         paths.into_iter().flatten().collect()
     }
 
-    fn write_files(root: &Path, files: &[&str]) {
-        for file in files {
-            let path = root.join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, "needle\n").unwrap();
-        }
-    }
-
     #[test]
     fn root_metadata_failures_and_invalid_patterns_are_typed() {
         let root = tempfile::tempdir().unwrap();
         let input = root.path().join("input");
         std::fs::write(&input, "needle").unwrap();
         for (path, kind) in [
-            (root.path().join("missing"), crate::op::IoKind::NotFound),
-            (input.join("child"), crate::op::IoKind::NotADirectory),
+            (
+                root.path().join("missing"),
+                skyhook_base::failure::IoKind::NotFound,
+            ),
+            (
+                input.join("child"),
+                skyhook_base::failure::IoKind::NotADirectory,
+            ),
         ] {
             let inspected = |failure: Option<Failure>| {
                 let failure = failure.unwrap();
@@ -642,120 +636,85 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_filters_respect_hidden_and_ignore_flags() {
+    fn glob_and_search_follow_the_same_visibility_rules() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        write_files(
-            root,
-            &[
-                ".git/config",
-                ".hidden/secret",
-                "build/generated",
-                "src/visible",
-            ],
-        );
-        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
-        // One case per flag, and per pattern form.
-        for (hidden, no_ignore, pattern) in [
-            (false, false, "*"),
-            (true, false, "**/*"),
-            (false, true, "*"),
-        ] {
-            let args = json!({"pattern":pattern, "hidden":hidden, "no_ignore":no_ignore});
-            let paths = glob(root, root, args);
-            let has = |path: &str| paths.iter().any(|p| p == path);
-            assert!(has("src/visible"));
+        // Walk order, contents, hidden, ignored. The binary has a matching
+        // first line and is eligible for every walk, but never contributes matches.
+        let files = [
+            (".config/.b.yaml", "Needle", true, false),
+            (".config/a.yaml", "Needle", true, false),
+            (".git/config", "Needle", true, false),
+            (".gitignore", "/src/generated.rs\nbuild/", true, false),
+            (".ignore", "skip.rs", true, false),
+            ("build/.hidden", "Needle", true, true),
+            ("build/generated", "Needle", false, true),
+            ("src/.cache/c", "Needle", true, false),
+            ("src/binary.rs", "Needle\n\0hidden", false, false),
+            ("src/generated.rs", "Needle", false, true),
+            ("src/lower.rs", "needle", false, false),
+            ("src/nested/file.rs", "Needle", false, false),
+            ("src/skip.rs", "Needle", false, true),
+            ("src/skip.txt", "Needle", false, false),
+            ("src/upper.rs", "Needle", false, false),
+        ];
+        for (path, text, ..) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("{text}\n")).unwrap();
+        }
+        for hidden in [false, true] {
+            for no_ignore in [false, true] {
+                let visible = files
+                    .into_iter()
+                    .filter(|&(_, _, dot, ignored)| (!dot || hidden) && (!ignored || no_ignore));
+                let pattern = if hidden == no_ignore { "**/*" } else { "*" };
+                let args = json!({"pattern":pattern, "hidden":hidden, "no_ignore":no_ignore});
+                let paths = visible.clone().map(|(path, ..)| path);
+                assert_eq!(glob(root, root, args), Vec::from_iter(paths));
+                let args = json!({"pattern":"Needle", "case":"smart", "glob":[pattern],
+                    "hidden":hidden, "no_ignore":no_ignore});
+                let matches = visible
+                    .filter(|&(_, text, ..)| text == "Needle")
+                    .map(|(path, ..)| (path.to_owned(), vec!["1: Needle".to_owned()]));
+                assert_eq!(search(root, root, args), BTreeMap::from_iter(matches));
+            }
+        }
+
+        // A named hidden root or literal prefix does not expose hidden children.
+        let config = root.join(".config");
+        for (at, pattern) in [(config.as_path(), "*.yaml"), (root, ".config/*.yaml")] {
             assert_eq!(
-                (has(".git/config"), has(".hidden/secret")),
-                (hidden, hidden)
-            );
-            assert_eq!(has("build/generated"), no_ignore);
-            let args = json!({
-                "pattern":"needle", "glob":[pattern], "hidden":hidden, "no_ignore":no_ignore
-            });
-            let matches = search(root, root, args);
-            let has = |path: &str| matches.contains_key(path);
-            assert!(has("src/visible"));
-            assert_eq!(
-                (has(".git/config"), has("build/generated")),
-                (hidden, no_ignore)
+                glob(root, at, json!({"pattern":pattern})),
+                [".config/a.yaml"]
             );
         }
-        // An explicitly requested hidden root remains accessible.
-        let paths = glob(root, &root.join(".git"), json!({"pattern":"*"}));
-        assert_eq!(paths, [".git/config"]);
-    }
-
-    /// A hidden path the caller names, as a root or in a pattern's literal segments, is
-    /// walked without `hidden`; hidden entries nothing names stay skipped.
-    #[test]
-    fn named_hidden_paths_are_walked_without_the_hidden_flag() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        write_files(
-            root,
-            &[".config/a.yaml", ".config/.b.yaml", "src/.cache/c", "src/d"],
-        );
-        let config = root.join(".config");
-        let in_config = glob(root, &config, json!({"pattern":"*.yaml"}));
-        assert_eq!(in_config, [".config/a.yaml"]);
         let matches = search(root, &config, json!({"pattern":"needle"}));
         assert_eq!(matches.keys().collect::<Vec<_>>(), [".config/a.yaml"]);
+        let args = json!({"pattern":"needle", "glob":["src/.cache/*"]});
         assert_eq!(
-            glob(root, root, json!({"pattern":".config/*.yaml"})),
-            [".config/a.yaml"]
+            search(root, root, args).into_keys().collect::<Vec<_>>(),
+            ["src/.cache/c"]
         );
-        let matches = search(
-            root,
-            root,
-            json!({"pattern":"needle", "glob":["src/.cache/*"]}),
-        );
-        assert_eq!(matches.keys().collect::<Vec<_>>(), ["src/.cache/c"]);
-        assert_eq!(glob(root, root, json!({"pattern":"**/*"})), ["src/d"]);
-    }
 
-    #[test]
-    fn subdirectory_roots_inherit_ignores_and_take_relative_globs() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        std::fs::create_dir(root.join(".git")).unwrap();
-        write_files(
-            root,
-            &[
-                "src/nested/file.rs",
-                "src/a.rs",
-                "src/b.rs",
-                "src/generated.rs",
-                "src/skip.rs",
-            ],
-        );
-        std::fs::write(root.join(".gitignore"), "/src/generated.rs\n").unwrap();
-        std::fs::write(root.join(".ignore"), "skip.rs\n").unwrap();
+        // A subdirectory inherits both ignores but roots its own globs.
         let src = root.join("src");
         let paths = glob(root, &src, json!({"pattern":"*.rs"}));
-        assert_eq!(paths, ["src/a.rs", "src/b.rs", "src/nested/file.rs"]);
-        // Globs are relative to the requested root.
+        assert_eq!(
+            paths,
+            [
+                "src/binary.rs",
+                "src/lower.rs",
+                "src/nested/file.rs",
+                "src/upper.rs"
+            ]
+        );
         let args = json!({"pattern":"needle", "glob":["*.rs", "!nested/*.rs"]});
         let matches = search(root, &src, args);
-        assert_eq!(matches.keys().collect::<Vec<_>>(), ["src/a.rs", "src/b.rs"]);
-    }
-
-    #[test]
-    fn ripgrep_smart_case_binary_detection_and_sorted_relative_globs() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        std::fs::write(root.join("upper.rs"), "Needle\n").unwrap();
-        std::fs::write(root.join("lower.rs"), "needle\n").unwrap();
-        std::fs::write(root.join("skip.txt"), "Needle\n").unwrap();
-        std::fs::write(root.join("binary.rs"), b"Needle\0hidden\n").unwrap();
-        let args = json!({"pattern":"Needle", "glob":["*.rs", "!binary.rs"], "case":"smart"});
-        let output = search(root, root, args);
         assert_eq!(
-            output,
-            BTreeMap::from([("upper.rs".into(), vec!["1: Needle".into()])])
+            matches.keys().collect::<Vec<_>>(),
+            ["src/lower.rs", "src/upper.rs"]
         );
-        let paths = glob(root, root, json!({"pattern":"*.rs"}));
-        assert_eq!(paths, ["binary.rs", "lower.rs", "upper.rs"]);
         assert!(glob(root, root, json!({"pattern":"*.missing"})).is_empty());
     }
 }

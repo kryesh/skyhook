@@ -15,19 +15,23 @@ bench = false
 doc = false
 
 [dependencies]
-serde_json.workspace = true
-skyhook-base.workspace = true
 skyhook-config.workspace = true
 skyhook-link.workspace = true
 skyhook-root.workspace = true
 skyhook-worker.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "process", "rt-multi-thread"] }
-tokio-util.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 # Windows keeps its system allocator.
 [target.'cfg(not(windows))'.dependencies]
 mimalloc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+reqwest.workspace = true
+rustix = { version = "1", features = ["fs"] }
+sha2.workspace = true
+skyhook-base.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

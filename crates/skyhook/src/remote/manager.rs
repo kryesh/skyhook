@@ -12,20 +12,21 @@ use tokio_util::task::TaskTracker;
 use super::{
     artifact::EmbeddedShimCatalog,
     backend::{
-        Backend, Closing, ConnectionFactory, ConnectionRequest, Lent, MachineHost, MachineRequest,
-        Machines, RootConnector,
+        Backend, Caller, Closing, ConnectionFactory, ConnectionRequest, Lent, MachineHost,
+        MachineRequest, Machines, RootConnector,
     },
-    client::{Flown, Hold, Landed, PooledConnection, Taken},
+    client::{Flown, Hold, Landed, PooledConnection},
     error::{Carrier, RemoteError, RemoteFault},
 };
 use crate::job::{CancellationToken, JobManager};
 use crate::target::{ConfiguredPasswords, Reach, Start};
 use crate::tool::authorization::AuthorizationError;
+use skyhook_base::job::JobId;
+use skyhook_base::path::TargetPath;
 use skyhook_config::target::Revisions;
-use skyhook_config::target::{Endpoint, TargetRef};
-use skyhook_worker::job::JobId;
+use skyhook_config::target::{Endpoint, TargetName, TargetRef};
 use skyhook_worker::protocol::Wire;
-use skyhook_worker::{op::TargetPath, origin::ssh::Authentication, target::Facts};
+use skyhook_worker::{origin::ssh::Authentication, target::Facts};
 
 #[derive(Clone)]
 pub(crate) struct RemoteManager {
@@ -66,14 +67,15 @@ impl ConnectedRoot {
         Reach::Root(self.connector.clone())
     }
 
-    /// The connection to the root, joined or started, for calls in the directory its
-    /// worker serves.
+    /// The session's connection to the root, joined or started, for `caller`'s calls in
+    /// the directory its worker serves. Only the session may wait for an offline root.
     pub(crate) async fn connection(
         &self,
         cancellation: &CancellationToken,
+        caller: Caller,
     ) -> Result<PreparedConnection, RemoteError> {
         let manager = &self.manager;
-        let pooled = manager.pooled(self.reach(), cancellation, &|| Ok(()));
+        let pooled = manager.pooled(self.reach(), cancellation, &|_| Ok(()), caller);
         let (slot, connection) = pooled.await?;
         Ok(PreparedConnection {
             manager: manager.clone(),
@@ -84,14 +86,16 @@ impl ConnectedRoot {
         })
     }
 
-    /// Start `operation`, which only a root serves, over the connection to the
-    /// root, joined or started. A connection that fails answering it leaves the pool.
+    /// Start `operation`, which only a root serves, over the connection to the root for
+    /// `caller`, as [`connection`](Self::connection) has it. A connection that fails
+    /// answering it leaves the pool.
     pub(crate) async fn run<O: skyhook_root::Wire>(
         &self,
         operation: O,
         cancellation: &CancellationToken,
+        caller: Caller,
     ) -> Result<skyhook_worker::op::Running<O, RemoteError>, RemoteError> {
-        let prepared = self.connection(cancellation).await?;
+        let prepared = self.connection(cancellation, caller).await?;
         let running = prepared.connection.run(operation, None, prepared.release());
         prepared.discard_failed(running)
     }
@@ -111,6 +115,9 @@ struct PooledSlot {
     /// Stops the startup once a redefinition replaces a target on its route, or the
     /// last caller awaiting it leaves.
     startup: CancellationToken,
+    /// Only a startup retrying an offline root has this. The wait for the stream
+    /// holds the refusal; once the stream arrives, viewers join its handshake.
+    offline: Option<Weak<RemoteError>>,
     /// The callers awaiting the startup, counted under the pool's lock.
     waiting: AtomicUsize,
     /// The connections this one's shim carries as their origin, from when they start
@@ -191,6 +198,7 @@ fn unpool(pool: &mut HashMap<Revisions, Arc<PooledSlot>>, slot: &Arc<PooledSlot>
 }
 
 type Pooled = (Arc<PooledSlot>, Arc<PooledConnection>);
+type Admission<'a> = dyn Fn(&[(TargetName, u64)]) -> Result<(), RemoteError> + Sync + 'a;
 
 /// A pooled connection along a route, for calls in one workspace there.
 #[derive(Clone)]
@@ -372,12 +380,13 @@ impl RemoteManager {
         workspace: Vec<TargetPath>,
         job: JobId,
         cancellation: &CancellationToken,
-        admitted: &(dyn Fn() -> Result<(), RemoteError> + Sync),
+        admitted: &Admission<'_>,
     ) -> Result<PreparedConnection, RemoteError> {
-        let (slot, connection) = self.pooled(reach, cancellation, admitted).await?;
+        let pooled = self.pooled(reach, cancellation, admitted, Caller::Session);
+        let (slot, connection) = pooled.await?;
         let hold = Some(Arc::new(connection.hold(job)));
         let resolved = tokio::select! {
-            resolved = connection.workspace(&workspace) => resolved,
+            resolved = connection.workspace(workspace) => resolved,
             () = cancellation.cancelled() => return Err(RemoteFault::Cancelled.into()),
         };
         if resolved.is_err() && connection.is_failed() {
@@ -392,81 +401,113 @@ impl RemoteManager {
         })
     }
 
-    /// Join or start the pooled connection `reach` names, once `admitted`
+    /// Join or start the pooled connection `reach` names, for `caller`, once `admitted`
     /// allows it. It is asked under the pool's lock, which `invalidate` takes
-    /// too, so a startup it admits is one any later invalidation sees.
+    /// too, so a startup it admits is one any later invalidation sees. Try the root
+    /// without waiting first, whichever caller arrived first. Only if the host gives
+    /// no stream do session callers wait; never retry a handshake or a call.
     fn pooled<'a>(
         &'a self,
         reach: Reach,
         cancellation: &'a CancellationToken,
-        admitted: &'a (dyn Fn() -> Result<(), RemoteError> + Sync),
+        admitted: &'a Admission<'a>,
+        caller: Caller,
     ) -> BoxFuture<'a, Result<Pooled, RemoteError>> {
         Box::pin(async move {
             let key = reach.identity();
-            let slot = {
-                let mut pool = self.pool();
-                if self.inner.shutdown.is_cancelled() {
-                    return Err(RemoteFault::Cancelled.into());
-                }
-                admitted()?;
-                // A connection that failed since it opened is replaced by the next one.
-                let standing = pool.get(&key).filter(|slot| !slot.failed());
-                let slot = if let Some(existing) = standing {
-                    existing.clone()
-                } else {
-                    let manager = self.clone();
-                    let startup = self.inner.shutdown.child_token();
-                    let stopped = startup.clone();
-                    let carried = Carried::default();
-                    let carrying = carried.clone();
-                    let started = self.inner.tasks.spawn(async move {
-                        let connect = manager.connect(&reach, &stopped, carrying);
-                        tokio::select! {
-                            biased;
-                            () = stopped.cancelled() => Err(if manager.inner.shutdown.is_cancelled() {
-                                RemoteFault::Cancelled.into()
-                            } else {
-                                AuthorizationError::TargetRedefined.into()
-                            }),
-                            result = connect => result,
-                        }
-                    });
-                    let connection = async move {
-                        started
-                            .await
-                            .map_err(|error| RemoteFault::StartupFailed(Arc::new(error)))?
+            let mut offline = None;
+            loop {
+                let slot = {
+                    let mut pool = self.pool();
+                    if self.inner.shutdown.is_cancelled() {
+                        return Err(RemoteFault::Cancelled.into());
                     }
-                    .boxed()
-                    .shared();
-                    let slot = Arc::new(PooledSlot {
-                        key: key.clone(),
-                        connection,
-                        startup,
-                        waiting: AtomicUsize::new(0),
-                        carried,
-                    });
-                    pool.insert(key.clone(), slot.clone());
+                    admitted(&key)?;
+                    // A connection that failed since it opened is replaced by the next one.
+                    let slot = if let Some(slot) = pool.get(&key).filter(|slot| !slot.failed()) {
+                        if caller == Caller::Viewer
+                            && let Some(error) = slot.offline.as_ref().and_then(Weak::upgrade)
+                        {
+                            return Err((*error).clone());
+                        }
+                        slot.clone()
+                    } else {
+                        let slot = self.start(reach.clone(), key.clone(), offline);
+                        pool.insert(key.clone(), slot.clone());
+                        slot
+                    };
+                    slot.waiting.fetch_add(1, Ordering::Relaxed);
                     slot
                 };
-                slot.waiting.fetch_add(1, Ordering::Relaxed);
-                slot
-            };
-            let waiting = Waiting {
-                manager: self,
-                slot: &slot,
-            };
-            let result = tokio::select! {
-                result = slot.connection.clone() => result,
-                () = cancellation.cancelled() => return Err(RemoteFault::Cancelled.into()),
-            };
-            drop(waiting);
-            match result {
-                Ok(connection) => Ok((slot, connection)),
-                Err(error) => {
-                    self.remove_slot(&slot);
-                    Err(error)
+                let waiting = Waiting {
+                    manager: self,
+                    slot: &slot,
+                };
+                let result = tokio::select! {
+                    result = slot.connection.clone() => result,
+                    () = cancellation.cancelled() => return Err(RemoteFault::Cancelled.into()),
+                };
+                drop(waiting);
+                match result {
+                    Ok(connection) => return Ok((slot, connection)),
+                    Err(error) => {
+                        self.remove_slot(&slot);
+                        if caller == Caller::Session
+                            && matches!(reach, Reach::Root(_))
+                            && slot.offline.is_none()
+                            && matches!(error.fault, RemoteFault::Connector { .. })
+                        {
+                            offline = Some(Arc::new(error.not_started()));
+                        } else {
+                            return Err(error);
+                        }
+                    }
                 }
             }
+        })
+    }
+
+    /// A slot whose connection, as `reach` names it, is starting: started under the
+    /// pool's lock, which shutdown takes too, so shutdown waits for it.
+    fn start(
+        &self,
+        reach: Reach,
+        key: Revisions,
+        waiting: Option<Arc<RemoteError>>,
+    ) -> Arc<PooledSlot> {
+        let offline = waiting.as_ref().map(Arc::downgrade);
+        let reached = key.clone();
+        let manager = self.clone();
+        let startup = self.inner.shutdown.child_token();
+        let stopped = startup.clone();
+        let carried = Carried::default();
+        let carrying = carried.clone();
+        let started = self.inner.tasks.spawn(async move {
+            let connect = manager.connect(reach, reached, &stopped, carrying, waiting);
+            tokio::select! {
+                biased;
+                () = stopped.cancelled() => Err(if manager.inner.shutdown.is_cancelled() {
+                    RemoteFault::Cancelled.into()
+                } else {
+                    AuthorizationError::TargetRedefined.into()
+                }),
+                result = connect => result,
+            }
+        });
+        let connection = async move {
+            started
+                .await
+                .map_err(|error| RemoteFault::StartupFailed(Arc::new(error)))?
+        }
+        .boxed()
+        .shared();
+        Arc::new(PooledSlot {
+            key,
+            connection,
+            startup,
+            offline,
+            waiting: AtomicUsize::new(0),
+            carried,
         })
     }
 
@@ -495,24 +536,28 @@ impl RemoteManager {
         });
     }
 
-    /// Connect as `reach` names. The connection ends once its last owner drops it, or
-    /// once the session shuts down and the connections it has `carried` as their
-    /// origin have ended: ending it sooner would stop their shims before they finish.
+    /// Connect as `reach` names, waiting only after an immediate refusal. The
+    /// connection ends once its last owner drops it, or once the session shuts down and
+    /// the connections it has `carried` as their origin have ended: ending it sooner would
+    /// stop their shims before they finish.
     async fn connect(
         &self,
-        reach: &Reach,
+        reach: Reach,
+        reached: Revisions,
         startup: &CancellationToken,
         carried: Carried,
+        waiting: Option<Arc<RemoteError>>,
     ) -> Result<Arc<PooledConnection>, RemoteError> {
+        let mut root = None;
         let (lent, carrier, inherited) = match reach {
             Reach::Root(connector) => {
-                let carrier = Carrier::Connector(TargetRef::Root.into());
-                let connected = connector.connect().await;
-                let unreached = |error| RemoteFault::Connector {
-                    carrier: carrier.clone(),
-                    error,
+                let connected = match waiting {
+                    Some(_waiting) => connector.connect(Caller::Session).await,
+                    None => connector.connect(Caller::Viewer).await,
                 };
-                (connected.map_err(unreached)?, carrier, None)
+                root = Some(connector);
+                let carrier = Carrier::Connector(TargetRef::Root.into());
+                (connected.map_err(RemoteError::root)?, carrier, None)
             }
             Reach::Route(route) if let Endpoint::Daemon(machine) = route.destination.endpoint => {
                 let destination = &route.destination;
@@ -547,65 +592,50 @@ impl RemoteManager {
                     Some(origin) => {
                         // Once this startup stops, it starts no origin connection.
                         let redefined = || AuthorizationError::TargetRedefined.into();
-                        let running = || {
+                        let running = |_: &[(TargetName, u64)]| {
                             (!startup.is_cancelled())
                                 .then_some(())
                                 .ok_or_else(redefined)
                         };
                         let cancellation = CancellationToken::new();
-                        let pooled = self.pooled(origin, &cancellation, &running);
+                        let pooled = self.pooled(origin, &cancellation, &running, Caller::Session);
                         let (slot, connection) = pooled.await?;
                         Some((connection, slot.carried.clone()))
                     }
                 };
+                let target = TargetRef::Named(route.destination.name.clone());
                 let request = ConnectionRequest {
-                    route: (**route).clone(),
+                    route: *route,
                     origin: origin.as_ref().map(|(origin, _)| origin.clone()),
                 };
-                let target = TargetRef::Named(route.destination.name.clone());
                 let mut transport = (self.inner.factory.connect(request).await)
                     .map_err(|error| error.reaching(&target))?;
-                // Taken back with its origin's stream, as what that stream carries.
-                let inherited = origin.as_ref().map(|(origin, _)| origin.taken().clone());
+                // Taken back with its origin's stream, as what that stream carries, among
+                // which it counts until this connection has ended.
+                let inherited = (origin.as_ref())
+                    .map(|(origin, carrying)| (origin.taken().clone(), carrying.clone()));
                 // Retain the origin's session for the whole child stream, independently
-                // of the backend's own transport lifetime guards, and count among those
-                // it carries until this connection has ended.
-                let carrying = origin.as_ref().map(|(_, carrying)| carrying.clone());
+                // of the backend's own transport lifetime guards.
                 let origin = origin.map(|(origin, carrying)| (origin, carrying.ended.token()));
                 transport.owner = Box::new((transport.owner, origin));
-                (
-                    Lent::from(transport),
-                    Carrier::Transport(target.into()),
-                    Some((inherited, carrying)),
-                )
+                let carrier = Carrier::Transport(target.into());
+                (Lent::from(transport), carrier, inherited)
             }
-        };
-        let Lent { transport, closing } = lent;
-        // Only a stream the host lent this connection is taken back by its own close.
-        let (taken, closing, carrying) = match inherited {
-            Some((inherited, carrying)) => {
-                let never = || Taken::new(closing, carrier.clone());
-                (inherited.unwrap_or_else(never), None, carrying)
-            }
-            None => (
-                Taken::new(closing.clone(), carrier.clone()),
-                Some(closing),
-                None,
-            ),
         };
         let ending = CancellationToken::new();
-        let reached = reach.identity();
-        let connection = PooledConnection::from_transport(
-            transport,
+        // Only a stream the host lent this connection is taken back by its own close.
+        let closing = inherited.is_none().then(|| lent.closing.clone());
+        let (taken, carrying) = inherited.unzip();
+        let opening = PooledConnection::handshake(
+            lent,
             carrier,
             reached.clone(),
             &self.inner.tasks,
             ending.clone(),
             taken,
-        )
-        .await?;
-        let connection = Arc::new(connection);
-        if let Reach::Root(connector) = reach {
+        );
+        let connection = Arc::new(opening.await?);
+        if let Some(connector) = root {
             connector.resolved(&connection.facts().authorization_root);
         }
         if let Some(carrying) = carrying {
@@ -764,7 +794,8 @@ pub(crate) mod tests {
                 skyhook_root::Outcome::Agent(Ok(agent.into()))
             }
             Op::Resolve(resolve) if resolving => {
-                use skyhook_worker::op::{Resolution, Resolved, ResolvedPath};
+                use skyhook_base::path::ResolvedPath;
+                use skyhook_base::path::{Resolution, Resolved};
                 let resolved = resolve.paths.iter().map(|_| Resolved {
                     spelled: resolve.workspace.clone(),
                     resolution: Ok(Resolution::Resolved(ResolvedPath {
@@ -972,7 +1003,7 @@ pub(crate) mod tests {
 
     /// A fake shim serves the session's root too, ended as `root`.
     impl RootConnector for ShimFactory {
-        fn connect(&self) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
+        fn connect(&self, _: Caller) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
             Box::pin(async move {
                 Ok(self
                     .start("root".into(), skyhook_root::VERSION)
@@ -1003,20 +1034,64 @@ pub(crate) mod tests {
         /// The operation each call named.
         operations: std::sync::Mutex<Vec<String>>,
         reads: HeldReads,
+        /// The calls given to a worker, each once it passes.
+        pub(crate) calls: Gate,
     }
 
-    /// Reads a worker is never given, once they are held, and what became of them.
+    /// What a test holds until it lets each through: from when `holding` is set, each that
+    /// comes waits for a permit, telling of itself as it begins to.
+    pub(crate) struct Gate {
+        pub(crate) holding: AtomicBool,
+        pub(crate) entered: tokio::sync::Notify,
+        pub(crate) permits: tokio::sync::Semaphore,
+    }
+
+    impl Default for Gate {
+        fn default() -> Self {
+            Self {
+                holding: AtomicBool::new(false),
+                entered: tokio::sync::Notify::new(),
+                permits: tokio::sync::Semaphore::new(0),
+            }
+        }
+    }
+
+    impl Gate {
+        /// Pass, once let through while holding.
+        pub(crate) async fn pass(&self) {
+            if self.holding.load(Ordering::SeqCst) {
+                self.held().await;
+            }
+        }
+
+        /// Pass once let through.
+        async fn held(&self) {
+            self.entered.notify_one();
+            self.permits.acquire().await.unwrap().forget();
+        }
+    }
+
+    /// Reads a worker is never given, once they are held, and what became of them; and
+    /// writes alike.
     #[derive(Default)]
     struct HeldReads {
         holding: AtomicBool,
         held: tokio::sync::Notify,
         cancelled: tokio::sync::Notify,
+        holding_writes: AtomicBool,
+        held_write: tokio::sync::Notify,
     }
 
     /// Serves each connection with this process's own worker, as a shim would, in its
-    /// target's workspace.
+    /// target's workspace, keeping its spills in the directory it was given, if any.
     #[derive(Default)]
-    pub(crate) struct ServingFactory(Arc<Served>);
+    pub(crate) struct ServingFactory(Arc<Served>, Option<std::path::PathBuf>);
+
+    impl ServingFactory {
+        pub(crate) fn spilling_in(spills: &std::path::Path) -> Self {
+            Self(Arc::default(), Some(spills.to_owned()))
+        }
+    }
 
     impl std::ops::Deref for ServingFactory {
         type Target = Served;
@@ -1034,7 +1109,8 @@ pub(crate) mod tests {
             let settings = skyhook_worker::target::Settings {
                 authorization_root: request.route.destination.workspace.clone().into(),
             };
-            let local = std::convert::identity;
+            let spills = self.1.clone();
+            let local = |local: skyhook_worker::local::Local| local.spilling_in(spills);
             let (transport, _) =
                 (self.0).connect::<skyhook_worker::protocol::Operations>(settings, local);
             Box::pin(async move { Ok(transport) })
@@ -1042,13 +1118,14 @@ pub(crate) mod tests {
     }
 
     /// Serves a session's root with this process's own worker, in `directory`, given a
-    /// configuration file that defines `targets` and with `cache` as its user's cache
-    /// directory if it has one: each connection a host's connector would hand over,
-    /// counted, unless it is failing.
+    /// configuration file of which it keeps `file`, and with `cache` as its user's cache
+    /// directory and `spills` as its spill directory if it has them: each connection a
+    /// host's connector would hand over, counted, unless it is failing.
     pub(crate) struct ServingConnector {
         directory: String,
-        targets: skyhook_config::target::FileTargets,
+        file: skyhook_config::file::RootFile,
         cache: Option<std::path::PathBuf>,
+        spills: Option<std::path::PathBuf>,
         served: Arc<Served>,
         connects: AtomicUsize,
         failing: AtomicBool,
@@ -1069,15 +1146,23 @@ pub(crate) mod tests {
             Self::configured(directory, Default::default(), None)
         }
 
+        /// [`serving`](Self::serving), keeping the root's spills in `spills`.
+        pub(crate) fn spilling(directory: &std::path::Path, spills: &std::path::Path) -> Arc<Self> {
+            let mut connector = Self::configured(directory, Default::default(), None);
+            Arc::get_mut(&mut connector).unwrap().spills = Some(spills.to_owned());
+            connector
+        }
+
         pub(crate) fn configured(
             directory: &std::path::Path,
-            targets: skyhook_config::target::FileTargets,
+            file: skyhook_config::file::RootFile,
             cache: Option<std::path::PathBuf>,
         ) -> Arc<Self> {
             Arc::new(Self {
                 directory: crate::tests::text(directory).into(),
-                targets,
+                file,
                 cache,
+                spills: None,
                 served: Arc::default(),
                 connects: AtomicUsize::new(0),
                 failing: AtomicBool::new(false),
@@ -1103,7 +1188,7 @@ pub(crate) mod tests {
     }
 
     impl RootConnector for ServingConnector {
-        fn connect(&self) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
+        fn connect(&self, _: Caller) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
             Box::pin(async move {
                 self.connects.fetch_add(1, Ordering::SeqCst);
                 if self.failing.load(Ordering::SeqCst) {
@@ -1112,9 +1197,11 @@ pub(crate) mod tests {
                 let settings = skyhook_worker::target::Settings {
                     authorization_root: self.directory.clone(),
                 };
-                let (targets, cache) = (self.targets.clone(), self.cache.clone());
+                let (file, cache) = (self.file.clone(), self.cache.clone());
+                let spills = self.spills.clone();
                 let root = |local: skyhook_worker::local::Local| {
-                    skyhook_root::Root::configured(local.caching_in(cache), targets)
+                    let local = local.caching_in(cache).spilling_in(spills);
+                    skyhook_root::Root::configured(local, file)
                 };
                 let (transport, serving) =
                     (self.served).connect::<skyhook_root::Operations>(settings, root);
@@ -1138,6 +1225,16 @@ pub(crate) mod tests {
         /// Once a read was left unanswered.
         pub(crate) async fn read_held(&self) {
             bounded(self.reads.held.notified()).await;
+        }
+
+        /// Leave the writes called from now on unanswered.
+        pub(crate) fn hold_writes(&self) {
+            self.reads.holding_writes.store(true, Ordering::SeqCst);
+        }
+
+        /// Once a write was left unanswered, the worker never given it.
+        pub(crate) async fn write_held(&self) {
+            bounded(self.reads.held_write.notified()).await;
         }
 
         /// Once a call was cancelled while reads are held.
@@ -1165,6 +1262,7 @@ pub(crate) mod tests {
                     settings,
                     machine,
                 );
+                let (forwarding, mut forwards) = tokio::sync::mpsc::unbounded_channel();
                 let tap = async move {
                     // The client's version precedes its frames.
                     let Ok(version) = sent.read_u32().await else {
@@ -1173,6 +1271,14 @@ pub(crate) mod tests {
                     if forwarded.write_u32(version).await.is_err() {
                         return;
                     }
+                    let writing = tokio::spawn(async move {
+                        while let Some(frame) = forwards.recv().await {
+                            if write_frame(&mut forwarded, &frame).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                    let _writing = tokio_util::task::AbortOnDropHandle::new(writing);
                     let mut sent = FrameReader::new(sent, Calls::Peer);
                     while let Ok(Some(frame)) = sent.next::<ClientFrame>().await {
                         let called = match &frame {
@@ -1193,6 +1299,13 @@ pub(crate) mod tests {
                             served.operations.lock().unwrap().extend(named);
                         }
                         let reads = &served.reads;
+                        if let ClientFrame::Call { op, .. } = &frame
+                            && matches!(**op, Op::Write(_))
+                            && reads.holding_writes.load(Ordering::SeqCst)
+                        {
+                            reads.held_write.notify_one();
+                            continue;
+                        }
                         match (&frame, reads.holding.load(Ordering::SeqCst)) {
                             (ClientFrame::Call { op, .. }, true) if matches!(**op, Op::Read(_)) => {
                                 reads.held.notify_one();
@@ -1201,7 +1314,16 @@ pub(crate) mod tests {
                             (ClientFrame::Cancel { .. }, true) => reads.cancelled.notify_one(),
                             _ => {}
                         }
-                        if write_frame(&mut forwarded, &frame).await.is_err() {
+                        // A held call waits apart, so the frames after it, its own among
+                        // them, pass it: a held call takes no input.
+                        let held = served.calls.holding.load(Ordering::SeqCst);
+                        if held && matches!(frame, ClientFrame::Call { .. }) {
+                            let (served, forwarding) = (served.clone(), forwarding.clone());
+                            tokio::spawn(async move {
+                                served.calls.held().await;
+                                let _ = forwarding.send(frame);
+                            });
+                        } else if forwarding.send(frame).is_err() {
                             return;
                         }
                     }
@@ -1261,7 +1383,7 @@ pub(crate) mod tests {
         registry.route(&name).unwrap().into()
     }
 
-    fn admitted() -> Result<(), RemoteError> {
+    fn admitted(_: &[(TargetName, u64)]) -> Result<(), RemoteError> {
         Ok(())
     }
 
@@ -1274,9 +1396,9 @@ pub(crate) mod tests {
 
     /// What a fake shim reports: a Linux machine in Berlin.
     pub(crate) fn facts() -> skyhook_worker::target::Facts {
-        let path = skyhook_worker::op::TargetPath::new("/build");
+        let path = skyhook_base::path::TargetPath::new("/build");
         skyhook_worker::target::Facts {
-            platform: skyhook_worker::target::Platform::current(),
+            platform: skyhook_base::host::Platform::current(),
             zone: berlin(),
             authorization_root: path,
             cache: None,
@@ -1348,7 +1470,7 @@ pub(crate) mod tests {
         let (prepared, mut frames) = bounded(async { tokio::join!(connecting, handshake) }).await;
         let prepared = prepared.unwrap();
         let resolve = || skyhook_worker::op::Resolve {
-            workspace: skyhook_worker::op::TargetPath::new("/build"),
+            workspace: skyhook_base::path::TargetPath::new("/build"),
             paths: Vec::new(),
         };
         let running = prepared.run(resolve()).unwrap();
@@ -1363,7 +1485,7 @@ pub(crate) mod tests {
         let running = prepared.run(resolve()).unwrap();
         let call = bounded(frames.next::<ClientFrame>()).await.unwrap();
         assert_matches!(call, Some(ClientFrame::Call { .. }));
-        let status = skyhook_worker::op::ExitStatus::Exited(255);
+        let status = skyhook_base::process::ExitStatus::Exited(255);
         let stderr = "Connection to build.example.com closed by remote host.".into();
         exit.send(Err(SshError::Exited { status, stderr }.into()))
             .unwrap();
@@ -1409,7 +1531,7 @@ pub(crate) mod tests {
         let error = crate::tool::ToolError::from(failed).diagnostic();
         assert_eq!(
             error.context.operation,
-            skyhook_worker::diagnostic::Operation::Receive
+            skyhook_base::failure::Operation::Receive
         );
         assert_eq!(
             error.context.site,
@@ -1417,7 +1539,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             error.context.effects,
-            skyhook_worker::diagnostic::Effects::NotStarted
+            skyhook_base::failure::Effects::NotStarted
         );
         assert_matches!(
             error.cause,
@@ -1445,15 +1567,17 @@ pub(crate) mod tests {
         let factory = ShimFactory::new();
         let runtime = crate::tests::TestRuntime::new().await;
         let manager = manager(&runtime, factory.clone());
+        let connect = |cancel| {
+            manager.connection(
+                build_route(),
+                vec!["/build".into()],
+                job(),
+                cancel,
+                &admitted,
+            )
+        };
         let (cancelled, survivor) = (CancellationToken::new(), CancellationToken::new());
-        let alone = manager.connection(
-            build_route(),
-            vec!["/build".into()],
-            job(),
-            &cancelled,
-            &admitted,
-        );
-        tokio::pin!(alone);
+        let mut alone = Box::pin(connect(&cancelled));
         assert!(futures_util::poll!(&mut alone).is_pending());
         factory.wait_for_handshake().await;
         cancelled.cancel();
@@ -1473,20 +1597,8 @@ pub(crate) mod tests {
         .await;
 
         let cancelled = CancellationToken::new();
-        let first = manager.connection(
-            build_route(),
-            vec!["/build".into()],
-            job(),
-            &cancelled,
-            &admitted,
-        );
-        let joined = manager.connection(
-            build_route(),
-            vec!["/build".into()],
-            job(),
-            &survivor,
-            &admitted,
-        );
+        let first = connect(&cancelled);
+        let joined = connect(&survivor);
         tokio::pin!(first, joined);
         assert!(futures_util::poll!(&mut first).is_pending());
         factory.wait_for_handshake().await;
@@ -1497,13 +1609,7 @@ pub(crate) mod tests {
         assert_eq!(factory.counts(), (2, 1));
 
         // A waiter arriving after the cancellation joins the same startup too.
-        let second = manager.connection(
-            build_route(),
-            vec!["/build".into()],
-            job(),
-            &survivor,
-            &admitted,
-        );
+        let second = connect(&survivor);
         tokio::pin!(second);
         assert!(futures_util::poll!(&mut second).is_pending());
         factory.ready.add_permits(1);
@@ -1520,21 +1626,18 @@ pub(crate) mod tests {
         let factory = ShimFactory::new();
         let runtime = crate::tests::TestRuntime::new().await;
         let manager = manager(&runtime, factory.clone());
+        let connect = |cancel| {
+            manager.connection(
+                build_route(),
+                vec!["/build".into()],
+                job(),
+                cancel,
+                &admitted,
+            )
+        };
         let cancellation = CancellationToken::new();
-        let first = manager.connection(
-            build_route(),
-            vec!["/build".into()],
-            job(),
-            &cancellation,
-            &admitted,
-        );
-        let second = manager.connection(
-            build_route(),
-            vec!["/build".into()],
-            job(),
-            &cancellation,
-            &admitted,
-        );
+        let first = connect(&cancellation);
+        let second = connect(&cancellation);
         tokio::pin!(first, second);
         assert!(futures_util::poll!(&mut first).is_pending());
         factory.wait_for_handshake().await;
@@ -1590,7 +1693,7 @@ pub(crate) mod tests {
             skyhook_config::target::Origin::Target("origin".parse().unwrap());
         // Origins nest: deep's WinRM client runs on build's shim, which SSH reached.
         let mut deep = crate::target::tests::winrm("deep", Some("build"));
-        deep.os = skyhook_worker::target::Platform::current().os;
+        deep.os = skyhook_base::host::Platform::current().os;
         let route = route(vec![origin, via, destination, deep]);
         let cancellation = CancellationToken::new();
         let prepared = manager.connection(
@@ -1680,7 +1783,9 @@ pub(crate) mod tests {
             runtime.jobs.clone(),
         );
         let cancellation = CancellationToken::new();
-        let first = bounded(root.connection(&cancellation)).await.unwrap();
+        let first = bounded(root.connection(&cancellation, Caller::Session))
+            .await
+            .unwrap();
         assert_eq!(first.workspace(), &crate::tests::text(&directory));
         connector.cut();
         bounded(async {
@@ -1689,7 +1794,9 @@ pub(crate) mod tests {
             }
         })
         .await;
-        let second = bounded(root.connection(&cancellation)).await.unwrap();
+        let second = bounded(root.connection(&cancellation, Caller::Session))
+            .await
+            .unwrap();
         assert!(!Arc::ptr_eq(&first.connection, &second.connection));
         assert_eq!(connector.connects(), 2);
         assert_eq!(root.facts().as_ref(), Some(second.facts()));
@@ -1733,7 +1840,7 @@ pub(crate) mod tests {
         };
         assert_eq!(*shims.requests.lock().unwrap(), [requested]);
         let asked = MachineRequest {
-            machine: skyhook_config::target::MachineId(7),
+            machine: skyhook_base::machine::MachineId(7),
             workspace: ".".into(),
             target: "lab".parse().unwrap(),
         };
@@ -1780,7 +1887,7 @@ pub(crate) mod tests {
     }
 
     impl RootConnector for Lending {
-        fn connect(&self) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
+        fn connect(&self, _: Caller) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
             self.lend("root")
         }
     }
@@ -1946,7 +2053,9 @@ pub(crate) mod tests {
         let (manager, root) =
             RemoteManager::connected(catalog, passwords, shutdown, connector, None, jobs);
         let cancellation = CancellationToken::new();
-        let prepared = bounded(root.connection(&cancellation)).await.unwrap();
+        let prepared = bounded(root.connection(&cancellation, Caller::Session))
+            .await
+            .unwrap();
         let running = prepared.run(resolve()).unwrap();
         assert_matches!(shims.wait_for_call().await, Op::Resolve(_));
         take.send_replace(Some(Closing::Refused(
@@ -1955,11 +2064,14 @@ pub(crate) mod tests {
         let refused = prepared.run(resolve()).err().unwrap();
         let refused = crate::tool::ToolError::from(refused);
         let effects = refused.diagnostic().context.effects;
-        assert_eq!(effects, skyhook_worker::diagnostic::Effects::NotStarted);
+        assert_eq!(effects, skyhook_base::failure::Effects::NotStarted);
         let refused = refused.to_string();
         let revoked = "connect root failed: the root was revoked";
         assert!(refused.contains(revoked), "{refused}");
-        let afresh = bounded(root.connection(&cancellation)).await.err().unwrap();
+        let afresh = bounded(root.connection(&cancellation, Caller::Session))
+            .await
+            .err()
+            .unwrap();
         assert!(
             afresh.to_string().contains("`root` was taken back"),
             "{afresh}"
@@ -2011,7 +2123,7 @@ pub(crate) mod tests {
         };
         let definition = crate::target::tests::definition;
         let denied = || {
-            let status = skyhook_worker::op::ExitStatus::Exited(255);
+            let status = skyhook_base::process::ExitStatus::Exited(255);
             let stderr = "Permission denied (publickey).".into();
             SshError::Exited { status, stderr }.into()
         };
@@ -2084,6 +2196,138 @@ pub(crate) mod tests {
         ];
         for (factory, targets, expected) in cases {
             assert_eq!(told(factory, targets).await, expected);
+        }
+    }
+
+    /// A root that refuses a viewer and holds a session until given a stream.
+    pub(crate) struct Offline {
+        pub(crate) waiting: AtomicUsize,
+        pub(crate) refused: AtomicUsize,
+        supply: Gate,
+        shim: Arc<ShimFactory>,
+    }
+
+    impl Default for Offline {
+        fn default() -> Self {
+            Self {
+                waiting: AtomicUsize::new(0),
+                refused: AtomicUsize::new(0),
+                supply: Gate::default(),
+                shim: ShimFactory::new(),
+            }
+        }
+    }
+
+    impl RootConnector for Offline {
+        fn connect(&self, caller: Caller) -> BoxFuture<'_, Result<Lent, ConnectorError>> {
+            Box::pin(async move {
+                match caller {
+                    Caller::Session => {
+                        self.waiting.fetch_add(1, Ordering::SeqCst);
+                        self.supply.held().await;
+                        RootConnector::connect(self.shim.as_ref(), caller).await
+                    }
+                    Caller::Viewer => {
+                        self.refused.fetch_add(1, Ordering::SeqCst);
+                        Err(Said("offline".into()).into())
+                    }
+                }
+            })
+        }
+    }
+
+    fn connected(
+        runtime: &crate::tests::TestRuntime,
+        connector: Arc<dyn RootConnector>,
+    ) -> ConnectedRoot {
+        let (catalog, passwords, shutdown) = Default::default();
+        RemoteManager::connected(
+            catalog,
+            passwords,
+            shutdown,
+            connector,
+            None,
+            runtime.jobs.clone(),
+        )
+        .1
+    }
+
+    /// An immediate refusal is shared, but only the session waits afterwards.
+    /// Viewers get the host's reason until it supplies a stream, then join its handshake.
+    #[tokio::test]
+    async fn only_the_session_waits_for_an_offline_root() {
+        let runtime = crate::tests::TestRuntime::new().await;
+        for session_first in [false, true] {
+            let connector = Arc::new(Offline::default());
+            let root = connected(&runtime, connector.clone());
+            let cancel = CancellationToken::new();
+            let mut session = Box::pin(root.connection(&cancel, Caller::Session));
+            let viewer = || root.connection(&cancel, Caller::Viewer);
+            let mut first = Box::pin(viewer());
+            // Poll both before yielding to the startup task.
+            if session_first {
+                assert!(futures_util::poll!(&mut session).is_pending());
+            }
+            assert!(futures_util::poll!(&mut first).is_pending());
+            if !session_first {
+                assert!(futures_util::poll!(&mut session).is_pending());
+            }
+            let refused = bounded(first).await.err().unwrap();
+            assert!(refused.to_string().contains("offline"));
+            assert!(futures_util::poll!(&mut session).is_pending());
+            bounded(connector.supply.entered.notified()).await;
+            let again = bounded(viewer()).await.err().unwrap();
+            assert_eq!(again.to_string(), refused.to_string());
+
+            connector.supply.permits.add_permits(1);
+            connector.shim.wait_for_handshake().await;
+            let mut joined = Box::pin(viewer());
+            assert!(futures_util::poll!(&mut joined).is_pending());
+            connector.shim.ready.add_permits(1);
+            let joined = bounded(joined).await.unwrap();
+            let session = bounded(session).await.unwrap();
+            assert!(Arc::ptr_eq(&joined.connection, &session.connection));
+            assert_eq!(connector.refused.load(Ordering::SeqCst), 1);
+            assert_eq!(connector.waiting.load(Ordering::SeqCst), 1);
+            drop((joined, session));
+            bounded(root.manager.shutdown()).await;
+        }
+    }
+
+    /// Whichever caller starts the root, both share the stream and its handshake,
+    /// including a failed handshake. Only a later call may start another connection.
+    #[tokio::test]
+    async fn viewers_and_session_share_one_root_startup() {
+        let runtime = crate::tests::TestRuntime::new().await;
+        for (first, second) in [
+            (Caller::Session, Caller::Viewer),
+            (Caller::Viewer, Caller::Session),
+        ] {
+            let factory = ShimFactory::new();
+            let root = connected(&runtime, factory.clone());
+            let cancel = CancellationToken::new();
+            let call = |caller| root.connection(&cancel, caller);
+            factory.invalid.store(true, Ordering::SeqCst);
+            let failed = bounded(async { tokio::join!(biased; call(first), call(second)) }).await;
+            assert!(failed.0.is_err() && failed.1.is_err());
+            assert_eq!(factory.counts(), (1, 1));
+            factory.invalid.store(false, Ordering::SeqCst);
+            let mut started = Box::pin(call(first));
+            assert!(futures_util::poll!(&mut started).is_pending());
+            factory.wait_for_handshake().await;
+            let mut joined = Box::pin(call(second));
+            assert!(futures_util::poll!(&mut joined).is_pending());
+            factory.ready.add_permits(1);
+            let started = bounded(started).await.unwrap();
+            for connection in [bounded(joined).await, bounded(call(first)).await] {
+                assert!(Arc::ptr_eq(
+                    &started.connection,
+                    &connection.unwrap().connection
+                ));
+            }
+            assert_eq!(factory.counts(), (2, 1));
+            drop(started);
+            bounded(root.manager.shutdown()).await;
         }
     }
 }

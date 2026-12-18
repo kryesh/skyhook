@@ -84,6 +84,7 @@ pub(super) fn draw_menu(frame: &mut Frame, app: &mut App) {
     };
     let row_width = width.saturating_sub(2);
     let columns = AgentColumns::new(
+        &app.projection,
         agents,
         row_width,
         AgentStatsColumns::menu(&agent_stats),
@@ -181,6 +182,7 @@ pub(super) fn draw_menu(frame: &mut Frame, app: &mut App) {
             if let Some(agent) = agents.get(item.index).filter(|a| &a.id == id) {
                 let agent_row = AgentRow {
                     agent,
+                    target: app.projection.target_suffix(&agent.id),
                     state: app.agent_status(agent),
                     timing: app.projection.timing(agent, &app.snapshot),
                     stats: &agent_stats[item.index],
@@ -246,6 +248,7 @@ pub(super) fn draw_menu(frame: &mut Frame, app: &mut App) {
 mod tests {
     use super::*;
     use crate::tui::app::ItemRef;
+    use crate::tui::app::tests::observe_seen_until;
     use crate::tui::model;
     use crate::tui::render::columns::MENU_LABEL_ROOM;
     use ratatui::{Terminal, backend::TestBackend};
@@ -301,16 +304,14 @@ mod tests {
 
     #[tokio::test]
     async fn agents_palette_hides_columns_without_stacking_rows() {
-        use crate::tui::app::played::{
-            count, job_ended, observe_until, played_fixture, spawn_children,
-        };
+        use crate::tui::app::tests::{count, job_ended, played_fixture, spawn_children};
         let (_root, mut app, mut model, _session) = played_fixture().await;
         app.command(crate::tui::commands::Command::Agents);
         let (agents, turns) = spawn_children(&mut app, &mut model, 2).await;
         for turn in turns {
             turn.answer("done");
         }
-        observe_until(&mut app, |app| count(&app.journal, job_ended) == 2).await;
+        observe_seen_until(&mut app, |_, seen| count(seen, job_ended) == 2).await;
         let children: Vec<_> = (agents.iter())
             .map(skyhook_display::identity::AgentId::default_name)
             .collect();
@@ -367,6 +368,7 @@ mod tests {
         let agent = &app.projection.agents[0];
         let stats = ["1", "2", "3", "1h 02m 03s"].map(String::from);
         let columns = AgentColumns::new(
+            &app.projection,
             [agent],
             90,
             AgentStatsColumns::new([&stats]),
@@ -378,6 +380,7 @@ mod tests {
             .draw(|frame| {
                 let row = AgentRow {
                     agent,
+                    target: String::new(),
                     state,
                     timing: format::Timing::Untimed,
                     stats: &stats,

@@ -390,7 +390,7 @@ pub(super) fn update_entry_rows(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::tool_view::{Hints, Role, Run, Section};
+    use super::super::super::tool_view::{Role, Run, Section};
     use super::super::tests::{layout, selected_text, text_x};
     use super::*;
     use crate::tui::format;
@@ -399,6 +399,7 @@ mod tests {
     use crate::tui::render::selection::TextPosition;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
+    use skyhook_display::tool::hints::Hints;
 
     fn arguments(tool: &str, args: &serde_json::Value) -> Document {
         let mut document = Document::default();

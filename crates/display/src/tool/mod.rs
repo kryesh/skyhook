@@ -1,5 +1,6 @@
-//! What a model is offered of a tool, and the capabilities and permissions an agent's
-//! calls are admitted under.
+//! What a model is offered of a tool, what a front end shows of a call, and the
+//! capabilities and permissions an agent's calls are admitted under.
+pub mod hints;
 pub mod policy;
 
 /// Host tool names, shared by registration and host presentation.

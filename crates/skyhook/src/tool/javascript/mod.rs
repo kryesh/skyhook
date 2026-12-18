@@ -65,7 +65,7 @@ mod tests {
 
     pub(super) struct TestScope {
         // Keep the job alive while the test drives evaluation directly.
-        _worker: crate::job::JobWorker,
+        _worker: crate::job::tests::JobWorker,
         _root: tempfile::TempDir,
     }
 

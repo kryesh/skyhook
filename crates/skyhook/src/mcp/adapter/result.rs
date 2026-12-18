@@ -3,64 +3,14 @@ use crate::{
     session::SessionStore,
     tool::{ToolError, ToolOutput},
 };
-#[cfg(test)]
-use base64::Engine as _;
-use rmcp::model::{Annotations, CallToolResult, ContentBlock, MetaObject, ResultType};
+use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
 use serde_json::Value;
+use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_media::{
     Base64Error, BlobDigest, Image, ImageFormat, ImageRef, MAX_IMAGE_BYTES, decode_base64_bounded,
 };
 use skyhook_tools::diagnostic::PartialContext;
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SanitizedResult {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result_type: Option<ResultType>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    structured_content: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    is_error: Option<bool>,
-    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
-    meta: Option<MetaObject>,
-    content: Vec<SanitizedBlock>,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum SanitizedBlock {
-    // The complete upstream non-image block.
-    NonImage(ContentBlock),
-    Image(SanitizedImage),
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SanitizedImage {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    mime_type: String,
-    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
-    meta: Option<MetaObject>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    annotations: Option<Annotations>,
-    #[serde(flatten)]
-    status: ImageStatus,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum ImageStatus {
-    Imported {
-        image: McpImage,
-    },
-    Failed {
-        #[serde(rename = "imageError")]
-        message: String,
-    },
-}
 
 /// The model-visible object for an imported image. Its shape belongs to the MCP
 /// result, independent of how the journal serializes the stored `ImageRef`.
@@ -97,68 +47,48 @@ pub(super) fn schema() -> Value {
     })
 }
 
-fn output(sanitized: &SanitizedResult, images: Vec<ImageRef>) -> Result<ToolOutput, ToolError> {
-    Ok(ToolOutput::new(serde_json::to_value(sanitized)?).with_images(images))
-}
-
-/// Strip all image payloads before the first await, so the serializable tree never
-/// holds a source; images persist as session blob references, not inline base64.
+/// Serialize the upstream envelope without any image payloads. Only image
+/// blocks change: data gives way to a stored reference or an import error.
 pub(super) async fn map_result(
-    result: CallToolResult,
+    mut result: CallToolResult,
     store: &SessionStore,
 ) -> Result<ToolOutput, ToolError> {
     let mut sources = Vec::new();
-    let content = result
-        .content
-        .into_iter()
-        .enumerate()
-        .map(|(index, block)| match block {
-            ContentBlock::Image(image) => {
-                sources.push((index, image.data));
-                SanitizedBlock::Image(SanitizedImage {
-                    kind: "image",
-                    mime_type: image.mime_type,
-                    meta: image.meta,
-                    annotations: image.annotations,
-                    status: ImageStatus::Failed {
-                        message: "image not imported".into(),
-                    },
-                })
-            }
-            other => SanitizedBlock::NonImage(other),
-        })
-        .collect();
-    let mut sanitized = SanitizedResult {
-        result_type: result.result_type,
-        structured_content: result.structured_content,
-        is_error: result.is_error,
-        meta: result.meta,
-        content,
-    };
+    for (index, block) in result.content.iter_mut().enumerate() {
+        if let ContentBlock::Image(image) = block {
+            let data = std::mem::take(&mut image.data);
+            sources.push((index, image.mime_type.clone(), data));
+        }
+    }
+    let is_error = result.is_error == Some(true);
+    let mut value = serde_json::to_value(result)?;
+    // Keep content last in the model-visible envelope.
+    let fields = value.as_object_mut().expect("MCP result object");
+    let mut content = fields.shift_remove("content").expect("MCP result content");
     let mut images = Vec::new();
     let mut budget = crate::agent::ImageBudget::default();
-    for (index, source) in sources {
-        let SanitizedBlock::Image(block) = &mut sanitized.content[index] else {
-            continue;
-        };
+    let mut failure = None;
+    for (index, mime_type, source) in sources {
+        let block = content[index].as_object_mut().expect("MCP image block");
+        block.shift_remove("data");
         let subject = Subject::Label(format!("MCP image block {index}"));
-        let reference =
-            match import_image(&source, &block.mime_type, &mut budget, store, &subject).await {
-                Ok(reference) => reference,
-                Err(error) => {
-                    block.status = ImageStatus::Failed {
-                        message: error.to_string(),
-                    };
-                    return Err(error.with_result(output(&sanitized, images)?));
-                }
-            };
-        block.status = ImageStatus::Imported {
-            image: McpImage::new(index, &reference),
-        };
-        images.push(reference);
+        match import_image(&source, &mime_type, &mut budget, store, &subject).await {
+            Ok(reference) => {
+                let image = McpImage::new(index, &reference);
+                block.insert("image".into(), serde_json::to_value(image)?);
+                images.push(reference);
+            }
+            Err(error) => {
+                block.insert("imageError".into(), error.to_string().into());
+                failure.get_or_insert(error);
+            }
+        }
     }
-    let output = output(&sanitized, images)?;
-    if sanitized.is_error == Some(true) {
+    fields.insert("content".into(), content);
+    let output = ToolOutput::new(value).with_images(images);
+    if let Some(error) = failure {
+        Err(error.with_result(output))
+    } else if is_error {
         Err(ToolError::with_output("MCP tool reported an error", output))
     } else {
         Ok(output)
@@ -217,6 +147,8 @@ mod tests {
     use crate::{tests::TestRuntime, tool::ToolOutput};
     use serde_json::json;
 
+    use base64::Engine as _;
+
     /// A 1x1 PNG, base64-encoded.
     fn png() -> String {
         base64::engine::general_purpose::STANDARD.encode(crate::tests::png_bytes(b""))
@@ -261,7 +193,8 @@ mod tests {
 
     #[tokio::test]
     async fn partial_image_failures_use_persistent_blobs_and_never_serialize_raw_sources() {
-        let png = png();
+        let bytes = crate::tests::png_bytes(b"");
+        let png = base64::engine::general_purpose::STANDARD.encode(&bytes);
         let runtime = TestRuntime::new().await;
         for failed_index in 0..4 {
             let rejected = format!("RAW_REJECTED_MCP_IMAGE_{failed_index}!");
@@ -280,58 +213,32 @@ mod tests {
             });
             // Even an entirely successful import keeps the upstream error flag.
             let (message, output) = failed(map(&upstream, &runtime).await);
-            let imported = failed_index.min(3);
-            assert_eq!(output.images.len(), imported);
-            let serialized = serde_json::to_string(&output.value).unwrap();
-            assert!(!serialized.contains(&png));
-            assert!(!serialized.contains(&rejected) && !message.contains(&rejected));
-            let png = base64::engine::general_purpose::STANDARD
-                .decode(&png)
-                .unwrap();
-            for image in &output.images {
-                assert_eq!(
-                    (&image.file, image.format),
-                    (&None, skyhook_media::ImageFormat::Png)
-                );
-                let stored = runtime
-                    .store
-                    .read_blob(&image.blob, MAX_IMAGE_BYTES as usize);
-                assert_eq!(stored.await.unwrap(), png);
-            }
+            let mut images = output.images.iter();
+            assert!(!message.contains(&rejected));
+            let mut expected = upstream;
             for index in 0..3 {
                 let position = index * 2 + 1;
-                let (block, source) = (
-                    &output.value["content"][position],
-                    &upstream["content"][position],
-                );
-                assert!(block.get("data").is_none());
-                assert_eq!(block["annotations"], source["annotations"]);
-                assert_eq!(block["_meta"], source["_meta"]);
-                if index < imported {
-                    assert!(block.get("imageError").is_none());
-                    let stored = &output.images[index];
-                    assert_eq!(
-                        block["image"],
-                        json!({
-                            "sha256": stored.blob.sha256.to_string(),
-                            "media_type": "image/png",
-                            "name": format!("mcp-image-{position}.png"),
-                            "bytes": stored.blob.bytes,
-                        })
-                    );
-                } else if index == failed_index {
-                    let error = block["imageError"].as_str().unwrap();
-                    assert!(error.contains("invalid MCP image encoding"));
+                let block = &mut expected["content"][position];
+                block.as_object_mut().unwrap().shift_remove("data");
+                if index == failed_index {
+                    assert!(message.contains("invalid MCP image encoding"));
+                    block["imageError"] = json!(message);
                 } else {
-                    assert_eq!(block["imageError"], "image not imported");
+                    let image = images.next().unwrap();
+                    assert_eq!(image.file, None);
+                    assert_eq!(image.format, ImageFormat::Png);
+                    let stored = runtime
+                        .store
+                        .read_blob(&image.blob, MAX_IMAGE_BYTES as usize);
+                    assert_eq!(stored.await.unwrap(), bytes);
+                    block["image"] = json!({
+                        "sha256":image.blob.sha256.to_string(), "media_type":"image/png",
+                        "name":format!("mcp-image-{position}.png"), "bytes":image.blob.bytes,
+                    });
                 }
-                let text = position + 1;
-                assert_eq!(output.value["content"][text], upstream["content"][text]);
             }
-            assert_eq!(output.value["content"][0], upstream["content"][0]);
-            for field in ["isError", "resultType", "structuredContent", "_meta"] {
-                assert_eq!(output.value[field], upstream[field]);
-            }
+            assert!(images.next().is_none());
+            assert_eq!(output.value, expected);
         }
     }
 
@@ -382,18 +289,25 @@ mod tests {
     #[tokio::test]
     async fn oversized_images_fail_safely() {
         let runtime = TestRuntime::new().await;
-        let oversized = "A".repeat((MAX_IMAGE_BYTES as usize).div_ceil(3) * 4 + 1);
+        let oversized = "AAAA".repeat(MAX_IMAGE_BYTES as usize / 3 + 1);
         let result = json!({"content":[
             {"type":"image","mimeType":"image/png","data":oversized},
             {"type":"image","mimeType":"image/png","data":"YWJj"},
             {"type":"text","text":"preserved"}
         ]});
-        let (_, output) = failed(map(&result, &runtime).await);
+        let (error, output) = failed(map(&result, &runtime).await);
         assert!(output.images.is_empty());
+        assert!(error.contains("MCP images exceed attachment limits"));
         for index in 0..2 {
             assert!(output.value["content"][index].get("data").is_none());
-            assert!(output.value["content"][index]["imageError"].is_string());
         }
+        assert_eq!(output.value["content"][0]["imageError"], error);
+        assert!(
+            output.value["content"][1]["imageError"]
+                .as_str()
+                .unwrap()
+                .contains("does not match its declared image type")
+        );
         assert_eq!(output.value["content"][2]["text"], "preserved");
         // An image past the count is refused before its data is read.
         let image = json!({"type":"image","mimeType":"image/png","data":png()});

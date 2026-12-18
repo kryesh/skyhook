@@ -34,9 +34,9 @@ use crossterm::{
 use futures_util::StreamExt;
 use skyhook::launch::request::{ExecutionRequest, InitialInput};
 use skyhook::product::Product;
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::product::Profile;
-use skyhook_display::provider::model::ModelRef;
 use skyhook_display::tool::policy::ModeCapabilities;
 use skyhook_display::{Attendance, Opening};
 use skyhook_link::stop::{Asked, StopRequests};
@@ -123,8 +123,8 @@ fn check_terminal(profile: &Profile) -> Result<(), String> {
 pub struct InteractiveRequest<A> {
     pub(crate) config: SourceArgs,
     pub(crate) execution: ExecutionRequest,
-    /// The model a new session starts on, and a resumed one is switched to.
-    pub(crate) model: Option<ModelRef>,
+    /// What a new session starts on, and a resumed one is switched to.
+    pub(crate) choice: Option<ModelChoice>,
     pub(crate) mode: Option<ModeName>,
     /// What each session the terminal creates blocks.
     pub(crate) blocked: ModeCapabilities,
@@ -144,7 +144,7 @@ pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
     let InteractiveRequest {
         config,
         execution: request,
-        model: named,
+        choice: named,
         mode: explicit,
         blocked,
         input: initial_input,
@@ -152,40 +152,40 @@ pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
     } = request;
     let profile = product.profile();
     check_terminal(&profile)?;
-    let opened = mode.open(product, options, (&config, &request), state_file);
+    let opened = mode.open(product, options, (&config, &request));
     let Opened {
         sessions: launched,
         workspace,
+        rooting,
         warnings,
-        prefs,
-        unreadable,
         mut lost,
         unopened,
     } = opened.await?;
+    let (prefs, unreadable) = crate::state::Prefs::load(&workspace, state_file);
     theme::install(look);
     let name = profile.host.clone();
     let sessions = launched.inspect_err(|_| unshown(&name, &warnings))?;
     let (tx, rx) = mpsc::unbounded_channel();
-    // The terminal runs on the model the command line names: a new session starts on it,
+    // The terminal runs on what the command line names: a new session starts on it,
     // and a resumed one is switched to it as it opens, or with the next work its root
     // takes if a turn is running. An explicit mode outranks the one a resumed session was
     // last in.
-    let model = named.clone();
+    let choice = named.clone();
     let mut signals = StopRequests::watch(Asked::TERMINAL)?;
     let started = async {
-        let drafts = app::Drafts::ask(&sessions, &name, blocked).await;
+        let drafts = app::Drafts::ask(&sessions, &name, blocked, (rooting, &workspace)).await;
         let drafts = drafts.map_err(|refusal| unopened(&name, refusal))?;
-        let start = StartOn::offered(&drafts.catalog().catalog, model, explicit.as_ref())?;
+        let start = StartOn::offered(&drafts.catalog().catalog, choice, explicit.as_ref())?;
         let observation = match request.resume {
             Some(session) => {
                 let opening = Opening::resume(session, Attendance::Attended);
-                let model = named.clone();
-                Some(app::PreparedObservation::open(&sessions, opening, model).await?)
+                let choice = named.clone();
+                Some(app::PreparedObservation::open(&sessions, opening, choice).await?)
             }
             None => None,
         };
         let saved = prefs.saved.borrow().clone();
-        let selection = (saved.model.as_ref(), saved.mode.as_ref());
+        let selection = (saved.choice.as_ref(), saved.mode.as_ref());
         let (prefs, workspace) = (std::rc::Rc::new(prefs), workspace.into());
         let mut app = App::new(
             observation,
@@ -319,7 +319,7 @@ pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
 /// them on, they precede the error that ends start-up.
 fn unshown(name: &skyhook_display::identity::HostName, warnings: &[String]) {
     for warning in warnings {
-        let warning = skyhook_tools::diagnostic::escape_controls(warning);
+        let warning = skyhook_base::label::escape_controls(warning);
         eprintln!("{name} config: {warning}");
     }
 }

@@ -12,7 +12,7 @@ pub(crate) use failure::{ArgumentPathSegment, safe_argument_path};
 use unquoted::{Reason, Unquoted};
 
 use crate::error::AdmissionError;
-use skyhook_worker::diagnostic::{Operation, Subject};
+use skyhook_base::failure::{Operation, Subject};
 
 /// Deserialize arguments `schema` admitted, once, at the argument boundary: admission
 /// already explained what the schema rejects, so a rejection here is the type's, located
@@ -127,19 +127,24 @@ pub fn admit_arguments(
     schema: &Value,
     validator: &jsonschema::Validator,
     author: Author,
-    mut arguments: Value,
+    arguments: Value,
 ) -> Result<Arguments, AdmissionError> {
     if !arguments.is_object() {
         return Err(AdmissionError::arguments_must_be_object());
     }
-    if author == Author::Model {
-        coerce::coerce_arguments(schema, validator, &mut arguments);
-    }
-    if let Err(error) = validator.validate(&arguments) {
-        let (path, expectation) = schema_argument_failure(schema, &arguments, &error);
-        return Err(AdmissionError::invalid_arguments(expectation)
-            .operation(Operation::Validate, Subject::Argument(path)));
-    }
+    let validation = validator.validate(&arguments);
+    let arguments = if author == Author::Model
+        && let Some(repaired) = coerce::repair(schema, validator, &arguments, validation.is_ok())
+    {
+        repaired
+    } else {
+        validation.map_err(|error| {
+            let (path, expectation) = schema_argument_failure(schema, &arguments, &error);
+            AdmissionError::invalid_arguments(expectation)
+                .operation(Operation::Validate, Subject::Argument(path))
+        })?;
+        arguments
+    };
     match arguments {
         Value::Object(arguments) => Ok(arguments),
         _ => unreachable!("checked above"),

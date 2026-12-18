@@ -2,9 +2,9 @@
 
 Begin with `research_begin` `{phase: "report", subjects: [root]}`, then write the assigned root
 flaw's report from the research as it stands. Every candidate of the root's group that stands
-validated, noted or conditional is one of its scenarios; the report renders a table of them with
-their paths, chains, vectors, scores, statuses, confidence and the test each stands on from the
-store, so you write the prose around it. Read the scenarios and the previous report:
+validated, noted, conditional or unproven is one of its scenarios; the report renders a table of
+them with their paths, chains, vectors, scores, statuses, confidence and the test each stands on
+from the store, so you write the prose around it. Read the scenarios and the previous report:
 
 ```js
 {% include "security/scripts/report-scenarios.js" %}
@@ -32,6 +32,15 @@ with these sections:
   their artifacts by path; unexecuted steps labelled proposed.
 - A section per other scenario: what it needs beyond the headline's conditions and what
   distinguishes it, so a maintainer does not read one defect twice.
+
+The headline is the most severe demonstrated scenario, otherwise the most severe standing
+validated, noted or conditional, otherwise the most severe. An unproven scenario is not
+established, since a premise its chain rests on is undecided: wherever the report describes one,
+say so first, name each undecided premise, what the review found for and against it and the
+check or observation that would settle it, and give its severity as the impact if those premises
+hold. Where every scenario stands unproven, the Summary opens by saying the report establishes no
+vulnerability, and Reproduction gives the steps that would settle the premises, labelled
+proposed.
 
 Cite node and test ids as written. Do not run a new test. When a scenario's scoring looks
 inconsistent with its evidence, write it as recorded, record the inconsistency as evidence on

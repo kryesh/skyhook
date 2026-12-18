@@ -1,6 +1,5 @@
--- Skyhook session database. The identity below is the one place the journal's format
--- is set: every product's session identity is built from it, and every open checks
--- its product's. Tables are STRICT;
+-- Skyhook session database. The identity below sets the shared format of the journal
+-- and all products' tables. Tables are STRICT;
 -- subtype rows reference entry(seq), whose kind the decoder requires them to match.
 -- The ledger is append-only because its writer offers no update or delete: only the
 -- current-state rows the folds write change. u64 values saturate to i64::MAX.
@@ -11,15 +10,17 @@
 -- reasoning_replay.payload, job_output.result and user_part_job_event.view. Job output
 -- schemas are JSON blobs, stored once per distinct schema.
 
-PRAGMA application_id = 1397446984; -- 0x534B5948
-PRAGMA user_version = 33;
+PRAGMA application_id = 0x53484A52; -- SHJR
+PRAGMA user_version = 1;
 
 -- ───────────────────────── Ledger, session, agents ─────────────────────────
 
+-- Stable identity for admission before any upgrade or product-specific reads.
 CREATE TABLE session (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   public_id BLOB NOT NULL CHECK (length(public_id) = 16),
-  host TEXT NOT NULL
+  host TEXT NOT NULL,
+  extension TEXT -- stable table family, NULL for the journal alone
 ) STRICT;
 
 -- Dictionaries hold stable wire names. Built-ins are seeded; host capability names
@@ -56,12 +57,16 @@ CREATE TABLE entry_kind (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE entry (
-  seq INTEGER PRIMARY KEY,
+  -- Statistics scan every timestamp because the clock can go backwards. Keep it
+  -- first and the rowid alias last so SQLite decodes fewer column headers.
+  created_millis INTEGER NOT NULL,
   agent INTEGER NOT NULL REFERENCES agent(id),
   -- The entry's place among its agent's entries, counting from 0 without gaps.
   agent_ordinal INTEGER NOT NULL CHECK (agent_ordinal >= 0),
-  created_millis INTEGER NOT NULL,
-  kind TEXT NOT NULL REFERENCES entry_kind(name)
+  kind TEXT NOT NULL REFERENCES entry_kind(name),
+  seq INTEGER PRIMARY KEY,
+  -- What a row naming an entry keeps of its agent, beside it, references.
+  UNIQUE (seq, agent)
 ) STRICT;
 CREATE UNIQUE INDEX entry_one_agent_start ON entry(agent) WHERE kind = 'agent_started';
 -- An agent's latest entry of a kind, for state read without decoding the journal.
@@ -94,7 +99,8 @@ CREATE TABLE winrm_auth (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 CREATE TABLE winrm_tls (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 CREATE TABLE os (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 
--- via/origin NULL means the route starts at root. The transport's settings are in the
+-- A NULL origin starts at root. A named origin keeps its spelling and, where it
+-- named a machine, that machine's id. The transport's settings are in the
 -- target_ssh, target_winrm or target_daemon row its name selects; a 'daemon' is a machine
 -- the session's host links and connects, with no host or route of its own.
 CREATE TABLE target_revision (
@@ -109,10 +115,12 @@ CREATE TABLE target_revision (
   transport TEXT NOT NULL REFERENCES transport(name),
   via INTEGER REFERENCES target(id),
   origin INTEGER REFERENCES target(id),
+  origin_machine INTEGER CHECK (origin_machine IS NULL OR origin IS NOT NULL),
   CHECK ((transport = 'daemon') = (host IS NULL)),
   CHECK (transport <> 'daemon' OR (via IS NULL AND origin IS NULL)),
   UNIQUE (target, revision)
 ) STRICT;
+CREATE INDEX target_revision_entry ON target_revision(entry);
 
 -- machine is the host's id for it, which it never gives another.
 CREATE TABLE target_daemon (
@@ -183,17 +191,23 @@ CREATE TABLE target_password_argument (
 CREATE TABLE state_mode (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 CREATE TABLE reasoning_effort (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 
+-- A configured model, as `provider/name`.
+CREATE TABLE model (
+  id INTEGER PRIMARY KEY,
+  provider TEXT NOT NULL,
+  name TEXT NOT NULL,
+  UNIQUE (provider, name)
+) STRICT;
+
 CREATE TABLE model_profile (
   id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL,
-  provider TEXT NOT NULL,
-  model TEXT NOT NULL,
+  model INTEGER NOT NULL REFERENCES model(id),
+  served TEXT NOT NULL,
   reasoning TEXT REFERENCES reasoning_effort(name),
   max_context INTEGER NOT NULL CHECK (max_context > 0),
   max_output INTEGER NOT NULL CHECK (max_output > 0),
   supports_images INTEGER NOT NULL CHECK (supports_images IN (0,1)),
   state_mode TEXT NOT NULL REFERENCES state_mode(name),
-  hint TEXT,
   digest BLOB NOT NULL UNIQUE CHECK (length(digest) = 32),
   CHECK (max_output < max_context)
 ) STRICT;
@@ -240,6 +254,39 @@ CREATE TABLE agent_mode (
   mode_name TEXT NOT NULL,
   mode_version INTEGER NOT NULL,
   FOREIGN KEY (mode_name, mode_version) REFERENCES mode(name, version)
+) STRICT;
+
+-- Each edition of a delegation the session offered: what its agents are offered for
+-- their children, recorded by the entry that first offered it. The session offers the
+-- configured definitions; earlier editions are kept so every entry still shows what it
+-- was offered. Versions count up from 1 per name.
+CREATE TABLE delegation (
+  name TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK (version > 0),
+  entry INTEGER NOT NULL UNIQUE REFERENCES entry(seq),
+  PRIMARY KEY (name, version)
+) STRICT, WITHOUT ROWID;
+
+-- The models an edition offers, in the order offered, each with the hint it is offered
+-- with. An edition may offer none.
+CREATE TABLE delegation_child (
+  delegation_name TEXT NOT NULL,
+  delegation_version INTEGER NOT NULL,
+  position INTEGER NOT NULL CHECK (position >= 0),
+  model INTEGER NOT NULL REFERENCES model(id),
+  hint TEXT NOT NULL CHECK (trim(hint) <> ''),
+  PRIMARY KEY (delegation_name, delegation_version, position),
+  UNIQUE (delegation_name, delegation_version, model),
+  FOREIGN KEY (delegation_name, delegation_version) REFERENCES delegation(name, version)
+) STRICT, WITHOUT ROWID;
+
+-- The delegation an agent is offered from this entry on: its start's, or a model
+-- change's. A start or a model change without a row offers no model.
+CREATE TABLE agent_delegation (
+  entry INTEGER PRIMARY KEY REFERENCES entry(seq),
+  delegation_name TEXT NOT NULL,
+  delegation_version INTEGER NOT NULL,
+  FOREIGN KEY (delegation_name, delegation_version) REFERENCES delegation(name, version)
 ) STRICT;
 
 CREATE TABLE model_selection (                   -- ModelChanged only
@@ -363,9 +410,10 @@ CREATE TABLE message_state_todo (
 
 CREATE TABLE job_event_kind (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 
--- A job-events notification: a child's reply (message), a job's presented view (job), or
--- the host's view of what its log held for the agent through `cursor` (host). Like a tool
--- result, a view is the JSON document the model received.
+-- A job-events notification: a child's reply (message), a job's presented view (job), the
+-- host's view of what its log held for the agent through `cursor` (host), or the files a
+-- person saved (edited, each a user_part_job_event_path row). Like a tool result, a view is
+-- the JSON document the model received.
 CREATE TABLE user_part_job_event (
   part INTEGER NOT NULL REFERENCES user_part(id),
   position INTEGER NOT NULL CHECK (position >= 0),
@@ -379,9 +427,24 @@ CREATE TABLE user_part_job_event (
   PRIMARY KEY (part, position),
   CHECK ((kind = 'message') = (source IS NOT NULL AND text IS NOT NULL)),
   CHECK ((kind IN ('job', 'host')) = (view IS NOT NULL)),
-  CHECK ((kind = 'host') = (job IS NULL)),
+  CHECK ((kind IN ('host', 'edited')) = (job IS NULL)),
   CHECK ((kind = 'host') = (cursor IS NOT NULL)),
   CHECK (kind = 'message' OR name IS NULL)
+) STRICT, WITHOUT ROWID;
+
+-- The messages that told the root agent of a person's saves: the latest, by its part's
+-- number, read as a session opens.
+CREATE INDEX user_part_job_event_edited ON user_part_job_event(part) WHERE kind = 'edited';
+
+-- Each file an edited event names, in its order. The decoder refuses a row under another
+-- kind of event, and an edited event with none.
+CREATE TABLE user_part_job_event_path (
+  part INTEGER NOT NULL,
+  position INTEGER NOT NULL,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  path TEXT NOT NULL,
+  PRIMARY KEY (part, position, ordinal),
+  FOREIGN KEY (part, position) REFERENCES user_part_job_event(part, position)
 ) STRICT, WITHOUT ROWID;
 
 -- Assistant items are text, reasoning (with optional replay), or one tool call each.
@@ -470,7 +533,8 @@ CREATE TABLE model_request (
   entry INTEGER PRIMARY KEY REFERENCES entry(seq),
   context INTEGER NOT NULL REFERENCES model_context(entry),
   -- History is the checkpoint, its retained sources, then the agent's commits after the
-  -- checkpoint's frontier up to history_through; history_from drops those before it.
+  -- checkpoint's frontier up to history_through. Between the opening exchange and
+  -- history_from an overflowing summary keeps only dialogue.
   checkpoint INTEGER REFERENCES compaction(entry),
   history_through INTEGER REFERENCES message_commit(entry),
   history_from INTEGER REFERENCES message_commit(entry),
@@ -523,6 +587,14 @@ CREATE TABLE model_response (
   outcome TEXT NOT NULL REFERENCES response_outcome(name),
   cut_reason TEXT REFERENCES cut_reason(name),
   CHECK ((outcome = 'cut') = (cut_reason IS NOT NULL))
+) STRICT;
+
+-- How long a response's reasoning item streamed, on its host's clock in Unix milliseconds,
+-- written with the response that committed the item's message.
+CREATE TABLE reasoning_span (
+  item INTEGER PRIMARY KEY REFERENCES assistant_item(id),
+  began INTEGER NOT NULL,
+  ended INTEGER NOT NULL CHECK (ended >= began)
 ) STRICT;
 
 -- A count is NULL when the provider did not report it.
@@ -579,6 +651,8 @@ CREATE TABLE request_phase (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 -- carries. Counts are NULL when no report gave them.
 CREATE TABLE request_state (
   request INTEGER PRIMARY KEY REFERENCES model_request(entry),
+  -- Its entry's, so that an agent's requests are indexed by what they sort on.
+  agent INTEGER NOT NULL,
   -- Its place among its agent's requests; every attempt keeps it.
   number INTEGER NOT NULL CHECK (number > 0),
   phase TEXT NOT NULL REFERENCES request_phase(name),
@@ -586,7 +660,7 @@ CREATE TABLE request_state (
   attempts INTEGER NOT NULL CHECK (attempts >= 0),
   -- The attempt its phase names.
   attempt INTEGER CHECK (attempt > 0),
-  -- What the open attempt committed before its outcome.
+  -- What the open attempt committed before its outcome, or the completed one committed.
   message INTEGER REFERENCES message_commit(entry),
   -- Every report, over all its attempts.
   input_tokens INTEGER,
@@ -599,13 +673,30 @@ CREATE TABLE request_state (
   reported_cached_input_tokens INTEGER,
   reported_cache_write_input_tokens INTEGER,
   reported_output_tokens INTEGER,
+  -- From the request to when it settled.
+  took_millis INTEGER CHECK (took_millis >= 0),
+  -- What a list of the agent's requests sorts by: a count not reported as none, and
+  -- an unsettled request before every settled one.
+  input INTEGER GENERATED ALWAYS AS (coalesce(input_tokens, 0)) VIRTUAL,
+  output INTEGER GENERATED ALWAYS AS (coalesce(output_tokens, 0)) VIRTUAL,
+  took INTEGER GENERATED ALWAYS AS (coalesce(took_millis, -1)) VIRTUAL,
+  FOREIGN KEY (request, agent) REFERENCES entry(seq, agent),
   CHECK (phase IN ('requested', 'failed', 'interrupted') OR attempt IS NOT NULL),
   CHECK (phase <> 'requested' OR attempt IS NULL),
-  CHECK (message IS NULL OR phase = 'open'),
+  CHECK (message IS NULL OR phase IN ('open', 'completed')),
+  CHECK ((took_millis IS NULL) = (phase IN ('requested', 'open', 'retrying'))),
   CHECK (reported = 0 OR phase IN ('open', 'completed')),
   CHECK (reported = 1 OR coalesce(reported_input_tokens, reported_cached_input_tokens,
     reported_cache_write_input_tokens, reported_output_tokens) IS NULL)
 ) STRICT;
+-- An agent's requests a page at a time, by each column its list sorts on; the number
+-- follows the request's own order. The implicit rowid orders ties by request.
+CREATE INDEX request_state_number ON request_state(agent);
+CREATE INDEX request_state_phase ON request_state(agent, phase);
+CREATE INDEX request_state_attempts ON request_state(agent, attempts);
+CREATE INDEX request_state_input ON request_state(agent, input);
+CREATE INDEX request_state_output ON request_state(agent, output);
+CREATE INDEX request_state_took ON request_state(agent, took);
 
 -- Each run of a request's consecutive attempts, `first` through `last`, that failed alike
 -- and were retried, as the request fold leaves it: the first attempt's failure is the run's.
@@ -658,6 +749,9 @@ CREATE TABLE agent_state (
   cached_input_tokens INTEGER NOT NULL CHECK (cached_input_tokens >= 0),
   cache_write_input_tokens INTEGER NOT NULL CHECK (cache_write_input_tokens >= 0),
   output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+  -- The jobs it created that its list of jobs holds, and those that run a tool.
+  roots INTEGER NOT NULL CHECK (roots >= 0),
+  tools INTEGER NOT NULL CHECK (tools >= 0),
   CHECK ((last IS NULL) = (last_entry IS NULL)),
   CHECK ((outcome IS NULL) = (outcome_entry IS NULL)),
   CHECK ((finished IS NULL) = (finished_entry IS NULL))
@@ -695,9 +789,11 @@ CREATE TABLE job_state (
 
 CREATE TABLE job (
   id INTEGER PRIMARY KEY CHECK (id > 0),         -- JobId
-  created INTEGER NOT NULL UNIQUE REFERENCES entry(seq),
+  created INTEGER NOT NULL UNIQUE,
+  -- The agent whose job it is: its creating entry's.
+  agent INTEGER NOT NULL,
   parent INTEGER REFERENCES job(id),
-  origin_call INTEGER UNIQUE REFERENCES tool_call(item),
+  origin_call INTEGER REFERENCES tool_call(item),
   tool TEXT NOT NULL,
   name TEXT,
   role TEXT NOT NULL REFERENCES job_role(name),
@@ -709,17 +805,30 @@ CREATE TABLE job (
   background INTEGER NOT NULL CHECK (background IN (0,1)),
   location_target INTEGER NOT NULL REFERENCES target(id),
   location_workspace TEXT NOT NULL,
+  -- It nests under no parent: its agent's list of jobs holds it. A job nests when a
+  -- script issued it: one with a parent that no model call launched.
+  root INTEGER GENERATED ALWAYS AS (parent IS NULL OR origin_call IS NOT NULL) VIRTUAL,
+  FOREIGN KEY (created, agent) REFERENCES entry(seq, agent),
+  UNIQUE (id, agent, root),
   CHECK (origin_call IS NOT NULL OR arguments IS NOT NULL)
 ) STRICT;
+-- A model call launches at most one job. Jobs a script issues have no call to index.
+CREATE UNIQUE INDEX job_origin ON job(origin_call) WHERE origin_call IS NOT NULL;
+-- Count every job by owner and role, including those nested under a script.
+CREATE INDEX job_roles ON job(agent, role);
 -- A parent's children in id order, a page at a time.
 CREATE INDEX job_parent ON job(parent);
+CREATE INDEX job_tool ON job(agent, tool) WHERE root;
 
 CREATE TABLE job_answer (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 
 -- Each job as the job fold leaves it, written in the transaction of the records that
 -- change it. While its state is a finish's, the job's latest finish holds the outcome.
 CREATE TABLE job_status (
-  job INTEGER PRIMARY KEY REFERENCES job(id),
+  job INTEGER PRIMARY KEY,
+  -- Its job's, so that an agent's list of jobs is indexed by what it sorts on.
+  agent INTEGER NOT NULL,
+  root INTEGER NOT NULL,
   state TEXT NOT NULL,
   -- Its state's, so that the live jobs are indexed.
   terminal INTEGER NOT NULL,
@@ -739,14 +848,29 @@ CREATE TABLE job_status (
   tool_calls INTEGER CHECK (tool_calls >= 0),
   -- A lifecycle rule can still change it without its being addressed.
   resident INTEGER NOT NULL CHECK (resident IN (0,1)),
+  -- What the invocation running now may change, as it launched: NULL once its finish
+  -- journaled them, or before one launched that may change any.
+  changing INTEGER REFERENCES job_changing(entry),
+  -- What a list of the agent's jobs sorts by: a job not yet started or ended before
+  -- every one that has.
+  started INTEGER GENERATED ALWAYS AS (coalesce(first_run_millis, -1)) VIRTUAL,
+  -- Reserve -1 for missing durations even if the wall clock steps back.
+  took INTEGER GENERATED ALWAYS AS (coalesce(max(0, ended_millis - first_run_millis), -1)) VIRTUAL,
   CHECK (ended_millis IS NULL OR first_run_millis IS NOT NULL),
   CHECK ((answer IS NULL) = (answer_kind IS NULL)),
   CHECK ((turns IS NULL) = (tool_calls IS NULL)),
   CHECK (answer IS NULL OR turns IS NOT NULL),
+  FOREIGN KEY (job, agent, root) REFERENCES job(id, agent, root),
   FOREIGN KEY (state, terminal) REFERENCES job_state(name, terminal)
 ) STRICT;
 CREATE INDEX job_status_resident ON job_status(job) WHERE resident;
 CREATE INDEX job_status_live ON job_status(job) WHERE NOT terminal;
+-- An agent's list of jobs a page at a time, by each column it sorts on; the number
+-- is the job's id. The implicit rowid orders ties by job.
+CREATE INDEX job_status_number ON job_status(agent) WHERE root;
+CREATE INDEX job_status_state ON job_status(agent, state) WHERE root;
+CREATE INDEX job_status_started ON job_status(agent, started) WHERE root;
+CREATE INDEX job_status_took ON job_status(agent, took) WHERE root;
 
 -- A child's replies queued for its owner, each with the record that queued it.
 CREATE TABLE job_reply (
@@ -769,6 +893,8 @@ CREATE TABLE job_output (
   generation INTEGER NOT NULL CHECK (generation >= 0),
   -- Every capture the producer finished was admitted into the result.
   captures_complete INTEGER NOT NULL CHECK (captures_complete IN (0,1)),
+  -- A successful inspection saves the target's view, already fitted for its caller.
+  inspection INTEGER NOT NULL CHECK (inspection IN (0,1)),
   -- The tool's result, NULL when the run produced none ('null' is a literal null);
   -- referenced captures are emptied placeholders.
   result TEXT CHECK (result IS NULL OR json_valid(result)),
@@ -780,8 +906,9 @@ CREATE TABLE capture_detection (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
 
 -- Streamed or offloaded bytes at one JSON Pointer. A row exists from reservation, so
 -- partial output stays readable; an abandoned builtin capture deletes its row.
+-- A reader may still hold the id after deletion, between reads of its chunks.
 CREATE TABLE job_capture (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   job INTEGER NOT NULL REFERENCES job(id),
   generation INTEGER NOT NULL CHECK (generation >= 0),
   pointer TEXT NOT NULL CHECK (pointer = '' OR pointer LIKE '/%'),
@@ -875,17 +1002,6 @@ CREATE TABLE job_capture_written (
   tail BLOB NOT NULL CHECK (length(tail) <= 65536)
 ) STRICT;
 
--- A capture that is a file its call named on its job's target, read as it is when
--- read, with what its target counted of it as the call read it; its chunk rows hold
--- the first bytes it had then.
-CREATE TABLE job_capture_named (
-  capture INTEGER PRIMARY KEY REFERENCES job_capture(id) ON DELETE CASCADE,
-  path TEXT NOT NULL,
-  bytes INTEGER NOT NULL CHECK (bytes >= 0),
-  newlines INTEGER NOT NULL CHECK (newlines >= 0),
-  ends_line INTEGER NOT NULL CHECK (ends_line IN (0,1))
-) STRICT;
-
 -- Captures the terminal document references; only these are complete results.
 CREATE TABLE job_output_field (
   job INTEGER NOT NULL,
@@ -915,7 +1031,17 @@ CREATE TABLE job_finish (
   job INTEGER NOT NULL REFERENCES job(id),
   state TEXT NOT NULL REFERENCES job_state(name)
 ) STRICT;
-CREATE INDEX job_finish_job ON job_finish(job, entry);
+
+CREATE TABLE exit_kind (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
+
+-- How the process a finished run ran ended, where its result says: its exit code, or
+-- the signal that ended it.
+CREATE TABLE job_exit (
+  finish INTEGER PRIMARY KEY REFERENCES job_finish(entry),
+  kind TEXT NOT NULL REFERENCES exit_kind(name),
+  value INTEGER NOT NULL
+) STRICT;
+CREATE INDEX job_finish_job ON job_finish(job);
 
 -- Diagnostics retain typed terminal facts, never rendered errors.
 CREATE TABLE diagnostic_operation (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
@@ -995,9 +1121,53 @@ CREATE TABLE job_delivery (
   notification INTEGER REFERENCES message_commit(entry),
   CHECK (source IS NOT NULL OR notification IS NULL)
 ) STRICT;
+-- What a child told its owner, in delivery order.
+CREATE INDEX job_delivery_job ON job_delivery(job) WHERE source IS NOT NULL;
 
 -- A cancellation requested of a finished job that could still restart.
 CREATE TABLE job_cancel (
   entry INTEGER PRIMARY KEY REFERENCES entry(seq),
   job INTEGER NOT NULL REFERENCES job(id)
 ) STRICT;
+
+-- ───────────────────────── File changes ─────────────────────────
+
+CREATE TABLE change_author (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
+CREATE TABLE change_kind (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
+
+-- Files on one target that the record `entry` names: those a job launched to change, or
+-- those the host or a viewer changed.
+CREATE TABLE file_set (
+  entry INTEGER PRIMARY KEY REFERENCES entry(seq),
+  target INTEGER NOT NULL REFERENCES target(id)
+) STRICT;
+
+-- Each path as its target resolved it, or as a call spelled it before it came back
+-- resolved, in the order the record named them.
+CREATE TABLE file_set_path (
+  entry INTEGER NOT NULL REFERENCES file_set(entry),
+  position INTEGER NOT NULL CHECK (position >= 0),
+  kind TEXT NOT NULL REFERENCES change_kind(name),
+  path TEXT NOT NULL,
+  PRIMARY KEY (entry, position)
+) STRICT, WITHOUT ROWID;
+-- The distinct paths a session changed, read in path order for a diff of them.
+CREATE INDEX file_set_path_by_path ON file_set_path(path, entry);
+
+-- Files a job's invocation may change, journaled as it launches.
+CREATE TABLE job_changing (
+  entry INTEGER PRIMARY KEY REFERENCES file_set(entry),
+  job INTEGER NOT NULL REFERENCES job(id)
+) STRICT;
+
+-- Files changed, by a job, the host or a viewer: a job's are those its launch named, as
+-- the record that stands when it finishes names them; any other change names its own.
+CREATE TABLE file_change (
+  entry INTEGER PRIMARY KEY REFERENCES entry(seq),
+  author TEXT NOT NULL REFERENCES change_author(name),
+  files INTEGER NOT NULL UNIQUE REFERENCES file_set(entry),
+  CHECK ((author = 'job') = (files <> entry))
+) STRICT;
+-- A person's saves, by when each was journaled: the latest, read as a session opens, and
+-- those after the root agent was last told of them, read for its next request.
+CREATE INDEX file_change_saves ON file_change(entry) WHERE author = 'viewer';

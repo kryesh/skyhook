@@ -8,8 +8,9 @@ pub struct ExecutionRequest {
     pub resume: Option<SessionId>,
 }
 
-/// Unread input for a session's first operation. Paths are read only after the session
-/// has opened (and a batch session's ID has been announced).
+/// Unread input for a session's first operation. A prompt's images are read before the
+/// session it opens; a script only after the session has opened (and a batch session's
+/// ID has been announced).
 pub enum InitialInput {
     Prompt { text: String, images: Vec<PathBuf> },
     Script(PathBuf),

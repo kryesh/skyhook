@@ -17,16 +17,22 @@ the same user-directory discovery and workspace overlay rules; the workspace fil
 `.skyhook/security.yaml`. `--security-config PATH` selects one explicit security file and
 disables discovery for that file alone; `--config PATH` independently selects the ordinary
 configuration. `skyhook-security dump config` shows the effective shared configuration with
-security modes, model hints, and merged MCP entries applied, without opening a run or session.
+security modes, the run's delegation, and merged MCP entries applied, without opening a run or
+session.
 The embedded modes' instructions render for each agent, so the dump leaves them out.
 
 Model assignments refer to the **configured** `provider/model` names, not the identifiers sent
-to a provider. A model can serve several roles, and several models can serve one role.
-Assignments become model-selection hints rather than mandatory bindings: orchestrators choose
-appropriate models when delegating, and unassigned models are not offered as explicit
-delegation choices. The roles are `orchestrator`, `explorer`, `validator`, `environment`,
-`poc`, and `reporter`; a role is not a mode name. A session that starts with no role hints
-configured reports it as a diagnostic.
+to a provider; an assignment naming a model that is not configured stops the run before it
+opens. A model can serve several roles, and several models can serve one role. The assignments
+become the run's one [delegation](../configuration/delegations.md), `security`, in place of
+those the shared configuration declares: agents are offered every model holding a role, in
+configuration order, each described by its roles and its assignment's `hint`
+(`Roles: explorer. Prefer for focused code exploration.`). These are model-selection hints rather
+than mandatory bindings: orchestrators choose appropriate models when delegating, and models
+holding no role are not offered as explicit delegation choices. The roles are `orchestrator`,
+`explorer`, `validator`, `environment`, `poc`, and `reporter`; a role is not a mode name. A
+session that starts with no role hints configured reports it as a diagnostic, and its agents are
+offered no model.
 
 ```yaml
 # Replace these names with entries in your ordinary config.yaml.
@@ -41,10 +47,12 @@ models:
 shortlist: high
 ```
 
-The first configured orchestrator model is the companion's default model; an explicit `--model`
-or the remembered model takes precedence. The root agent always runs in the `orchestrate` mode:
-the terminal offers no mode switch and the command line takes no `--mode`; children take their
-modes from the agent tool.
+For a new run, `--model` or `--delegation` takes priority. Next comes the terminal's last
+submitted selection, even if it now needs replacing. Batch skips that step. The default is
+the first model holding `orchestrator`, otherwise the configuration's default model. Choosing
+a model alone leaves agents no choice of model for their children. The root always runs in
+`orchestrate`: there is no terminal mode switch or `--mode` flag. Children take their modes
+from the agent tool.
 
 `shortlist` is the CVSS 4.0 severity a candidate's review must score it at to go on to a
 verdict; it defaults to `high`.
@@ -185,35 +193,40 @@ and owed no settle, or about the deployment) holds none of it back.
 | Inventory | component | it was mapped outside scheduled work, receives external input and is recorded, and no look of it marked it `inventoried`, or a file or interface was given to it since, outside its looks, or an environment for any candidate serving one of its interfaces was recorded since, or it is merged into or its status changes; an edit of its title or body owes nothing; also while a leftover holds, an input state at one of its files' code or images or on one of its interfaces that no path reads, or an unswept path of one step into it created or edited since its last look other than by its own sweep or probe, until two looks leave it; looks go to the component the most unswept paths step through first, then in map order; a later look is told what re-owed it, and works only that | `inventory` (a large component in `entries` parts) |
 | Sweep | path | it is unswept and one of its reads of a recorded input or handed state (what its caller supplies, such as an instance handle) sits in code; a path is swept once, and a later correction of its steps owes nothing; marking it unswept offers its sweep again; ready once no component it steps through owes a look still to be tried, live or not exhausted | `sweep` (long paths in `sweep-part` stretches) |
 | Probe | path | it is unswept, it reads a recorded input or handed state but none in code, each interface it reads one on is served by an environment for any candidate and the session's `probe` holds `security.live` and `network`, and if it reads one in a binary, `probe` holds `exec`; a new environment for any candidate serving one of those interfaces (any one, for binaries only), unless recorded within a probe, gives an unswept probe fresh tries; ready as a sweep is, once its components' looks are done or exhausted | `probe` |
-| Check | instance or handed state an unretracted path reads or writes | no check is recorded, its latest was recorded outside a check of it, or an access, edit or merge came after it outside that check, or a premise its checks rest on was decided failing or contradicted since (one decided holding owes nothing); ready once no path that reads or writes the state owes a sweep or probe still to be tried, one held for a look included; an access recorded later, by a sweep or anywhere else, owes the check again; an entry a check finds that no path records is recorded at its entry with the access seen, and its component's look completes it | `check` |
+| Check | instance or handed state an unretracted path reads or writes | no check is recorded, its latest was recorded outside a check of it, or an access, edit or merge came after it outside that check, or a premise its latest check rests on was decided failing or contradicted since (one decided holding owes nothing); ready once no path that reads or writes the state owes a sweep or probe still to be tried, one held for a look included; an access recorded later, by a sweep or anywhere else, owes the check again; an entry a check finds that no path records is recorded at its entry with the access seen, and its component's look completes it | `check` |
 | Settle | code premise | it is undecided, disputed since its decision (by a differing proposal or contradicting evidence), or decided while a premise it rests on has been decided, either way, or disputed since that decision; and a live flaw or unretracted path relies on it or on a premise resting on it, or a recorded state's check does once it is disputed; the review of a candidate whose chain rests on it decides it as its settle does; settles go to the premises the most work waits on first, through them or a premise resting on them: those an owed review waits on, then those a live flaw depends on, then the rest | `settle` |
 | Chain | flaw | it is suspected, or refuted but disputed, or confirmed and something it rests on changed, and no live candidate (one not standing disproved or excluded) holds it or it carries a proposal; or it is not refuted, it leaves a recorded state wrong, and no chain of it began, or a path's read of that state was recorded since its last chain began, a state merged into it bringing its readers, so a new reader owes it one more look whatever its candidates; ready once no path stepping through its component or reading a state it leaves wrong owes a pending sweep or probe, and no such state a pending check | `chain` |
 | Review | candidate | no assessment stands, or one at or above the shortlist does and no verdict stands, or an assessment or verdict recorded outside its review proposes another; one assessed below the shortlist needs no verdict; ready once no path it performs owes a pending sweep or probe and no premise of its chain is undecided while its settle is pending or the user is asked it and has not left it open | `validate` (each shortlisted candidate traced by a `trace` child) |
 | Test | candidate | it is validated, or conditional (unproven only on deployment premises you left open), not noted, untested or reopened, and leads its root group, or it is unproven, untested or reopened, and an undecided code premise of its chain whose settle is exhausted has no more severe unproven candidate resting on it, or as severe and older, whose test is not exhausted | `poc` |
-| Report | root flaw | its group has a reportable scenario its finding does not report as it stands; ready once no member owes a review or test | `report` |
+| Report | root flaw | its group has a reportable scenario its finding does not report as it stands; ready once no member owes a review or test, and no unproven member's chain rests on a premise whose settle is pending | `report` |
 
 A phase whose mode the session does not offer owes nothing, and holds nothing back: without
 `poc`, a validated scenario owes no test and its report goes out as empirically untested.
 
-Each child first begins a task on its subjects; a task begun again by the child, or by a helper
-of it on a subject it holds, is that task, so two tries are two children the scheduler launched.
-A subject with a running task is not offered again, and one two tasks left owed while no other agent changed what it rests on is
-**exhausted** (what a task's own agent and its helpers record never counts, save a merge),
-releasing the work it held back, until that changes. A child that ends without beginning its
-task, such as one whose provider fails, counts toward those two within one scheduler run, and
-the orchestrator tells you what is exhausted with the children's replies. The scheduler stops
-once nothing it could start is left, unless you ask it to stop sooner or give a budget. Every
-scheduling fact is in the store, so running the
-scheduler again, after a stop, a crash or a resume, continues where the last run stopped. The
-orchestrator runs one at a time.
+**Attempts and completion.** The run records an attempt when a child begins a task. Beginning
+it again, including by a helper on a subject the child holds, reuses that task. An interrupted
+or failed task still counts. A task ending does not mean its work is complete.
+
+A subject with a live task is not offered again. If two recorded attempts leave the same work
+unresolved, it is **exhausted**, not complete. It stops holding up other work until something
+it depends on changes. Changes by the task's own agent or helpers do not reset the count,
+except for a merge. Resuming the session keeps the recorded attempts.
+
+A launch that ends before the child begins a task counts toward the two tries **only within
+that scheduler invocation**. The orchestrator can therefore report exhaustion while the
+Research tab still shows work owed. There is no task to show in history for that launch.
+The scheduler stops when nothing else can start, or earlier if you stop it or set a budget.
+The orchestrator runs one scheduler at a time.
 
 A child beginning a task is told what changed of each subject's work since the subject's
 previous task in that phase, if any, and while it works, with its next request, of what other
 agents changed of what its work rests on since it began: each change once, as a digest per
 changed subject, so it can re-read them before deciding. A check marks its state with at least one premise its clearing relies on: a
 recorded one, such as the deployment premise for a documented contract, or a general claim its
-accesses do not show, settled by another agent once other work disputes it; a mark naming none is refused. A handed
-state's check also rests, for each value a caller acts on, on a premise naming a condition that
+accesses do not show, settled by another agent once other work disputes it; a mark naming none is refused.
+Each new check replaces the state's `rests_on` set. Its earlier checks still name their premises
+in the state's history. A handed state's check also rests, for each value a caller acts on,
+on a premise naming a condition that
 yields it beyond the one its name suggests, since a write site does not show every condition
 upstream that leads there. A check of a state checked before
 examines only the accesses changed since and the pairs cleared on a premise that failed or was
@@ -227,12 +240,14 @@ The research graph holds nodes of a few kinds, each with a title and a body:
 
 - A **component** is implementation, by the files and named interfaces it owns; its body notes its
   concurrency: what runs its code, the state it shares, and what serialises access to it.
+  Naming a file or interface on a different component transfers it to that component. Both
+  components' histories show the item's name and kind and the previous and new owners' IDs.
 - A **state** is the storage one invariant relates, by its scope; per-call temporaries are not
   states. An **input** state is data an actor writes that the target takes in, with its trust
   (untrusted, authenticated, local or privileged) and the read defining it: a location defines
-  one input state, so recording another there returns the one recorded, and merging one frees
-  its location for the state it merged into. Configuration read at startup is trusted as the
-  operator, and a CI job others can trigger as whoever can trigger it. A **handed** state is
+  one input state. Trying to create another there leaves the existing state unchanged, even
+  if retracted. Merging an input state frees its location. Configuration read at startup is
+  trusted as the operator, and a CI job others can trigger as whoever can trigger it. A **handed** state is
   written by the target and carried by the caller into later calls, such as a status or a
   cursor; an **instance** state is one object's fields across its calls; a **stored** state
   outlives the caller's interaction and is read by other flows, such as a session or a record,
@@ -324,13 +339,15 @@ of the candidate, its chain, a path it performs or a state that path accesses ow
 again, unless made within its review, as does an access recorded or removed of a state its flaws
 leave wrong or its paths read where one of its flaws sits (in that flaw's function, or at its
 location when it names none); an access of any other state, on its paths or another's, owes
-nothing, and neither a decision nor an access re-scores a candidate. A candidate's confidence is **conjectured**
-while a premise of its chain is undecided or contradicts it, **established** otherwise,
-**confirmed** while a positive verdict stands, and **demonstrated** once its settling test (its
-latest test recorded at its standing verdict) is confirmed and its chain
-uncontradicted. A candidate unproven only on deployment premises you left open is tested as a
-validated one is, and once demonstrated is **conditional** on them. A validated candidate no
-more severe than a demonstrated one of its group is **noted** rather than tested.
+nothing, and neither a decision nor an access re-scores a candidate. A candidate unproven only
+on deployment premises you left open is **conditional** on them: it is tested as a validated one
+is, and reported as conditional whether or not a test demonstrates it. A candidate's confidence
+is **conjectured** while a premise of its chain is undecided or contradicts it, **established**
+while none does, **confirmed** while its validated verdict stands or it stands conditional
+(though the premises it is conditional on are undecided), and **demonstrated** once its settling
+test (its latest test recorded at its standing verdict) is confirmed and its chain
+uncontradicted. A validated candidate no more severe than a demonstrated one of its group is
+**noted** rather than tested.
 
 **Deployment premises** stand for what only you can answer. `target` records the ones your
 request settles as holding or failing, among them the obligations the target's documentation
@@ -342,11 +359,12 @@ question before research starts and records your answers; while a question to yo
 scheduler starts no reviews, and the rest of the work goes on. Agents rest a deployment
 condition on each recorded premise it combines, raising a new one only for a single condition
 none covers. One raised later and left undecided is never settled by an agent: it holds back the
-reviews resting on it and is listed in the synthesis as asked, as is one an unproven verdict stands on. A status an agent sets on one within scheduled work
+reviews resting on it and is listed in the synthesis as asked, as is one an unproven verdict
+stands on. A status an agent sets on one within scheduled work
 only proposes it, and is asked too. When the scheduler returns, the orchestrator puts the asked
 premises to you as one question and records each answer: holding or failing sends their
 candidates back to review, and one you leave undecided is left open, asked no more, its
-candidates reviewed and tested on it; then it runs the scheduler again. A batch run has no one
+candidates reviewed, tested and reported on it; then it runs the scheduler again. A batch run has no one
 to ask: the orchestrator answers its agents' scope questions from your request, decides each
 asked premise as holding or failing from what is realistic for the project, with its reason,
 and leaves open one it cannot judge either way.
@@ -390,25 +408,31 @@ The orchestrator runs the stages your instructions call for: a new session analy
 workspace from target selection onward, and a resumed one continues from its records, whether
 the instructions extend the analysis, prepare an environment,
 validate, test or rewrite reports. Fresh work is always owed; settled or exhausted work is owed
-again only once something it rests on changed. A resumed run keeps its shortlist threshold
-and workers; `--shortlist` and `--workers` apply only to a new session, so each is refused with
-`--resume`. The shortlist threshold is applied by the store alone; no agent is told it.
+again only once something it rests on changed. A resumed run keeps its original shortlist threshold
+and worker count, even if the defaults have changed. Both `--shortlist` and `--workers` are
+new-run options; either is refused with `--resume`. The shortlist threshold is applied by
+the store alone; no agent is told it.
 
 In the terminal, a new session opens with a **scope panel** at the top of the
-root agent's conversation: the shortlist threshold and the workers, prefilled from
-`security.yaml`, flags, then the defaults. Edit it while writing the
+root agent's conversation: the shortlist threshold and the workers, prefilled from flags,
+then `security.yaml`, then built-in defaults. Edit it while writing the
 instructions in the composer: `Shift+Tab` moves between the fields and the composer, `←`/`→`
 change a choice, digits edit the workers. The first message sends the panel's values with it; with
 no instructions the session starts with "Analyze the workspace." Once the run has started the
 panel stays in view, frozen; a session that fails to start leaves it editable for the next try.
-A reopened session shows the panel frozen with the values its run runs under.
+A reopened session shows the original values in the frozen panel.
 
 The Research tab (`]` from Jobs, or click its header) takes the whole screen below the tab
-strip and views the root agent again, so the status beside it is the session's own. It opens on a dashboard of the run: its threshold and workers, when this
-window opened the session and how long ago (reopening starts it again), the synthesis,
-a pipeline of the target's mapping and each phase by its name (probes with sweeps), showing where
-each stands (done, at work while a task of it runs, waiting while work is queued and none runs,
-or not reached yet), and
+strip and views the root agent again, so the status beside it is the session's own. The
+dashboard shows the run's threshold and workers and when this window opened the session
+(reopening resets the clock). The **plan** describes recorded work. It is complete only
+when nothing is owed, running or exhausted, no question is waiting for you and no interface
+is uncovered. An empty queue alone does not mean completion.
+
+The pipeline shows the target and each phase (probes with sweeps). A stage is active while
+work runs, waiting when work is queued but none runs, and marked incomplete (`!` in the
+terminal) when only exhausted work or uncovered interfaces remain. Otherwise a check mark
+means done and a dot means not reached. The dashboard also has
 panels for coverage (states, paths swept and unswept, uncovered interfaces, paths outside the
 scope, components reached or mapped only,
 premises undecided, asked and disputed, flaws by status), candidates by status, and the tasks
@@ -482,9 +506,11 @@ Turn live work off for a session by blocking it: `--block-capabilities security.
 start the session, in the terminal or as a batch job, on its own or tethered to a server; or
 block the tools it uses, `exec` and `network`. A front end that opens sessions on a server
 offers the same choice when it opens one. The block is the session's: resuming the session
-keeps it. With live work blocked, interfaces are not probed and validated scenarios are not
-demonstrated: that work is not owed, and the reports go out as empirically untested. To have
-that work done, start a new session without the block. A binary is still analysed by reading its disassembly while `exec` is held.
+keeps it. With live work blocked, interfaces are not probed and no scenario is tested:
+validated and conditional scenarios are not demonstrated, and the code premises reading left
+undecided are not observed. That work is not owed, and the reports go out as empirically
+untested, those of scenarios still unproven included, with the index naming what the session
+could not work. To have that work done, start a new session without the block. A binary is still analysed by reading its disassembly while `exec` is held.
 
 Live work happens only in an **environment**, a
 running instance an agent prepared (a container started from a binary or image) or a deployment
@@ -508,10 +534,10 @@ waiting on what that test decides: the PoC agent runs the review's demonstration
 bounded one of its own and proposes the premise's status from what it observes, which its settle
 decides, sending its candidates back to review, or records what it tried as context and the test
 as unavailable, leaving them unproven. Such a test settles premises only: once a review validates its
-candidate, the scenario owes a demonstration of its own. A scenario unproven only on deployment
+candidate, the scenario owes a demonstration of its own. A scenario conditional on deployment
 premises you left open is demonstrated as a validated one is, in an environment meeting their
-conditions, and once confirmed is reported as conditional on them; your later answer sends it
-back to review, and a validation then owes a demonstration of its own. A PoC agent makes an environment change
+conditions; your later
+answer sends it back to review, and a validation then owes a demonstration of its own. A PoC agent makes an environment change
 the scenario's premises admit itself, through an environment agent when the change is reusable; an
 environment recorded within its work is prepared for its candidate, without making its test owed
 again. A test the environment cannot run, or one that needs what only you can give, such as
@@ -538,47 +564,76 @@ shows a confirmation that lacks one. Execution uses ordinary approvals and capab
 a disposable container or a deliberately configured target, and keep live validation within the
 authorized environment.
 
-A root flaw is reported once its group owes no review or test, by a `report` agent
-who writes one markdown report: summary, analysis, impact, remediation, reproduction citing
-test ids and artifacts, and a section per other scenario. The report is owed again whenever
+A root flaw is reported once its group owes no review or test and no unproven scenario of it
+waits on a premise whose settle is pending, which would send it back to review, by a `report`
+agent who writes one markdown report: summary, analysis, impact, remediation, reproduction
+citing test ids and artifacts, and a section per other scenario. Its scenarios are its group's
+candidates standing validated, noted, conditional or unproven. An unproven scenario is not
+established: the report says so wherever it describes one, names each undecided premise it
+rests on and what would settle it, and gives its severity as the impact if those premises hold. Those standing
+validated, noted or conditional come first, so an unproven scenario never leads a report that
+has one of them or sets its severity; a report whose scenarios all stand unproven says it
+establishes no vulnerability and labels its reproduction proposed. The report is owed again whenever
 what its scenarios rest on changes after it was written, or its group's reportable scenarios
-are no longer the ones it covered. `reports/` holds only the current
-reports, rendered from the run's store; each root flaw with one has a folder,
+are no longer the ones it covered. A successful export renders the current
+reports from the run's store; each root flaw with one has a folder,
 `reports/<root>/`:
 
 - `README.md`: front matter, the title, a generated table of the scenarios (candidate, paths,
   chain, vector, score, severity, status, confidence and test, a conditional scenario's status
-  naming the premises you left open that it is conditional on), then the reporter's report;
+  naming the premises you left open that it is conditional on, and an unproven one's the
+  undecided premises it waits on, a deployment premise still asked of you marked as one), then
+  the reporter's report;
 - `finding.json`, the machine-readable record the Markdown is rendered from;
 - `test-<id>/` for each scenario's settling test: its artifacts under `attack/`,
   `control/`, `observation/`, `harness/` and `notes/` by their own names (numbered `-2`, `-3`
   when two share one), with `test.md`, `test.json` and `SHA256SUMS`.
 
 `reports/index.md` and `index.json` list every current report with its severity (the most severe
-of its scenarios) and its headline scenario's own severity, score, vector, status and confidence,
-labelled apart since a demonstrated headline may be less severe than an untested variant.
+of its scenarios standing validated, noted or conditional, or of all of them when every one
+stands unproven) and its headline
+scenario's own severity, score, vector, status and confidence, labelled apart since a
+demonstrated headline may be less severe than an untested variant. A report whose scenarios all
+stand unproven has an unproven headline and is no finding: `index.md` lists such reports under
+their own heading, apart from the findings.
+
+Both indexes also list roots that have reportable scenarios but no current report, even when
+there are no report folders. Each appears once: under **Pending** (`pending`) if no report has
+been written, or **Stale** (`stale`) if the recorded report no longer matches. The entries give
+the root's title, the other flaw IDs in its scenarios, whether all its scenarios stand unproven
+and, for a stale report, the finding ID. These roots do not count as published findings or
+unproven reports. Both files end with what bounded the reports: the plan's line (in `index.json`,
+its counts), the phases the session's modes cannot work, the deployment premises still asked of
+you, and those you left open.
+
 `reports/hardening.md`, linked from the index while it has entries, lists the confirmed flaws no
-report covers, with each one's title, location and CWE, in two groups: those no validated
-candidate holds, with why no chain was found, which are not scored or tested; and those whose
-most severe validated candidate is assessed below the run's threshold, with that candidate and
-its severity. None are reported, and `index.json` lists them under `hardening`, each with its
-reason. Every page
-opens with a small front matter its text repeats, and links only by relative path.
+scenario standing validated, noted or conditional holds, regardless of report status, with each
+one's title, location and CWE, in two groups: those no validated candidate holds, with why no
+chain was found; and those whose most severe validated candidate is assessed below the run's
+threshold, with that candidate and its severity. None is a finding, though one an unproven
+scenario holds also appears in that scenario's report, and `index.json` lists them under
+`hardening`, each with its reason. Every page opens with a small front matter its text repeats, and links only by relative path.
 
-The orchestrator writes `reports/` once it closes the run. The directory is the run's own:
-each generation removes what it held, anything else placed there included, and writes the
-current reports again. An artifact is copied as the run's `artifacts/` holds it then, beside
-the checksum its test recorded, so `sha256sum -c SHA256SUMS` in a test's folder shows one that
-changed since. A root whose folder cannot be written, such as one whose artifact is gone, is
-left out of `reports/` and reported.
+The orchestrator writes `reports/` once it closes the run. Each generation prepares the
+whole export beside `reports/` on the session's root. It checks the copied bytes against the
+SHA-256 recorded for each artifact. A missing or changed artifact is reported and blocks the
+whole export, not just that report. A symbolic link in `artifacts/` is read as the file it
+leads to. You can check the exported copies with `sha256sum -c SHA256SUMS` in a test's folder.
 
-A generation is not atomic: a reader while one runs, or after one that failed, finds
-`reports/` missing or incomplete until the next generation. One generation runs at a time, and
-a cancelled call stops waiting for its generation but not the generation itself, which finishes
-before the next one starts. A `reports/` or a root's
-folder that is a symbolic link is removed, never written through. An artifact that is a
-symbolic link is hashed and copied as the file it leads to, as the file tools read one. Keep
-other programs out of a run's `artifacts/` and `reports/` while it runs.
+**Keep your edits and other files outside `reports/`.** The whole directory is disposable,
+including anything you add or change. Keep other writers out of the run's directories during
+generation. If preparation fails, the previous export stays in place. If there was none,
+nothing is published.
+
+Once the new export is ready, the root removes the old `reports/` directory and renames the
+new one into place. This works the same on local and attached roots. If removal fails, the
+old export may be incomplete. If the rename fails, there may be no `reports/` directory.
+Check the directory if the connection drops during installation. You can regenerate the
+export from the run's records and artifacts.
+
+A journal failure while recording a successful publication stops the session, but the new
+export stays in place. One generation runs at a time; cancelling a call stops waiting for
+its generation, which still finishes before the next one starts.
 
 ## Native research tools
 
@@ -597,6 +652,11 @@ await tool.research_node({id: 7});
 await tool.research_search({file: "c/dec/*.c", line: 1189, kinds: ["state", "flaw"]});
 await tool.research_synthesis();
 ```
+
+`research_upsert` returns the node's ID on creation or edit. A duplicate input location
+instead returns `{id, status, differs}`: `reused` for a recorded state or `inactive` for a
+retracted one, with `differs` true if the title, body or trust differs. On edit, omitting a
+field leaves it unchanged. Use `null` to clear a premise's `location` or a flaw's `cwe`.
 
 An agent is offered only the tools its capabilities allow. Lists are cursor pages: follow
 `next_after` until it is absent. CVSS input is a complete 4.0 base vector; the native scorer

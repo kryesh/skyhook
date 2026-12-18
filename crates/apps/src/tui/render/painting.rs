@@ -274,7 +274,7 @@ mod tests {
             byte: usize::MAX,
         };
         let copied = selected_text(&blocks, (TextPosition { row: 0, byte: 0 }, end));
-        let source = markdown::render(text, false, width as usize);
+        let source = markdown::tests::render(text, false, width as usize);
         let source: Vec<_> = source.iter().map(ToString::to_string).collect();
         assert_eq!(
             copied,
@@ -338,7 +338,7 @@ mod tests {
         use ratatui::{buffer::Buffer, layout::Rect};
         let source = "| H |\n| --- |\n| **لالالا** |\n| 界👩‍💻e\u{301} |";
         for width in 6..30 {
-            let lines = markdown::rendered(source, width);
+            let lines = markdown::tests::rendered(source, width);
             let grid_width = lines[0].width();
             let mut buffer = Buffer::empty(Rect::new(0, 0, width as u16, lines.len() as u16));
             for (y, line) in lines.iter().enumerate() {
@@ -382,7 +382,7 @@ mod tests {
 
     /// The copyable text of unwrapped markdown.
     fn original(input: &str) -> String {
-        let lines = markdown::render(input, true, 80);
+        let lines = markdown::tests::render(input, true, 80);
         lines
             .iter()
             .map(Line::to_string)

@@ -5,8 +5,7 @@ use chrono::Utc;
 use skyhook::db::{Db, DbResult, corrupt, params};
 
 use super::{
-    Account, AccountId, AccountName, Accounts, Error, Made, Nickname, Role, account_columns,
-    sign_in::record,
+    Account, AccountId, AccountName, Accounts, Error, Made, Nickname, Role, Told, sign_in::record,
 };
 use crate::token::Token;
 
@@ -37,12 +36,7 @@ enum Done {
 
 impl Account {
     fn with_id(db: &Db, id: AccountId) -> DbResult<Self> {
-        let sql = concat!(
-            "SELECT ",
-            account_columns!(),
-            " FROM account a WHERE a.id = ?1"
-        );
-        let account = db.query_row(sql, params![id.0], |row| Self::read(row, 0))?;
+        let account = Self::by_id(db, id)?;
         account.ok_or_else(|| corrupt(format!("account {} is gone mid-transaction", id.0)))
     }
 }
@@ -58,7 +52,7 @@ impl Accounts {
         claimed: Claimed,
     ) -> Result<(Token, Account), Error> {
         let token = Token::generate();
-        let (hash, online) = (token.hash(), self.online.clone());
+        let (hash, online, notices) = (token.hash(), self.online.clone(), self.notices.clone());
         // The identity is found or made, and signed in, in one turn at the store: no
         // second sign-in of it makes a second account, and no account of its name made
         // meanwhile is signed in to.
@@ -67,6 +61,11 @@ impl Accounts {
             let found = db.query_row(sql, params![&identity.issuer, &identity.subject], |row| {
                 Ok(AccountId(row.get(0)?))
             })?;
+            // Read for the subscriptions that hold the account alone, where any does.
+            let was = match found {
+                Some(id) if notices.following_account(id) => Some(Account::with_id(db, id)?),
+                _ => None,
+            };
             let (id, mut done) = match found {
                 Some(id) => (id, Done::Returned),
                 None => {
@@ -96,9 +95,14 @@ impl Accounts {
                 };
             }
             record(db, &online, id, hash, Utc::now())?;
-            Ok((account, done))
+            let record = match (&done, was) {
+                (Done::Created, _) => account.since(None),
+                (_, was) => was.and_then(|was| account.since(Some(&was))),
+            };
+            let role = matches!(done, Done::Became).then_some(id);
+            Ok(((account, done), Told { record, role }))
         };
-        let (account, done) = self.db.write(write).await?;
+        let (account, done) = self.write(write).await?;
         let (name, role) = (&account.name, account.role.as_str());
         match done {
             Done::Created => tracing::info!(account = %name, role, "created an account by OIDC"),

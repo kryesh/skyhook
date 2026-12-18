@@ -3,19 +3,24 @@
 mod captures;
 mod products;
 
-pub use captures::{CaptureDescriptor, FieldFile, FilePlace};
+pub use captures::{CaptureDescriptor, FieldFile, FilePlace, Unheld};
 pub use products::{
     Continuation, ElementPage, LinePage, Match, MatchPage, MemberPage, NumberedLine, OutputPreview,
     OutputTruncation, PageLines,
 };
 
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use skyhook_tools::output::FieldPointer;
 
+/// The most lines, values or matches one page returns.
+pub const MAX_LIMIT: usize = 1000;
+/// How many lines, values, matches or listed jobs one page returns.
+pub type PageLimit = skyhook_base::bounded::Bounded<1, { MAX_LIMIT as u64 }>;
+
 /// What `start` counts; copy it from the page that returned next_start
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum PageUnit {
     Lines,

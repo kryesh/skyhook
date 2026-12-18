@@ -28,6 +28,9 @@ pub(crate) struct Jobs {
     pub(super) stamps: Stamps,
     /// Per parent job, its issued calls whose jobs are not published yet.
     issuing: HashMap<JobId, usize>,
+    /// Jobs of unanswered model calls. A sibling inspection can claim the
+    /// delivery and let a job leave the resident set before its call commits.
+    pub(super) calls: HashMap<ModelCallOrigin, JobId>,
     /// Live only: per agent, its newest response with a call that has ended.
     pub(super) answered: HashMap<AgentId, MessageSeq>,
     dirty: Dirty,
@@ -56,6 +59,7 @@ pub(super) enum Lookup<H, U = ()> {
 /// the resident jobs' rows reads by index instead.
 pub(crate) struct JobSeeds {
     pub(crate) last: u64,
+    pub(crate) calls: HashMap<ModelCallOrigin, JobId>,
     /// Every launched child, the job it answers through, that job's owner and name,
     /// in job order.
     pub(crate) launches: Vec<(AgentId, JobId, AgentId, Option<JobName>)>,
@@ -166,6 +170,9 @@ impl Jobs {
 
     /// Add job `id`, which its creation record describes.
     pub(super) fn create(&mut self, id: JobId, entry: JobFacts) {
+        if let Some(origin) = &entry.spec.origin {
+            self.calls.insert(origin.clone(), id);
+        }
         self.last = self.last.max(id.get());
         self.changed.insert(id);
         self.hold(id, entry);
@@ -290,9 +297,9 @@ impl Jobs {
     /// Hold what an open reads in place of folding the whole journal: the `resident`
     /// jobs with their ancestors, and what the folds count across it.
     pub(crate) fn open(&mut self, seeds: JobSeeds, resident: Settled) {
-        let JobSeeds { last, launches } = seeds;
-        self.last = last;
-        for (child, job, owner, name) in launches {
+        self.calls = seeds.calls;
+        self.last = seeds.last;
+        for (child, job, owner, name) in seeds.launches {
             self.record_launch(child, job, owner, name);
         }
         (resident.into_iter()).for_each(|(id, entry)| self.hold(id, entry));
@@ -475,8 +482,8 @@ impl Jobs {
     /// Note that `agent`'s call `call` has its result: it has ended, unless its job runs
     /// on in the background.
     pub(crate) fn answer(&mut self, agent: &AgentId, call: ModelCallOrigin) {
-        let of = |entry: &JobFacts| entry.spec.origin.as_ref() == Some(&call);
-        if !self.live(agent).any(|(_, entry)| of(entry)) {
+        let job = self.calls.remove(&call).and_then(|id| self.get(id));
+        if !job.is_some_and(JobFacts::live) {
             self.answered.insert(agent.clone(), call.message);
         }
     }
@@ -500,16 +507,16 @@ mod tests {
     async fn an_interruption_restarts_only_while_its_handler_can() {
         let crate::tests::TestRuntime {
             root, jobs, agent, ..
-        } = crate::tests::TestRuntime::on_disk().await;
+        } = crate::tests::TestRuntime::new().await;
         let spec = JobSpec {
             accepts_input: true,
             role: JobRole::Agent,
             ..crate::tests::job_spec("agent")
         };
         let id = jobs.test_running(&agent, spec).await.into_test_id();
-        let handler: ResumeHandler = Arc::new(|_, mut input| {
+        let handler: ResumeHandler = Arc::new(|_, input| {
             Box::pin(async move {
-                input.recv().await;
+                input.lock().await.recv().await;
                 Ok(ToolOutput::default().into())
             })
         });

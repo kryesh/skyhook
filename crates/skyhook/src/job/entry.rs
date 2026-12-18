@@ -1,13 +1,14 @@
 //! One job's facts: its phase, role state and delivery.
 use super::*;
+use skyhook_config::target::TargetRef;
+use skyhook_display::session::{ChangeAuthor, EventRecord, FileChange};
 
-/// Where a job is in its lifecycle. A waiting job holds what it asks; a
-/// finished one holds its published outcome.
+/// Where a job is in its lifecycle. A finished one holds its published outcome.
 pub(super) enum Phase {
     Queued,
     Pending,
     Running,
-    WaitingInput(Asking),
+    WaitingInput,
     Finished(Box<Finished>),
 }
 
@@ -17,12 +18,25 @@ pub(super) struct Finished {
     pub(super) end: JobEnd,
     pub(super) images: Vec<ImageRef>,
     pub(super) diagnostic: Option<Diagnostic>,
+    pub(super) outcome: Option<skyhook_display::job::Outcome>,
 }
 
-/// A phase change: the journaled transitions, plus what a live job asks.
+impl Finished {
+    /// What the journal records of job `job` ending with this outcome.
+    pub(super) fn event(&self, job: JobId) -> SessionEvent {
+        SessionEvent::JobFinished {
+            job,
+            state: self.end,
+            diagnostic: self.diagnostic.clone(),
+            images: self.images.clone(),
+            outcome: self.outcome,
+        }
+    }
+}
+
+/// A journaled phase change.
 pub(super) enum JobChange {
     Advance(JobTransition),
-    Ask(Asking),
     Finish(Box<Finished>),
 }
 
@@ -51,6 +65,7 @@ pub(super) fn addressed(
         | SessionEvent::JobReleased { job }
         | SessionEvent::JobMessageReleased { job }
         | SessionEvent::JobMessageDelivered { job, .. }
+        | SessionEvent::JobChanging { job, .. }
         | SessionEvent::AgentStarted {
             owner_job: Some(job),
             ..
@@ -82,7 +97,8 @@ pub(super) fn addressed(
         | SessionEvent::Usage { .. }
         | SessionEvent::AgentCompleted
         | SessionEvent::AgentInterrupted
-        | SessionEvent::AgentFailed { .. } => None,
+        | SessionEvent::AgentFailed { .. }
+        | SessionEvent::FilesChanged { .. } => None,
     }
 }
 
@@ -96,12 +112,14 @@ impl JobChange {
                 state,
                 diagnostic,
                 images,
+                outcome,
             } => Some((
                 *job,
                 Self::Finish(Box::new(Finished {
                     end: *state,
                     images: images.clone(),
                     diagnostic: diagnostic.clone(),
+                    outcome: *outcome,
                 })),
             )),
             _ => None,
@@ -111,26 +129,16 @@ impl JobChange {
     pub(super) fn step(&self) -> JobStep {
         match self {
             Self::Advance(transition) => JobStep::Advance(*transition),
-            Self::Ask(_) => JobStep::Advance(JobTransition::WaitingInput),
             Self::Finish(finished) => JobStep::Finish(finished.end),
         }
     }
 
     /// What the journal records for this change.
     pub(super) fn event(&self, job: JobId) -> SessionEvent {
-        let state = match self {
-            Self::Finish(finished) => {
-                return SessionEvent::JobFinished {
-                    job,
-                    state: finished.end,
-                    diagnostic: finished.diagnostic.clone(),
-                    images: finished.images.clone(),
-                };
-            }
-            Self::Advance(state) => *state,
-            Self::Ask(_) => JobTransition::WaitingInput,
-        };
-        SessionEvent::JobStateChanged { job, state }
+        match self {
+            Self::Finish(finished) => finished.event(job),
+            Self::Advance(state) => SessionEvent::JobStateChanged { job, state: *state },
+        }
     }
 }
 
@@ -194,8 +202,6 @@ pub(crate) enum AskPhase {
     Issued,
     /// It joined a batch of the questions its issuer asks together.
     Batched,
-    /// An answer routed through the job asking it was accepted into its mailbox.
-    Answered,
 }
 
 /// The agent an agent job launched and the replies it has published.
@@ -402,6 +408,8 @@ pub(super) struct JobFacts {
     pub(super) invocation: Invocation,
     pub(super) timing: RunTiming,
     pub(super) cancel: CancelState,
+    /// What the invocation running now may change, until its finish journals it.
+    pub(super) changing: Option<Changing>,
     pub(super) live: Live,
 }
 
@@ -423,6 +431,9 @@ pub(super) struct Live {
     pub(super) holds: Vec<Delivery>,
     /// What moved its call to the background, when its turn did.
     pub(super) moved: Option<skyhook_display::job::MoveTrigger>,
+    /// What it asks, each question until it is answered or its ask ends. A job
+    /// read back from the journal outlived its asks, so it asks none.
+    pub(super) asking: Option<Asking>,
 }
 
 /// Invocation `1` of job `0`: what a worker runs and a finish ends, and the key
@@ -463,7 +474,7 @@ impl JobFacts {
             Phase::Queued => JobState::Queued,
             Phase::Pending => JobState::Pending,
             Phase::Running => JobState::Running,
-            Phase::WaitingInput(_) => JobState::WaitingInput,
+            Phase::WaitingInput => JobState::WaitingInput,
             Phase::Finished(finished) => finished.end.into(),
         }
     }
@@ -486,11 +497,14 @@ impl JobFacts {
         })
     }
 
+    /// What it asks, whatever its phase: an agent job's child asks across the
+    /// invocations its job runs.
     pub(super) fn asking(&self) -> Option<&Asking> {
-        match &self.phase {
-            Phase::WaitingInput(asking) => Some(asking),
-            _ => None,
-        }
+        self.live.asking.as_ref()
+    }
+
+    pub(super) fn waiting(&self) -> bool {
+        matches!(self.phase, Phase::WaitingInput)
     }
 
     /// How far an ask job's question went.
@@ -528,8 +542,10 @@ impl JobFacts {
     /// implies; the caller checked that the phase admits it.
     pub(super) fn enter(&mut self, change: JobChange, stamps: &Stamps) {
         match change {
+            // Asked again before it starts, it launches anew.
             JobChange::Advance(JobTransition::Pending) => {
                 self.phase = Phase::Pending;
+                self.changing = None;
             }
             JobChange::Advance(JobTransition::Running) => {
                 match self.end() {
@@ -554,33 +570,39 @@ impl JobFacts {
                             child.start = Start::Pending;
                         }
                     }
-                    None if self.asking().is_some() => self.pend_delivery(stamps),
+                    None if self.waiting() => self.pend_delivery(stamps),
                     None => {}
                 }
                 self.phase = Phase::Running;
             }
-            // A question is delivered like an outcome; its answer arrives as a wake.
+            // A question is delivered like an outcome, after the replies before
+            // it, whoever waits on the job; its answer arrives as a wake.
             JobChange::Advance(JobTransition::WaitingInput) => {
-                self.enter(JobChange::Ask(Asking::default()), stamps);
-            }
-            // Its owner answers a question, so the question reports through
-            // delivery after the replies before it, whoever waits on the job.
-            JobChange::Ask(asking) => {
-                self.phase = Phase::WaitingInput(asking);
+                self.phase = Phase::WaitingInput;
                 self.pend_delivery(stamps);
             }
             JobChange::Finish(finished) => {
                 let end = finished.end;
                 self.phase = Phase::Finished(finished);
                 self.live.finishing = false;
+                // Its finish journaled what it may have changed, with it.
+                self.changing = None;
+                // A child's questions outlive the invocation that ends; any other
+                // job's are its own call's.
+                if self.child().is_none() {
+                    self.live.asking = None;
+                }
                 // A new delivery even after an earlier question was acknowledged.
                 self.pend_delivery(stamps);
                 // What still works for the invocation it ends stops with it.
                 let ended = self.invocation;
-                let attached = (self.live.handles.as_mut())
-                    .and_then(|handles| handles.task_abort.take_if(|(run, _)| *run == ended));
-                if let Some((_, worker)) = attached {
-                    worker.abort();
+                let attached = (self.live.handles.as_mut()).and_then(|handles| {
+                    handles
+                        .attached
+                        .take_if(|attached| attached.invocation == ended)
+                });
+                if let Some(attached) = attached {
+                    attached.abort.abort();
                 }
                 let call = !self.background;
                 if let Some(child) = self.child_mut() {
@@ -603,7 +625,7 @@ impl JobFacts {
     /// owner's own, answered by the host or the owner's parent, so only its answer
     /// is delivered.
     pub(super) fn asks_owner(&self) -> bool {
-        self.asking().is_some() && self.role() != JobRole::Question
+        self.waiting() && self.role() != JobRole::Question
     }
 
     /// What runs it again once it ends, unless a cancellation still in flight is
@@ -628,6 +650,14 @@ impl JobFacts {
     /// that has yet to end it.
     pub(super) fn suspended(&self) -> bool {
         self.end() == Some(JobEnd::Interrupted) && self.restart_shape().is_some()
+    }
+
+    /// Running, with the first invocation an interrupt stopped before it began.
+    pub(super) fn preempted(&self) -> bool {
+        self.end().is_none()
+            && self
+                .child()
+                .is_some_and(|child| child.start == Start::Preempted)
     }
 
     /// Not finished, or finished but retained for resumption.
@@ -673,8 +703,8 @@ impl JobFacts {
     }
 
     /// Failed or interrupted, restartable and not cancelled: a session-wide retry
-    /// restarts it. Unlike an explicit send, it never restarts Completed, nor what
-    /// a recorded cancellation stopped.
+    /// may restart it. Unlike an explicit send, it never restarts Completed, nor
+    /// what a recorded cancellation stopped.
     pub(super) fn retryable(&self) -> bool {
         matches!(self.end(), Some(JobEnd::Failed | JobEnd::Interrupted))
             && !self.cancel_recorded()
@@ -760,7 +790,7 @@ impl JobFacts {
     /// Whether it has an outcome to deliver. A retryable interruption keeps parent
     /// waits pending; snapshots still expose the interrupted state to the user.
     pub(super) fn concluded(&self) -> bool {
-        !self.suspended() && self.end().is_some()
+        !self.live()
     }
 
     /// The pending delivery a read of this entry presents.
@@ -781,6 +811,29 @@ impl JobFacts {
         }
     }
 
+    /// What finishing job `id`'s current invocation as `finished` journals of the files
+    /// its call may have changed: the paths the journal holds it launched to write,
+    /// unless its end proves its operation left them as they were. However it ends, a
+    /// launched call whose operation may have run records them: completed, failed, or
+    /// cancelled or interrupted with effects unknown, an interruption as a reopen finds
+    /// a call its process left running. A call refused before it ran records none. A
+    /// call approved in advance runs before the flight that resolves its paths, with
+    /// its paths as it spelled them until they come back resolved.
+    // A failure's effects are its call's one operation's, so they prove every path
+    // the call names unchanged at once.
+    pub(super) fn changed(&self, id: JobId, finished: &Finished) -> Option<SessionEvent> {
+        let Changes { target, files } = &self.changing.as_ref()?.changes;
+        let failed = finished.diagnostic.as_ref();
+        if failed.is_some_and(|failed| failed.context.effects.unchanged()) {
+            return None;
+        }
+        Some(SessionEvent::FilesChanged {
+            by: ChangeAuthor::Job(id),
+            target: target.clone(),
+            changes: files.clone(),
+        })
+    }
+
     pub(super) fn envelope(&self, id: JobId) -> JobEnvelope {
         let finished = self.finished();
         let diagnostic = finished.and_then(|finished| finished.diagnostic.clone());
@@ -792,6 +845,7 @@ impl JobFacts {
             timing: self.timing,
             state: self.state(),
             images: finished.map_or_else(Vec::new, |finished| finished.images.clone()),
+            outcome: finished.and_then(|finished| finished.outcome),
             diagnostic,
             resumable: self.restart_shape().is_some() && !self.cancel_recorded(),
             moved: self.live.moved,
@@ -811,21 +865,98 @@ pub(super) enum DeliveryState {
 /// What a live job runs with, beside the facts the core holds.
 pub(super) struct JobHandles {
     pub(super) input: mpsc::Sender<Value>,
+    /// Weak so the worker dropping its context still closes the mailbox.
+    pub(super) receiver: std::sync::Weak<tokio::sync::Mutex<mpsc::Receiver<Value>>>,
+    /// Unread input of a call interrupted before it installed its child.
+    pub(super) pending: Vec<Value>,
     pub(super) cancellation: CancellationToken,
     /// The worker attached to the invocation running it, which a forced abort
     /// or that invocation's finish stops.
-    pub(super) task_abort: Option<(Invocation, AbortHandle)>,
+    pub(super) attached: Option<Attached>,
 }
 
-impl JobHandles {
-    pub(super) fn new(cancellation: CancellationToken) -> (Self, mpsc::Receiver<Value>) {
-        let (input, receiver) = mpsc::channel(JOB_INPUT_CAPACITY);
-        let handles = Self {
-            input,
-            cancellation,
-            task_abort: None,
+/// The worker attached to an invocation.
+pub(super) struct Attached {
+    pub(super) invocation: Invocation,
+    pub(super) abort: AbortHandle,
+}
+
+/// The files a tool call writes or removes on its target: at least one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Changes {
+    target: TargetRef,
+    files: Vec<FileChange>,
+}
+
+impl Changes {
+    /// `files` on `target`, unless there are none.
+    pub(crate) fn of(target: TargetRef, files: Vec<FileChange>) -> Option<Self> {
+        (!files.is_empty()).then_some(Self { target, files })
+    }
+
+    /// What the journal records of job `job`'s invocation launching to change them.
+    pub(super) fn event(&self, job: JobId) -> SessionEvent {
+        SessionEvent::JobChanging {
+            job,
+            target: self.target.clone(),
+            changes: self.files.clone(),
+        }
+    }
+}
+
+/// What the invocation running now may change, and the record that journaled it as it
+/// launched.
+pub(super) struct Changing {
+    pub(super) record: RecordSeq,
+    pub(super) changes: Changes,
+}
+
+impl Changing {
+    /// What `record` journals an invocation may change, if it journals that.
+    pub(super) fn of(record: &EventRecord) -> Option<(JobId, Self)> {
+        let SessionEvent::JobChanging {
+            job,
+            target,
+            changes,
+        } = &record.event
+        else {
+            return None;
         };
-        (handles, receiver)
+        let changes = Changes::of(target.clone(), changes.clone())?;
+        let record = record.sequence;
+        Some((*job, Self { record, changes }))
+    }
+}
+
+impl Live {
+    /// Each invocation gets a fresh mailbox. Input can restart a call whose
+    /// previous mailbox was full, and follows everything the call left unread.
+    pub(super) fn start(
+        &mut self,
+        cancellation: CancellationToken,
+        follow_up: Option<Value>,
+    ) -> Mailbox {
+        let pending = self
+            .handles
+            .take()
+            .map_or_else(Vec::new, |handles| handles.pending);
+        let follow_up = follow_up.into_iter();
+        let capacity = JOB_INPUT_CAPACITY.max(pending.len() + follow_up.len());
+        let (input, receiver) = mpsc::channel(capacity);
+        for value in pending.into_iter().chain(follow_up) {
+            input
+                .try_send(value)
+                .expect("the new mailbox fits the pending input");
+        }
+        let receiver = Arc::new(tokio::sync::Mutex::new(receiver));
+        self.handles = Some(JobHandles {
+            input,
+            receiver: Arc::downgrade(&receiver),
+            pending: Vec::new(),
+            cancellation,
+            attached: None,
+        });
+        receiver
     }
 }
 
@@ -852,5 +983,124 @@ impl CancelState {
             Self::Requested { watched } | Self::Recorded { watched } => watched,
             Self::Open => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use skyhook_display::job::JobState;
+    use skyhook_display::session::{ChangeAuthor, ChangeKind, FileChange, SessionEvent};
+
+    use crate::tests::{bounded, text};
+    use crate::tool::ToolError;
+
+    /// A call journals what it may have changed of the paths it was admitted to write,
+    /// as its target resolved them: a relative path in its workspace, through the link a
+    /// parent is. A call that completes records them, and so does one whose removal
+    /// stopped partway or that was cancelled after its operation was sent. One that
+    /// failed leaving its path unchanged, as a removal of a directory with entries does,
+    /// records none, nor does one refused before it ran, one cancelled before its
+    /// operation was sent, or one that names no path it may write.
+    #[tokio::test]
+    async fn a_call_journals_the_files_it_may_have_changed() {
+        let runtime = crate::tests::TestRuntime::new().await;
+        let mut builder = crate::tool::ToolRegistryBuilder::default();
+        crate::tool::target_tools::register(&mut builder).unwrap();
+        let executor = runtime.executor(builder);
+        let workspace = std::fs::canonicalize(runtime.root.path()).unwrap();
+        std::fs::create_dir(workspace.join("real")).unwrap();
+        std::os::unix::fs::symlink(workspace.join("real"), workspace.join("alias")).unwrap();
+        let calls = [
+            ("write", json!({"path": "alias/a.txt", "content": "a"})),
+            ("read", json!({"path": "alias/a.txt"})),
+            (
+                "replace",
+                json!({"path": "alias/a.txt", "old": "a", "new": "b"}),
+            ),
+            (
+                "replace",
+                json!({"path": "alias/a.txt", "old": "a", "new": "c"}),
+            ),
+            ("write", json!({"path": "alias/a.txt/b", "content": "b"})),
+            ("remove", json!({"path": "real"})),
+            ("remove", json!({"path": "alias/a.txt"})),
+        ];
+        let mut ended = Vec::new();
+        for (tool, arguments) in calls {
+            ended.push(
+                executor
+                    .run_host(&runtime.agent, tool, arguments)
+                    .await
+                    .is_ok(),
+            );
+        }
+        assert_eq!(ended, [true, true, true, false, false, false, true]);
+        let change = |tool: &str, state, path, kind| {
+            let changes = vec![FileChange { path, kind }];
+            (tool.to_owned(), state, changes)
+        };
+        let a = || text(workspace.join("real/a.txt"));
+        let mut expected = vec![
+            change("write", JobState::Completed, a(), ChangeKind::Written),
+            change("replace", JobState::Completed, a(), ChangeKind::Written),
+            change("remove", JobState::Completed, a(), ChangeKind::Removed),
+        ];
+        if let Some(_tree) = crate::tests::LockedTree::new(&workspace) {
+            let arguments = json!({"path": "tree", "recursive": true});
+            let removed = executor.run_host(&runtime.agent, "remove", arguments).await;
+            assert!(removed.is_err());
+            let tree = text(workspace.join("tree"));
+            expected.push(change(
+                "remove",
+                JobState::Failed,
+                tree,
+                ChangeKind::Removed,
+            ));
+        }
+        let late = text(workspace.join("late.txt"));
+        let stops = [
+            ToolError::cancelled as fn() -> ToolError,
+            ToolError::cancelled_before_start,
+        ];
+        for stop in stops {
+            let spec = crate::tests::job_spec("write");
+            let lease = runtime.jobs.test_running(&runtime.agent, spec).await;
+            let (id, cancellation) = (lease.id(), lease.cancellation_token());
+            let files = vec![FileChange {
+                path: late.clone(),
+                kind: ChangeKind::Written,
+            }];
+            let target = skyhook_config::target::TargetRef::Root;
+            let changes = super::Changes::of(target, files);
+            let (_input, worker) = lease.changing(changes).await.unwrap().split();
+            let stopped = async move {
+                cancellation.cancelled().await;
+                stop()
+            };
+            worker.launch(stopped, "tool handler panicked");
+            runtime.jobs.cancel(id).await.unwrap();
+            bounded(runtime.jobs.wait(id, true)).await.unwrap();
+        }
+        let mut changed = Vec::new();
+        for record in runtime.store.records() {
+            let SessionEvent::FilesChanged {
+                by: ChangeAuthor::Job(job),
+                target: skyhook_config::target::TargetRef::Root,
+                changes,
+            } = &record.event
+            else {
+                continue;
+            };
+            let ended = runtime.jobs.snapshot(*job).await.unwrap();
+            changed.push((ended.spec.tool.clone(), ended.state, changes.clone()));
+        }
+        expected.push(change(
+            "write",
+            JobState::Cancelled,
+            late,
+            ChangeKind::Written,
+        ));
+        assert_eq!(changed, expected);
     }
 }

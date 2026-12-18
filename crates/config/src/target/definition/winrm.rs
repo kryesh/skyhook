@@ -3,7 +3,7 @@ use std::num::NonZeroU16;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use skyhook_base::decode::Decode;
+use skyhook_base::decode::{Applies, Decode};
 use skyhook_worker::{
     origin::winrm::{Auth, AuthKind, Kdc, PrincipalError, Tls},
     secret::Credential,
@@ -28,18 +28,33 @@ pub struct WinrmOptions {
 #[schemars(rename = "WinrmOptions")]
 struct RawWinrmOptions {
     /// Remote user; with kerberos, user@REALM or REALM\user, whose realm issues the ticket
+    #[decode(label = "User")]
     user: String,
     /// Read on the connection's origin at each connection
     #[schemars(with = "Credential")]
+    #[decode(label = "Password")]
     password: Password,
     #[serde(default = "default_auth")]
+    #[decode(label = "Authentication")]
     auth: AuthKind,
     #[serde(default = "default_tls")]
+    #[decode(label = "TLS")]
     tls: Tls,
     /// WinRM port; defaults to 5986 with TLS and 5985 with tls off
+    #[decode(label = "Port")]
     port: Option<NonZeroU16>,
     /// With kerberos, the KDC as host or host:port; defaults to the one the realm's DNS SRV records name
+    #[decode(label = "KDC", applies = kerberos())]
     kdc: Option<Kdc>,
+}
+
+/// Where a setting of kerberos alone applies.
+fn kerberos() -> Applies {
+    Applies {
+        key: "auth".into(),
+        values: vec![AuthKind::Kerberos.as_str().into()],
+        null: None,
+    }
 }
 
 const fn default_auth() -> AuthKind {

@@ -77,7 +77,7 @@ mod tests {
     }
 
     /// A test's own path as the local target spells it.
-    pub(crate) fn text(path: impl AsRef<std::path::Path>) -> skyhook_worker::op::TargetPath {
+    pub(crate) fn text(path: impl AsRef<std::path::Path>) -> skyhook_base::path::TargetPath {
         path.as_ref().to_str().unwrap().into()
     }
 }

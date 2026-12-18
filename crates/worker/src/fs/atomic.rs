@@ -9,14 +9,20 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     LiveDatabase,
-    guarded::{OpenFile, is_live},
+    guarded::{OpenFile, is_live, reading},
+    live::Registry,
 };
-use crate::diagnostic::{Effects, Failure, Fault, Operation, PathFact, PathRole, Subject};
-use crate::op::{Mode, OsError, TargetPath};
+use crate::op::Mode;
+use skyhook_base::{
+    failure::{Effects, Failure, Fault, Operation, OsError, PathFact, PathRole, Subject},
+    files::Expected,
+    path::TargetPath,
+};
 
-/// The operation owning a failed atomic replacement. Commit and later stages
-/// must not be treated as proof that the destination is unchanged. The directory
-/// stages name the destination's directory, as its machine splits the path.
+/// The operation owning a failed atomic replacement. A failure at a commit that may have
+/// moved its staging file, or at a later stage, must not be treated as proof that the
+/// destination is unchanged. The directory stages name the destination's directory, as
+/// its machine splits the path.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum AtomicWriteStage {
     Prepare,
@@ -25,7 +31,11 @@ pub enum AtomicWriteStage {
     WriteStaging,
     SetPermissions,
     SyncStaging,
+    /// A commit whose failed move may have changed its destination.
     Commit,
+    /// A commit that left its destination as it was: refused before its move, or its
+    /// move failed whole.
+    Unmoved,
     OpenDirectory(TargetPath),
     SyncDirectory(TargetPath),
 }
@@ -44,16 +54,15 @@ impl AtomicWriteError {
             error: error.into(),
         }
     }
-}
 
-impl Failure {
-    /// A failed atomic replacement of `path`: only a completed rename proves it was
-    /// replaced, and a commit proves nothing.
-    pub fn atomic(path: &TargetPath, error: AtomicWriteError) -> Self {
+    /// This failed atomic replacement of `path`: only a completed rename proves it was
+    /// replaced, and a failed commit proves the destination as it was only when it
+    /// failed unmoved.
+    pub fn failure(self, path: &TargetPath) -> Failure {
         use AtomicWriteStage as Stage;
         let target = || Subject::Path(path.clone());
         let staging = || Subject::StagingFile(path.clone());
-        let (operation, subject, effects) = match error.stage {
+        let (operation, subject, effects) = match self.stage {
             Stage::Prepare => (Operation::Prepare, target(), Some(Effects::Unchanged)),
             Stage::InspectDestination => (Operation::Inspect, target(), Some(Effects::Unchanged)),
             Stage::CreateStaging => (Operation::Create, staging(), Some(Effects::Unchanged)),
@@ -65,6 +74,7 @@ impl Failure {
             ),
             Stage::SyncStaging => (Operation::SyncFile, staging(), Some(Effects::Unchanged)),
             Stage::Commit => (Operation::Rename, target(), None),
+            Stage::Unmoved => (Operation::Rename, target(), Some(Effects::Unchanged)),
             Stage::OpenDirectory(directory) => (
                 Operation::OpenDirectory,
                 Subject::ParentDirectory(directory),
@@ -76,7 +86,7 @@ impl Failure {
                 Some(Effects::DestinationReplaced),
             ),
         };
-        let mut failure = Self::at(operation, subject, Fault::Os(error.error));
+        let mut failure = Failure::at(operation, subject, Fault::Os(self.error));
         failure.effects = effects;
         if effects == Some(Effects::DestinationReplaced) {
             failure.paths.push(PathFact {
@@ -86,6 +96,81 @@ impl Failure {
         }
         failure
     }
+}
+
+/// Why a replacement through [`atomic_write`] did not complete.
+#[derive(Debug)]
+pub(crate) enum WriteError {
+    Failed(AtomicWriteError),
+    /// The path did not hold the digest the write expected, and was left as it was.
+    Changed,
+}
+
+impl From<AtomicWriteError> for WriteError {
+    fn from(error: AtomicWriteError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl WriteError {
+    /// This replacement of `path` through [`atomic_write`], which did not complete.
+    pub(crate) fn failure(self, path: &TargetPath) -> Failure {
+        match self {
+            Self::Failed(error) => error.failure(path),
+            Self::Changed => Failure::unchanged(Operation::Write, path, Fault::Changed),
+        }
+    }
+}
+
+/// Whether `destination` itself, a link not followed, is a regular file whose content
+/// has `digest`. Run under the registry's lock, which it holds while the file is read:
+/// every commit and database open in the process waits as long as a large file takes to
+/// hash. The path can name another file by the time it opens, as a link or a database's
+/// hard link renamed onto it meanwhile does: the descriptor is judged by the file it
+/// reached, parked when that is a live database's, and hashed only when it is the file
+/// named, as [`hashes_to`] judges it.
+fn holds(registry: &mut Registry, destination: &Path, digest: [u8; 32]) -> io::Result<bool> {
+    use super::live::{Probe, Reached, identity, regular};
+    let absent = |error: io::Error| match error.kind() {
+        io::ErrorKind::NotFound => Ok(false),
+        _ => Err(error),
+    };
+    // A socket or a FIFO is judged by its kind and never opened.
+    let named = match regular(destination) {
+        Ok(Some(named)) => named,
+        Ok(None) => return Ok(false),
+        Err(error) => return absent(error),
+    };
+    let file = match reading().open(destination) {
+        Ok(file) => file,
+        Err(error) => return absent(error),
+    };
+    // Closed under the lock when its file is unknown, as a guarded open's is.
+    let reached = identity(&file)?;
+    let probe = Probe {
+        file: Some(Reached {
+            identity: reached,
+            aliased: true,
+        }),
+        directory: None,
+        name: None,
+    };
+    let Some(file) = registry.admit(&probe, file) else {
+        return Ok(false);
+    };
+    if reached != named {
+        return Ok(false);
+    }
+    hashes_to(&file, file.metadata()?.len(), digest)
+}
+
+/// Whether `file`, `length` bytes long as it opened, holds content of `digest`, hashed
+/// only as far as one byte past `length`: one that grew meanwhile is judged changed,
+/// however long it grows.
+fn hashes_to(file: impl io::Read, length: u64, digest: [u8; 32]) -> io::Result<bool> {
+    let mut bounded = io::Read::take(file, length + 1);
+    let hashed = super::sha256(&mut bounded, || false)?;
+    Ok(bounded.limit() > 0 && hashed == digest)
 }
 
 impl From<AtomicWriteError> for io::Error {
@@ -132,6 +217,22 @@ pub struct StagedFile {
 }
 
 impl StagedFile {
+    /// Discard staging files left after a crash in a dedicated staging directory.
+    /// The caller must hold exclusive use of the directory.
+    pub fn discard_in(staging: &Path) -> io::Result<()> {
+        for entry in fs::read_dir(staging)? {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with(STAGING_PREFIX)
+                && name.ends_with(STAGING_SUFFIX)
+                && entry.file_type()?.is_file()
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     /// A staging file beside `destination`.
     pub fn create(destination: &Path, policy: PermissionPolicy) -> Result<Self, AtomicWriteError> {
         let directory = destination
@@ -204,14 +305,17 @@ impl StagedFile {
     /// Sync the staging file, move it to the destination, and sync the parent
     /// directory. Errors from the directory stages follow a completed commit.
     pub fn commit(self, mode: CommitMode) -> Result<(), AtomicWriteError> {
-        self.commit_with(mode, sync_directory)
+        self.commit_with(mode, |_, _| Ok(()))
     }
 
-    fn commit_with(
+    /// [`Self::commit`], refused as `unchanged` refuses the destination just before its
+    /// rename. That is decided under the registry's lock, which holds off every other
+    /// commit through it but no other writer.
+    fn commit_with<E: From<AtomicWriteError>>(
         self,
         mode: CommitMode,
-        sync_directory: impl FnOnce(&Path) -> Result<(), AtomicWriteError>,
-    ) -> Result<(), AtomicWriteError> {
+        unchanged: impl FnOnce(&mut Registry, &Path) -> Result<(), E>,
+    ) -> Result<(), E> {
         use AtomicWriteStage as Stage;
         if let Some(permissions) = self.permissions {
             self.file
@@ -226,20 +330,20 @@ impl StagedFile {
         // Decided and done under the registry's lock: the destination is checked again,
         // and the staging descriptor, now the destination's, closes before a database
         // can open there.
-        let registry = crate::fs::live::lock();
+        let mut registry = crate::fs::live::lock();
         if registry.holds(&crate::fs::live::Probe::path(&self.destination)) {
-            return Err(AtomicWriteError::at(Stage::Commit)(io::Error::other(
-                LiveDatabase,
-            )));
+            let live = io::Error::other(LiveDatabase);
+            return Err(AtomicWriteError::at(Stage::Unmoved)(live).into());
         }
+        unchanged(&mut registry, &self.destination)?;
         let committed = match mode {
             CommitMode::Replace => self.file.persist(&self.destination),
             CommitMode::NoClobber => self.file.persist_noclobber(&self.destination),
         }
-        .map_err(|error| AtomicWriteError::at(Stage::Commit)(error.error))?;
+        .map_err(|error| AtomicWriteError::at(failed_move(mode, &error.error))(error.error))?;
         drop(committed);
         drop(registry);
-        sync_directory(&self.directory)
+        Ok(sync_directory(&self.directory)?)
     }
 }
 
@@ -334,6 +438,26 @@ impl StagedWriter {
     }
 }
 
+/// The stage a commit whose move failed with `error` failed at. On unix the kernel's
+/// VFS refuses, before any filesystem's rename or link runs, a move onto a directory,
+/// one through a name that is not a directory, one across filesystems, and one that may
+/// not replace onto a name that exists; any other error may come from a filesystem that
+/// had already acted, as a journal's I/O error, a network filesystem that removed the
+/// destination to retry, or a FUSE daemon can. On Windows only a move that may not
+/// replace and found its destination there is known to have left it.
+fn failed_move(mode: CommitMode, error: &io::Error) -> AtomicWriteStage {
+    use io::ErrorKind::{AlreadyExists, CrossesDevices, IsADirectory, NotADirectory};
+    let refused = match error.kind() {
+        AlreadyExists => mode == CommitMode::NoClobber,
+        IsADirectory | NotADirectory | CrossesDevices => cfg!(unix),
+        _ => false,
+    };
+    match refused {
+        true => AtomicWriteStage::Unmoved,
+        false => AtomicWriteStage::Commit,
+    }
+}
+
 /// What an atomic replacement writes.
 pub(crate) enum Contents {
     Bytes(Vec<u8>),
@@ -346,16 +470,18 @@ pub(crate) enum Contents {
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Replace through a [`StagedFile`], with `mode`'s bits, or none for the
-/// [`PermissionPolicy::Inherit`] policy.
+/// [`PermissionPolicy::Inherit`] policy, when the path holds what is `expected`.
 ///
-/// Dropping the awaiter cancels an uncommitted write and cleans its staging file.
-/// Neither cancellation nor an error proves the destination is unchanged.
+/// Dropping the awaiter cancels an uncommitted write and cleans its staging file; a
+/// commit under way runs to its end, so a dropped awaiter proves nothing of the
+/// destination.
 /// Returns the number of bytes written.
 pub(crate) async fn atomic_write(
     path: &Path,
     contents: Contents,
     mode: Option<Mode>,
-) -> Result<u64, AtomicWriteError> {
+    expected: Option<Expected>,
+) -> Result<u64, WriteError> {
     let path = path.to_owned();
     let cancellation = CancellationToken::new();
     let _cancel_on_drop = cancellation.clone().drop_guard();
@@ -363,7 +489,7 @@ pub(crate) async fn atomic_write(
     // installed after tokio::fs::open().await cannot own a late creation; a
     // dropped rename awaiter likewise cannot safely decide whether to clean up.
     skyhook_base::blocking(move || {
-        atomic_write_blocking(&path, contents, mode, &cancellation, sync_directory)
+        atomic_write_blocking(&path, contents, mode, expected, &cancellation)
     })
     .await
 }
@@ -372,15 +498,24 @@ fn atomic_write_blocking(
     path: &Path,
     contents: Contents,
     mode: Option<Mode>,
+    expected: Option<Expected>,
     cancellation: &CancellationToken,
-    sync_directory: impl FnOnce(&Path) -> Result<(), AtomicWriteError>,
-) -> Result<u64, AtomicWriteError> {
+) -> Result<u64, WriteError> {
     let cancelled = AtomicWriteError::at(AtomicWriteStage::Prepare);
     check_cancelled(cancellation).map_err(&cancelled)?;
     // A file given a mode is its user's alone while staged and takes the mode's bits as
     // it commits, where the umask has no say.
     let policy = mode.map_or(PermissionPolicy::Inherit, |_| PermissionPolicy::Private);
-    let mut staged = StagedFile::create(path, policy)?;
+    let staged = StagedFile::create(path, policy).map_err(|error| match expected {
+        // Only a missing directory fails staging as not found: a digest's file went with it.
+        Some(Expected::Digest(_))
+            if error.error.kind == skyhook_base::failure::IoKind::NotFound =>
+        {
+            WriteError::Changed
+        }
+        _ => WriteError::Failed(error),
+    });
+    let mut staged = staged?;
     #[cfg(unix)]
     if let Some(mode) = mode {
         let permissions = std::os::unix::fs::PermissionsExt::from_mode(mode.bits());
@@ -395,8 +530,22 @@ fn atomic_write_blocking(
         Contents::Reader(source) => copy(source, &mut staged, cancellation),
     }?;
     check_cancelled(cancellation).map_err(cancelled)?;
+    let commit = match expected {
+        Some(Expected::Absent) => CommitMode::NoClobber,
+        Some(Expected::Digest(_)) | None => CommitMode::Replace,
+    };
+    let unchanged = |registry: &mut Registry, destination: &Path| match expected {
+        Some(Expected::Digest(digest)) => match holds(registry, destination, digest) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(WriteError::Changed),
+            Err(error) => {
+                Err(AtomicWriteError::at(AtomicWriteStage::InspectDestination)(error).into())
+            }
+        },
+        Some(Expected::Absent) | None => Ok(()),
+    };
     // No cancellation check after this point: rename may already be visible.
-    staged.commit_with(CommitMode::Replace, sync_directory)?;
+    staged.commit_with(commit, unchanged)?;
     Ok(written)
 }
 
@@ -450,7 +599,16 @@ fn check_cancelled(cancellation: &CancellationToken) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::op::IoKind;
+    use skyhook_base::failure::IoKind;
+
+    impl WriteError {
+        fn failed(self) -> AtomicWriteError {
+            match self {
+                Self::Failed(error) => error,
+                Self::Changed => panic!("the write was refused as changed"),
+            }
+        }
+    }
 
     impl StagedWriter {
         /// A writer for `destination` whose bytes go to `file` instead, the other end
@@ -476,16 +634,18 @@ mod tests {
             &path,
             Contents::Bytes(b"new".to_vec()),
             None,
+            None,
             &cancellation,
-            sync_directory,
         )
-        .unwrap_err();
+        .unwrap_err()
+        .failed();
         assert_eq!(error.stage, AtomicWriteStage::Prepare);
         assert_eq!(error.error.kind, IoKind::Interrupted);
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
+    /// A rename that fails leaves its destination as it was, and the staging file goes.
     #[tokio::test]
     async fn rename_failure_cleans_uncommitted_staging() {
         let root = tempfile::tempdir().unwrap();
@@ -493,38 +653,115 @@ mod tests {
         let path = root.path().join("destination");
         fs::create_dir(&path).unwrap();
         fs::write(path.join("child"), b"old").unwrap();
-        let error = atomic_write(&path, Contents::Bytes(b"new".to_vec()), None)
+        let error = atomic_write(&path, Contents::Bytes(b"new".to_vec()), None, None)
             .await
-            .unwrap_err();
-        assert_eq!(error.stage, AtomicWriteStage::Commit);
+            .unwrap_err()
+            .failed();
+        let shown = TargetPath::new(path.to_str().unwrap());
+        let failure = error.failure(&shown);
+        let renamed = Some((Operation::Rename, Subject::Path(shown)));
+        let unchanged = Some(Effects::Unchanged);
+        assert_eq!((failure.operation, failure.effects), (renamed, unchanged));
         assert_eq!(fs::read(path.join("child")).unwrap(), b"old");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    /// A write that expects what it replaces commits only over that: nothing, or a regular
+    /// file the path itself names with the content of its digest. It refuses anything else,
+    /// a link to that content included, and leaves it as it was, missing parents and all.
+    #[tokio::test]
+    async fn an_expected_write_commits_only_over_what_it_expects() {
+        use crate::op::{Content, Write};
+        use crate::target::Target as _;
+        use skyhook_base::failure::IoKind;
+        use skyhook_base::hex::Sha256;
+        use std::assert_matches;
+        let root = tempfile::tempdir().unwrap();
+        let (path, link) = (root.path().join("file"), root.path().join("link"));
+        let local = crate::local::Local::new(PathBuf::from("/"));
+        let digest = |bytes: &[u8]| Expected::Digest(*Sha256::of(bytes).as_bytes());
+        let write = async |path: &Path, bytes: &[u8], expected| {
+            let write = Write {
+                path: TargetPath::new(path.to_str().unwrap()),
+                content: Content::Inline(bytes.to_vec()),
+                mode: None,
+                expected: Some(expected),
+            };
+            let Ok(written) = crate::tests::bounded(local.call(write)).await;
+            written.map(|_| ())
+        };
+        let unchanged = Some(Effects::Unchanged);
+        let refused = write(&path, b"new", digest(b"")).await.unwrap_err();
+        assert_eq!(
+            (refused.fault, refused.effects),
+            (Fault::Changed, unchanged)
+        );
+        let parent = root.path().join("parent");
+        let refused = write(&parent.join("file"), b"new", digest(b""))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (refused.fault, refused.effects),
+            (Fault::Changed, unchanged)
+        );
+        assert!(!parent.exists());
+        write(&path, b"first", Expected::Absent).await.unwrap();
+        let occupied = write(&path, b"new", Expected::Absent).await.unwrap_err();
+        let renamed = Some((Operation::Rename, Subject::path(path.to_str().unwrap())));
+        assert_eq!((occupied.operation, occupied.effects), (renamed, unchanged));
+        assert_matches!(occupied.fault, Fault::Os(error) if error.kind == IoKind::AlreadyExists);
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let socket = root.path().join("socket");
+        let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for (path, expected) in [
+            (&path, digest(b"other")),
+            (&link, digest(b"first")),
+            (&socket, digest(b"")),
+        ] {
+            let refused = write(path, b"new", expected).await.unwrap_err();
+            assert_eq!(
+                (refused.fault, refused.effects),
+                (Fault::Changed, unchanged)
+            );
+        }
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        write(&path, b"second", digest(b"first")).await.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+
+    /// A destination holds the digest of what it held as long as it was when opened: one
+    /// that grew while it was hashed is judged changed, even into the content expected.
+    #[test]
+    fn a_destination_that_grows_while_hashed_is_changed() {
+        let digest = |bytes: &[u8]| *skyhook_base::hex::Sha256::of(bytes).as_bytes();
+        assert!(hashes_to(&b"abc"[..], 3, digest(b"abc")).unwrap());
+        assert!(!hashes_to(&b"abcd"[..], 3, digest(b"abcd")).unwrap());
     }
 
     #[test]
     fn directory_sync_failure_reports_that_replacement_already_committed() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("destination");
-        fs::write(&path, b"old").unwrap();
-        let error = atomic_write_blocking(
-            &path,
-            Contents::Bytes(b"new".to_vec()),
-            None,
-            &CancellationToken::new(),
-            |_| {
-                Err(AtomicWriteError::at(AtomicWriteStage::SyncDirectory(
-                    "dir".into(),
-                ))(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "sync fixture denied",
-                )))
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error.stage, AtomicWriteStage::SyncDirectory(_)));
-        assert_eq!(error.error.kind, IoKind::PermissionDenied);
-        assert_eq!(fs::read(path).unwrap(), b"new");
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        let target = TargetPath::new(path.to_str().unwrap());
+        // Only the post-rename directory step uses this path. A missing path fails
+        // to open; /dev/null opens but cannot be synced.
+        for (directory, operation) in [
+            (root.path().join("missing"), Operation::OpenDirectory),
+            (PathBuf::from("/dev/null"), Operation::SyncDirectory),
+        ] {
+            fs::write(&path, b"old").unwrap();
+            let mut staged = StagedFile::create(&path, PermissionPolicy::Private).unwrap();
+            staged.write(b"new").unwrap();
+            staged.directory = directory;
+            let error = staged.commit(CommitMode::Replace).unwrap_err();
+            let failure = error.failure(&target);
+            assert_eq!(failure.operation.unwrap().0, operation);
+            assert_eq!(failure.effects, Some(Effects::DestinationReplaced));
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        }
     }
 
     #[tokio::test]
@@ -538,7 +775,7 @@ mod tests {
         let mut source = crate::fs::open_regular_blocking(&source_path, u64::MAX).unwrap();
         source.seek(io::SeekFrom::Start(5)).unwrap();
         let path = root.path().join("copy");
-        let written = atomic_write(&path, Contents::File(source), None)
+        let written = atomic_write(&path, Contents::File(source), None, None)
             .await
             .unwrap();
         assert_eq!(written, bytes.len() as u64);
@@ -559,7 +796,7 @@ mod tests {
         fs::set_permissions(&existing, fs::Permissions::from_mode(0o751)).unwrap();
         fs::write(&reference, b"").unwrap();
         for path in [&existing, &created] {
-            atomic_write(path, Contents::Bytes(b"new".to_vec()), None)
+            atomic_write(path, Contents::Bytes(b"new".to_vec()), None, None)
                 .await
                 .unwrap();
             assert_eq!(fs::read(path).unwrap(), b"new");
@@ -588,7 +825,7 @@ mod tests {
             let created = root.path().join(format!("created-{umask:o}"));
             for path in [&created, &existing] {
                 let given = Some(Mode::try_from(bits).unwrap());
-                (atomic_write(path, Contents::Bytes(b"new".to_vec()), given).await).unwrap();
+                (atomic_write(path, Contents::Bytes(b"new".to_vec()), given, None).await).unwrap();
                 assert_eq!(mode(path), bits);
             }
             // SAFETY: as above.

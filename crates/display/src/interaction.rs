@@ -35,11 +35,29 @@ pub enum ApprovalMode {
     Allow,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApprovalReply {
     Allow,
-    Deny,
+    /// Refuse it, telling the agent that asked why where a reason is given.
+    Deny {
+        reason: Option<DenyReason>,
+    },
     Grant,
+}
+
+/// Why a reason for a denial is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a reason for a denial must not be blank")]
+pub struct DenyReasonError;
+
+skyhook_base::string_newtype! {
+    /// What a person who denied an approval says of why, which the agent that asked reads
+    pub struct DenyReason(DenyReasonError) = |reason| match reason.trim().is_empty() {
+        true => Err(DenyReasonError),
+        false => Ok(()),
+    }, schema = schemars::json_schema!({
+        "type": "string", "minLength": 1, "pattern": "\\S",
+    });
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,9 +73,6 @@ pub enum PromptAnswer {
 pub enum Dismissed {
     #[error("questions cancelled")]
     Questions,
-    /// A new user prompt replaced the questions.
-    #[error("questions cancelled by a new user prompt")]
-    Superseded,
     /// The prompt was dropped without an answer.
     #[error("interaction cancelled")]
     Dropped,

@@ -1,22 +1,17 @@
 //! A product's own tables in the sessions it creates, beside the journal's.
 
-use std::{
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{path::Path, sync::Arc};
 
-use super::store::{DATABASE_FILE, made_by};
+use super::store::DATABASE_FILE;
 use super::{Reads, Schema, SessionError, SharedDb, core::Shared, db};
 use crate::{
     db::{Db, DbError, Own, Turn},
     job::{ChildResult, output::Saved},
 };
 use skyhook_base::blocking;
+use skyhook_base::job::JobId;
 use skyhook_display::identity::{HostName, SessionId};
-use skyhook_worker::job::JobId;
+use tokio::sync::watch;
 
 /// An agent job's brief and final reply as the journal holds them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,8 +32,9 @@ enum Access {
         /// The session's state, whose phase admits a write as it admits the journal's.
         shared: Arc<Shared>,
         turn: Arc<Turn>,
-        /// Writes committed so far, counted once each has committed.
-        generation: Arc<AtomicU64>,
+        /// Writes committed so far, counted once each has committed, told to whoever
+        /// follows them.
+        generation: Arc<watch::Sender<u64>>,
     },
     Inspecting,
 }
@@ -80,7 +76,7 @@ impl ExtensionDb {
                 db,
                 shared,
                 turn: Arc::default(),
-                generation: Arc::default(),
+                generation: Arc::new(watch::Sender::new(0)),
             },
         }
     }
@@ -98,11 +94,11 @@ impl ExtensionDb {
             if !path.is_file() {
                 return Err(SessionError::NotFound(id));
             }
-            let own = Own::new(path, db::opener(db::OpenMode::ReadOnly(schema)));
-            own.read(|db| made_by(db, &host))?;
+            let own = Own::new(path, db::opener());
+            own.read(|db| Ok::<_, SessionError>(schema.inspect(db, id, &host)?.current()?))?;
             Ok(Self {
                 session: id,
-                reads: Reads::Own(Arc::new(own)),
+                reads: Reads::Own(Arc::new(own), schema.latest()),
                 access: Access::Inspecting,
             })
         })
@@ -119,20 +115,7 @@ impl ExtensionDb {
         &self,
         read: impl FnOnce(&Db) -> Result<T, E>,
     ) -> Result<T, E> {
-        match (&self.reads, &self.access) {
-            (Reads::Pool(pool), _) if pool.holds() => pool.read(read),
-            (_, Access::Session { db, .. }) => {
-                let db = db.lock();
-                db.execute("BEGIN", Vec::new())?;
-                let result = read(&db);
-                match &result {
-                    Ok(_) => db.commit()?,
-                    Err(_) => drop(db.rollback()),
-                }
-                result
-            }
-            (reads, Access::Inspecting) => reads.read(read),
-        }
+        self.reads().read(read)
     }
 
     /// How many writes have committed to the tables through this session since it
@@ -142,17 +125,31 @@ impl ExtensionDb {
     /// meanwhile.
     pub fn generation(&self) -> Option<u64> {
         match &self.access {
-            Access::Session { generation, .. } => Some(generation.load(Ordering::Acquire)),
+            Access::Session { generation, .. } => Some(*generation.borrow()),
             Access::Inspecting => None,
         }
     }
 
-    /// Reads that run outside [`read`](Self::read): on the reader a
-    /// [`reading`](Self::reading) holds, otherwise on the writer's connection.
+    /// What is told the [generation](Self::generation) each time a write committed;
+    /// none for an inspected session, which this process does not write.
+    pub(crate) fn written(&self) -> Option<watch::Receiver<u64>> {
+        match &self.access {
+            Access::Session { generation, .. } => Some(generation.subscribe()),
+            Access::Inspecting => None,
+        }
+    }
+
+    /// On the reader a [`reading`](Self::reading) holds, otherwise on the writer's
+    /// connection or the inspector's own.
     fn reads(&self) -> Reads {
         match (&self.reads, &self.access) {
-            (Reads::Pool(pool), _) if pool.holds() => self.reads.clone(),
-            (_, Access::Session { db, .. }) => Reads::writer(db.clone()),
+            (Reads::Pool(pool, _), _) if pool.holds() => self.reads.clone(),
+            (
+                _,
+                Access::Session {
+                    db, turn, shared, ..
+                },
+            ) => Reads::Writer(db.clone(), turn.clone(), shared.schema.latest()),
             (reads, Access::Inspecting) => reads.clone(),
         }
     }
@@ -165,8 +162,8 @@ impl ExtensionDb {
     }
 
     /// `job`'s brief and its child's latest reply, read whole, when it launched a child
-    /// agent; none for another job. The brief and the reply are each read in a snapshot of
-    /// their own, outside any [`read`](Self::read).
+    /// agent; none for another job. The brief and reply share a snapshot inside a pooled
+    /// [`read`](Self::read); otherwise each is read in its own snapshot.
     pub fn agent_job_texts(&self, job: JobId) -> Result<Option<AgentJobTexts>, DbError> {
         let Some((prompt, run)) = self.read(|db| db::agent_job(db, job))? else {
             return Ok(None);
@@ -210,7 +207,7 @@ impl ExtensionDb {
                 // Counted after the commit, and for one whose outcome is unknown, so a
                 // generation never names tables older than it.
                 if !matches!(result, Err(db::WriteError::Refused(_))) {
-                    generation.fetch_add(1, Ordering::Release);
+                    generation.send_modify(|generation| *generation += 1);
                 }
                 result.map_err(|error| match error {
                     db::WriteError::Refused(error) => error,
@@ -262,7 +259,7 @@ pub(crate) mod tests {
         use skyhook_display::job::JobSpec;
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
-        let store = SessionStore::create_ephemeral(&sessions, TABLES)
+        let store = SessionStore::create(&sessions, new_id(), "test".parse().unwrap(), TABLES)
             .await
             .unwrap();
         let agent = crate::session::tests::started(&store, root.path()).await;
@@ -291,17 +288,13 @@ pub(crate) mod tests {
          CREATE TABLE fixture(id INTEGER PRIMARY KEY, note TEXT NOT NULL) STRICT;";
 
     pub(crate) const TABLES: Schema = Schema::extended(
-        crate::session::ProductImage::layered(DDL, std::num::NonZeroU16::MIN),
+        crate::session::ProductImage::layered("fixture", DDL, &[]),
         seed,
     );
 
-    /// A product's session opens, is listed and is inspected only by its own product
-    /// with its own schema: with its tables at another revision, or as another
-    /// product's, it is refused as an unsupported version, as a plain session is to the
-    /// product; another product of the same schema refuses it as of its maker. One
-    /// whose journal is another build's is refused to every schema.
+    /// Products share a session format; the singleton names the owning product.
     #[tokio::test]
-    async fn product_sessions_open_only_with_their_own_schema() {
+    async fn product_sessions_open_only_for_their_maker() {
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path();
         let host: skyhook_display::identity::HostName = "test".parse().unwrap();
@@ -348,23 +341,6 @@ pub(crate) mod tests {
         drop(store);
 
         let ours = i64::from(TABLES.version());
-        let revised = std::num::NonZeroU16::new(2).unwrap();
-        let revised = Schema::extended(crate::session::ProductImage::layered(DDL, revised), seed);
-        for other in [revised, Schema::JOURNAL] {
-            assert!(matches!(
-                SessionStore::open(sessions, id, &host, other).await,
-                Err(SessionError::Unsupported(Foreign::Version(found))) if found == ours
-            ));
-            assert!(matches!(
-                SessionStore::summary(sessions, id, &host, other).await,
-                Err(SessionError::Unsupported(Foreign::Version(found))) if found == ours
-            ));
-            assert!(matches!(
-                ExtensionDb::inspect(sessions, id, &host, other).await,
-                Err(SessionError::Unsupported(Foreign::Version(found))) if found == ours
-            ));
-        }
-        // Another product of the same schema refuses it in the same way, naming its maker.
         let other = "other".parse().unwrap();
         let open = SessionStore::open(sessions, id, &other, TABLES).await;
         let summary = SessionStore::summary(sessions, id, &other, TABLES).await;
@@ -383,28 +359,20 @@ pub(crate) mod tests {
         reopened.close().await.unwrap();
         drop(reopened);
 
-        let journal = SessionStore::create(sessions, new_id(), host.clone(), Schema::JOURNAL)
-            .await
-            .unwrap();
-        let bare = journal.id();
-        let root_agent = skyhook_display::identity::AgentId::root(bare);
-        journal
-            .append_all(crate::session::tests::start_events(&root_agent, sessions))
-            .await
-            .unwrap();
-        journal.close().await.unwrap();
-        drop(journal);
-        assert!(matches!(
-            SessionStore::open(sessions, bare, &host, TABLES).await,
-            Err(SessionError::Unsupported(Foreign::Version(_)))
-        ));
-
-        // The product's revision over the next journal format.
+        // The inspector and both kinds of retained reader predate this change. A
+        // later snapshot must not pass the new format to the old product.
         let path = sessions.join(id.to_string()).join(DATABASE_FILE);
         let raw = Db::connect(&path, crate::db::OpenMode::Open).unwrap();
         raw.batch(&format!("PRAGMA user_version = {}", ours + 1))
             .unwrap();
         drop(raw);
+        let pooled = tables.clone();
+        let held = tables.reading(move || pooled.read(note)).await;
+        for read in [inspected.read(note), tables.read(note), held] {
+            assert!(
+                matches!(read, Err(SessionError::Unsupported(Foreign::Version(v))) if v == ours + 1)
+            );
+        }
         for schema in [TABLES, Schema::JOURNAL] {
             assert!(matches!(
                 SessionStore::open(sessions, id, &host, schema).await,
@@ -432,15 +400,14 @@ pub(crate) mod tests {
                 Ok::<_, SessionError>(())
             })
         };
-        let syncs = || store.inner.db.test_syncs();
-        let before = syncs();
+        let unsynced = || store.inner.db.unsynced();
         insert().unwrap();
+        assert_eq!(unsynced(), 1);
         store.drain().await.unwrap();
-        assert_eq!(syncs(), before + 1);
-        store.drain().await.unwrap();
-        assert_eq!(syncs(), before + 1, "nothing new to sync");
+        assert_eq!(unsynced(), 0);
         insert().unwrap();
+        assert_eq!(unsynced(), 1);
         store.close().await.unwrap();
-        assert_eq!(syncs(), before + 2);
+        assert_eq!(unsynced(), 0);
     }
 }

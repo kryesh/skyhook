@@ -1,9 +1,9 @@
 //! The plain coding-agent harness in the terminal.
 use skyhook::product::{Product, Skyhook};
-use skyhook_apps::args::{self, Invocation, NoArgs, NoCommand};
+use skyhook_apps::args::{self, Invocation, Invoked, NoArgs, NoCommand};
 use skyhook_apps::tether::{self, Mode};
 use skyhook_apps::{auth, batch, dump, exit_on, stats, tui};
-use std::io;
+use std::{io, path::Path};
 
 #[cfg(not(windows))]
 #[global_allocator]
@@ -14,9 +14,12 @@ const STATE: &str = "state.json";
 
 fn main() {
     let profile = Skyhook.profile();
-    let invocation = args::parse::<NoArgs, NoCommand, _>(&Skyhook, ABOUT);
+    let Invoked { invocation, attach } = args::parse::<NoArgs, NoCommand, _>(&Skyhook, ABOUT);
     let name = profile.name();
-    let mode = exit_on(name, Mode::of(invocation.config()));
+    let workspace = invocation.workspace().unwrap_or(Path::new("."));
+    let (config, attach) = (invocation.config(), attach.as_deref());
+    let mode = Mode::of(config, workspace, attach, &profile.capabilities);
+    let mode = exit_on(name, mode);
     // SAFETY: no threads or runtime have been started.
     let runtime = unsafe { skyhook_apps::start(&profile, &mode) };
     runtime.block_on(async {
@@ -40,10 +43,7 @@ fn main() {
             ),
             Invocation::Batch(job) => {
                 let (announce, warn) = (&mut io::stdout(), &mut io::stderr());
-                exit_on(
-                    name,
-                    batch::run(&Skyhook, job, STATE, &mode, announce, warn).await,
-                )
+                exit_on(name, batch::run(&Skyhook, job, &mode, announce, warn).await)
             }
             Invocation::Interactive(session) => exit_on(
                 name,

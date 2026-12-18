@@ -128,12 +128,6 @@ pub struct HighlightCache {
     clock: u64,
     changed_sources: Vec<u64>,
 }
-#[cfg(test)]
-impl Default for HighlightCache {
-    fn default() -> Self {
-        Self::with_notify(tokio::sync::mpsc::unbounded_channel().0)
-    }
-}
 impl HighlightCache {
     pub fn with_notify(notify: tokio::sync::mpsc::UnboundedSender<Work>) -> Self {
         let (sender, jobs) = mpsc::sync_channel::<(u64, CodeKey)>(16);
@@ -318,23 +312,6 @@ impl HighlightCache {
             _ => None,
         }
     }
-    #[cfg(test)]
-    fn is_highlighted(&self, document: &Document) -> bool {
-        document.keys().next().is_some() && document.keys().all(|key| self.ready(&key).is_some())
-    }
-    /// Block until the real worker has completed every section.
-    #[cfg(test)]
-    pub fn wait(&mut self, document: &Document) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while {
-            self.prepare(std::iter::once(document));
-            !self.is_highlighted(document)
-        } {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let completion = self.receiver.recv_timeout(remaining);
-            self.apply(Some(completion.expect("highlight worker")));
-        }
-    }
 }
 
 #[cfg(test)]
@@ -342,6 +319,31 @@ mod tests {
     use super::super::Role;
     use super::super::tests::text;
     use super::*;
+
+    impl Default for HighlightCache {
+        fn default() -> Self {
+            Self::with_notify(tokio::sync::mpsc::unbounded_channel().0)
+        }
+    }
+
+    impl HighlightCache {
+        fn is_highlighted(&self, document: &Document) -> bool {
+            document.keys().next().is_some()
+                && document.keys().all(|key| self.ready(&key).is_some())
+        }
+        /// Block until the real worker has completed every section.
+        pub(crate) fn wait(&mut self, document: &Document) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while {
+                self.prepare(std::iter::once(document));
+                !self.is_highlighted(document)
+            } {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let completion = self.receiver.recv_timeout(remaining);
+                self.apply(Some(completion.expect("highlight worker")));
+            }
+        }
+    }
 
     type Queue = (
         HighlightCache,

@@ -233,6 +233,11 @@ impl Provider {
         }
     }
 
+    /// Whether an account's role follows the provider's claim at each sign-in.
+    pub(crate) fn decides_roles(&self) -> bool {
+        self.settings.admin_role.is_some()
+    }
+
     /// What the provider's discovery document says, read the first time it is needed
     /// and kept from then on.
     async fn discovered(&self) -> Result<&Discovered, Fault> {

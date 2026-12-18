@@ -1,0 +1,21 @@
+{
+  "name": "skyhook-editor",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "build": "esbuild src/editor.js src/highlight.js --bundle --splitting --format=esm --minify --log-level=warning --chunk-names=[name]-[hash] --outdir=\"$TRUNK_STAGING_DIR/editor\""
+  },
+  "dependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/language-data": "6.5.2",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.2",
+    "@lezer/highlight": "1.2.5",
+    "codemirror": "6.0.2"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

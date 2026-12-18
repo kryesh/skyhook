@@ -3,9 +3,10 @@
 //! Each is reached through the root's files alone, wherever the root is.
 
 use skyhook::tool::{RootFiles, ToolError};
+use skyhook_base::failure::Failure;
+use skyhook_base::path::TargetPath;
 use skyhook_display::identity::SessionId;
-use skyhook_worker::diagnostic::Failure;
-use skyhook_worker::op::{PathKind, TargetPath};
+use skyhook_worker::op::PathKind;
 
 use crate::store::TestArtifact;
 

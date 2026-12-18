@@ -7,16 +7,18 @@ use futures_util::{
     FutureExt as _, SinkExt as _, StreamExt as _,
     stream::{self, FuturesUnordered},
 };
+use skyhook_base::host::HostTotals;
 use skyhook_worker::{origin::transport::Transport, secret::Secret};
-use tokio::task::JoinSet;
+use tokio::{task::JoinSet, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    control::{Notice, Request, Ticket},
+    control::{Notice, Parting, Request, SAMPLE, Ticket},
     dial::Dial,
     endpoint::{Endpoint, Purpose, ServerUrl},
     handshake::{Refusal, Unadmitted, present},
     identity::Identity,
+    sampler::Sampler,
     socket::{awaited, decode, encode, listen, pinged, send, transport},
     tether::Peer,
 };
@@ -32,7 +34,9 @@ pub enum State {
     Connecting,
     /// Held by the server, which asks for streams on it and lists this peer by `name`, as
     /// its admission said.
-    Connected { name: String },
+    Connected {
+        name: skyhook_config::target::MachineName,
+    },
     /// Without a connection, after this failure to get one or to keep the one it had,
     /// until it dials again.
     Waiting(io::Error),
@@ -69,22 +73,23 @@ where
     /// handshake of a control connection or on the one it holds, with the server's
     /// reason, which this answers: dialing again would meet the same refusal. Once `stop` completes
     /// the server is told this peer is stopping, on the connection held or, while none
-    /// is, on one dialed at once, and this answers none once no stream is served any
-    /// more and the server has closed the connection, or none is held.
+    /// is, on one dialed at once. This answers none once the server acknowledges the
+    /// stop, or once there is neither a control connection nor a stream still served.
     /// A stream outlives the control connection it was asked on; every stream's serving
     /// is dropped when this ends or is dropped.
     pub async fn run(mut self, stop: impl Future<Output = ()>) -> Option<Refusal> {
         let mut token = self.token.take();
         let (mut serving, kept) = (JoinSet::new(), CancellationToken::new());
+        // Kept across connections, so that the first share each tells is since the last.
+        let mut sampler = Sampler::new();
         let stopping = CancellationToken::new();
         let stopped = async {
             stop.await;
             stopping.cancel();
             std::future::pending().await
         };
-        // Once stopping, a stream an earlier connection was asked for and still serves is
-        // ended by the server, told on a connection: only once none is left is there
-        // nothing more to tell it.
+        // Until the server acknowledges the stop it may still have work on a stream
+        // asked for on a lost connection. Once none is left there is no need to redial.
         let idle = async |serving: &mut JoinSet<Ticket>| {
             stopping.cancelled().await;
             while serving.join_next().await.is_some() {}
@@ -108,34 +113,36 @@ where
                         let told = stream::once(stopping.cancelled())
                             .map(|()| encode(&Notice::Stopping))
                             .chain(stream::pending());
-                        self.held(control, &mut serving, &kept, told).await
+                        self.held(control, &mut serving, &kept, told, &mut sampler)
+                            .await
                     }
-                    Err(unadmitted) => unadmitted,
+                    Err(unadmitted) => Err(unadmitted),
                 };
-                match ended {
-                    Unadmitted::Refused(refusal) => return Some(refusal),
-                    Unadmitted::Socket(failure) => {
-                        // A stop cuts short the pause it comes in, to tell the server at
-                        // once; from then on the pauses are kept while there is still
-                        // something to tell.
-                        let stopped = stopping.is_cancelled();
-                        let paused = async {
-                            (self.report)(State::Waiting(failure));
-                            tokio::select! {
-                                () = tokio::time::sleep(wait) => {}
-                                () = stopping.cancelled(), if !stopped => {}
-                            }
-                        };
-                        tokio::select! {
-                            // As before a dial: a peer that has nothing left to tell
-                            // waits for nothing.
-                            biased;
-                            () = idle(&mut serving) => return None,
-                            () = paused => {}
-                        }
-                        wait = (wait * 2).min(RETRY_LAST);
+                let failure = match ended {
+                    Ok(()) if stopping.is_cancelled() => return None,
+                    Ok(()) => io::ErrorKind::InvalidData.into(),
+                    Err(Unadmitted::Refused(refusal)) => return Some(refusal),
+                    Err(Unadmitted::Socket(failure)) => failure,
+                };
+                // A stop cuts short the pause it comes in, to tell the server at
+                // once; from then on the pauses are kept while there is still
+                // something to tell.
+                let stopped = stopping.is_cancelled();
+                let paused = async {
+                    (self.report)(State::Waiting(failure));
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        () = stopping.cancelled(), if !stopped => {}
                     }
+                };
+                tokio::select! {
+                    // As before a dial: a peer that has nothing left to tell
+                    // waits for nothing.
+                    biased;
+                    () = idle(&mut serving) => return None,
+                    () = paused => {}
                 }
+                wait = (wait * 2).min(RETRY_LAST);
             }
         };
         tokio::select! {
@@ -162,11 +169,14 @@ where
     }
 
     /// Serve what the server asks on `control` until what ends it: its close, the
-    /// server's refusal or silence, or a stream that could not be dialed. What `told`
-    /// yields is sent to the server; once it ends the connection is closed from this end,
-    /// and read on to its end, so that what the server tells before its own close is
-    /// heard. Each stream is served on `serving`, and ends from this end once `ending` is
-    /// cancelled; the server is told of each it asked for that is not served, as it
+    /// server's parting or silence, or a stream that could not be dialed. What `told`
+    /// yields is sent to the server, and so is what changes of the host's totals as
+    /// `sampler` reads them ([`totals`]). Once `told` ends the connection is closed from
+    /// this end, and once a send fails nothing more is sent; either way it is read on to
+    /// its end, so that what the server tells before its own close is heard, and a
+    /// parting told there ends it rather than the failure. Only an acknowledged stop
+    /// succeeds. Each stream is served on `serving`, and ends from this end once `ending`
+    /// is cancelled; the server is told of each it asked for that is not served, as it
     /// cannot know it waits in vain: one it refused, and one whose serving ended.
     pub(crate) async fn held(
         &self,
@@ -174,7 +184,8 @@ where
         serving: &mut JoinSet<Ticket>,
         ending: &CancellationToken,
         told: impl futures_util::Stream<Item = io::Result<bytes::Bytes>>,
-    ) -> Unadmitted {
+        sampler: &mut Sampler,
+    ) -> Result<(), Unadmitted> {
         let Admission { socket, name } = control;
         let (mut sink, mut heard) = listen(socket);
         let mut dialing = FuturesUnordered::new();
@@ -183,7 +194,10 @@ where
         // Ends as `told` does.
         let told = stream::select(
             told.map(Some).chain(stream::once(async { None })),
-            gone.map(|ticket| Some(encode(&Notice::Unserved(ticket)))),
+            stream::select(
+                gone.map(|ticket| Some(encode(&Notice::Unserved(ticket)))),
+                totals(sampler).map(Some),
+            ),
         );
         let told = told.take_while(|told| std::future::ready(told.is_some()));
         let told = told.filter_map(std::future::ready);
@@ -193,25 +207,27 @@ where
             std::future::pending::<io::Result<()>>().await
         };
         let mut pinging = std::pin::pin!(pinging.fuse());
-        loop {
+        let parted = loop {
             tokio::select! {
                 message = heard.next() => {
-                    let closed = || {
-                        let closed = "the server closed the connection";
-                        Err(io::Error::new(io::ErrorKind::UnexpectedEof, closed))
-                    };
-                    match message.unwrap_or_else(closed).and_then(|message| decode(&message)) {
-                        Ok(Request::Held) => {
+                    let message = message.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "the server closed the connection")
+                    })??;
+                    match decode(&message)? {
+                        Request::Held => {
                             (self.report)(State::Connected { name: name.clone() });
                         }
-                        Ok(Request::Open { ticket, root }) => {
+                        Request::Open { ticket, root } => {
                             dialing.push(self.stream(ticket, root, ending.clone()));
                         }
-                        Ok(Request::Refused(refusal)) => return Unadmitted::Refused(refusal),
-                        Err(error) => return error.into(),
+                        Request::Part(parting) => break parting,
                     }
                 }
-                Err(error) = &mut pinging => return error.into(),
+                // A send fails as the server closes the connection, so what it told before
+                // its close, however late it is read, decides how the connection ended.
+                Err(failed) = &mut pinging => {
+                    break parting(&mut heard).await.ok_or(failed)?;
+                }
                 Some((ticket, dialed)) = dialing.next() => match dialed {
                     Ok((root, stream)) => {
                         let served = (self.serve)(root, stream);
@@ -223,7 +239,7 @@ where
                     }
                     // So too does a connection that cannot carry a stream end, its opens
                     // failing with it, and the next is dialed after the usual pause.
-                    Err(failed) => return failed,
+                    Err(failed) => return Err(failed),
                 },
                 Some(served) = serving.join_next() => {
                     if let Ok(ticket) = served {
@@ -231,6 +247,10 @@ where
                     }
                 }
             }
+        };
+        match parted {
+            Parting::Refused(refusal) => Err(Unadmitted::Refused(refusal)),
+            Parting::Stopped => Ok(()),
         }
     }
 
@@ -262,10 +282,55 @@ where
     }
 }
 
+/// The parting the server tells in what is still heard on a control connection, read on
+/// to its end: none if the connection ends, fails or falls silent without one.
+async fn parting(
+    heard: &mut (impl futures_util::Stream<Item = io::Result<bytes::Bytes>> + Unpin),
+) -> Option<Parting> {
+    loop {
+        match heard.next().await?.and_then(|message| decode(&message)) {
+            Ok(Request::Part(parting)) => return Some(parting),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// The notices of this host's totals on one connection: what of `sampler`'s readings is
+/// [told](told), read at once and then every [`SAMPLE`]. None is read while the
+/// connection takes nothing, so none waits behind a slow one.
+fn totals(sampler: &mut Sampler) -> impl futures_util::Stream<Item = io::Result<bytes::Bytes>> {
+    let mut ticks = tokio::time::interval(SAMPLE);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let readings = stream::unfold((ticks, sampler), |(mut ticks, sampler)| async move {
+        ticks.tick().await;
+        Some((sampler.sample(), (ticks, sampler)))
+    });
+    told(readings).map(|totals| encode(&Notice::Totals(totals)))
+}
+
+/// Each of `readings` that changed from the one told before it
+/// ([`HostTotals::changed_from`]), the first among them; a reading that failed is
+/// skipped.
+fn told(
+    readings: impl futures_util::Stream<Item = io::Result<HostTotals>>,
+) -> impl futures_util::Stream<Item = HostTotals> {
+    let mut told: Option<HostTotals> = None;
+    readings.filter_map(move |reading| {
+        let news = reading
+            .ok()
+            .filter(|totals| told.as_ref().is_none_or(|told| totals.changed_from(told)));
+        if let Some(news) = &news {
+            told = Some(news.clone());
+        }
+        std::future::ready(news)
+    })
+}
+
 /// A connection a server admitted, and the name it lists its peer by.
 pub struct Admission<S> {
     pub socket: S,
-    pub name: String,
+    pub name: skyhook_config::target::MachineName,
 }
 
 /// A connection `dial` makes to `endpoint`, which the server admitted as whoever holds
@@ -288,7 +353,7 @@ mod tests {
     use super::*;
     use crate::{
         Unopened::{Lost, Unserved},
-        tests::{Link, bounded, silenced},
+        tests::{Dialer, Link, PROTOCOL, bounded, pair, server, silenced},
     };
 
     /// Losing a control connection fails the streams the server awaits on it, and the
@@ -338,6 +403,48 @@ mod tests {
         reconnected(&mut link, io::ErrorKind::UnexpectedEof).await;
     }
 
+    /// Of a peer's readings, it tells the first, then each that changed from the one it
+    /// told last, skipping one that failed.
+    #[tokio::test]
+    async fn a_peer_tells_only_the_readings_that_changed() {
+        use skyhook_base::host::{Cpu, Memory, Permille};
+        let reading = |used| HostTotals {
+            cpu: Cpu {
+                share: Permille::WHOLE,
+                cores: 1,
+                load: None,
+            },
+            memory: Memory {
+                used,
+                total: 1000,
+                swap: None,
+            },
+            storage: None,
+        };
+        let readings = [
+            Ok(reading(100)),
+            Ok(reading(105)),
+            Err(io::ErrorKind::NotFound.into()),
+            Ok(reading(109)),
+            Ok(reading(110)),
+            Ok(reading(111)),
+        ];
+        let told: Vec<_> = told(stream::iter(readings)).collect().await;
+        assert_eq!(told, [reading(100), reading(110)]);
+    }
+
+    /// A held peer tells the server its host's totals, and tells them again on its next
+    /// connection, to which nothing was told yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_peer_reports_its_host_totals() {
+        let mut link = Link::run(Identity::generate());
+        for _ in 0..2 {
+            let (control, _connection) = link.control().await;
+            assert!(bounded(control.reports().changed()).await);
+            assert!(control.told().is_some_and(|told| told.cpu.cores > 0));
+        }
+    }
+
     /// The connector reported that it lost its connection to a failure of `kind`, and
     /// then that it dialed and was admitted again.
     async fn reconnected(link: &mut Link, kind: io::ErrorKind) {
@@ -384,28 +491,74 @@ mod tests {
         let (opened, ()) = bounded(async { tokio::join!(open(), refusing) }).await;
         assert_eq!(opened.map(drop), Err(Unserved));
         assert!(!serving.is_closed() && !link.running.is_finished());
-        control.refuse(Refusal::Revoked);
+        control.part(Parting::Refused(Refusal::Revoked));
         assert_eq!(bounded(link.running).await.unwrap(), Some(Refusal::Revoked));
     }
 
-    /// A connector asked to stop tells the server so on its control connection, and its
-    /// streams still carry until the server closes that connection: it then ends at once,
-    /// and dials no more, having been held by the server as all it reports.
+    /// A send that fails as the server closes the connection, its refusal still on the
+    /// way, does not end the connection before the refusal is heard: the peer is refused,
+    /// not lost, and so does not dial again.
     #[tokio::test(start_paused = true)]
-    async fn a_stopping_connector_tells_the_server_and_ends_once_it_closes() {
+    async fn a_refusal_told_before_the_close_outlasts_a_failed_send() {
+        let connector = Connector {
+            server: server(),
+            peer: Peer::Machine,
+            identity: Identity::generate(),
+            name: "peer".into(),
+            token: None,
+            protocol: PROTOCOL,
+            dial: Dialer(tokio::sync::mpsc::unbounded_channel().0),
+            serve: |_, _| async {},
+            report: drop::<State>,
+        };
+        let (near, mut far) = pair();
+        far.received.close();
+        // Dropped as the peer takes what it sends, which fails in that same poll.
+        let (sending, sent) = tokio::sync::oneshot::channel::<()>();
+        let told = stream::once(async move {
+            drop(sending);
+            encode(&Notice::Stopping)
+        })
+        .chain(stream::pending());
+        let control = Admission {
+            socket: near,
+            name: "peer".parse().unwrap(),
+        };
+        let (mut serving, ending, mut sampler) =
+            (JoinSet::new(), CancellationToken::new(), Sampler::new());
+        let held = connector.held(control, &mut serving, &ending, told, &mut sampler);
+        let refusing = async {
+            let _ = sent.await;
+            let _ = send(&mut far, &Request::Part(Parting::Refused(Refusal::Revoked))).await;
+            drop(far);
+        };
+        let (ended, ()) = bounded(async { tokio::join!(held, refusing) }).await;
+        assert!(
+            matches!(ended, Err(Unadmitted::Refused(Refusal::Revoked))),
+            "{ended:?}"
+        );
+    }
+
+    /// A connector asked to stop tells the server so on its control connection, and its
+    /// streams still carry until the server acknowledges the stop. Even if the server
+    /// lost a stream whose serving has yet to return, the connector ends at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_acknowledged_stop_ends_the_connector_even_with_a_stream_still_served() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let mut link = Link::run(Identity::generate());
         let (control, _connection) = link.control().await;
         let mut here = link.open(&control).await;
-        let (_, mut there, _serving) = bounded(link.served.recv()).await.unwrap();
+        let (_, mut there, serving) = bounded(link.served.recv()).await.unwrap();
         link.stop();
         bounded(control.stopping()).await;
         here.input.write_all(b"still").await.unwrap();
         let mut read = [0; 5];
         bounded(there.output.read_exact(&mut read)).await.unwrap();
         assert_eq!(&read, b"still");
-        drop(_serving);
-        control.close();
+        drop(here);
+        assert_eq!(bounded(there.output.read(&mut read)).await.unwrap(), 0);
+        assert!(!serving.is_closed());
+        control.part(Parting::Stopped);
         let closed = tokio::time::Instant::now();
         assert_eq!(bounded(&mut link.running).await.unwrap(), None);
         assert!(closed.elapsed() < RETRY_FIRST, "{:?}", closed.elapsed());
@@ -445,8 +598,8 @@ mod tests {
 
     /// A connector asked to stop while its control connection is lost, a stream asked for
     /// on it still served, dials again at once and tells the server it is stopping, for
-    /// the server to end that stream; it ends once that is done and the server closes the
-    /// connection.
+    /// the server to end that stream. Losing that connection before the acknowledgement
+    /// while the stream is still served calls for another dial.
     #[tokio::test(start_paused = true)]
     async fn a_connector_stopping_while_it_reconnects_tells_the_server_on_its_next_connection() {
         let mut link = Link::run(Identity::generate());
@@ -457,8 +610,11 @@ mod tests {
         link.stop();
         let (control, _connection) = link.control().await;
         bounded(control.stopping()).await;
-        drop(serving);
         control.close();
+        let (control, _connection) = link.control().await;
+        bounded(control.stopping()).await;
+        drop(serving);
+        control.part(Parting::Stopped);
         assert_eq!(bounded(&mut link.running).await.unwrap(), None);
     }
 }

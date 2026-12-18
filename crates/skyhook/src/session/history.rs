@@ -3,7 +3,7 @@
 use skyhook_display::identity::AgentId;
 use skyhook_display::{
     provider::protocol::{Entry, State, StateLifetime, Usage},
-    session::{Message, RuntimeState},
+    session::{Message, RuntimeState, UserPart},
 };
 use std::sync::Arc;
 
@@ -46,6 +46,15 @@ impl Projected {
 }
 
 impl Projection {
+    /// Whether a message requires a model that takes images, including tool results.
+    pub(crate) fn has_images(message: &Message) -> bool {
+        match message {
+            Message::User(content) => content.iter().any(UserPart::is_image),
+            Message::Tool(result) => !result.images.is_empty(),
+            Message::Assistant(_) | Message::State(_) => false,
+        }
+    }
+
     /// The messages the agent committed: those after the checkpoint's own.
     pub fn commits(&self) -> &[Projected] {
         &self.messages[usize::from(self.checkpoint.is_some())..]
@@ -71,19 +80,46 @@ impl Projection {
                 _ => None,
             })
     }
-    /// Drop about the oldest half of the history after its opening exchange (the
-    /// checkpoint's message, or the first message with its tool results) so a request
-    /// that overflowed may fit, returning the message the kept history resumes at: a
-    /// user or assistant message, never tool results without their call. The cut nearest
-    /// the middle wins, the older one on a tie; None when no cut drops anything.
+
+    /// Reduce roughly the older half after the opening exchange to dialogue. Return
+    /// where full history resumes, choosing the exchange boundary nearest the middle
+    /// (the older one on a tie) so tool results never lose their call.
     pub(crate) fn trim(&mut self) -> Option<MessageSeq> {
         let opening = self.opening();
         let middle = (opening + self.messages.len()) / 2;
         let cut = (opening + 1..self.messages.len())
             .filter(|index| self.is_cut(*index))
             .min_by_key(|index| (index.abs_diff(middle), *index))?;
-        self.messages.drain(opening..cut);
-        Some(self.messages[opening].sequence.message())
+        let from = self.messages[cut].sequence.message();
+        self.keep_dialogue(opening..cut).then_some(from)
+    }
+
+    /// Keep the speakers and original order, including visible replies beside calls.
+    /// Only an actual omission invalidates the earlier occupancy report.
+    fn keep_dialogue(&mut self, range: std::ops::Range<usize>) -> bool {
+        use skyhook_display::provider::protocol::AssistantItem;
+
+        let mut shortened = false;
+        let removed = self
+            .messages
+            .extract_if(range, |source| match &mut source.message {
+                Message::User(parts) => {
+                    let before = parts.len();
+                    parts.retain(|part| {
+                        matches!(part, UserPart::Text { .. } | UserPart::ParentInput { .. })
+                    });
+                    shortened |= parts.len() != before;
+                    parts.is_empty()
+                }
+                Message::Assistant(items) => {
+                    let before = items.len();
+                    items.retain(|item| matches!(item, AssistantItem::Text { .. }));
+                    shortened |= items.len() != before;
+                    items.iter().all(AssistantItem::is_content_free)
+                }
+                Message::State(_) | Message::Tool(_) => true,
+            });
+        removed.count() != 0 || shortened
     }
 
     /// Where the history after the opening exchange begins.
@@ -158,43 +194,41 @@ impl Projection {
 pub fn render_history<'a>(
     messages: impl IntoIterator<Item = (&'a Message, Option<&'a RuntimeState>)>,
 ) -> Vec<Entry> {
-    use skyhook_display::provider::protocol::Message;
-    let mut merged: Vec<Entry> = Vec::new();
-    let mut calls: Vec<String> = Vec::new();
-    for (message, sent) in messages {
+    use skyhook_display::provider::protocol::Message as Sent;
+    let mut messages = messages.into_iter().peekable();
+    let mut merged = Vec::new();
+    let mut calls: &[_] = &[];
+    while let Some((message, sent)) = messages.next() {
         merged.extend(sent.map(|state| {
             Entry::State(State {
                 text: state.to_string(),
                 lifetime: StateLifetime::Superseded,
             })
         }));
-        match message.entry(StateLifetime::Persisted) {
-            Entry::Message(Message::Tool(results)) => {
-                if let Some(Entry::Message(Message::Tool(previous))) = merged.last_mut() {
-                    previous.extend(results);
-                } else {
-                    merged.push(Entry::Message(Message::Tool(results)));
-                }
-                if let Some(Entry::Message(Message::Tool(results))) = merged.last_mut() {
-                    results.sort_by_key(|result| {
-                        calls
-                            .iter()
-                            .position(|call| call == &result.call_id)
-                            .unwrap_or(usize::MAX)
-                    });
-                }
-            }
-            entry => {
-                if let Entry::Message(Message::Assistant(items)) = &entry {
-                    calls = items
-                        .iter()
-                        .filter_map(|item| item.call())
-                        .map(|call| call.id().to_owned())
-                        .collect();
-                }
-                merged.push(entry);
-            }
+        if let Message::Assistant(items) = message {
+            calls = items;
         }
+        let Message::Tool(first) = message else {
+            merged.push(message.entry(StateLifetime::Persisted));
+            continue;
+        };
+        let mut results = vec![first.clone()];
+        while let Some((Message::Tool(result), None)) = messages.peek() {
+            results.push(result.clone());
+            messages.next();
+        }
+        if results.len() > 1 {
+            let order: indexmap::IndexSet<_> = calls
+                .iter()
+                .filter_map(|item| item.call().map(|call| call.id()))
+                .collect();
+            results.sort_by_cached_key(|result| {
+                order
+                    .get_index_of(result.call_id.as_str())
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        merged.push(Entry::Message(Sent::Tool(results)));
     }
     merged
 }
@@ -208,6 +242,7 @@ pub(crate) type Requested = Option<(RequestSeq, Option<RuntimeState>)>;
 /// folds, and of its checkpoints, applied after it.
 pub(crate) struct OpenedHistory {
     pub(crate) projection: Projection,
+    pub(crate) images: bool,
     pub(crate) through: RecordSeq,
     pub(crate) feed: std::sync::mpsc::Receiver<Arc<EventRecord>>,
 }
@@ -238,9 +273,10 @@ impl SessionStore {
     ) -> Result<OpenedHistory, SessionError> {
         let kinds = |kind: EntryKind| kind.history_folded() || kind == EntryKind::Compaction;
         let (through, feed) = self.inner.shared.observed().subscribe(agent, kinds);
-        let projection = self.history(agent, through).await?;
+        let (projection, images) = self.history(agent, through).await?;
         Ok(OpenedHistory {
             projection,
+            images,
             through,
             feed,
         })
@@ -252,30 +288,18 @@ impl SessionStore {
         self.inner.shared.observed().applied()
     }
 
-    /// What `agent`'s last completed response reported, which its next request
-    /// compacts for, as the journal leaves it now.
-    pub(crate) fn reported(&self, agent: &AgentId) -> Option<Usage> {
-        self.read(|state| {
-            state
-                .agent_states
-                .get(agent)?
-                .reported
-                .map(|(_, usage)| usage)
-        })
-    }
-
-    /// `agent`'s history through `through`, which the journal has applied.
+    /// `agent`'s history through `through` and whether it contains images.
     pub(crate) async fn history(
         &self,
         agent: &AgentId,
         through: RecordSeq,
-    ) -> Result<Projection, SessionError> {
+    ) -> Result<(Projection, bool), SessionError> {
         let session = self.id();
         let read = move |db: &crate::db::Db, row| {
             let checkpoint = db::history::latest(db, row, EntryKind::Compaction, through)?;
             db::history::project(db, session, row, checkpoint, through)
         };
-        self.read_agent(agent, Projection::default(), read).await
+        self.read_agent(agent, Default::default(), read).await
     }
 
     /// What compaction retains from: `agent`'s requests after `checkpoint` that completed
@@ -294,13 +318,9 @@ impl SessionStore {
             Err(CheckpointError::RetainedSource)
         };
         let read = move |db: &crate::db::Db, row| {
-            let mut exchanges = Vec::new();
-            for origin in origins {
-                match db::history::exchange(db, row, origin, frontier)? {
-                    Some(exchange) => exchanges.extend(exchange),
-                    None => return Ok(Err(CheckpointError::RetainedSource)),
-                }
-            }
+            let Some(exchanges) = db::history::exchanges(db, row, &origins, frontier)? else {
+                return Ok(Err(CheckpointError::RetainedSource));
+            };
             let requests = db::history::completed_requests(db, row, checkpoint, frontier)?;
             Ok(Ok(Retention {
                 requests,
@@ -356,23 +376,18 @@ mod tests {
     pub(crate) enum ReplayError {
         NotFound,
         NotRequest,
-        /// Only a summary may drop older history, resuming after its opening exchange and
-        /// never at tool results.
+        /// Full history must resume at an exchange boundary after the opening.
         From,
     }
 
     impl Projection {
-        /// Drop the history between the opening exchange and `from`, a cut `trim` may
-        /// make; false when `from` is no such cut.
+        /// Apply the recorded dialogue boundary, rather than choosing a new cut.
         fn trim_from(&mut self, from: MessageSeq) -> bool {
             let from = RecordSeq::from(from);
             let opening = self.opening();
             let cut = (self.messages.iter()).position(|projected| projected.sequence == from);
             match cut.filter(|cut| *cut > opening && self.is_cut(*cut)) {
-                Some(cut) => {
-                    self.messages.drain(opening..cut);
-                    true
-                }
+                Some(cut) => self.keep_dialogue(opening..cut),
                 None => false,
             }
         }
@@ -415,7 +430,7 @@ mod tests {
             panic!("a request's context is missing");
         };
         let before = entry.preceding().unwrap_or_default();
-        let mut history = db::history::project(db, session, row, *checkpoint, before).unwrap();
+        let (mut history, _) = db::history::project(db, session, row, *checkpoint, before).unwrap();
         // The history ends at `through`, after its checkpoint's opening.
         let opening = checkpoint.map_or(0, |checkpoint| {
             let compaction = db::history::compaction(db, checkpoint).unwrap();
@@ -543,7 +558,7 @@ mod tests {
 
     /// A switch to a mode first defined by it.
     fn switch_mode() -> SessionEvent {
-        let definition = skyhook_display::config::mode::Mode {
+        let definition = skyhook_display::config::mode::Edition {
             capabilities: skyhook_display::tool::policy::CapabilitySet::empty()
                 .try_into()
                 .unwrap(),
@@ -575,13 +590,13 @@ mod tests {
             ..
         } = journaled;
         let (store, agent) = (&runtime.store, &runtime.agent);
-        let early = store.history(agent, steering).await.unwrap();
+        let (early, _) = store.history(agent, steering).await.unwrap();
         assert_eq!(
             (early.checkpoint, sequences(&early)),
             (None, get(&[plan, research, steering]))
         );
         assert_eq!(early.through(), Some(steering.message()));
-        let projected_first = store.history(agent, continued).await.unwrap();
+        let (projected_first, _) = store.history(agent, continued).await.unwrap();
         assert_eq!(
             (projected_first.checkpoint, sequences(&projected_first)),
             (Some(first), get(&[first, plan, steering, continued]))
@@ -662,6 +677,7 @@ mod tests {
                 attempt: attempt(request),
                 message: message.message(),
                 outcome,
+                reasoning: Vec::new(),
             };
             append(&runtime, completed).await;
             message
@@ -706,9 +722,12 @@ mod tests {
     /// exchange holds everything after the opening. Reconstruction accepts only its cuts.
     #[test]
     fn trimming_keeps_the_opening_exchange_and_cuts_nearest_the_middle() {
-        let call = |id: &str| {
-            let call = ToolCall::new(id, "read", json!({})).unwrap();
-            Message::Assistant(vec![AssistantItem::tool_call(id, 0, call)])
+        let calls = |ids: &[&str]| {
+            let items = ids.iter().enumerate().map(|(position, &id)| {
+                let call = ToolCall::new(id, "read", json!({})).unwrap();
+                AssistantItem::tool_call(id, position as u32, call)
+            });
+            Message::Assistant(items.collect())
         };
         let result = |id: &str| {
             Message::Tool(ToolResult {
@@ -735,26 +754,48 @@ mod tests {
             (from, kept)
         };
         // The older side holds only a distant cut; the nearer one is newer.
-        let mut long = vec![text_message("prompt"), text_message("early"), call("a")];
-        long.extend(std::iter::repeat_with(|| result("a")).take(8));
-        long.extend([call("b"), result("b"), text_message("late")]);
-        assert_eq!(trimmed(&long), (Some(12), vec![1, 12, 13, 14]));
+        let ids = ["d", "b", "a", "c", "g", "f", "h", "e"];
+        let mut long = vec![
+            text_message("prompt"),
+            text_message("Do not publish"),
+            calls(&ids),
+        ];
+        long.extend(ids.iter().rev().map(|id| result(id)));
+        long.extend([calls(&["i"]), result("i"), text_message("late")]);
+        let rendered = projection(&long).context(None);
+        let batches = rendered.iter().filter_map(|entry| match entry {
+            Entry::Message(skyhook_display::provider::protocol::Message::Tool(batch)) => Some(
+                batch
+                    .iter()
+                    .map(|item| item.call_id.as_str())
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        });
+        assert_eq!(batches.collect::<Vec<_>>(), [ids.to_vec(), vec!["i"]]);
+        assert_eq!(trimmed(&long), (Some(12), vec![1, 2, 12, 13, 14]));
         // A call that opens the history keeps its results.
         let opened = [
-            call("a"),
+            calls(&["a"]),
             result("a"),
-            text_message("next"),
+            calls(&["b"]),
+            result("b"),
             text_message("last"),
         ];
-        assert_eq!(trimmed(&opened), (Some(4), vec![1, 2, 4]));
+        assert_eq!(trimmed(&opened), (Some(5), vec![1, 2, 5]));
         // One exchange after the opening message cannot be split.
-        let single = [text_message("prompt"), call("a"), result("a"), result("a")];
+        let single = [
+            text_message("prompt"),
+            calls(&["a", "b"]),
+            result("a"),
+            result("b"),
+        ];
         assert_eq!(trimmed(&single), (None, vec![1, 2, 3, 4]));
         // Reconstruction resumes only where a trim could have cut.
-        for from in [2u64, 3] {
+        for from in [2u64, 3, 4] {
             assert!(!projection(&opened).trim_from(RecordSeq::new(from).message()));
         }
-        assert!(projection(&opened).trim_from(RecordSeq::new(4).message()));
+        assert!(projection(&opened).trim_from(RecordSeq::new(5).message()));
     }
 
     #[tokio::test]
@@ -768,7 +809,7 @@ mod tests {
             store,
             agent,
             ..
-        } = TestRuntime::on_disk().await;
+        } = TestRuntime::new().await;
         let child = agent.child(1);
         let child_start = crate::session::tests::agent_started(directory.path());
         store.append(child.clone(), child_start).await.unwrap();
@@ -777,11 +818,10 @@ mod tests {
             .store_image(Some("test.png".into()), &png)
             .await
             .unwrap();
-        let text = skyhook_media::Attachment::Text {
+        let notes = skyhook_media::AttachmentRef::Text(skyhook_media::TextRef {
             file: Some("notes.txt".into()),
-            content: "notes".into(),
-        };
-        let notes = store.store_attachment(&text).await.unwrap();
+            blob: store.store_blob(b"notes").await.unwrap(),
+        });
         let user = Message::User(vec![
             UserPart::Text {
                 text: "inspect".into(),

@@ -1,19 +1,27 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use crate::target::TargetError;
-use crate::target::{Route, Source, TargetDefinition};
-use skyhook_base::decode::Layer;
+use crate::target::{Route, Source, TargetDefinition, TargetError, Unavailable};
+use skyhook_base::{decode::Layer, machine::MachineId};
 use skyhook_config::target::Revisions;
 use skyhook_config::target::{
     Endpoint, Origin, RouteError, TargetEdge, TargetName, check_settings,
 };
-use skyhook_display::session::SessionEvent;
 use skyhook_display::tool::policy::ResourceId;
 
-type Entries = BTreeMap<TargetName, TargetDefinition>;
+pub(crate) type Entries = BTreeMap<TargetName, TargetDefinition>;
+
+pub(super) type Excluded = BTreeMap<TargetName, Unavailable>;
+
+/// Routes left out when reading the configuration aren't journaled. Return
+/// their reasons alongside the targets the session can actually take.
+pub(crate) struct Configuration {
+    pub(super) entries: Entries,
+    pub(super) excluded: Excluded,
+    pub(super) root: Option<MachineId>,
+}
 
 /// The session's targets as its journal defines them: those it started with and those
-/// it added since, each at its revision. A target [rerouted](rerouted) is no part of
+/// it added since, each at its revision. A rerouted target is no part of
 /// the session, nor, once the session has read its configuration, is a configured one
 /// the configuration now defines otherwise or not at all.
 #[derive(Clone, Default)]
@@ -22,33 +30,149 @@ pub(crate) struct TargetRegistry {
     /// What the configuration gives the session as it reads it, never journaled: a
     /// session reopened under another configuration takes what this gives it now.
     configured: Option<Entries>,
-    /// Those that are part of the session: those [`taken`] makes of `defined` that are
-    /// [usable], which alone sets it.
+    root: Option<MachineId>,
+    /// The usable targets, with machine origins resolved to their current routes.
     entries: Entries,
-    /// The name of the machine the session is rooted on, which it read with its
-    /// configuration: as an origin it names the session's root.
-    root: Option<TargetName>,
+    excluded: Excluded,
+    changed: bool,
+}
+
+/// A configured entry keeps its origin while its spelling stays the same. In
+/// particular, a target's name does not become a machine's when the target goes.
+/// A session addition is a fresh definition, even when replacing one of its own.
+fn bind(
+    target: &mut TargetDefinition,
+    journal: &Entries,
+    machine: impl FnOnce(&TargetName) -> Option<MachineId>,
+) {
+    let Endpoint::Remote(remote) = &mut target.endpoint else {
+        return;
+    };
+    let Origin::Target(name) = &remote.origin else {
+        return;
+    };
+    if target.source != Source::Session
+        && let Some(old) = journal.get(&target.name)
+        && old.source == target.source
+        && let Some(previous) = old.remote()
+        && previous.origin.target() == Some(name)
+    {
+        remote.origin.clone_from(&previous.origin);
+    } else if *name != target.name
+        && journal
+            .get(name)
+            .is_none_or(|held| held.source != Source::Session)
+        && let Some(id) = machine(name)
+    {
+        remote.origin = Origin::Machine {
+            name: name.clone(),
+            id,
+        };
+    }
+}
+
+fn bind_all(targets: &mut Entries, journal: &Entries) {
+    let machines: BTreeMap<_, _> = targets
+        .values()
+        .filter_map(|target| Some((target.name.clone(), target.machine()?)))
+        .collect();
+    for target in targets.values_mut() {
+        bind(target, journal, |name| machines.get(name).copied());
+    }
+}
+
+/// Only the route takes the machine's current name. While judging the configuration
+/// the root participates as a daemon with its own provenance; the session itself
+/// reaches it directly, even if another target has since taken its name.
+fn resolved(mut entries: Entries, root: Option<MachineId>) -> Entries {
+    let machines: HashMap<_, _> = entries
+        .values()
+        .filter_map(|target| Some((target.machine()?, target.name.clone())))
+        .collect();
+    for target in entries.values_mut() {
+        if let Endpoint::Remote(remote) = &mut target.endpoint
+            && let Origin::Machine { name, id } = &mut remote.origin
+        {
+            if let Some(current) = machines.get(id) {
+                name.clone_from(current);
+            } else if Some(*id) == root {
+                remote.origin = Origin::Root;
+            }
+        }
+    }
+    entries
 }
 
 impl TargetRegistry {
-    fn of(defined: Entries, configured: Option<Entries>, root: Option<TargetName>) -> Self {
-        Self {
-            entries: usable(taken(&defined, configured.as_ref(), root.as_ref())),
-            defined,
-            configured,
-            root,
-        }
+    /// Resolve new names before testing where passwords can be read. Judge the
+    /// resulting routes beside the session's own definitions, without replacing
+    /// the names that will be journaled with the machines' current ones.
+    pub(super) fn prepare(
+        &self,
+        configured: &mut Entries,
+        root: Option<MachineId>,
+        readable: impl Fn(&TargetName, Option<MachineId>) -> bool,
+    ) -> Excluded {
+        bind_all(configured, &self.defined);
+        configured.retain(|name, target| {
+            let start = match target.origin() {
+                Some(_) => target.origin_machine(),
+                None => root,
+            };
+            readable(name, start)
+        });
+        let left = if self.defined.is_empty() {
+            unusable(configured)
+        } else {
+            let mut entries = configured.clone();
+            for (name, target) in &self.defined {
+                if target.source == Source::Session {
+                    entries.insert(name.clone(), target.clone());
+                }
+            }
+            unusable(&resolved(entries, root))
+        };
+        exclusions(configured, left)
     }
 
-    pub(crate) fn configure(
-        &mut self,
-        configured: Vec<TargetDefinition>,
-        root: Option<TargetName>,
-    ) {
-        let configured = (configured.into_iter())
-            .map(|definition| (definition.name.clone(), definition))
+    /// Resolve the same definitions for a proposed addition and for the committed journal.
+    fn effective(&self, addition: Option<&TargetDefinition>) -> Entries {
+        let current = |target: &&TargetDefinition| {
+            target.source == Source::Session
+                || self.configured.as_ref().is_none_or(|configured| {
+                    configured
+                        .get(&target.name)
+                        .is_some_and(|now| same(target, now))
+                })
+        };
+        let entries = self
+            .defined
+            .values()
+            .filter(current)
+            .chain(addition)
+            .map(|target| (target.name.clone(), target.clone()))
             .collect();
-        *self = Self::of(std::mem::take(&mut self.defined), Some(configured), root);
+        resolved(entries, self.root)
+    }
+
+    fn refresh(&mut self) {
+        self.entries = self.effective(None);
+        // Rejudge every route present in the journal and still current,
+        // retaining configuration exclusions only until the name is replaced.
+        self.excluded
+            .retain(|name, _| !self.entries.contains_key(name));
+        let left = unusable(&self.entries);
+        self.excluded.extend(exclusions(&mut self.entries, left));
+    }
+
+    pub(crate) fn configure(&mut self, configured: Configuration) {
+        self.root = configured.root;
+        self.configured = Some(configured.entries);
+        // The journal may still be waiting for the configuration's new
+        // revisions. Report the routes judged with them, not that partial view.
+        self.entries = usable(self.effective(None));
+        self.excluded = configured.excluded;
+        self.changed = true;
     }
 
     /// What the journal must add for the session to hold what its configuration gives
@@ -57,6 +181,9 @@ impl TargetRegistry {
     pub(crate) fn reconfigured(&self) -> Vec<TargetDefinition> {
         let configured = self.configured.iter().flat_map(BTreeMap::values);
         (configured.filter_map(|now| {
+            if self.root.is_some_and(|root| now.machine() == Some(root)) {
+                return None;
+            }
             let held = self.defined.get(&now.name);
             if held.is_some_and(|held| held.source == Source::Session || same(held, now)) {
                 return None;
@@ -75,28 +202,29 @@ impl TargetRegistry {
         let defined = (definitions.into_iter())
             .map(|definition| (definition.name.clone(), definition))
             .collect();
-        Self::of(defined, None, None)
+        Self::from_entries(defined)
     }
 
-    /// The targets `definitions` make, if each the session takes is valid.
-    #[cfg(test)]
-    pub(crate) fn from_definitions(
-        definitions: impl IntoIterator<Item = TargetDefinition>,
-    ) -> Result<Self, TargetError> {
-        let registry = Self::opened(definitions);
-        let taken = taken(&registry.defined, None, None);
-        (taken.keys()).try_for_each(|name| validate_entry(&taken, name))?;
-        Ok(registry)
+    fn from_entries(defined: Entries) -> Self {
+        let mut registry = Self {
+            defined,
+            ..Self::default()
+        };
+        registry.refresh();
+        registry
     }
 
-    pub(crate) fn apply(&mut self, event: &SessionEvent, defined: &[TargetDefinition]) {
-        if event.pins().is_empty() {
+    /// Apply exactly the definitions the transaction journaled, before any
+    /// caller or observer can see a route through only part of the batch.
+    pub(crate) fn apply(&mut self, defined: Vec<TargetDefinition>) {
+        if defined.is_empty() {
             return;
         }
-        let pinned = (event.pins().iter()).filter_map(|pin| pinned(defined, pin));
-        let mut defined = std::mem::take(&mut self.defined);
-        defined.extend(pinned.map(|target| (target.name.clone(), target.clone())));
-        *self = Self::of(defined, self.configured.take(), self.root.take());
+        for target in defined {
+            self.defined.insert(target.name.clone(), target);
+        }
+        self.refresh();
+        self.changed = true;
     }
 
     /// The named targets.
@@ -104,12 +232,36 @@ impl TargetRegistry {
         self.entries.values().cloned().collect()
     }
 
+    /// Only a committed replacement or reading of the configuration updates
+    /// the warnings viewers see, not opening the journal or trying an addition.
+    pub(crate) fn take_warnings(&mut self) -> Option<Vec<String>> {
+        std::mem::take(&mut self.changed).then(|| {
+            self.excluded
+                .iter()
+                .map(|(name, reason)| format!("Target `{name}` unavailable: {reason}"))
+                .collect()
+        })
+    }
+
+    fn lookup(&self, name: &TargetName) -> Result<&TargetDefinition, TargetError> {
+        self.entries
+            .get(name)
+            .ok_or_else(|| match self.excluded.get(name) {
+                Some(reason) => TargetError::Unavailable(name.clone(), *reason),
+                None => TargetError::Unknown(name.clone()),
+            })
+    }
+
     pub(crate) fn get(&self, name: &TargetName) -> Result<TargetDefinition, TargetError> {
-        (self.entries.get(name).cloned()).ok_or_else(|| TargetError::Unknown(name.clone()))
+        self.lookup(name).cloned()
     }
 
     pub(crate) fn route(&self, name: &TargetName) -> Result<Route, TargetError> {
-        route(&self.entries, name)
+        let destination = self.lookup(name)?;
+        Ok(Route::walked(skyhook_config::target::route(
+            &self.entries,
+            destination,
+        )?))
     }
 
     /// `definition` as the session would add it, at its next revision, if it is valid
@@ -122,19 +274,33 @@ impl TargetRegistry {
         definition.source = Source::Session;
         definition.revision =
             (self.defined.get(&definition.name)).map_or(1, |old| old.revision.saturating_add(1));
-        let mut defined = self.defined.clone();
-        defined.insert(definition.name.clone(), definition.clone());
-        // Left out, the definition is routed through a target left out, which its route
-        // then finds unknown.
-        let mut next = taken(&defined, self.configured.as_ref(), self.root.as_ref());
-        if !next.contains_key(&definition.name) {
-            let root = self.root.as_ref().filter(|root| !next.contains_key(*root));
-            next.insert(definition.name.clone(), rooted(definition.clone(), root));
+        let current = self.configured.as_ref().unwrap_or(&self.defined);
+        bind(&mut definition, &self.defined, |name| {
+            current.get(name).and_then(TargetDefinition::machine)
+        });
+        let next = self.effective(Some(&definition));
+        for (name, reason) in unusable(&next) {
+            // A replacement can displace machine and system routes, but must not
+            // break other routes. Old faults do not block unrelated additions.
+            if name != definition.name && !self.entries.contains_key(&name) {
+                continue;
+            }
+            // A session definition cannot itself be rerouted. Naming a target
+            // left out of the session names an unknown one.
+            if name == definition.name
+                && let Unusable::Through(edge, reference) = reason
+            {
+                return Err(RouteError::UnknownReference {
+                    target: name,
+                    edge,
+                    reference,
+                }
+                .into());
+            }
+            if let Some(error) = reason.refusal() {
+                return Err(error);
+            }
         }
-        // One the session cannot use is no part of it here either: naming it names an
-        // unknown target.
-        next.retain(|name, _| *name == definition.name || self.entries.contains_key(name));
-        (next.keys()).try_for_each(|name| validate_entry(&next, name))?;
         Ok(definition)
     }
 
@@ -142,24 +308,40 @@ impl TargetRegistry {
     /// stand: a named target and those it is routed through. None for a route
     /// that names another revision, or a target the session does not have.
     pub(crate) fn revisions(&self, resource: &ResourceId) -> Option<Revisions> {
-        let route = |name: &TargetName| self.route(name).ok().map(|route| route.identity());
+        let route = |name: &TargetName| {
+            let mut revisions: Revisions = self
+                .backwards(name)
+                .map(|target| (target.name.clone(), target.revision))
+                .collect();
+            revisions.reverse();
+            (!revisions.is_empty()).then_some(revisions)
+        };
         match resource {
             ResourceId::Workspace { target, .. }
             | ResourceId::Path { target, .. }
             | ResourceId::Network { target, .. } => target.name().map_or(Some(Vec::new()), route),
             ResourceId::Route { destination, hops } => {
-                route(destination).filter(|current: &Revisions| current == hops)
+                (hops.last()?.0 == *destination && self.stands(hops)).then(|| hops.clone())
             }
             ResourceId::Session { .. } | ResourceId::Mcp { .. } => Some(Vec::new()),
         }
     }
 
-    /// Whether `route`, a route's identity, is still the whole route to the target it
-    /// ends at, each target on it at its revision: one that gained or lost a hop
-    /// reaches another machine. The root's, empty, always stands.
+    /// Only validated routes are in `entries`: every jump shares its destination's
+    /// origin. Follow jumps first, then that origin once, without building a route.
+    fn backwards(&self, name: &TargetName) -> impl Iterator<Item = &TargetDefinition> {
+        std::iter::successors(self.entries.get(name), move |target| {
+            self.entries.get(target.via().or_else(|| target.origin())?)
+        })
+    }
+
+    /// The whole route must still match: gaining or losing a hop changes the
+    /// machine it reaches. The root's empty route always stands.
     pub(crate) fn stands(&self, route: &[(TargetName, u64)]) -> bool {
-        (route.last()).is_none_or(|(destination, _)| {
-            (self.route(destination)).is_ok_and(|now| now.identity() == route)
+        route.last().is_none_or(|(destination, _)| {
+            self.backwards(destination)
+                .map(|target| (&target.name, target.revision))
+                .eq(route.iter().rev().map(|(name, revision)| (name, *revision)))
         })
     }
 }
@@ -170,112 +352,48 @@ pub(crate) fn pins(targets: &[TargetDefinition]) -> Revisions {
         .collect()
 }
 
-pub(crate) fn pinned<'a>(
-    defined: &'a [TargetDefinition],
-    (name, revision): &(TargetName, u64),
-) -> Option<&'a TargetDefinition> {
-    (defined.iter()).find(|target| target.name == *name && target.revision == *revision)
+/// Keep only a safe reason for an unusable dependency, not its definition,
+/// the name of an origin or any credential details.
+fn exclusions(entries: &mut Entries, left: BTreeMap<TargetName, Unusable>) -> Excluded {
+    left.into_iter()
+        .filter_map(|(name, reason)| {
+            entries.remove(&name);
+            let reason = match reason {
+                Unusable::Rerouted => Unavailable::System,
+                Unusable::Through(edge, _)
+                | Unusable::Unroutable(RouteError::UnknownReference { .. }, edge, _) => {
+                    Unavailable::Dependency(edge)
+                }
+                Unusable::Unroutable(_, edge, _) => Unavailable::Incompatible(edge),
+                Unusable::Refused(_) => return None,
+            };
+            Some((name, reason))
+        })
+        .collect()
 }
 
-/// The targets of `defined` that are part of a session whose configuration gives it
-/// `configured`, where it was read: all but each configured target defined otherwise or
-/// not at all there, those [rerouted], and those whose route passes through a target
-/// left out; each [rooted] where none of them has the name of `root`, the machine the
-/// session is rooted on.
-fn taken(defined: &Entries, configured: Option<&Entries>, root: Option<&TargetName>) -> Entries {
-    let current = |target: &TargetDefinition| match (target.source, configured) {
-        (Source::Session, _) | (_, None) => true,
-        (_, Some(configured)) => {
-            (configured.get(&target.name)).is_some_and(|now| same(target, now))
-        }
-    };
-    let held: Entries = (defined.iter())
-        .filter(|(_, target)| current(target))
-        .map(|(name, target)| (name.clone(), target.clone()))
-        .collect();
-    let rerouted = rerouted(&held);
-    let mut taken: Entries = (held.iter())
-        .filter(|(name, _)| !rerouted.contains(name))
-        .map(|(name, target)| (name.clone(), target.clone()))
-        .collect();
-    loop {
-        let passing: Vec<_> = (taken.values())
-            .filter(|target| {
-                (target.next()).any(|next| defined.contains_key(next) && !taken.contains_key(next))
-            })
-            .map(|target| target.name.clone())
-            .collect();
-        if passing.is_empty() {
-            let root = root.filter(|root| !held.contains_key(*root));
-            let rooted = |(name, target)| (name, rooted(target, root));
-            return taken.into_iter().map(rooted).collect();
-        }
-        passing.iter().for_each(|name| drop(taken.remove(name)));
-    }
-}
-
-/// Those of `entries` that are valid and have a route through the others: one that fails,
-/// such as one routed through a jump since redefined as a target no route passes
-/// through, is left out, and so is each routed through it.
 fn usable(mut entries: Entries) -> Entries {
-    loop {
-        let unusable: Vec<_> = (entries.keys())
-            .filter(|name| validate_entry(&entries, name).is_err())
-            .cloned()
-            .collect();
-        if unusable.is_empty() {
-            return entries;
-        }
-        unusable.iter().for_each(|name| drop(entries.remove(name)));
+    for name in unusable(&entries).keys() {
+        entries.remove(name);
     }
-}
-
-/// `definition`, started from the session's root where its origin names `root`.
-fn rooted(mut definition: TargetDefinition, root: Option<&TargetName>) -> TargetDefinition {
-    if let (Endpoint::Remote(remote), Some(root)) = (&mut definition.endpoint, root)
-        && remote.origin.target() == Some(root)
-    {
-        remote.origin = Origin::Root;
-    }
-    definition
+    entries
 }
 
 /// Whether `held` defines what `now` does, at whatever revision.
 fn same(held: &TargetDefinition, now: &TargetDefinition) -> bool {
-    *held
-        == TargetDefinition {
-            revision: held.revision,
-            ..now.clone()
-        }
-}
-
-/// Each of the system's targets of `defined` that is no part of a session: each whose
-/// route passes through a target defined anywhere else, a machine of the account's own
-/// among them. What the system defines goes only where the system sends it, so who
-/// defined what a route names decides, as the definitions name it and whether or not the
-/// route holds. A target routed through one of these passes through a target left out.
-pub(super) fn rerouted(defined: &Entries) -> BTreeSet<&TargetName> {
-    let mut through = BTreeMap::<_, Vec<_>>::new();
-    for target in defined.values() {
-        for next in target.next() {
-            through.entry(next).or_default().push(target);
-        }
-    }
-    let system = |target: &&TargetDefinition| target.source == Source::Host(Layer::System);
-    // Those not the system's and those routed through one, each reached once however
-    // many routes lead to it: their number can double with each level of targets that
-    // share an origin with their jump.
-    let (mut outside, mut reached) = (BTreeSet::new(), Vec::new());
-    reached.extend(defined.values().filter(|target| !system(target)));
-    while let Some(target) = reached.pop() {
-        if outside.insert(&target.name) {
-            reached.extend(through.get(&target.name).into_iter().flatten());
-        }
-    }
-    (defined.values().filter(system))
-        .filter(|target| target.next().any(|next| outside.contains(next)))
-        .map(|target| &target.name)
-        .collect()
+    let TargetDefinition {
+        name,
+        os,
+        workspace,
+        endpoint,
+        source,
+        revision: _,
+    } = held;
+    *name == now.name
+        && *os == now.os
+        && *workspace == now.workspace
+        && *endpoint == now.endpoint
+        && *source == now.source
 }
 
 /// Why a target a session is given is no part of it.
@@ -297,44 +415,99 @@ pub fn judged(
     configured: Vec<TargetDefinition>,
     machines: Vec<TargetDefinition>,
 ) -> BTreeMap<TargetName, Unusable> {
-    let defined: Entries = (machines.into_iter().chain(configured))
+    unusable(&laid(configured, machines))
+}
+
+/// The targets a session given `configured` and `machines` holds and may use: each laid as
+/// [`judged`] lays them, but those it leaves out.
+pub fn routable(
+    configured: Vec<TargetDefinition>,
+    machines: Vec<TargetDefinition>,
+) -> Vec<TargetDefinition> {
+    usable(laid(configured, machines)).into_values().collect()
+}
+
+/// `configured` laid over `machines`, each replacing a machine of its name, by name.
+fn laid(
+    configured: impl IntoIterator<Item = TargetDefinition>,
+    machines: Vec<TargetDefinition>,
+) -> Entries {
+    let mut entries = (machines.into_iter().chain(configured))
         .map(|definition| (definition.name.clone(), definition))
         .collect();
-    let rerouted = rerouted(&defined)
-        .into_iter()
-        .map(|name| (name.clone(), Unusable::Rerouted));
-    let refused = refused(&defined).into_iter().map(|(name, error)| {
-        let unusable = match error {
-            TargetError::Route(route) => match link(&defined, &defined[&name], &route) {
-                Some((edge, link)) => Unusable::Unroutable(route, edge, link),
-                // Unreached: a route error kept for a target is at a link of its own.
-                None => Unusable::Refused(TargetError::Route(route)),
-            },
-            error => Unusable::Refused(error),
-        };
-        (name, unusable)
-    });
-    let mut unusable: BTreeMap<_, _> = refused.chain(rerouted).collect();
-    loop {
-        let through: Vec<_> = (defined.values())
-            .filter(|target| !unusable.contains_key(&target.name))
-            .filter_map(|target| {
-                let next = [
-                    (TargetEdge::Origin, target.origin()),
-                    (TargetEdge::Via, target.via()),
-                ];
-                let (edge, next) = (next.into_iter()).find_map(|(edge, next)| {
-                    next.filter(|next| unusable.contains_key(*next))
-                        .map(|next| (edge, next))
-                })?;
-                Some((target.name.clone(), Unusable::Through(edge, next.clone())))
-            })
-            .collect();
-        if through.is_empty() {
-            return unusable;
+    bind_all(&mut entries, &Entries::new());
+    entries
+}
+
+impl Unusable {
+    /// Only a fault of the target itself is grounds to refuse it where it is defined.
+    fn refusal(self) -> Option<TargetError> {
+        match self {
+            Self::Refused(error) => Some(error),
+            Self::Unroutable(route, ..) => Some(route.into()),
+            Self::Rerouted | Self::Through(..) => None,
         }
-        unusable.extend(through);
     }
+}
+
+/// Judge provenance before route validity: what the system defines goes only where
+/// the system sends it, even around a cycle. Traverse the reverse links once per
+/// cause, not every path through a jump and its shared origin.
+fn unusable(defined: &Entries) -> BTreeMap<TargetName, Unusable> {
+    let mut through = BTreeMap::<_, Vec<_>>::new();
+    let mut outside = Vec::new();
+    let system = |target: &TargetDefinition| target.source == Source::Host(Layer::System);
+    for target in defined.values() {
+        if !system(target) {
+            outside.push(&target.name);
+        }
+        for (edge, next) in target.links() {
+            through.entry(next).or_default().push((edge, target));
+        }
+    }
+    let mut left = BTreeMap::new();
+    while let Some(next) = outside.pop() {
+        for &(_, target) in through.get(next).into_iter().flatten() {
+            if system(target) && !left.contains_key(&target.name) {
+                left.insert(target.name.clone(), Unusable::Rerouted);
+                outside.push(&target.name);
+            }
+        }
+    }
+    let mut spread = |left: &mut BTreeMap<TargetName, Unusable>| {
+        let mut queue: VecDeque<_> = left.keys().cloned().collect();
+        while let Some(next) = queue.pop_front() {
+            for (edge, target) in through.remove(&next).into_iter().flatten() {
+                if !left.contains_key(&target.name) {
+                    left.insert(target.name.clone(), Unusable::Through(edge, next.clone()));
+                    queue.push_back(target.name.clone());
+                }
+            }
+        }
+    };
+    spread(&mut left);
+    for (name, target) in defined {
+        if left.contains_key(name) {
+            continue;
+        }
+        let reason = match validate_entry(defined, target) {
+            Ok(()) => continue,
+            Err(TargetError::Route(route)) if route.target() != name => continue,
+            Err(TargetError::Route(route)) => match link(defined, target, &route) {
+                // A shadow can displace a machine. Its dependants lose their
+                // origin, not their own validity, just like other missing routes.
+                Some((TargetEdge::Origin, link)) if target.origin_machine().is_some() => {
+                    Unusable::Through(TargetEdge::Origin, link)
+                }
+                Some((edge, link)) => Unusable::Unroutable(route, edge, link),
+                None => Unusable::Refused(route.into()),
+            },
+            Err(error) => Unusable::Refused(error),
+        };
+        left.insert(name.clone(), reason);
+    }
+    spread(&mut left);
+    left
 }
 
 /// The link of `target`, a target of `defined`, at which its route is refused for `error`:
@@ -344,13 +517,6 @@ fn link(
     target: &TargetDefinition,
     error: &RouteError,
 ) -> Option<(TargetEdge, TargetName)> {
-    let next = [
-        (TargetEdge::Origin, target.origin()),
-        (TargetEdge::Via, target.via()),
-    ];
-    let mut next = next
-        .into_iter()
-        .filter_map(|(edge, link)| Some((edge, link?.clone())));
     match error {
         RouteError::UnknownReference {
             edge, reference, ..
@@ -360,9 +526,10 @@ fn link(
         }
         // The second secret is the target's own, the first one of its jumps'.
         RouteError::SecretsInOneConnection { .. } => Some((TargetEdge::Via, target.via()?.clone())),
-        RouteError::Cycle(_) => {
-            next.find(|(_, link)| reaches(defined, link, &target.name, &mut BTreeSet::new()))
-        }
+        RouteError::Cycle(_) => target
+            .links()
+            .find(|(_, link)| reaches(defined, link, &target.name, &mut BTreeSet::new()))
+            .map(|(edge, link)| (edge, link.clone())),
     }
 }
 
@@ -375,72 +542,59 @@ fn reaches<'a>(
     if from == to {
         return true;
     }
-    let next = defined
-        .get(from)
-        .into_iter()
-        .flat_map(TargetDefinition::next);
-    let next: Vec<_> = next.filter(|next| seen.insert(*next)).collect();
-    next.into_iter()
-        .any(|next| reaches(defined, next, to, seen))
+    seen.insert(from)
+        && defined.get(from).is_some_and(|target| {
+            target
+                .links()
+                .any(|(_, next)| reaches(defined, next, to, seen))
+        })
 }
 
 /// Each target a session over `defined` takes that is refused, with why: what a route
 /// refuses of another target it crosses is that target's refusal, not this one's. What
 /// the session does not take is never judged.
-pub(super) fn refused(defined: &Entries) -> Vec<(TargetName, TargetError)> {
-    let entries = taken(defined, None, None);
-    (entries.keys())
-        .filter_map(|name| match validate_entry(&entries, name) {
-            Err(TargetError::Route(route)) if route.target() != name => None,
-            Err(error) => Some((name.clone(), error)),
-            Ok(()) => None,
-        })
-        .collect()
+pub(super) fn refused(defined: &Entries) -> impl Iterator<Item = (TargetName, TargetError)> {
+    unusable(defined)
+        .into_iter()
+        .filter_map(|(name, reason)| Some((name, reason.refusal()?)))
 }
 
-/// The target `name` of `entries` is valid and has a route through the others. The
-/// route is last: what precedes it holds whether or not every target the route names is
-/// defined yet.
-fn validate_entry(entries: &Entries, name: &TargetName) -> Result<(), TargetError> {
-    let target = &entries[name];
+fn validate_entry(entries: &Entries, target: &TargetDefinition) -> Result<(), TargetError> {
     if let Some(remote) = target.remote() {
         let (via, origin) = (remote.via.as_ref(), remote.origin.target());
-        check_settings(name, &remote.host, via, origin, &remote.connection)?;
+        check_settings(&target.name, &remote.host, via, origin, &remote.connection)?;
     }
-    route(entries, name).map(drop)
-}
-
-fn route(entries: &Entries, name: &TargetName) -> Result<Route, TargetError> {
-    let (name, destination) =
-        (entries.get_key_value(name)).ok_or_else(|| TargetError::Unknown(name.clone()))?;
-    Ok(Route::walked(skyhook_config::target::route(
-        entries,
-        name,
-        destination,
-    )?))
+    skyhook_config::target::route(entries, target)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::target::{Start, tests::CONFIGURED};
+    use skyhook_base::failure::Subject;
     use skyhook_config::target::{
         InvalidTarget, Origin, Password, RouteError, SshAuth, TargetConfig, TargetEdge,
     };
     use skyhook_tools::error::AdmissionError;
-    use skyhook_worker::{diagnostic::Subject, secret::Credential};
+    use skyhook_worker::secret::Credential;
     use std::assert_matches;
+
+    impl TargetRegistry {
+        /// The targets `definitions` make, if each the session takes is valid.
+        pub(crate) fn from_definitions(
+            definitions: impl IntoIterator<Item = TargetDefinition>,
+        ) -> Result<Self, TargetError> {
+            let registry = Self::from_entries(laid(definitions, Vec::new()));
+            if let Some((_, error)) = refused(&registry.defined).next() {
+                return Err(error);
+            }
+            Ok(registry)
+        }
+    }
 
     fn target(name: &str, via: Option<&str>) -> TargetDefinition {
         crate::target::tests::definition(name, ".", via)
-    }
-
-    /// Fold `targets` into `registry` as the record that pins them does.
-    fn journaled(registry: &mut TargetRegistry, targets: &[TargetDefinition]) {
-        let upserted = SessionEvent::TargetsUpserted {
-            targets: pins(targets),
-        };
-        registry.apply(&upserted, targets);
     }
 
     fn name(name: &str) -> TargetName {
@@ -459,20 +613,17 @@ mod tests {
     /// added through it names an unknown one, and adding its name again replaces it.
     #[test]
     fn a_target_routed_through_a_jump_since_made_unjumpable_is_left_out() {
-        let configured = |registry: &mut TargetRegistry, targets: Vec<TargetDefinition>| {
-            registry.configure(targets, None);
-            let targets = registry.reconfigured();
-            journaled(registry, &targets);
-        };
-        let mut registry = TargetRegistry::default();
-        configured(&mut registry, vec![target("jump", None)]);
+        let mut registry = reopen(TargetRegistry::default(), vec![target("jump", None)], None);
         let db = registry.upsert(target("db", Some("jump"))).unwrap();
-        journaled(&mut registry, &[db]);
+        registry.apply(vec![db]);
         let winrm = crate::target::tests::winrm("jump", None);
-        configured(&mut registry, vec![winrm]);
+        let mut registry = reopen(registry, vec![winrm], None);
         let listed = Vec::from_iter(registry.list().into_iter().map(|target| target.name));
         assert_eq!(listed, [name("jump")]);
-        assert_matches!(registry.route(&name("db")), Err(TargetError::Unknown(_)));
+        assert_matches!(
+            registry.route(&name("db")),
+            Err(TargetError::Unavailable(..))
+        );
         registry.upsert(target("other", None)).unwrap();
         let through = |via| registry.upsert(target("x", Some(via))).map(drop);
         assert_matches!(
@@ -484,7 +635,7 @@ mod tests {
             Err(TargetError::Route(RouteError::NotJumpable { target, .. })) if target == name("x")
         );
         let db = registry.upsert(target("db", None)).unwrap();
-        journaled(&mut registry, &[db]);
+        registry.apply(vec![db]);
         assert!(registry.route(&name("db")).is_ok());
     }
 
@@ -512,7 +663,7 @@ mod tests {
 
     /// Once the session adds a target that one of the system's layer is routed through,
     /// the system's is no part of the session, nor is one routed through it: none is
-    /// listed or named, though a name the session adds again takes its next revision.
+    /// listed and lookups explain why, though a name the session adds again takes its next revision.
     /// So it stays whatever the session redefines that target as, whether or not the
     /// route through it would then hold, and the session's later additions are judged
     /// without it. One of the system's routed through nothing else stays.
@@ -543,12 +694,17 @@ mod tests {
         for (revision, redefined) in (2..).zip(redefinitions) {
             let added = registry.upsert(redefined).unwrap();
             assert_eq!(added.revision, revision);
-            journaled(&mut registry, &[added]);
+            registry.apply(vec![added]);
             let listed = Vec::from_iter(registry.list().into_iter().map(|target| target.name));
             assert_eq!(listed, [name("bastion"), name("kept")], "{revision}");
             for left_out in ["prod", "web", "mine"] {
                 let route = registry.route(&name(left_out));
-                assert_matches!(route, Err(TargetError::Unknown(_)), "{revision}");
+                let expected = if left_out == "mine" {
+                    Unavailable::Dependency(TargetEdge::Origin)
+                } else {
+                    Unavailable::System
+                };
+                assert_matches!(route, Err(TargetError::Unavailable(at, reason)) if at == name(left_out) && reason == expected, "{revision}");
             }
             registry.upsert(target("other", None)).unwrap();
         }
@@ -654,6 +810,12 @@ mod tests {
         let registry = TargetRegistry::from_definitions([shim, jump, destination, deep]).unwrap();
         let route = registry.route(&name("deep")).unwrap();
         assert_eq!(names(&route), ["shim", "jump", "destination", "deep"]);
+        let deep = skyhook_config::target::TargetRef::Named(name("deep"));
+        let workspace = ResourceId::workspace(&deep, &"/work".into());
+        let revisions = registry.revisions(&workspace).unwrap();
+        assert_eq!(revisions, route.identity());
+        assert!(registry.stands(&revisions));
+        assert!(!registry.stands(&revisions[1..]));
         // Each connection's route nests the route to the origin that starts it, and
         // keeps the jumps of the SSH process that origin starts.
         let shape = |route: &Route| {
@@ -718,39 +880,140 @@ mod tests {
         }
     }
 
-    /// The name of the machine the session is rooted on means its root as the origin of a
-    /// target the session adds, as of one its configuration gives, while no target of the
-    /// session's, added or configured, has the name.
-    #[test]
-    fn the_root_machines_name_as_an_origin_starts_from_the_root() {
-        let mut behind = target("behind", None);
-        crate::target::tests::remote_mut(&mut behind).origin = Origin::Target(name("home"));
-        let origin = |registry: &TargetRegistry| {
-            let behind = registry.get(&name("behind")).unwrap();
-            behind.origin().cloned()
-        };
-        let upserted = |registry: &mut TargetRegistry, target| {
-            let targets = [registry.upsert(target).unwrap()];
-            journaled(registry, &targets);
-        };
-        let mut registry = TargetRegistry::default();
-        registry.configure(Vec::new(), Some(name("home")));
-        upserted(&mut registry, behind.clone());
-        assert_eq!(origin(&registry), None);
-        upserted(&mut registry, target("home", None));
-        assert_eq!(origin(&registry), Some(name("home")));
+    fn from_home(at: &str) -> TargetDefinition {
+        let mut target = target(at, None);
+        crate::target::tests::remote_mut(&mut target).origin = Origin::Target(name("home"));
+        target
+    }
 
-        let configured = |registry: &mut TargetRegistry, targets: &[&TargetDefinition]| {
-            let targets = targets.iter().map(|&target| target.clone()).collect();
-            registry.configure(targets, Some(name("home")));
-            let targets = registry.reconfigured();
-            journaled(registry, &targets);
+    fn reopen(
+        previous: TargetRegistry,
+        configured: Vec<TargetDefinition>,
+        root: Option<MachineId>,
+    ) -> TargetRegistry {
+        let mut registry = TargetRegistry::opened(previous.defined.into_values());
+        let (targets, excluded) =
+            crate::target::ConfiguredTargets::of(configured).readable(&registry, root);
+        registry.configure(Configuration {
+            entries: targets.targets,
+            excluded,
+            root,
+        });
+        let changed = registry.reconfigured();
+        registry.apply(changed);
+        registry
+    }
+
+    /// A disappearing target is not an instruction to start its dependants from
+    /// the root. Nor does taking the root's name redirect an existing origin.
+    #[test]
+    fn a_root_machine_and_a_target_of_its_name_are_distinct_origins() {
+        use crate::target::tests::daemon;
+        let root = Some(MachineId(7));
+        let mut registry = reopen(
+            TargetRegistry::default(),
+            vec![daemon("home", 7), target("home", None), from_home("old")],
+            root,
+        );
+        let held = registry.upsert(from_home("held")).unwrap();
+        registry.apply(vec![held]);
+        for at in ["old", "held"] {
+            assert_eq!(names(&registry.route(&name(at)).unwrap()), ["home", at]);
+        }
+        let mut registry = reopen(
+            registry,
+            vec![daemon("home", 7), from_home("old"), from_home("fresh")],
+            root,
+        );
+        for at in ["old", "held"] {
+            assert_matches!(registry.route(&name(at)), Err(TargetError::Unavailable(..)));
+        }
+        assert!(registry.upsert(target("jumped", Some("home"))).is_err());
+        let added = registry.upsert(from_home("added")).unwrap();
+        registry.apply(vec![added]);
+        let shadow = registry.upsert(target("home", None)).unwrap();
+        registry.apply(vec![shadow]);
+        let through = registry.upsert(from_home("through")).unwrap();
+        registry.apply(vec![through]);
+        let registry = reopen(
+            registry,
+            vec![daemon("renamed", 7), daemon("home", 8), from_home("fresh")],
+            root,
+        );
+        for at in ["added", "fresh"] {
+            assert_eq!(names(&registry.route(&name(at)).unwrap()), [at]);
+        }
+        let through = registry.route(&name("through")).unwrap();
+        assert_eq!(
+            through.origin().unwrap().destination.source,
+            Source::Session
+        );
+        assert!(registry.route(&name("renamed")).is_err());
+
+        // Even an unusable session target keeps the name.
+        let broken = TargetDefinition {
+            source: Source::Session,
+            ..target("home", Some("gone"))
         };
-        let mut registry = TargetRegistry::default();
-        configured(&mut registry, &[&behind]);
-        assert_eq!(origin(&registry), None);
-        configured(&mut registry, &[&behind, &target("home", None)]);
-        assert_eq!(origin(&registry), Some(name("home")));
+        let registry = reopen(
+            TargetRegistry::opened([broken]),
+            vec![daemon("home", 7)],
+            root,
+        );
+        assert_matches!(registry.upsert(from_home("new")),
+            Err(TargetError::Route(RouteError::UnknownReference { reference, .. }))
+                if reference == name("home"));
+    }
+
+    #[test]
+    fn machine_origins_follow_the_id_across_rename_and_name_reuse() {
+        use crate::target::tests::daemon;
+        let mut registry = reopen(
+            TargetRegistry::default(),
+            vec![daemon("home", 7), from_home("configured")],
+            None,
+        );
+        let held = registry.upsert(from_home("held")).unwrap();
+        registry.apply(vec![held]);
+        let before = registry.route(&name("held")).unwrap().identity();
+        let mut registry = reopen(
+            registry,
+            vec![
+                daemon("home", 8),
+                daemon("lab", 7),
+                from_home("configured"),
+                from_home("new"),
+            ],
+            None,
+        );
+        assert!(!registry.stands(&before));
+        for (at, machine, id) in [
+            ("held", "lab", 7),
+            ("configured", "lab", 7),
+            ("new", "home", 8),
+        ] {
+            let route = registry.route(&name(at)).unwrap();
+            assert_eq!(names(&route), [machine, at]);
+            assert_eq!(
+                route.origin().unwrap().destination.machine(),
+                Some(MachineId(id))
+            );
+        }
+        // Replacing the renamed machine with a session target displaces the routes
+        // through it. Neither that target nor the new `home` inherits them.
+        let lab = registry.upsert(target("lab", None)).unwrap();
+        registry.apply(vec![lab]);
+        for at in ["configured", "held"] {
+            assert_matches!(registry.route(&name(at)), Err(TargetError::Unavailable(..)));
+        }
+        let registry = reopen(
+            registry,
+            vec![daemon("home", 8), from_home("configured")],
+            None,
+        );
+        for at in ["configured", "held"] {
+            assert_matches!(registry.route(&name(at)), Err(TargetError::Unavailable(..)));
+        }
     }
 
     /// A WinRM target connects straight from its origin, any target, and does not jump;
@@ -785,7 +1048,7 @@ mod tests {
             Subject::argument(["transport", "winrm", "password"])
         );
         let windows = winrm("w", None);
-        assert_eq!(windows.os, skyhook_worker::target::Os::Windows);
+        assert_eq!(windows.os, skyhook_base::host::Os::Windows);
         // A machine its host links is jumped through by no target.
         let machine = crate::target::tests::daemon("lab", 7);
         let jumped = TargetRegistry::from_definitions([machine, target("behind", Some("lab"))]);
@@ -816,6 +1079,11 @@ mod tests {
             defined.extend([jump, system(format!("n{level}"), below, jumped)]);
         }
         let above = defined.keys().filter(|target| **target != name("n0"));
-        assert!(rerouted(&defined).into_iter().eq(above));
+        let left = unusable(&defined);
+        assert!(left.keys().eq(above));
+        assert!(
+            left.values()
+                .all(|reason| matches!(reason, Unusable::Rerouted))
+        );
     }
 }

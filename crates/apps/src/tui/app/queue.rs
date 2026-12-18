@@ -4,15 +4,13 @@ use super::menus::Item;
 use super::{App, TITLE_CHARS};
 use crate::text::brief;
 use crate::tui::commands::Command;
-use crate::tui::composer::Submission;
-use crate::tui::format::model_label;
-#[cfg(test)]
-use ratatui::layout::Rect;
+use crate::tui::composer::{Composer, Submission};
+use crate::tui::format::choice_label;
 use skyhook_display::agent::{RowId, Seen};
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
-use skyhook_display::provider::model::ModelRef;
-use skyhook_display::session::QueuedRow;
-use skyhook_display::{Enqueued, Queued, Refusal};
+use skyhook_display::session::{QueueState, QueuedRow};
+use skyhook_display::{Enqueue, Enqueued, Queued, Refusal};
 
 /// A row of the queue: one waiting here, one on its way to the session, each by the
 /// place it was queued at here, or one the session holds or has queued.
@@ -23,63 +21,100 @@ pub enum QueuedInputId {
     Session(RowId),
 }
 
-/// Where a row waiting here is.
-#[derive(Clone, Copy)]
-pub(super) enum RowState {
-    Waiting,
-    /// Taken into the composer to edit: it is never sent until the edit is
-    /// submitted, which replaces it, or discarded, which restores it; either queues
-    /// it behind what the session has, where the queue then shows it.
-    Editing,
-}
-
 /// One composer submission the session has not been given: delivery is paused, the
 /// call carrying it failed on its way, or an edit holds it.
 pub struct QueuedInput {
     /// Its place here: rows waiting here are ordered by it, as they were queued.
     pub(super) id: u64,
-    pub(super) state: RowState,
     pub(super) submission: Submission,
-    pub(super) model: ModelRef,
+    pub(super) choice: ModelChoice,
     pub(super) mode: ModeName,
     /// What the app had seen of the session when it was written, by which the
     /// session tells a new prompt from one written behind a stop.
     pub(super) seen: Seen,
 }
 
-/// A batch sent to the session, shown until the session's own rows show it: those
-/// its answer names, or before that any row later than `after`, the last the
-/// session showed when it was sent. Its rows are as they waited here, where a
-/// refusal returns them.
+impl QueuedInput {
+    fn prompt(&self) -> Queued {
+        Queued {
+            text: self.submission.text.clone(),
+            attachments: self.submission.attachments.clone(),
+            choice: Some(self.choice.clone()),
+            mode: Some(self.mode.clone()),
+        }
+    }
+}
+
+/// A batch awaiting its answer or the observation of what the answer queued.
+/// Until the answer, no session row can be attributed to this send.
 pub(super) struct Sending {
     rows: Vec<QueuedInput>,
     seen: Seen,
-    after: Option<RowId>,
     queued: Option<Enqueued>,
 }
 
-/// Why queue delivery is paused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Paused {
-    /// Rows wait here until a submission, `/resume` or `/retry` sends them.
-    Stopped,
-    /// The user took a row back to edit it: nothing waiting here is sent until the
-    /// edit is submitted or discarded, whatever stops it meanwhile. `stopped` says
-    /// whether something also stopped the queue, which holds it once the edit ends.
-    Editing { stopped: bool },
+pub(super) enum Edit {
+    Idle,
+    /// Waiting for the session to start or finish an edit. The draft is still
+    /// in the composer, but a second edit must wait for the answer.
+    Pending,
+    /// Only an open edit holds delivery, independently of a stop.
+    Open(Box<Editing>),
 }
 
-/// What a row asked back from the session is wanted for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Then {
-    /// To be edited in the composer.
-    Edit,
-    /// To leave the queue.
-    Remove,
+/// The original stays in its queue. The draft, including undo and attachment
+/// reads, stays here until the composer is given back to it.
+pub(super) struct Editing {
+    target: Target,
+    pub(super) draft: Composer,
+    pub(super) reads: super::AttachmentReads,
+    browsing: Option<super::HistoryBrowse>,
+    choice: ModelChoice,
+    mode: ModeName,
+    // A viewer can queue a message without either override. Merely showing
+    // the current selection in the bottom bar must not introduce one.
+    explicit_choice: bool,
+    pub(super) explicit_mode: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum Target {
+    Local(u64),
+    Session(RowId),
 }
 
 impl App {
+    /// Continue uses the draft's selection even when the bottom bar shows an edit.
+    pub(super) fn draft_selection(&self) -> (ModelChoice, ModeName) {
+        match &self.edit {
+            Edit::Open(edit) => (edit.choice.clone(), edit.mode.clone()),
+            Edit::Idle | Edit::Pending => (self.choice.clone(), self.mode.clone()),
+        }
+    }
+
+    /// Update the draft behind an edit, not the captured selection of the row.
+    pub fn redrafted(&mut self) {
+        if self.viewer().is_some() {
+            return;
+        }
+        let catalog = self.drafts.catalog();
+        let (choice, mode) = match &mut self.edit {
+            Edit::Open(edit) => (&mut edit.choice, &mut edit.mode),
+            Edit::Idle | Edit::Pending => (&mut self.choice, &mut self.mode),
+        };
+        if !self.choice_picked {
+            choice.clone_from(&catalog.choice);
+        }
+        if !self.mode_picked {
+            mode.clone_from(&catalog.default_mode);
+        }
+        self.dirty = true;
+    }
+
     pub fn submit(&mut self, mut submission: Submission) {
+        if !self.editing() && self.needs_mode() {
+            return self.replace_draft(submission);
+        }
         if !self.take_scope(&mut submission) {
             // Enter checks the scope first; a message from elsewhere waits in the
             // composer while the scope is corrected.
@@ -91,15 +126,12 @@ impl App {
         }
         self.send_scope();
         self.follow_latest();
-        self.reject_pending_questions();
-        self.advance_draft();
-        let queued = self.queued_input(submission);
-        match self.edited() {
-            Some(at) => {
-                self.requeue(at, queued);
-                self.end_edit();
-            }
-            None => self.wait(queued),
+        if self.editing() {
+            self.end_edit(Some(submission));
+        } else {
+            self.advance_draft();
+            let queued = self.queued_input(submission);
+            self.wait(queued);
         }
         self.deliver_queue();
         self.dirty = true;
@@ -110,11 +142,10 @@ impl App {
     fn tell_held(&mut self) {
         let activity = self.snapshot.activity.get(self.root_agent());
         let held = activity.map_or(0, |activity| activity.held_rows().len());
-        match held {
-            _ if self.waiting_here() > 0 => {}
-            0 => {}
-            1 => self.toast("1 row is held: /retry sends it"),
-            held => self.toast(format!("{held} rows are held: /retry sends them")),
+        if held > 0 && self.waiting_here() == 0 {
+            self.toast(format!(
+                "Held: {held} · /retry uses the current model and mode for all"
+            ));
         }
     }
 
@@ -125,126 +156,159 @@ impl App {
         self.queue.insert(at, row);
     }
 
-    /// Put `row` in place of the row at `at`, behind every other, where the session
-    /// takes it once it is sent: written when that row was, an edit resumes nothing.
-    fn requeue(&mut self, at: usize, mut row: QueuedInput) {
-        if let Some(edited) = self.queue.remove(at) {
-            row.seen = edited.seen;
-        }
-        self.wait(row);
-    }
-
     /// The rows the session's root holds or has queued, as its last update reads.
     pub(crate) fn root_rows(&self) -> &[QueuedRow] {
         let activity = self.snapshot.activity.get(self.root_agent());
         activity.map_or(&[], |activity| &activity.queued)
     }
 
-    /// Take row `id` into the composer to edit: one the session has is asked back
-    /// first, and edited once it is given back.
+    pub(crate) fn editing(&self) -> bool {
+        matches!(self.edit, Edit::Open(_))
+    }
+
+    /// Bring a row into the composer once its queue holds it for us.
     pub(super) fn edit_queued(&mut self, id: QueuedInputId) {
+        if !matches!(self.edit, Edit::Idle) {
+            return self.toast("Finish the current edit first");
+        }
         match id {
-            QueuedInputId::Session(row) => self.ask(Ask::Withdraw {
-                row,
-                then: Then::Edit,
-            }),
+            QueuedInputId::Session(row) => {
+                self.edit = Edit::Pending;
+                self.ask(Ask::Edit(row));
+            }
             QueuedInputId::Sending(_) => self.toast("This message is still being sent"),
-            QueuedInputId::Unsent(id) => self.edit(id),
+            QueuedInputId::Unsent(id) => {
+                if let Some(input) = self.queue.iter().find(|input| input.id == id) {
+                    self.open_edit(Target::Local(id), input.prompt());
+                }
+            }
         }
     }
 
-    /// Take row `id`, which waits here, into the composer, holding the queue until
-    /// the edit is done. An edit already open is queued again, edited or not, and
-    /// any other draft is queued.
-    fn edit(&mut self, id: u64) {
-        let draft = self.editor.take();
-        match self.edited() {
-            Some(at) if draft.is_empty() => self.discard_at(at),
-            Some(at) => {
-                let draft = self.queued_input(draft);
-                self.requeue(at, draft);
-            }
-            None if draft.is_empty() => {}
-            None => {
-                let mut draft = self.queued_input(draft);
-                let edited = self.queue.iter().find(|input| input.id == id);
-                draft.seen = edited.map_or(draft.seen, |edited| edited.seen);
-                self.wait(draft);
-            }
+    fn open_edit(&mut self, target: Target, row: Queued) {
+        self.edit = Edit::Open(Box::new(Editing {
+            target,
+            draft: std::mem::take(&mut self.editor),
+            reads: std::mem::take(&mut self.reads),
+            browsing: self.history_browse.take(),
+            choice: self.choice.clone(),
+            mode: self.mode.clone(),
+            explicit_choice: row.choice.is_some(),
+            explicit_mode: row.mode.is_some(),
+        }));
+        if let Some(choice) = row.choice {
+            self.choice = choice;
         }
-        let stopped = matches!(
-            self.paused,
-            Some(Paused::Stopped | Paused::Editing { stopped: true })
-        );
-        let Some(input) = self.queue.iter_mut().find(|input| input.id == id) else {
-            return;
-        };
-        input.state = RowState::Editing;
-        let submission = input.submission.clone();
-        self.paused = Some(Paused::Editing { stopped });
-        self.replace_draft(submission);
+        if let Some(mode) = row.mode {
+            self.mode = mode;
+        }
+        self.editor.set_submission(Submission {
+            text: row.text,
+            attachments: row.attachments,
+        });
     }
 
-    /// Discard an open edit: its row is queued again as it was.
     pub(super) fn discard_edit(&mut self) {
-        if let Some(at) = self.edited() {
-            self.discard_at(at);
-        }
-        self.end_edit();
+        self.end_edit(None);
     }
 
-    fn discard_at(&mut self, at: usize) {
-        if let Some(mut row) = self.queue.remove(at) {
-            (row.id, row.state) = (self.next_id(), RowState::Waiting);
-            self.wait(row);
+    fn end_edit(&mut self, replacement: Option<Submission>) {
+        let edit = match std::mem::replace(&mut self.edit, Edit::Idle) {
+            Edit::Open(edit) => edit,
+            state => {
+                self.edit = state;
+                return;
+            }
+        };
+        let choice = std::mem::replace(&mut self.choice, edit.choice);
+        let mode = std::mem::replace(&mut self.mode, edit.mode);
+        self.editor = edit.draft;
+        self.reads = edit.reads;
+        self.history_browse = edit.browsing;
+        match edit.target {
+            Target::Local(id) => {
+                if let Some(submission) = replacement
+                    && let Some(row) = self.queue.iter_mut().find(|row| row.id == id)
+                {
+                    row.submission = submission;
+                    row.choice = choice;
+                    row.mode = mode;
+                }
+            }
+            Target::Session(row) => {
+                let replacement = replacement.map(|submission| Queued {
+                    text: submission.text,
+                    attachments: submission.attachments,
+                    choice: edit.explicit_choice.then_some(choice),
+                    mode: edit.explicit_mode.then_some(mode),
+                });
+                self.edit = Edit::Pending;
+                self.ask(Ask::FinishEdit { row, replacement });
+            }
         }
     }
 
-    /// End an open edit, leaving the queue as a stop meanwhile left it.
-    fn end_edit(&mut self) {
-        if let Some(Paused::Editing { stopped }) = self.paused {
-            self.paused = stopped.then_some(Paused::Stopped);
+    pub(super) fn queue_edit(&mut self, row: RowId, result: Result<Queued, Refusal>) {
+        self.edit = Edit::Idle;
+        match result {
+            Ok(input) => self.open_edit(Target::Session(row), input),
+            Err(refusal) => self.toast(crate::tui::format::refusal(&refusal)),
         }
     }
 
-    /// The place of the row being edited.
-    fn edited(&self) -> Option<usize> {
-        (self.queue.iter()).position(|input| matches!(input.state, RowState::Editing))
+    pub(super) fn edit_finished(&mut self, row: RowId, failed: Option<(Refusal, Option<Queued>)>) {
+        self.edit = Edit::Idle;
+        if let Some((refusal, replacement)) = failed {
+            if let Some(message) = replacement {
+                if self.snapshot.phase.failure().is_some()
+                    || matches!(
+                        refusal,
+                        Refusal::Closed(_)
+                            | Refusal::Disconnected
+                            | Refusal::NoViewer
+                            | Refusal::JournalFailed(_)
+                            | Refusal::NoEdit
+                    )
+                {
+                    // The edit can no longer be saved on this viewer. Preserve
+                    // the replacement separately from the restored draft.
+                    let mut input = self.queued_input(Submission {
+                        text: message.text,
+                        attachments: message.attachments,
+                    });
+                    input.choice = message.choice.unwrap_or(input.choice);
+                    input.mode = message.mode.unwrap_or(input.mode);
+                    self.wait(input);
+                    self.queue_stopped = true;
+                } else {
+                    // A correctable refusal leaves the original held.
+                    self.open_edit(Target::Session(row), message);
+                }
+            }
+            self.toast(crate::tui::format::refusal(&refusal));
+        }
     }
-    pub(super) fn remember_selection(&mut self, model: &ModelRef, mode: &ModeName) {
+
+    pub(super) fn remember_selection(&mut self, choice: &ModelChoice, mode: &ModeName) {
         let mut saved = self.prefs.saved.borrow_mut();
-        if (saved.model.as_ref(), saved.mode.as_ref()) != (Some(model), Some(mode)) {
-            (saved.model, saved.mode) = (Some(model.clone()), Some(mode.clone()));
+        if (saved.choice.as_ref(), saved.mode.as_ref()) != (Some(choice), Some(mode)) {
+            (saved.choice, saved.mode) = (Some(choice.clone()), Some(mode.clone()));
             drop(saved);
             self.save_prefs("model and mode selection");
-        }
-    }
-
-    /// Pause delivery for `why`; an open edit holds it whatever else does,
-    /// remembering a stop for when the edit ends.
-    pub(super) fn pause(&mut self, why: Paused) {
-        match &mut self.paused {
-            Some(Paused::Editing { stopped }) => *stopped |= why == Paused::Stopped,
-            paused => *paused = Some(why),
         }
     }
 
     /// Send the rows waiting here, on the bottom bar's model and mode, as `/retry`
     /// does; whether any.
     pub(super) fn resume_stopped_queue(&mut self) -> bool {
-        if self
-            .paused
-            .take_if(|paused| *paused == Paused::Stopped)
-            .is_none()
-        {
+        if !self.queue_stopped || self.editing() {
             return false;
         }
-        let waiting = |input: &&mut QueuedInput| matches!(input.state, RowState::Waiting);
-        let (model, mode) = (self.model.clone(), self.mode.clone());
-        let mut resumed = false;
-        for input in self.queue.iter_mut().filter(waiting) {
-            (input.model, input.mode) = (model.clone(), mode.clone());
-            resumed = true;
+        self.queue_stopped = false;
+        let resumed = !self.queue.is_empty();
+        for input in &mut self.queue {
+            input.choice.clone_from(&self.choice);
+            input.mode.clone_from(&self.mode);
         }
         self.deliver_queue();
         resumed
@@ -253,195 +317,130 @@ impl App {
     /// Give the session the rows waiting here, as one batch, shown on their way until
     /// they are its rows.
     pub(super) fn deliver_queue(&mut self) {
-        // A batch is let go once answered: the answers pair with the batches in order.
-        let sending = std::mem::take(&mut self.sending).into_iter();
-        let kept = |sending: &Sending| sending.queued.is_none() || !self.shows(sending);
-        self.sending = sending.filter(kept).collect();
+        self.retire_sent();
         // A session its failed journal stopped takes nothing more.
         if self.snapshot.phase.failure().is_some() {
-            return self.queue.clear();
+            return;
         }
-        if self.creating() || self.stopping() || self.paused.is_some() {
+        if self.creating() || self.stopping() || self.queue_stopped || self.editing() {
             return;
         }
         if self.viewer().is_none() {
-            // Retain the head across creation, then register the entire queue.
+            // The head opens the session as its first message; the rest go once it exists.
             if let Some(input) = self.queue.pop_front() {
                 self.begin_session(PendingStart::Input(Box::new(input)));
             }
             return;
         }
-        let waiting = |input: &QueuedInput| matches!(input.state, RowState::Waiting);
-        let (waiting, kept) = std::mem::take(&mut self.queue)
-            .into_iter()
-            .partition(waiting);
-        self.queue = kept;
-        let rows = Vec::from(waiting);
+        // An edit always pauses delivery, so every row here is waiting.
+        let rows = Vec::from(std::mem::take(&mut self.queue));
+        let Some(last) = rows.last() else {
+            return;
+        };
+        // Remember the selection now: the answer can arrive after a newer choice.
+        self.remember_selection(&last.choice, &last.mode);
         // The batch is as new as its newest row.
-        let (mut prompts, mut seen) = (Vec::new(), Seen::Held);
+        let mut prompts = Vec::with_capacity(rows.len());
+        let mut seen = Seen::Held;
         for input in &rows {
             seen = match (seen, input.seen) {
                 (Seen::At(seen), Seen::At(row)) => Seen::At(seen.max(row)),
                 (Seen::Held, other) | (other, Seen::Held) => other,
             };
-            prompts.push(Queued {
-                text: input.submission.text.clone(),
-                attachments: input.submission.attachments.clone(),
-                model: Some(input.model.clone()),
-                mode: Some(input.mode.clone()),
-            });
+            prompts.push(input.prompt());
         }
-        // Remembered as it is sent, as a command remembers what it runs on: the
-        // session's answer can arrive after a newer choice.
-        if let Some(last) = rows.last() {
-            let (model, mode) = (last.model.clone(), last.mode.clone());
-            let after = self.root_rows().iter().map(|row| row.id).max();
-            self.sending.push_back(Sending {
-                rows,
-                seen,
-                after,
-                queued: None,
-            });
-            self.remember_selection(&model, &mode);
-            self.ask(Ask::Send { prompts, seen });
-        }
+        self.sending.push_back(Sending {
+            rows,
+            seen,
+            queued: None,
+        });
+        self.ask(Ask::Send(Enqueue { prompts, seen }));
     }
 
-    /// Whether the session shows `sending`'s rows, or has taken them already.
-    fn shows(&self, sending: &Sending) -> bool {
-        let mut rows = self.root_rows().iter().map(|row| row.id);
-        match &sending.queued {
-            Some(queued) => {
-                self.snapshot.revision >= queued.revision
-                    || rows.any(|row| queued.rows.contains(&row))
+    /// The line answers in order: acknowledged batches precede all unanswered ones.
+    fn next_answer(&self) -> usize {
+        self.sending.partition_point(|batch| batch.queued.is_some())
+    }
+
+    /// Answers and observations race. The line only sends the next batch after
+    /// the previous answer, so seeing a later batch covers every earlier one.
+    fn retire_sent(&mut self) {
+        while let Some(queued) = self.sending.front().and_then(|batch| batch.queued.as_ref()) {
+            let named = |row: &QueuedRow| queued.rows.contains(&row.id);
+            if self.snapshot.revision < queued.revision && !self.root_rows().iter().any(named) {
+                break;
             }
-            None => rows.any(|row| sending.after.is_none_or(|after| row > after)),
+            self.sending.pop_front();
         }
-    }
-
-    /// The batches on their way, until the session shows them.
-    fn in_flight(&self) -> impl Iterator<Item = &Sending> {
-        (self.sending.iter()).filter(|sending| !self.shows(sending))
     }
 
     pub(super) fn sending(&self) -> bool {
-        self.in_flight().next().is_some()
+        !self.sending.is_empty()
     }
 
-    /// The session took the oldest batch on its way, as `queued`: what it says is
-    /// recalled.
+    /// Recall a batch once the session takes it.
     pub(super) fn queue_sent(&mut self, queued: Enqueued) {
-        let answered = |sending: &&mut Sending| sending.queued.is_none();
-        let Some(sending) = self.sending.iter_mut().find(answered) else {
+        let Some(batch) = self.sending.get_mut(self.next_answer()) else {
             return;
         };
-        sending.queued = Some(queued);
-        let texts = sending.rows.iter().map(|row| row.submission.text.clone());
-        self.history.extend(texts.collect::<Vec<_>>());
+        batch.queued = Some(queued);
+        self.history
+            .extend(batch.rows.iter().map(|row| row.submission.text.clone()));
         self.history_browse = None;
-        self.return_refused();
+        self.retire_sent();
     }
 
-    /// `queued`, which the session gave back, as a row waiting here, behind what the
-    /// session holds.
-    fn given_back(&mut self, queued: Queued) -> QueuedInput {
-        let submission = Submission {
-            text: queued.text,
-            attachments: queued.attachments,
-        };
-        let mut row = self.queued_input(submission);
-        row.model = queued.model.unwrap_or(row.model);
-        row.mode = queued.mode.unwrap_or(row.mode);
-        row.seen = Seen::Held;
-        row
-    }
-
-    /// The session took none of the oldest batch on its way, whose rows wait here
-    /// again where they were queued. One refused once its viewer's connection ended, or
-    /// for the root's gone model, which the picker then asks for, is held for `/retry`;
-    /// one the session refused goes back to the composer, with why.
+    /// A refusal gives the whole batch back to the local queue, in order with
+    /// any other returns, never to the draft or an edit underway.
     pub(super) fn queue_refused(&mut self, refusal: &Refusal) {
-        let at = self
-            .sending
-            .iter()
-            .position(|sending| sending.queued.is_none());
-        let Some(Sending { rows, seen, .. }) = at.and_then(|at| self.sending.remove(at)) else {
+        let Some(Sending { rows, seen, .. }) = self.sending.remove(self.next_answer()) else {
             return;
         };
         let error = crate::tui::format::refusal(refusal);
         let lost = self.viewer().is_some_and(|viewer| !viewer.connected());
-        let waits = lost || matches!(refusal, Refusal::UnknownModel(_));
+        let unknown = matches!(
+            refusal,
+            Refusal::UnknownModel(_) | Refusal::UnknownDelegation(_)
+        );
         for mut row in rows {
             row.seen = seen;
-            match waits {
-                true => self.wait(row),
-                false => {
-                    let at = self.refused.partition_point(|refused| refused.id < row.id);
-                    self.refused.insert(at, row);
-                }
-            }
+            self.wait(row);
         }
-        if waits {
-            self.pause(Paused::Stopped);
+        self.queue_stopped = true;
+        if lost || unknown {
             self.notice(format!(
-                "Queued message was not submitted: {error}. Send it again with /retry."
+                "Queued message was not submitted: {error}. /retry sends all held messages with the current model and mode."
             ));
-            if matches!(refusal, Refusal::UnknownModel(_)) {
+            if unknown {
                 self.command(Command::Model);
             }
         } else {
             self.local_notice(format!("Message was not sent: {error}"));
         }
-        self.return_refused();
     }
 
-    /// Give the composer the rows the session refused, in their order and ahead of
-    /// any draft, once no batch is on its way unanswered: one refused later may
-    /// belong among them.
-    fn return_refused(&mut self) {
-        let unanswered = |sending: &Sending| sending.queued.is_none();
-        if self.sending.iter().any(unanswered) || self.refused.is_empty() {
-            return;
-        }
-        let refused = std::mem::take(&mut self.refused).into_iter();
-        let draft = self.editor.take();
-        let returned = refused.map(|row| row.submission).chain([draft]);
-        let mut submission = Submission::default();
-        for Submission { text, attachments } in returned {
-            if !(submission.text.is_empty() || text.is_empty()) {
-                submission.text.push_str("\n\n");
-            }
-            submission.text.push_str(&text);
-            submission.attachments.extend(attachments);
-        }
-        self.replace_draft(submission);
-    }
-
-    /// The session gave back a row asked back for `then`, or none: a boundary was
-    /// already taking it, or it was gone.
-    pub(super) fn queue_withdrawn(&mut self, row: Option<Queued>, then: Then) {
-        let Some(row) = row else {
-            return self.toast("This message is already being submitted");
-        };
-        if then == Then::Edit {
-            let row = self.given_back(row);
-            let id = row.id;
-            self.wait(row);
-            self.edit(id);
-        }
-    }
-
-    /// Send what follows on `model`. A session whose root's model the
+    /// Send what follows on `choice`. A session whose root's model the
     /// configuration no longer has activates on it first, then sends the queue
     /// that model stopped.
-    pub(super) fn choose_model(&mut self, model: ModelRef) {
-        let models = &self.catalog().models;
-        let root = (self.projection.agents.iter()).find(|agent| &agent.id == self.root_agent());
-        let gone = root.is_some_and(|root| !models.contains_key(&root.outline.model));
-        self.model.clone_from(&model);
-        if gone {
+    pub(super) fn choose_model(&mut self, choice: ModelChoice) {
+        let catalog = self.catalog();
+        let root = self.projection.outline(self.root_agent());
+        let gone = root.is_some_and(|root| {
+            catalog.model(&root.model).is_none() || !catalog.offers(&root.choice())
+        });
+        self.choice.clone_from(&choice);
+        if let Edit::Open(edit) = &mut self.edit {
+            edit.explicit_choice = true;
+            return;
+        }
+        self.choice_picked = true;
+        if gone || self.snapshot.requests.retrying(self.root_agent()) {
             let activating = self.tasks.clone();
-            self.ask(Ask::Activate { model, activating });
+            self.ask(Ask::Activate {
+                choice,
+                activating,
+                resume_queue: gone,
+            });
         }
     }
     /// The place behind every row queued so far.
@@ -453,9 +452,8 @@ impl App {
     pub(super) fn queued_input(&mut self, submission: Submission) -> QueuedInput {
         QueuedInput {
             id: self.next_id(),
-            state: RowState::Waiting,
             submission,
-            model: self.model.clone(),
+            choice: self.choice.clone(),
             mode: self.mode.clone(),
             seen: Seen::At(self.snapshot.revision),
         }
@@ -465,33 +463,29 @@ impl App {
     /// its order, what is on its way to it, then what waits here.
     pub(super) fn queue_items(&self) -> Vec<Item<QueuedInputId>> {
         let catalog = self.catalog();
-        let label = |model: &ModelRef| {
-            let served = catalog.models.get(model).map(|model| &model.served);
-            model_label(model, served)
-        };
+        let label = |choice: &ModelChoice| choice_label(&catalog, choice);
         let held = (self.root_rows().iter())
-            .filter(|row| !row.claimed)
+            .filter(|row| row.state != QueueState::Claimed)
             .map(|row| {
-                let model = row.model.as_ref().map(label).unwrap_or_default();
+                let model = match row.state {
+                    QueueState::Editing => "editing".into(),
+                    _ => row.choice.as_ref().map(label).unwrap_or_default(),
+                };
                 let id = QueuedInputId::Session(row.id);
                 Item::new(id, brief(&row.text, TITLE_CHARS), model)
             });
-        let sending = self.in_flight().flat_map(|sending| &sending.rows);
+        let sending = self.sending.iter().flat_map(|sending| &sending.rows);
         let sending = sending.map(|queued| {
             let text = brief(&queued.submission.text, TITLE_CHARS);
-            Item::new(
-                QueuedInputId::Sending(queued.id),
-                text,
-                "sending".to_owned(),
-            )
+            Item::new(QueuedInputId::Sending(queued.id), text, "sending")
         });
-        let unsent = self
-            .queue
-            .iter()
-            .filter(|queued| !matches!(queued.state, RowState::Editing));
-        let unsent = unsent.map(|queued| {
+        let unsent = self.waiting_inputs().map(|queued| {
             let text = brief(&queued.submission.text, TITLE_CHARS);
-            Item::new(QueuedInputId::Unsent(queued.id), text, label(&queued.model))
+            Item::new(
+                QueuedInputId::Unsent(queued.id),
+                text,
+                label(&queued.choice),
+            )
         });
         held.chain(sending).chain(unsent).collect()
     }
@@ -499,26 +493,33 @@ impl App {
     /// The follow-ups the root has to take: the session's rows no boundary is
     /// taking, and those on their way to it.
     pub(crate) fn follow_ups(&self) -> usize {
-        let held = self.root_rows().iter().filter(|row| !row.claimed).count();
+        let held = self
+            .root_rows()
+            .iter()
+            .filter(|row| row.state != QueueState::Claimed)
+            .count();
         held + self
-            .in_flight()
+            .sending
+            .iter()
             .map(|sending| sending.rows.len())
             .sum::<usize>()
     }
 
     /// The rows waiting here, but for one being edited.
+    fn waiting_inputs(&self) -> impl Iterator<Item = &QueuedInput> {
+        self.queue.iter().filter(
+            |row| !matches!(&self.edit, Edit::Open(edit) if edit.target == Target::Local(row.id)),
+        )
+    }
+
     pub(crate) fn waiting_here(&self) -> usize {
-        let waiting = |row: &&QueuedInput| matches!(row.state, RowState::Waiting);
-        self.queue.iter().filter(waiting).count()
+        self.waiting_inputs().count()
     }
 
     /// Take row `id` out of the queue: one the session has is asked back.
     pub(super) fn remove_queued(&mut self, id: QueuedInputId) {
         match id {
-            QueuedInputId::Session(row) => self.ask(Ask::Withdraw {
-                row,
-                then: Then::Remove,
-            }),
+            QueuedInputId::Session(row) => self.ask(Ask::Withdraw(row)),
             QueuedInputId::Sending(_) => return self.toast("This message is still being sent"),
             QueuedInputId::Unsent(id) => self.queue.retain(|input| input.id != id),
         }
@@ -528,17 +529,16 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::super::played::*;
     use super::super::tests::*;
     use super::*;
     use crate::tests::CONFIG;
     use crate::tui::app::Work;
     use crate::tui::app::menus::MenuKind;
     use crate::tui::editor::TextField;
+    use ratatui::layout::Rect;
     use skyhook_display::Attendance::Attended;
     use skyhook_display::session::Message;
     use skyhook_display::session::SessionEvent;
-    use std::assert_matches;
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
@@ -568,7 +568,7 @@ mod tests {
     fn batches(requests: &mut Requests) -> Vec<(Vec<Queued>, Seen)> {
         let mut batches = Vec::new();
         while let Ok(request) = requests.try_recv() {
-            if let Ask::Send { prompts, seen } = request {
+            if let Ask::Send(Enqueue { prompts, seen }) = request {
                 batches.push((prompts, seen));
             }
         }
@@ -580,6 +580,13 @@ mod tests {
         let mut batches = batches(requests);
         assert_eq!(batches.len(), 1);
         batches.remove(0).0
+    }
+
+    fn accepted(id: u64, revision: u64) -> Work {
+        Work::QueueSent(Enqueued {
+            rows: vec![RowId(id)],
+            revision,
+        })
     }
 
     /// Fold observed updates and apply work, as the host does, until `done` holds.
@@ -656,8 +663,7 @@ mod tests {
 
     /// Whether the composer edits the row that said `text`.
     fn editing(app: &App, text: &str) -> bool {
-        app.edited()
-            .is_some_and(|at| app.queue[at].submission.text == text)
+        app.editing() && app.editor.text() == text
     }
 
     /// Submitting follows the latest activity, even from a view pinned by a text click.
@@ -680,74 +686,69 @@ mod tests {
         assert!(app.view().top.is_none() && app.selection.is_none());
     }
 
-    /// Submissions are sent in order on the bottom bar's model, each batch saying
-    /// what the app had seen when it was written, and listed as being sent until the
-    /// session's rows show them; each is recalled once the session takes it.
+    /// Another viewer's row doesn't identify either send. Only the batch's own
+    /// answer and the observation of its rows or revision retire it.
     #[tokio::test]
     async fn busy_submissions_are_shown_sending_until_the_session_shows_them() {
+        use crossterm::event::{KeyCode, KeyModifiers as M};
+        use skyhook_display::session::{AgentActivity, ObservedActivity};
         let (_root, mut app, mut requests) = queue_fixture().await;
         let revision = app.snapshot.revision;
-        app.submit(Submission {
-            text: "first".into(),
-            attachments: vec![png_attachment("first.png").await],
-        });
-        app.snapshot.revision += 5;
+        let image = image_row().await;
+        app.submit(image.clone());
+        app.snapshot.revision += 1;
         app.submit("second".into());
-        let batches = batches(&mut requests);
-        let sent: Vec<_> = (batches.iter())
-            .map(|(batch, seen)| (texts(batch), *seen))
-            .collect();
-        let first = (vec!["first"], Seen::At(revision));
-        assert_eq!(sent, [first, (vec!["second"], Seen::At(revision + 5))]);
-        assert_eq!(
-            batches[0].0[0].attachments,
-            [png_attachment("first.png").await]
-        );
-        let model = batches[0].0[0].model.as_ref().map(ToString::to_string);
-        assert_eq!(model.as_deref(), Some("test/first"));
-        let listed = |app: &App| {
-            let items = app.queue_items().into_iter();
-            items
-                .map(|item| (matches!(item.value, QueuedInputId::Sending(_)), item.label))
-                .collect::<Vec<_>>()
-        };
-        let sending = |text: &str| (true, text.to_owned());
-        assert_eq!(listed(&app), [sending("first"), sending("second")]);
-        assert!(draw(&mut app).contains("2 prompt(s) queued · /queue"));
-        let shown = app.snapshot.revision + 1;
-        let sent = || {
-            Work::QueueSent(Enqueued {
-                rows: Vec::new(),
-                revision: shown,
-            })
-        };
-        app.work(sent());
-        assert_eq!(app.history, ["first"]);
-        app.work(sent());
-        assert_eq!(app.history, ["first", "second"]);
-        assert!(app.busy() && listed(&app).len() == 2);
-        app.snapshot.revision = shown;
-        assert!(listed(&app).is_empty());
-    }
+        let [(first, seen), (second, later)]: [_; 2] = batches(&mut requests).try_into().unwrap();
+        assert_eq!((seen, later), (Seen::At(revision), Seen::At(revision + 1)));
+        assert_eq!(texts(&first), ["image"]);
+        assert_eq!(first[0].attachments, image.attachments);
+        assert_eq!(first[0].choice, Some(app.choice.clone()));
+        assert_eq!(texts(&second), ["second"]);
 
-    /// With two rows on their way, the queue menu's cursor moves past them, to the row
-    /// waiting here.
-    #[tokio::test]
-    async fn the_queue_menu_cursor_passes_rows_on_their_way() {
-        use crossterm::event::{KeyCode, KeyModifiers as M};
-        let (_root, mut app, mut requests) = queue_fixture().await;
-        app.submit("first".into());
-        app.submit("second".into());
-        assert_eq!(batches(&mut requests).len(), 2);
-        app.pause(Paused::Stopped);
+        let root = app.root_agent().clone();
+        let row = |id, text: &str| QueuedRow {
+            id: RowId(id),
+            text: text.into(),
+            attachments: 0,
+            choice: None,
+            mode: None,
+            state: QueueState::Waiting,
+        };
+        let activity = ObservedActivity {
+            state: AgentActivity::Working,
+            since: 0,
+            queued: vec![row(1, "other")],
+            held: false,
+        };
+        app.snapshot.activity.insert(root.clone(), activity);
+        app.observed(false);
+        assert!(draw(&mut app).contains("3 prompt(s) queued · /queue"));
+
+        // The menu cursor can pass both sends to reach a row waiting here.
+        app.queue_stopped = true;
         app.submit("third".into());
-        assert_eq!(waiting(&app), ["third"]);
         app.command(Command::Queue);
-        key(&mut app, KeyCode::Down, M::NONE);
-        key(&mut app, KeyCode::Down, M::NONE);
+        for _ in 0..3 {
+            key(&mut app, KeyCode::Down, M::NONE);
+        }
         app.refresh_menu();
-        let selected = app.menu.as_ref().unwrap().selected();
-        assert_eq!(selected, 2, "two Downs from the first row reach `third`");
+        assert_eq!(app.menu.as_ref().unwrap().selected(), 3);
+
+        let shown = revision + 3;
+        app.work(accepted(2, shown));
+        assert_eq!(app.history, ["image"]);
+        app.work(accepted(3, shown + 1));
+        assert_eq!(app.history, ["image", "second"]);
+        assert_eq!(app.follow_ups(), 3);
+        app.snapshot.revision += 1;
+        let activity = app.snapshot.activity.get_mut(&root).unwrap();
+        activity.queued.push(row(2, "image"));
+        app.observed(false);
+        assert_eq!(app.follow_ups(), 3);
+        app.snapshot.revision = shown + 1;
+        app.observed(false);
+        assert_eq!(app.follow_ups(), 2);
+        assert_eq!(waiting(&app), ["third"]);
     }
 
     #[tokio::test]
@@ -757,16 +758,9 @@ mod tests {
         app.submit(image_row().await);
         app.submit("second".into());
         app.submit("third".into());
-        let refusal = "does not support image inputs";
-        bounded(async {
-            while shown(&app, refusal).await == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        assert_eq!(shown(&app, refusal).await, 1);
-        // The session holds every row for /retry, behind the one it refused.
-        driven(&mut app, &mut rx, |app| holds(app, 3)).await;
+        // The held rows and the answers can arrive in either order.
+        driven(&mut app, &mut rx, |app| holds(app, 3) && !app.sending()).await;
+        assert_eq!(shown(&app, "does not support image inputs").await, 1);
         assert!(app.queue.is_empty());
         let screen = draw(&mut app);
         assert!(
@@ -777,7 +771,9 @@ mod tests {
         use crossterm::event::{KeyCode, KeyModifiers as M};
         key(&mut app, KeyCode::Enter, M::NONE);
         let told = app.toast.as_ref().map(|(told, _)| told.as_str());
-        assert_eq!(told, Some("3 rows are held: /retry sends them"));
+        assert!(
+            told.is_some_and(|hint| hint.contains("/retry") && hint.contains("model and mode"))
+        );
         assert!(holds(&app, 3) && !app.busy());
         shut_down(&app).await;
     }
@@ -788,7 +784,7 @@ mod tests {
     async fn refused_batches_wait_in_the_order_they_were_submitted() {
         let (_root, mut app, mut requests) = queue_fixture().await;
         let refuse = |app: &mut App| {
-            let refusal = Refusal::UnknownModel(app.model.clone());
+            let refusal = Refusal::UnknownModel("test/first".parse().unwrap());
             app.work(Work::QueueRefused { refusal });
         };
         for text in ["first", "second", "third"] {
@@ -803,7 +799,7 @@ mod tests {
         // The third batch is still on its way when the rest is sent again.
         app.command(Command::Resume);
         assert_eq!(texts(&sent(&mut requests)), ["first", "second", "fourth"]);
-        app.pause(Paused::Stopped);
+        app.queue_stopped = true;
         app.submit("fifth".into());
         refuse(&mut app);
         assert_eq!(waiting(&app), ["third", "fifth"]);
@@ -814,85 +810,126 @@ mod tests {
         assert_eq!(texts(&sent(&mut requests)), all);
     }
 
-    /// What the session refuses goes back to the composer in the order it was
-    /// submitted, ahead of the draft, once every batch on its way is answered, taken
-    /// or not: until then it is held apart, where the queue neither lists nor sends
-    /// it, and what a batch held for `/retry` returns waits for it.
+    /// The refused rows and what was written since remain separate, including
+    /// the attachments and the choices each message carries. `/resume` resends those
+    /// choices; `/retry` replaces both on every row.
     #[tokio::test]
-    async fn batches_the_session_refuses_return_to_the_composer_in_order() {
+    async fn refused_batches_stay_separate_from_the_draft() {
         let (_root, mut app, mut requests) = queue_fixture().await;
-        app.submit(Submission {
-            text: "first".into(),
-            attachments: vec![png_attachment("first.png").await],
-        });
-        for text in ["second", "third"] {
-            app.submit(text.into());
-        }
+        let first = app.choice.clone();
+        let first_mode = app.mode.clone();
+        app.submit(image_row().await);
+        app.submit("second".into());
+        app.choice = "test/seeing"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
+        app.mode = "other".parse().unwrap();
+        app.submit("third".into());
         app.editor.set("draft".into());
         app.editor.attach(png_attachment("draft.png").await);
-        let unknown = Refusal::UnknownMode(app.mode.clone());
-        let refuse = |app: &mut App, refusal: &Refusal| {
-            let refusal = refusal.clone();
-            app.work(Work::QueueRefused { refusal });
-        };
-        let take = |app: &mut App| {
-            let (rows, revision) = (Vec::new(), app.snapshot.revision);
-            app.work(Work::QueueSent(Enqueued { rows, revision }));
-        };
-        refuse(&mut app, &unknown);
-        app.submit("fourth".into());
-        assert_eq!(texts(&batches(&mut requests)[3].0), ["fourth"]);
-        take(&mut app);
-        refuse(&mut app, &unknown);
-        let listed = Vec::from_iter(app.queue_items().into_iter().map(|item| item.value));
-        assert_matches!(listed[..], [QueuedInputId::Sending(_)]);
-        assert_eq!(app.editor.text(), "draft");
-        let gone = Refusal::UnknownModel(app.model.clone());
-        refuse(&mut app, &gone);
-        let returned = "first\n\nthird\n\ndraft";
-        assert_eq!(app.editor.text(), returned);
-        let first = png_attachment("first.png").await.into();
-        let attached = [first, png_attachment("draft.png").await.into()];
-        assert_eq!(app.editor.attachments(), attached);
-        assert_eq!(waiting(&app), ["fourth"]);
-        assert_eq!(app.paused, Some(Paused::Stopped));
+        assert_eq!(batches(&mut requests).len(), 3);
+        let refusal = Refusal::UnknownMode(app.mode.clone());
+        app.work(Work::QueueRefused { refusal });
+        let shown = app.snapshot.revision + 1;
+        app.work(accepted(1, shown));
+        let refusal = Refusal::UnknownModel("test/first".parse().unwrap());
+        app.work(Work::QueueRefused { refusal });
+        assert_eq!(app.history, ["second"]);
+        assert_eq!(waiting(&app), ["image", "third"]);
+        assert!(app.queue_stopped);
         app.command(Command::Resume);
-        app.submit("fifth".into());
-        refuse(&mut app, &unknown);
-        assert_eq!(app.editor.text(), returned);
-        take(&mut app);
-        assert_eq!(app.editor.text(), format!("fourth\n\n{returned}"));
-        assert!(app.queue.is_empty());
-        assert_eq!(app.history, ["second", "fifth"]);
+        let resumed = sent(&mut requests);
+        assert_eq!(texts(&resumed), ["image", "third"]);
+        assert_eq!(resumed[0].choice, Some(first));
+        assert_eq!(resumed[0].mode, Some(first_mode));
+        assert_eq!(resumed[0].attachments, image_row().await.attachments);
+        assert_eq!(resumed[1].choice, Some(app.choice.clone()));
+        assert_eq!(resumed[1].mode, Some(app.mode.clone()));
+
+        let refusal = Refusal::UnknownMode(app.mode.clone());
+        app.work(Work::QueueRefused { refusal });
+        app.choice = ModelChoice::Model("test/third".parse().unwrap());
+        app.mode = "review".parse().unwrap();
+        app.command(Command::Retry);
+        let retried = sent(&mut requests);
+        assert_eq!(texts(&retried), ["image", "third"]);
+        for (before, after) in resumed.iter().zip(&retried) {
+            assert_eq!(after.choice.as_ref(), Some(&app.choice));
+            assert_eq!(after.mode.as_ref(), Some(&app.mode));
+            assert_eq!(after.attachments, before.attachments);
+        }
+        assert_eq!(app.editor.text(), "draft");
+        assert_eq!(
+            app.editor.attachments(),
+            [png_attachment("draft.png").await.into()]
+        );
     }
 
-    /// A failed journal, which takes the rows waiting here, leaves the composer the
-    /// batches it refused.
     #[tokio::test]
-    async fn a_failed_journal_returns_what_it_refused_to_the_composer() {
+    async fn a_failed_journal_keeps_refused_and_unsent_rows_even_during_an_edit() {
         use skyhook_display::session::SessionPhase;
-        let (_root, mut app, _requests) = queue_fixture().await;
-        for text in ["first", "second"] {
-            app.submit(text.into());
-        }
+        let (_root, mut app, mut requests) = queue_fixture().await;
+        app.submit("first".into());
+        app.submit("second".into());
+        assert_eq!(batches(&mut requests).len(), 2);
+        app.queue_stopped = true;
+        app.submit(image_row().await);
+        app.editor.set("draft".into());
+        app.edit_queued(row(&app, "image"));
         let failure = skyhook_display::session::JournalFailure::from(REJECTED.to_owned());
         app.snapshot.phase = SessionPhase::Failed(failure.clone());
-        for returned in ["", "first\n\nsecond"] {
+        for _ in 0..2 {
             let refusal = Refusal::JournalFailed(failure.clone());
             app.work(Work::QueueRefused { refusal });
             app.deliver_queue();
-            assert_eq!(app.editor.text(), returned);
+            assert!(editing(&app, "image"));
         }
-        assert!(app.queue.is_empty());
+        app.discard_edit();
+        app.command(Command::Resume);
+        app.submit("later".into());
+        assert_eq!(waiting(&app), ["first", "second", "image", "later"]);
+        assert_eq!(app.queue[2].submission, image_row().await);
+        assert_eq!(app.editor.text(), "draft");
+        assert!(batches(&mut requests).is_empty());
+        assert!(app.history.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_journal_failure_during_a_shared_edit_keeps_both_messages() {
+        let (_root, mut app, _model, session) = played_fixture().await;
+        let mut work = capture_work(&mut app);
+        app.submit(image_row().await);
+        driven(&mut app, &mut work, |app| holds(app, 1) && !app.sending()).await;
+        app.editor.set("draft".into());
+        app.editor.attach(png_attachment("draft.png").await);
+        app.edit_queued(row(&app, "image"));
+        driven(&mut app, &mut work, |app| editing(app, "image")).await;
+        fail_journal(&app, &session).await;
+        observe_to_end(&mut app, &mut work).await;
+        let mut replacement = app.editor.take();
+        assert!(!app.settled());
+        replacement.text = "replacement".into();
+        app.submit(replacement.clone());
+        assert_eq!(app.editor.text(), "draft");
+        let draft = app.editor.take();
+        assert_eq!(draft.attachments, [png_attachment("draft.png").await]);
+        assert!(!app.settled());
+        while matches!(app.edit, Edit::Pending) {
+            app.work(recv(&mut work).await);
+        }
+        assert!(matches!(app.edit, Edit::Idle));
+        assert!(app.queue_stopped);
+        assert_eq!(app.queue[0].submission, replacement);
+        assert!(!app.settled());
     }
 
     /// Editing a row holds the queue: `/retry` leaves it paused and nothing is
-    /// sent. Submitted, the edit is queued behind every other row, as the session
-    /// takes it, and what stopped the queue holds it still.
+    /// sent. Saving preserves its place and what stopped the queue holds it still.
     #[tokio::test]
-    async fn an_edit_holds_the_queue_and_is_queued_behind_once_submitted() {
+    async fn an_edit_holds_its_place_in_the_local_queue() {
         let (_root, mut app, mut requests) = queue_fixture().await;
-        app.pause(Paused::Stopped);
+        app.queue_stopped = true;
         for text in ["before", "edited", "behind", "last"] {
             app.submit(text.into());
         }
@@ -904,64 +941,106 @@ mod tests {
         app.edit_queued(row(&app, "edited"));
         app.command(Command::Retry);
         app.tick();
-        assert_matches!(app.paused, Some(Paused::Editing { .. }));
         assert!(editing(&app, "edited"));
         for removed in ["behind", "before"] {
             app.remove_queued(row(&app, removed));
         }
         resubmit(&mut app, "edited again");
-        assert_eq!(waiting(&app), ["last", "edited again"]);
+        assert_eq!(waiting(&app), ["edited again", "last"]);
         app.edit_queued(row(&app, "edited again"));
         app.remove_queued(row(&app, "last"));
         resubmit(&mut app, "final");
         assert_eq!(waiting(&app), ["final"]);
-        assert_eq!(app.paused, Some(Paused::Stopped));
+        assert!(app.queue_stopped);
         assert!(batches(&mut requests).is_empty());
         app.command(Command::Resume);
         let resumed = sent(&mut requests);
         assert_eq!((resumed.len(), resumed[0].text.as_str()), (1, "final"));
-        assert_eq!(app.paused, None);
+        assert!(!app.queue_stopped);
     }
 
-    /// A row the session has is edited once the session gives it back; one a
-    /// boundary is taking stays the session's, and the draft stays in the composer.
     #[tokio::test]
-    async fn editing_a_row_of_the_session_asks_it_back_unless_it_is_being_submitted() {
+    async fn a_claimed_row_leaves_the_draft_alone_and_a_refused_edit_is_recoverable() {
         let (_root, mut app, mut requests) = queue_fixture().await;
-        let asked = |requests: &mut Requests| match requests.try_recv() {
-            Ok(Ask::Withdraw { row, then }) => (row, then),
-            _ => panic!("the row is asked back"),
+        let row = RowId(1);
+        let ask = |app: &mut App, requests: &mut Requests| {
+            app.edit_queued(QueuedInputId::Session(row));
+            assert!(matches!(requests.try_recv(), Ok(Ask::Edit(id)) if id == row));
         };
         app.editor.set("draft".into());
-        app.edit_queued(QueuedInputId::Session(RowId(1)));
-        assert_eq!(asked(&mut requests), (RowId(1), Then::Edit));
-        app.work(Work::QueueWithdrawn {
-            row: None,
-            then: Then::Edit,
+        let choice = app.choice.clone();
+        let mode = app.mode.clone();
+        ask(&mut app, &mut requests);
+        app.work(Work::QueueEdit {
+            row,
+            result: Err(Refusal::RowTaken),
         });
         assert_eq!(app.editor.text(), "draft");
-        let toast = app.toast.take().map(|(toast, _)| toast);
-        assert_eq!(
-            toast.as_deref(),
-            Some("This message is already being submitted")
-        );
+        assert!(app.toast.is_some());
+        ask(&mut app, &mut requests);
+        // `/resume` discards an open edit, not one still waiting for the session.
+        // A second edit must not get ahead of the save below.
+        app.command(Command::Resume);
         app.edit_queued(QueuedInputId::Session(RowId(2)));
-        let (row, then) = asked(&mut requests);
-        let given = Queued {
+        let message = Queued {
             text: "editable".into(),
-            attachments: Vec::new(),
-            model: None,
-            mode: None,
+            attachments: image_row().await.attachments,
+            choice: Some(
+                "test/seeing"
+                    .parse::<skyhook_display::provider::model::ModelRef>()
+                    .unwrap()
+                    .into(),
+            ),
+            mode: Some("other".parse().unwrap()),
         };
-        assert_eq!(row, RowId(2));
-        app.work(Work::QueueWithdrawn {
-            row: Some(given),
-            then,
+        app.work(Work::QueueEdit {
+            row,
+            result: Ok(message.clone()),
         });
-        assert!(editing(&app, "editable"));
-        assert_eq!(app.editor.text(), "editable");
-        // The draft the edit took the composer from waits behind it.
-        assert_eq!(app.queue[1].submission.text, "draft");
+        assert_eq!(app.choice, message.choice.clone().unwrap());
+        assert_eq!(app.mode, message.mode.clone().unwrap());
+        // Continue can restart an interrupted root without the row being edited.
+        use skyhook_display::session::{AgentActivity, ObservedActivity, TurnFailure};
+        app.snapshot.activity.insert(
+            app.root_agent().clone(),
+            ObservedActivity {
+                state: AgentActivity::Stopped(TurnFailure::Interrupted),
+                since: 0,
+                queued: Vec::new(),
+                held: false,
+            },
+        );
+        app.command(Command::Retry);
+        let Ok(Ask::Continue { request, .. }) = requests.try_recv() else {
+            panic!("continue")
+        };
+        assert_eq!((&request.choice, &request.mode), (&choice, &mode));
+        let mut submitted = app.editor.take();
+        submitted.text = "edited".into();
+        app.submit(submitted);
+        let Ok(Ask::FinishEdit {
+            row: id,
+            replacement: Some(saved),
+        }) = requests.try_recv()
+        else {
+            panic!("save")
+        };
+        assert_eq!(id, row);
+        assert_eq!(saved.attachments, message.attachments);
+        assert_eq!(saved.choice, message.choice);
+        assert_eq!(saved.mode, message.mode);
+        assert_eq!(app.editor.text(), "draft");
+        assert_eq!((&app.choice, &app.mode), (&choice, &mode));
+        app.editor.set("more draft".into());
+        let refusal = Refusal::UnknownMode(app.mode.clone());
+        app.work(Work::EditFinished {
+            row,
+            failed: Some((refusal, Some(saved))),
+        });
+        assert!(editing(&app, "edited"));
+        app.discard_edit();
+        assert_eq!(app.editor.text(), "more draft");
+        assert!(app.queue.is_empty());
     }
 
     const REJECTED: &str = "fixture credentials rejected";
@@ -1008,7 +1087,10 @@ mod tests {
         let (_root, mut app, mut model, session) = played_fixture().await;
         let mut rx = capture_work(&mut app);
         let root = app.root_agent().clone();
-        app.model = "test/seeing".parse().unwrap();
+        app.choice = "test/seeing"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
         app.submit(Submission {
             text: "first".into(),
             attachments: vec![png_attachment("first.png").await],
@@ -1031,14 +1113,17 @@ mod tests {
         // Released by the answer, the app works on until it has seen the turn run.
         assert!(!app.owns_root() && app.snapshot.revision < app.activity_revision);
         model.turn().await.fail(rejected());
-        observe_until(&mut app, |app| {
-            count(&app.journal, agent_failed) == 2 && stopped(&app.snapshot, &root)
+        observe_seen_until(&mut app, |app, seen| {
+            count(seen, agent_failed) == 2 && stopped(&app.snapshot, &root)
         })
         .await;
         assert_eq!(shown(&app, REJECTED).await, 2);
 
         // Swapping to a model without image support refuses the continue.
-        app.model = "test/first".parse().unwrap();
+        app.choice = "test/first"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
         app.command(Command::Retry);
         let work = continued(&mut app, &mut rx).await;
         let Work::Continued {
@@ -1079,9 +1164,33 @@ mod tests {
             )
         };
         // Only the second is committed after the reopening.
-        observe_until(&mut app, |app| count(&app.journal, user) == 1).await;
+        observe_seen_until(&mut app, |_, seen| count(seen, user) == 1).await;
         assert!(app.queue.is_empty());
         assert_eq!(shown(&app, REJECTED).await, 1);
+        shut_down(&app).await;
+    }
+
+    #[tokio::test]
+    async fn choosing_a_model_during_backoff_retries_without_a_message() {
+        let (_root, mut app, mut model, _session) = played_fixture().await;
+        let asked = ask(app.viewer().unwrap(), "initial");
+        let unavailable = skyhook_display::provider::ProviderErrorKind::Unavailable.error("down");
+        let hour = Some(std::time::Duration::from_secs(3600));
+        model.turn().await.fail(unavailable.with_retry_after(hour));
+        observe_until(&mut app, |app| {
+            app.snapshot.requests.retrying(app.root_agent())
+        })
+        .await;
+        let seeing = "test/seeing"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap();
+        app.choose_model(seeing.clone().into());
+        model.turn().await.answer("done");
+        assert_eq!(bounded(asked).await.unwrap().unwrap(), "done");
+        observe_record(&mut app, answered).await;
+        let requests = &app.snapshot.requests;
+        let latest = requests.latest(app.root_agent()).unwrap();
+        assert_eq!(requests.get(latest).unwrap().profile.name, seeing);
         shut_down(&app).await;
     }
 
@@ -1093,44 +1202,29 @@ mod tests {
         let (_root, mut app, mut model, session) = played_fixture().await;
         let mut rx = capture_work(&mut app);
         let root = app.root_agent().clone();
-        app.model = "test/seeing".parse().unwrap();
+        app.choice = "test/seeing"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
         app.submit("warmup".into());
         model.turn().await.answer("ok");
-        observe_until(&mut app, |app| count(&app.journal, answered) == 1).await;
-        // The warmup's batch answered, the next answer on the work channel is the image's.
-        let sent = |app: &App| app.sending.iter().all(|sending| sending.queued.is_some());
-        driven(&mut app, &mut rx, sent).await;
+        observe_seen_until(&mut app, |_, seen| count(seen, answered) == 1).await;
+        driven(&mut app, &mut rx, |app| !app.sending()).await;
         app.projection.reconcile(&app.snapshot);
-        let active = app
-            .projection
-            .agents
-            .iter()
-            .find(|agent| agent.id == root)
-            .unwrap();
-        assert_eq!(active.outline.model.to_string(), "test/seeing");
-        app.model = "test/first".parse().unwrap();
+        let active = app.projection.outline(&root).unwrap();
+        assert_eq!(active.model.to_string(), "test/seeing");
+        app.choice = "test/first"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
         app.submit(image_row().await);
-        // The session holds the row with the turn that refused it, and its answer to
-        // the send arrives only after the retry.
-        let mut late = None;
-        bounded(async {
-            while !holds(&app, 1) || late.is_none() {
-                tokio::select! {
-                    update = app.recv_observation() => {
-                        let records = app.observe(update.expect("observation open"));
-                        app.observed(records);
-                    }
-                    applied = rx.recv() => match applied.expect("work channel open") {
-                        work @ Work::QueueSent(_) => late = Some(work),
-                        work => app.work(work),
-                    },
-                }
-            }
-        })
-        .await;
-        app.model = "test/seeing".parse().unwrap();
+        // Fold the stop, leaving the send's answer on the work channel until after /retry.
+        observe_until(&mut app, |app| holds(app, 1)).await;
+        app.choice = "test/seeing"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
         app.command(Command::Retry);
-        app.work(late.unwrap());
         model.turn().await.answer("seen");
         let work = continued(&mut app, &mut rx).await;
         assert!(matches!(
@@ -1143,22 +1237,24 @@ mod tests {
         app.work(work);
         assert_eq!(app.history, ["warmup", "image"]);
         // What the retry ran on is remembered, not what the row captured.
-        let seeing: ModelRef = "test/seeing".parse().unwrap();
-        assert_eq!(app.prefs.saved.borrow().model, Some(seeing.clone()));
+        let seeing: ModelChoice = "test/seeing"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
+        assert_eq!(app.prefs.saved.borrow().choice, Some(seeing.clone()));
         let saved = prefs_saved(&app).await;
         let remembered = app.prefs.saved.borrow().clone();
         assert_eq!(
-            (saved.model, saved.mode),
-            (remembered.model, remembered.mode)
+            (saved.choice, saved.mode),
+            (remembered.choice, remembered.mode)
         );
         session.shutdown().await.unwrap();
     }
 
-    /// Only the row edited or deleted is taken back from those the session holds:
-    /// an edit discarded, or left for another edit and then submitted, and a draft an
-    /// edit queues, are queued behind what the session still holds.
+    /// Cancel and save on a held queue leave the unsent draft untouched, and
+    /// the root receives only the submitted rows, in their original order.
     #[tokio::test]
-    async fn an_edited_held_row_is_queued_behind_what_the_session_holds() {
+    async fn held_edits_preserve_order_without_sending_the_draft() {
         let (_root, mut app, mut model, session) = played_fixture().await;
         let mut rx = capture_work(&mut app);
         // The session refuses the image, and holds it with every row behind it.
@@ -1170,33 +1266,50 @@ mod tests {
         let sent = |rows| move |app: &App| app.queue.is_empty() && holds(app, rows);
         app.remove_queued(row(&app, "fifth"));
         driven(&mut app, &mut rx, sent(4)).await;
+        app.editor.set("draft".into());
+        app.editor.attach(png_attachment("draft.png").await);
         app.edit_queued(row(&app, "image"));
         driven(&mut app, &mut rx, |app| editing(app, "image")).await;
+        assert_eq!(
+            app.editor.attachments(),
+            [png_attachment("image.png").await.into()]
+        );
         app.discard_edit();
-        app.editor.take();
-        app.tick();
-        driven(&mut app, &mut rx, sent(4)).await;
-        app.editor.set("draft".into());
+        driven(&mut app, &mut rx, |app| {
+            matches!(app.edit, Edit::Idle) && holds(app, 4)
+        })
+        .await;
+        assert_eq!(app.editor.text(), "draft");
         app.edit_queued(row(&app, "second"));
         driven(&mut app, &mut rx, |app| editing(app, "second")).await;
-        app.edit_queued(row(&app, "fourth"));
-        driven(&mut app, &mut rx, |app| editing(app, "fourth")).await;
-        app.submit("fourth edited".into());
-        driven(&mut app, &mut rx, sent(5)).await;
-        app.flushed().await;
-        app.model = "test/seeing".parse().unwrap();
+        app.submit("second edited".into());
+        driven(&mut app, &mut rx, |app| {
+            matches!(app.edit, Edit::Idle)
+                && holds(app, 4)
+                && app.root_rows()[1].text == "second edited"
+        })
+        .await;
+        assert_eq!(app.editor.text(), "draft");
+        assert_eq!(
+            app.editor.attachments(),
+            [png_attachment("draft.png").await.into()]
+        );
+        app.choice = "test/seeing"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
         app.command(Command::Retry);
         model.turn().await.answer("seen");
         driven(&mut app, &mut rx, |app| app.queue.is_empty() && !app.busy()).await;
         assert_eq!(
             committed_texts(app.viewer().unwrap()).await,
-            ["third", "image", "draft", "second", "fourth edited"]
+            ["image", "second edited", "third", "fourth"]
         );
         session.shutdown().await.unwrap();
     }
 
     /// A message the session refuses before any turn takes it, as a reopened session
-    /// whose root cannot activate does, goes back to the composer with why, unsaved,
+    /// whose root cannot activate does, waits locally with why, unsaved,
     /// and is not recalled as sent.
     #[tokio::test]
     async fn a_row_refused_before_a_turn_is_reported() {
@@ -1204,7 +1317,7 @@ mod tests {
         let root = session.root_agent().clone();
         app.submit("first".into());
         model.turn().await.answer("ok");
-        observe_until(&mut app, |app| count(&app.journal, answered) == 1).await;
+        observe_seen_until(&mut app, |_, seen| count(seen, answered) == 1).await;
         shut_down(&app).await;
         model.refuse(&root);
         let viewer = app.resume(session.id()).await;
@@ -1213,18 +1326,13 @@ mod tests {
         let recalled = app.history.clone();
         app.submit("second".into());
         bounded(async {
-            loop {
-                let work = recv(&mut rx).await;
-                let done = matches!(work, Work::QueueRefused { .. });
-                app.work(work);
-                if done {
-                    break;
-                }
+            while app.sending() {
+                app.work(recv(&mut rx).await);
             }
         })
         .await;
-        assert_eq!(app.editor.text(), "second");
-        assert!(app.queue.is_empty() && app.history == recalled);
+        assert_eq!(waiting(&app), ["second"]);
+        assert_eq!(app.history, recalled);
         let notices = unsaved(&app, app.root_agent());
         assert!(
             notices
@@ -1253,7 +1361,7 @@ mod tests {
 
     fn model_changes(records: &[Arc<skyhook_display::session::EventRecord>]) -> Vec<String> {
         let changed = records.iter().filter_map(|record| match &record.event {
-            SessionEvent::ModelChanged { profile } => Some(profile.name.to_string()),
+            SessionEvent::ModelChanged { profile, .. } => Some(profile.name.to_string()),
             _ => None,
         });
         changed.collect()
@@ -1267,9 +1375,9 @@ mod tests {
         let (_root, mut app, mut work) = gone_fixture().await;
         app.submit("held".into());
         // The session refuses the batch a row sends on the model it no longer has.
-        driven(&mut app, &mut work, |app| app.paused.is_some()).await;
+        driven(&mut app, &mut work, |app| app.queue_stopped).await;
         let notices = notices(&app, &mut work).await;
-        assert!(matches!(app.queue[0].state, RowState::Waiting));
+        assert_eq!(app.waiting_here(), 1);
         let pointed = "model `test/first` is not configured; choose another with /model";
         assert!(
             notices.iter().any(|notice| notice.contains(pointed)),
@@ -1285,7 +1393,7 @@ mod tests {
         app.menu.as_mut().unwrap().select(second.unwrap());
         app.choose();
         driven(&mut app, &mut work, |app| app.queue.is_empty()).await;
-        assert!(app.paused.is_none());
+        assert!(!app.queue_stopped);
         let changed = model_changes(&journal(app.viewer().unwrap()).await);
         assert_eq!(changed, ["test/second"]);
         shut_down(&app).await;
@@ -1297,7 +1405,12 @@ mod tests {
     async fn a_picked_model_activating_keeps_the_session_open() {
         let (_root, mut app, mut rx) = gone_fixture().await;
         assert!(app.settled());
-        app.choose_model("test/second".parse().unwrap());
+        app.choose_model(
+            "test/second"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
+        );
         assert!(!app.settled(), "an activation in flight keeps the session");
         let activated = bounded(async {
             loop {
@@ -1345,7 +1458,7 @@ mod tests {
         app.submit("second".into());
         app.interrupt();
         release.send(()).unwrap();
-        let held = |app: &App| stopped(&app.snapshot, &root) && holds(app, 1);
+        let held = |app: &App| stopped(&app.snapshot, &root) && holds(app, 1) && !app.sending();
         driven(&mut app, &mut rx, held).await;
         assert!(bounded(first).await.unwrap().is_err());
         assert!(draw(&mut app).contains("1 prompt(s) queued · held"));

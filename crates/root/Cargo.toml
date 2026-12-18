@@ -8,17 +8,30 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-http.workspace = true
-reqwest.workspace = true
 serde.workspace = true
-serde_bytes.workspace = true
-sha2.workspace = true
 skyhook-base.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+filetime.workspace = true
+gix-config.workspace = true
+gix-hash.workspace = true
+gix-index.workspace = true
+gix-object.workspace = true
+gix-odb.workspace = true
+gix-path.workspace = true
+gix-ref.workspace = true
+gix-utils.workspace = true
+gix-validate.workspace = true
+http.workspace = true
+ignore.workspace = true
+imara-diff.workspace = true
+reqwest.workspace = true
+serde_bytes.workspace = true
 skyhook-config.workspace = true
 skyhook-worker.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["net"] }

@@ -1,17 +1,26 @@
 //! The execution facts a call carries beside its handler arguments: whether it
 //! runs in the background, the name its job shows, and the target it selects.
 
+use serde::{Deserialize, de::value::MapDeserializer};
 use serde_json::Value;
 
 use super::{Arguments, RegisteredTool, ToolPlacement, ToolSpec};
+use skyhook_base::failure::{Operation, Subject};
 use skyhook_config::target::TargetRef;
 use skyhook_display::job::JobName;
 use skyhook_tools::error::AdmissionError;
-use skyhook_worker::diagnostic::{Operation, Subject};
 
 pub const BACKGROUND: &str = "bg";
 pub(super) const NAME: &str = "name";
 pub const TARGET: &str = "target";
+
+pub(super) fn background_schema() -> Value {
+    serde_json::json!({
+        "type": "boolean",
+        "default": false,
+        "description": "Run in background"
+    })
+}
 
 pub(super) fn name_schema() -> Value {
     serde_json::json!({
@@ -30,10 +39,12 @@ pub struct JobLaunch {
 pub struct ExecutionEnvelope {
     pub launch: JobLaunch,
     pub target: Option<TargetRef>,
+    /// Removed for the handler, restored in order for approval and the journal.
+    pub(crate) fields: Vec<(usize, String, Value)>,
 }
 
 /// The envelope's parts a call names, as its schema admitted them.
-#[derive(Default, serde::Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 struct Envelope {
     bg: bool,
@@ -49,22 +60,27 @@ pub fn split_envelope(
     tool: &RegisteredTool,
     arguments: &mut Arguments,
 ) -> Result<ExecutionEnvelope, AdmissionError> {
-    let mut envelope = Arguments::new();
+    let mut fields = Vec::new();
     let mut take = |key: &str| {
-        if let Some(value) = arguments.remove(key) {
-            envelope.insert(key.to_owned(), value);
+        if let Some(index) = arguments.keys().position(|name| name == key) {
+            let (name, value) = arguments
+                .shift_remove_entry(key)
+                .expect("key located above");
+            fields.push((index, name, value));
         }
     };
     take(BACKGROUND);
-    if tool.execution.supports_name {
+    if tool.options.supports_name {
         take(NAME);
     }
     // Any other tool's `target`, if it declares one, is its own argument.
-    if tool.placement() == ToolPlacement::TargetedWorkspace {
+    if matches!(tool.placement(), ToolPlacement::Workspace(_)) {
         take(TARGET);
     }
-    let Envelope { bg, name, target } = serde_json::from_value(Value::Object(envelope))
-        .map_err(AdmissionError::invalid_arguments)?;
+    let entries = fields.iter().map(|(_, key, value)| (key.as_str(), value));
+    let Envelope { bg, name, target } =
+        Envelope::deserialize(MapDeserializer::<_, serde_json::Error>::new(entries))
+            .map_err(AdmissionError::invalid_arguments)?;
     if bg && !spec.supports_background {
         return Err(AdmissionError::invalid_arguments(
             "background execution is unsupported",
@@ -81,5 +97,9 @@ pub fn split_envelope(
         background: bg,
         name,
     };
-    Ok(ExecutionEnvelope { launch, target })
+    Ok(ExecutionEnvelope {
+        launch,
+        target,
+        fields,
+    })
 }

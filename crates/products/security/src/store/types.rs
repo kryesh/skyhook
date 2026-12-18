@@ -310,8 +310,7 @@ pub(crate) enum EventKind {
 
 /// A candidate's standing, derived from its results and what they rest on. A noted
 /// candidate is validated, and another of its root group stands demonstrated at its severity or
-/// above. A conditional candidate is demonstrated, unproven only on deployment premises left
-/// open
+/// above. A conditional candidate is unproven only on deployment premises left open
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema, NamedEnum,
 )]
@@ -329,9 +328,11 @@ pub(crate) enum Status {
     Merged,
 }
 
-/// How far an assessed candidate is established, lowest first: conjectured while a premise
-/// of its chain is undecided or contradicts it, confirmed by a standing positive verdict and
-/// demonstrated by a confirmed test of an uncontradicted chain.
+/// How far an assessed candidate is established, lowest first: conjectured while a premise of
+/// its chain is undecided or contradicts it, established while none is or does, confirmed while
+/// its validated verdict stands or it stands conditional (though the premises it is conditional
+/// on are undecided), and demonstrated once a confirmed test of its uncontradicted chain settles
+/// it.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema, NamedEnum,
 )]

@@ -2,29 +2,12 @@
 use crate::session::{CompletedRequest, Projected, Projection};
 use serde::Deserialize;
 use serde_json::Value;
+use skyhook_base::job::JobId;
 use skyhook_display::{
     job::JobView,
     session::{Message, MessageSeq, RecordSeq},
 };
-use skyhook_worker::job::JobId;
 use std::collections::{BTreeMap, BTreeSet};
-
-/// An original message the checkpoint retains, and its payload, borrowed from the
-/// history it was selected from.
-pub(super) struct RetainedSource<'a> {
-    sequence: MessageSeq,
-    message: &'a Message,
-}
-
-impl RetainedSource<'_> {
-    pub(super) fn message(&self) -> &Message {
-        self.message
-    }
-
-    pub(super) fn into_sequence(self) -> MessageSeq {
-        self.sequence
-    }
-}
 
 /// The verbatim tail's share of the context, so a small window still shrinks.
 const RETAINED_SHARE: u64 = 16;
@@ -58,7 +41,7 @@ pub(super) fn retained_sources<'a>(
     requests: &[CompletedRequest],
     exchanges: &'a [(MessageSeq, Message)],
     retain: Retain,
-) -> Vec<RetainedSource<'a>> {
+) -> BTreeMap<MessageSeq, &'a Message> {
     // Retention keeps conversation: a committed state is stale once the next request
     // sends its own, and must not stand for the latest exchange.
     let visible: Vec<_> = (projected.commits().iter())
@@ -83,9 +66,7 @@ pub(super) fn retained_sources<'a>(
             .iter()
             .map(|(sequence, message)| (*sequence, message)),
     );
-    (sources.into_iter())
-        .map(|(sequence, message)| RetainedSource { sequence, message })
-        .collect()
+    sources
 }
 
 /// Where the retained messages begin among `visible` within `budget`: after the last
@@ -236,10 +217,8 @@ mod tests {
         }
     }
 
-    fn sequences(retained: Vec<RetainedSource<'_>>) -> Vec<u64> {
-        (retained.into_iter())
-            .map(|source| source.into_sequence().get())
-            .collect()
+    fn sequences(retained: BTreeMap<MessageSeq, &Message>) -> Vec<u64> {
+        retained.into_keys().map(MessageSeq::get).collect()
     }
 
     fn call(id: &str, index: u32) -> AssistantItem {
@@ -299,8 +278,8 @@ mod tests {
             ];
             let retained = retained_sources(&projected, &[], &exchanges, Retain::Within(8_000));
             // Original message identity is retained, not a visible-only reconstruction.
-            assert_eq!(retained[0].message(), &exchange);
-            assert_eq!(retained[1].message(), &results);
+            assert_eq!(retained[&exchanges[0].0], &exchange);
+            assert_eq!(retained[&exchanges[1].0], &results);
             assert_eq!(sequences(retained), [1, 2, 3]);
         }
     }
@@ -380,6 +359,7 @@ mod tests {
             attempt,
             message: message.message(),
             outcome: CompletedOutcome::Answer,
+            reasoning: Vec::new(),
         };
         let context = crate::tests::model_context(ModelPurpose::Agent, tests::profile());
         let start = append(commit(user("start".into()))).await;
@@ -421,8 +401,9 @@ mod tests {
         let requests = retention.await.unwrap().unwrap().requests;
         let retained = |projected: &Projection, retain| {
             let retained = retained_sources(projected, &requests, &[], retain);
-            (retained.into_iter())
-                .map(|source| RecordSeq::from(source.into_sequence()))
+            retained
+                .into_keys()
+                .map(RecordSeq::from)
                 .collect::<Vec<_>>()
         };
         // The answering attempt grew the prompt by 4,000; the failed one by 8,000.

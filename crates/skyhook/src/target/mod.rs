@@ -7,15 +7,17 @@ pub mod files;
 mod registry;
 mod router;
 
-pub use config::{Routes, TargetEntry, TargetsConfig};
+pub use config::{Reader, Routes, TargetEntry, TargetsConfig};
 pub use definition::{Linked, Route, RouteArguments, RouteHop, SshJump, Start};
-pub use error::TargetError;
+pub use error::{TargetError, Unavailable};
 pub use skyhook_config::target::{Source, TargetDefinition};
 
 pub(crate) use config::{ConfiguredPasswords, ConfiguredTargets, PasswordUnconfigured};
 pub(crate) use definition::Reach;
-pub(crate) use registry::{TargetRegistry, pinned, pins};
-pub use registry::{Unusable, judged};
+#[cfg(test)]
+pub(crate) use registry::Entries;
+pub(crate) use registry::{Configuration, TargetRegistry, pins};
+pub use registry::{Unusable, judged, routable};
 pub(crate) use router::{Machine, RootMachine, TargetRouter};
 
 #[cfg(test)]
@@ -29,7 +31,7 @@ pub(crate) mod tests {
     /// The configured SSH target `name`, its workspace `workspace`, jumping through `via`.
     pub(crate) fn definition(
         name: &str,
-        workspace: impl Into<skyhook_worker::op::TargetPath>,
+        workspace: impl Into<skyhook_base::path::TargetPath>,
         via: Option<&str>,
     ) -> TargetDefinition {
         let config = TargetConfig {
@@ -58,9 +60,9 @@ pub(crate) mod tests {
     pub(crate) fn daemon(name: &str, machine: i64) -> TargetDefinition {
         TargetDefinition {
             name: name.parse().unwrap(),
-            os: skyhook_worker::target::Os::Linux,
+            os: skyhook_base::host::Os::Linux,
             workspace: ".".into(),
-            endpoint: Endpoint::Daemon(skyhook_config::target::MachineId(machine)),
+            endpoint: Endpoint::Daemon(skyhook_base::machine::MachineId(machine)),
             source: CONFIGURED,
             revision: 1,
         }

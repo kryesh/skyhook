@@ -86,6 +86,11 @@ impl Jobs {
             SessionEvent::JobMessageDelivered { job, source, .. } => {
                 self.modify(*job, |entry, _| entry.deliver_message(*source));
             }
+            SessionEvent::JobChanging { .. } => {
+                if let Some((job, changing)) = Changing::of(record) {
+                    self.modify(job, |entry, _| entry.changing = Some(changing));
+                }
+            }
             event => {
                 let Some((job, change)) = JobChange::of(event) else {
                     return Ok(None);
@@ -150,45 +155,64 @@ impl Jobs {
         begun.flatten().unwrap_or(false)
     }
 
-    /// The unended child agent the call at `origin` of `agent` launched, which
-    /// reopening keeps as a released job rather than failing its call.
-    pub(crate) fn released_delegation(
-        &self,
-        agent: &AgentId,
-        origin: &ModelCallOrigin,
-    ) -> Option<JobEnvelope> {
-        self.iter()
-            .find(|(_, entry)| {
-                entry.agent == *agent
-                    && entry.end().is_none()
-                    && entry.child().is_some()
-                    && entry.spec.origin.as_ref() == Some(origin)
-            })
-            .map(|(id, entry)| entry.envelope(id))
+    /// Whether reopening settles `entry` with the script that issued it, or with
+    /// the agent such a script launched, rather than releasing it: no script runs
+    /// once reopened, so what one issued, and what that waited on, reports to
+    /// nobody.
+    fn settled_on_reopen(&self, entry: &JobFacts) -> bool {
+        let orphaned = |entry: &JobFacts| entry.spec.orphaned(false);
+        let parent = entry.spec.parent.and_then(|job| self.get(job));
+        orphaned(entry) || parent.is_some_and(orphaned)
     }
 
-    /// What reopening settles for the foreground jobs nothing holds any more,
-    /// once what was running has ended interrupted: a model call cut short is
-    /// read by the interrupted answer reopening gives it; every retained child,
-    /// suspended, and every other outcome nobody read, whoever called the job,
-    /// is released to report to its owner.
-    pub(crate) fn reopened(&self) -> Vec<(AgentId, SessionEvent)> {
-        let settled = |job: JobId, entry: &JobFacts| match entry.end() {
-            None if entry.restart().is_none() && entry.spec.origin.is_some() => {
-                Some(SessionEvent::JobClaimed { job })
-            }
-            None => Some(SessionEvent::JobReleased { job }),
-            Some(_) if entry.unacknowledged() => Some(SessionEvent::JobReleased { job }),
-            Some(_) => None,
+    /// What answers this call after a crash. A job already let go of ended
+    /// and was claimed by another reader, which did not answer this call.
+    pub(crate) fn recover(&self, origin: &ModelCallOrigin) -> Recovered {
+        let Some(&id) = self.calls.get(origin) else {
+            return Recovered::Interrupted;
         };
-        let mut jobs: Vec<_> = (self.iter())
-            .filter(|(_, entry)| !entry.background)
-            .collect();
-        jobs.sort_by_key(|(id, _)| *id);
-        let settled = (jobs.into_iter())
-            .filter_map(|(id, entry)| settled(id, entry).map(|event| (entry.agent.clone(), event)));
-        settled.collect()
+        match self.get(id) {
+            Some(entry) if entry.live() => {
+                if entry.child().is_some() && !self.settled_on_reopen(entry) {
+                    Recovered::Retained(id)
+                } else {
+                    Recovered::Interrupted
+                }
+            }
+            _ => Recovered::Saved(id),
+        }
     }
+
+    /// The result consumes the outcome it reports, even if the job finished
+    /// after moving to the background. A retained child or an outcome no
+    /// caller read is released to report to its owner.
+    pub(crate) fn reopened(&self) -> Vec<(AgentId, SessionEvent)> {
+        let mut events = Vec::new();
+        for (job, entry) in self.select(|entry| entry.end().is_none() || entry.unacknowledged()) {
+            let unanswered = entry
+                .spec
+                .origin
+                .as_ref()
+                .is_some_and(|origin| self.calls.contains_key(origin));
+            let interrupted =
+                entry.end().is_none() && entry.restart().is_none() && !entry.background;
+            let event = if unanswered && (interrupted || entry.concluded()) {
+                SessionEvent::JobClaimed { job }
+            } else if !entry.background && !self.settled_on_reopen(entry) {
+                SessionEvent::JobReleased { job }
+            } else {
+                continue;
+            };
+            events.push((entry.agent.clone(), event));
+        }
+        events
+    }
+}
+
+pub(crate) enum Recovered {
+    Interrupted,
+    Retained(JobId),
+    Saved(JobId),
 }
 
 impl CoreState {
@@ -227,6 +251,8 @@ pub(crate) struct JobStatus {
     pub(crate) resident: bool,
     /// An agent job's.
     pub(crate) child: Option<ChildStatus>,
+    /// The record journaling what the invocation running now may change.
+    pub(crate) changing: Option<RecordSeq>,
 }
 
 /// What an agent job's fold leaves of its child.
@@ -264,6 +290,7 @@ impl JobStatus {
             timing: entry.timing,
             resident: entry.resident(),
             child: entry.child().map(child),
+            changing: (entry.changing.as_ref()).map(|changing| changing.record),
         }
     }
 }
@@ -287,6 +314,7 @@ impl JobFacts {
             invocation: Invocation::default(),
             timing: RunTiming::Unstarted,
             cancel: CancelState::Open,
+            changing: None,
             live: Live::default(),
         };
         Some((*job, entry))
@@ -302,6 +330,7 @@ impl JobFacts {
             child,
             status,
             messages,
+            changing,
         } = row;
         let (_, mut entry) = Self::created(&created)?;
         let reply = |message: MessageSeq| {
@@ -327,7 +356,7 @@ impl JobFacts {
             JobState::Queued => Phase::Queued,
             JobState::Pending => Phase::Pending,
             JobState::Running => Phase::Running,
-            JobState::WaitingInput => Phase::WaitingInput(Asking::default()),
+            JobState::WaitingInput => Phase::WaitingInput,
             _ => finished()?,
         };
         let restored = match &status.child {
@@ -375,39 +404,11 @@ impl JobFacts {
             DeliveryState::Pending { stamp }
         });
         entry.timing = status.timing;
+        entry.changing = match changing {
+            Some(record) => Some(Changing::of(&record)?.1),
+            None => None,
+        };
         Some(entry)
-    }
-
-    /// What the journal records of it, as job `id`.
-    #[cfg(test)]
-    pub(super) fn journaled(&self, id: JobId) -> String {
-        let child = self.child().map(|child| {
-            let answer = child.answer.as_ref().map(|answer| match answer {
-                Answer::Held { reply, .. } | Answer::Result { reply, .. } => reply.message,
-                Answer::Released(message) => *message,
-            });
-            let messages = (child.messages.iter())
-                .map(|queued| (queued.stamp, &queued.reply))
-                .collect::<Vec<_>>();
-            let progress = child.progress;
-            format!("{:?} {messages:?} {answer:?} {progress:?}", child.agent)
-        });
-        let finished = (self.finished())
-            .map(|finished| (finished.images.clone(), finished.diagnostic.clone()));
-        format!(
-            "{id} {:?} {:?} {} {} {:?} {} {:?} {:?} {:?} {:?} {} {finished:?} {child:?}",
-            self.state(),
-            self.delivery,
-            self.background,
-            self.cancel_recorded(),
-            self.spec.parent,
-            self.created_at_millis,
-            self.invocation,
-            self.timing,
-            self.spec.origin,
-            self.spec.name,
-            self.spec.arguments,
-        )
     }
 }
 
@@ -472,11 +473,13 @@ impl JobManager {
         let running: Vec<_> = self.facts(|jobs| jobs.running().map(running).collect());
         let (mut interrupted, mut outputs) = (Vec::new(), Vec::new());
         for (run @ Run(job, _), agent) in running {
-            let (change, output) = self
+            let (finish, output) = self
                 .finished(run, ToolError::interrupted().into(), Vec::new())
                 .await?
                 .expect("an interruption has no output to keep");
-            interrupted.push((agent, change.event(job)));
+            let changed = self.entry(job, |entry| entry.changed(job, &finish)).await?;
+            interrupted.push((agent.clone(), finish.event(job)));
+            interrupted.extend(changed.map(|changed| (agent, changed)));
             outputs.extend(output);
         }
         Ok((interrupted, outputs))
@@ -489,12 +492,45 @@ mod tests {
     use crate::job::JobOutcome;
     use crate::job::tests::{answered, continued, reopen, resumes};
     use crate::{job::output, tool::ToolOutput};
+    use skyhook_base::job::JobId;
     use skyhook_display::job::JobRole;
     use skyhook_display::job::{JOB_VIEW_SCHEMAS, JobState, JobTransition};
     use skyhook_display::tool::policy::CapabilitySet;
     use skyhook_tools::target::ExecutionLocation;
-    use skyhook_worker::job::JobId;
     use std::assert_matches;
+
+    impl JobFacts {
+        /// What the journal records of it, as job `id`.
+        pub(in crate::job) fn journaled(&self, id: JobId) -> String {
+            let child = self.child().map(|child| {
+                let answer = child.answer.as_ref().map(|answer| match answer {
+                    Answer::Held { reply, .. } | Answer::Result { reply, .. } => reply.message,
+                    Answer::Released(message) => *message,
+                });
+                let messages = (child.messages.iter())
+                    .map(|queued| (queued.stamp, &queued.reply))
+                    .collect::<Vec<_>>();
+                let progress = child.progress;
+                format!("{:?} {messages:?} {answer:?} {progress:?}", child.agent)
+            });
+            let finished = (self.finished())
+                .map(|finished| (finished.images.clone(), finished.diagnostic.clone()));
+            format!(
+                "{id} {:?} {:?} {} {} {:?} {} {:?} {:?} {:?} {:?} {} {finished:?} {child:?}",
+                self.state(),
+                self.delivery,
+                self.background,
+                self.cancel_recorded(),
+                self.spec.parent,
+                self.created_at_millis,
+                self.invocation,
+                self.timing,
+                self.spec.origin,
+                self.spec.name,
+                self.spec.arguments,
+            )
+        }
+    }
 
     /// An on-disk runtime, so `reopen` can open its journal again.
     async fn runtime() -> (
@@ -504,7 +540,7 @@ mod tests {
     ) {
         let crate::tests::TestRuntime {
             root, jobs, agent, ..
-        } = crate::tests::TestRuntime::on_disk().await;
+        } = crate::tests::TestRuntime::new().await;
         (root, jobs, agent)
     }
 
@@ -516,10 +552,10 @@ mod tests {
     #[tokio::test]
     async fn diagnostic_replay_filters_targets_per_viewer() {
         use serde_json::json;
+        use skyhook_base::failure::IoKind;
+        use skyhook_base::failure::{Effects, Operation, PathRole, Subject};
         use skyhook_display::tool::policy::Capability;
         use skyhook_tools::diagnostic::{Cause, FailureSite, PartialContext, PartialDiagnostic};
-        use skyhook_worker::diagnostic::{Effects, Operation, PathRole, Subject};
-        use skyhook_worker::op::IoKind;
 
         let (root, jobs, agent) = runtime().await;
         let location = ExecutionLocation::named(
@@ -533,7 +569,7 @@ mod tests {
             .path(PathRole::Resolved, "/srv/project/missing.txt");
         let diagnostic = PartialDiagnostic::new(
             context.clone(),
-            Cause::Io(skyhook_worker::op::OsError {
+            Cause::Io(skyhook_base::failure::OsError {
                 kind: IoKind::NotFound,
                 code: Some(2),
                 detail: None,
@@ -608,50 +644,104 @@ mod tests {
         );
     }
 
-    /// A job is timed from its first run to its end, through waits for input, and
-    /// anew from a later invocation; one that never ran stays unstarted.
+    /// End a lawful history at every prefix, including before the first run and
+    /// during a wait or renewed approval. Only a restart resets its clock.
     #[test]
-    fn invocations_are_timed_from_their_first_run_to_their_end() {
+    fn every_lifecycle_prefix_can_end_and_restart_a_timed_invocation() {
+        use crate::session::tests::{job_created, record};
         use JobTransition::{Pending, Running, WaitingInput};
         use RunTiming::{Since, Took, Unstarted};
         let agent = AgentId::root(skyhook_display::identity::SessionId::generate().unwrap());
-        let (mut jobs, mut at) = (Jobs::default(), 0);
-        let mut step = |jobs: &mut Jobs, job: u64, event: SessionEvent| {
-            at += 1;
-            let mut record = crate::session::tests::record(&agent, at, event);
-            Arc::make_mut(&mut record).timestamp_millis = at as i64;
-            let job = JobId::new(job).unwrap();
-            assert_eq!(jobs.apply(&record).unwrap(), Some(job));
-            let view = jobs.view(job).unwrap();
-            (view.invocation, view.timing)
+        let job = JobId::new(1).unwrap();
+        let advance = |state| JobChange::Advance(state).event(job);
+        let finish = |end| {
+            Finished {
+                end,
+                images: Vec::new(),
+                diagnostic: None,
+                outcome: None,
+            }
+            .event(job)
         };
-        let created =
-            |job| crate::session::tests::job_created(JobId::new(job).unwrap(), JobRole::Tool);
-        let changed = |state| SessionEvent::JobStateChanged {
-            job: JobId::new(1).unwrap(),
-            state,
+        let refused = |jobs: &mut Jobs, event| {
+            let status = |jobs: &Jobs| JobStatus::of(jobs.get(job).unwrap());
+            let before = status(jobs);
+            let change = record(&agent, 100, event);
+            assert_matches!(
+                jobs.apply(&change),
+                Err(SessionError::IllegalTransition { .. })
+            );
+            assert_eq!(status(jobs), before);
         };
-        let finished = |job, state| SessionEvent::JobFinished {
-            job: JobId::new(job).unwrap(),
-            state,
-            diagnostic: None,
-            images: Vec::new(),
-        };
-        let (first, _) = step(&mut jobs, 1, created(1));
-        for (event, timing) in [
-            (changed(Pending), Unstarted),
-            (changed(Running), Since(3)),
-            (changed(WaitingInput), Since(3)),
-            (changed(Running), Since(3)),
-            (finished(1, JobEnd::Completed), Took { since: 3, until: 6 }),
-        ] {
-            assert_eq!(step(&mut jobs, 1, event), (first, timing));
+        let trace = [
+            Pending,
+            Running,
+            WaitingInput,
+            WaitingInput,
+            Running,
+            Pending,
+            Running,
+        ];
+        for length in 0..=trace.len() {
+            let prefix = &trace[..length];
+            let endings = [JobRole::Agent, JobRole::Tool]
+                .into_iter()
+                .flat_map(|role| JobEnd::ALL.map(|end| (role, end)));
+            for (role, end) in endings {
+                let mut jobs = Jobs::default();
+                let mut at = 0;
+                let mut step = |jobs: &mut Jobs, event| {
+                    at += 1;
+                    let mut change = record(&agent, at, event);
+                    Arc::make_mut(&mut change).timestamp_millis = at as i64;
+                    assert_eq!(jobs.apply(&change).unwrap(), Some(job));
+                    jobs.view(job).unwrap()
+                };
+                let first = step(&mut jobs, job_created(job, role));
+                assert_eq!((first.state, first.timing), (JobState::Queued, Unstarted));
+                for (index, &state) in prefix.iter().enumerate() {
+                    let view = step(&mut jobs, advance(state));
+                    let timing = if index == 0 { Unstarted } else { Since(3) };
+                    assert_eq!(view.state, JobState::from(state));
+                    assert_eq!((view.invocation, view.timing), (first.invocation, timing));
+                }
+                // Trying to run out of order must not change the prefix.
+                if prefix.is_empty() || prefix.last() == Some(&Running) {
+                    refused(&mut jobs, advance(Running));
+                }
+                if !prefix.contains(&Running) {
+                    refused(&mut jobs, advance(WaitingInput));
+                }
+                let ended = step(&mut jobs, finish(end));
+                let until = length as i64 + 2;
+                let timing = if prefix.contains(&Running) {
+                    Took { since: 3, until }
+                } else {
+                    Unstarted
+                };
+                assert_eq!(ended.state, JobState::from(end));
+                assert_eq!((ended.invocation, ended.timing), (first.invocation, timing));
+                // No other finish supersedes an outcome except cancellation of an interruption.
+                for next in JobEnd::ALL {
+                    if (end, next) != (JobEnd::Interrupted, JobEnd::Cancelled) {
+                        refused(&mut jobs, finish(next));
+                    }
+                }
+                jobs.modify(job, |entry, _| entry.acknowledge()).unwrap();
+                let restarted = step(&mut jobs, advance(Running));
+                assert_eq!(restarted.state, JobState::Running);
+                assert_ne!(restarted.invocation, first.invocation);
+                assert_eq!(restarted.timing, Since(until + 1));
+                let entry = jobs.get(job).unwrap();
+                assert!(entry.unacknowledged());
+                let kept_waiter = end == JobEnd::Interrupted && !prefix.contains(&WaitingInput);
+                assert_eq!(entry.background, !kept_waiter);
+                let interrupted = step(&mut jobs, finish(JobEnd::Interrupted));
+                let cancelled = step(&mut jobs, finish(JobEnd::Cancelled));
+                assert_eq!(cancelled.state, JobState::Cancelled);
+                assert_eq!(cancelled.timing, interrupted.timing);
+            }
         }
-        let (rerun, timing) = step(&mut jobs, 1, changed(Running));
-        assert!(rerun != first && timing == Since(7));
-        step(&mut jobs, 2, created(2));
-        let cancelled = step(&mut jobs, 2, finished(2, JobEnd::Cancelled));
-        assert_eq!(cancelled.1, Unstarted);
     }
 
     #[tokio::test]
@@ -744,6 +834,76 @@ mod tests {
         assert_eq!(next.id().get(), 4);
     }
 
+    /// A call lost with its process records, as a reopen interrupts it, the files the
+    /// journal holds it launched to change, once, as it would have ended with effects
+    /// unknown; one that launched to change none records nothing, nor does one asked
+    /// again before it ran, and one that ended before is not recorded again.
+    #[tokio::test]
+    async fn a_call_lost_with_its_process_records_what_it_may_have_changed() {
+        use skyhook_config::target::TargetRef;
+        use skyhook_display::session::{ChangeAuthor, ChangeKind, FileChange};
+        let (root, jobs, agent) = runtime().await;
+        let change = |path: &str, kind| FileChange {
+            path: path.into(),
+            kind,
+        };
+        let files = vec![
+            change("/w/a.txt", ChangeKind::Written),
+            change("/w/old", ChangeKind::Removed),
+        ];
+        let changes = || crate::job::Changes::of(TargetRef::Root, files.clone());
+        let mut lost = Vec::new();
+        for changes in [changes(), None] {
+            let lease = jobs
+                .test_running(&agent, crate::tests::job_spec("write"))
+                .await;
+            lost.push(lease.changing(changes).await.unwrap());
+        }
+        let ended = jobs
+            .test_running(&agent, crate::tests::job_spec("write"))
+            .await;
+        let asked = jobs.create(&agent, crate::tests::job_spec("write")).await;
+        let asked = asked.unwrap().pending().await.unwrap();
+        let asked = asked
+            .run(changes())
+            .await
+            .unwrap()
+            .reapprove()
+            .await
+            .unwrap();
+        let (ended_id, lost_id) = (ended.id(), lost[0].id());
+        let (_input, worker) = ended.changing(changes()).await.unwrap().split();
+        worker.launch(
+            async { Ok(crate::tool::ToolOutput::new(serde_json::json!(1))) },
+            "tool handler panicked",
+        );
+        crate::tests::bounded(jobs.wait_settled(ended_id))
+            .await
+            .unwrap();
+        abandon((lost, asked));
+        let changed = |jobs: &JobManager| {
+            let records = jobs.store().records();
+            let changed = records.iter().filter_map(|record| match &record.event {
+                SessionEvent::FilesChanged {
+                    by: ChangeAuthor::Job(job),
+                    target: TargetRef::Root,
+                    changes,
+                } => Some((*job, changes.clone())),
+                _ => None,
+            });
+            changed.collect::<Vec<_>>()
+        };
+        let mut jobs = jobs;
+        for _ in 0..2 {
+            jobs = reopen(jobs, root.path()).await;
+            let interrupted = jobs.snapshot(lost_id).await.unwrap().state;
+            assert_eq!(interrupted, JobState::Interrupted);
+            let expected = [(ended_id, files.clone()), (lost_id, files.clone())];
+            assert_eq!(changed(&jobs), expected);
+        }
+        jobs.test_replay();
+    }
+
     fn outcome_image() -> skyhook_media::ImageRef {
         skyhook_media::ImageRef {
             file: Some("historical-image".into()),
@@ -834,7 +994,7 @@ mod tests {
                 case,
                 Case::Completed | Case::FailedWithResult | Case::CancelledWithResult
             ) {
-                let document = jobs.output(id).await.test_document().unwrap();
+                let document = jobs.test_output(id).await.test_document().unwrap();
                 assert_eq!(document["result"], serde_json::json!({"result":"saved"}));
             }
             projections.push((id, projection));
@@ -911,11 +1071,12 @@ mod tests {
         owner: &AgentId,
         job: JobId,
     ) -> (Vec<MessageSeq>, Vec<JobState>) {
-        let receipt = jobs.pending_delivery(owner).await.unwrap();
+        let receipt = jobs.pending_delivery(owner).await;
         let messages = receipt.messages().iter().map(|message| message.message);
-        let envelopes = (receipt.envelopes().iter())
-            .filter(|envelope| envelope.id == job)
-            .map(|envelope| envelope.state);
+        let envelopes = receipt
+            .views()
+            .filter(|view| view.id == Some(job))
+            .map(|view| view.state.unwrap());
         (messages.collect(), envelopes.collect())
     }
 
@@ -992,7 +1153,9 @@ mod tests {
     /// child's own call, which returns it unfinished and presents nothing, or the
     /// call of the script whose own call waits on the child, which keeps waiting.
     /// Either way the replies queued for the call, then the question, report to
-    /// the owner, live and on replay. Reopening keeps the replies pending.
+    /// the owner, live and on replay. Reopening keeps the replies of a child the
+    /// owner launched itself pending, and a script's child, whose script no longer
+    /// runs, reports nothing.
     #[tokio::test]
     async fn an_asking_foreground_child_reports_its_replies_then_its_question() {
         use crate::job::tests::{ask, commit};
@@ -1041,7 +1204,8 @@ mod tests {
                 Ok::<_, SessionError>(crate::session::Plan::journal(state.jobs.reopened()))
             };
             jobs.store().commit(Command::Journal, settle).await.unwrap();
-            assert_eq!(pending_for(&jobs, &owner, job).await.0, vec![reply]);
+            let kept = if scripted { Vec::new() } else { vec![reply] };
+            assert_eq!(pending_for(&jobs, &owner, job).await.0, kept);
         }
     }
 }

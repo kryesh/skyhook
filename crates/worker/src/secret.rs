@@ -1,11 +1,7 @@
 //! Configured credentials: written literally, read from the environment or a private
 //! file, or printed by a command, on the machine that uses them.
 
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use std::{fmt, path::Path, process::Stdio};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -13,13 +9,16 @@ use tokio::io::AsyncReadExt as _;
 use zeroize::Zeroizing;
 
 use crate::{
-    op::{FsError, TargetPath},
+    op::FsError,
     process::{CommandLine, InvalidCommand, Shell},
-    target::Platform,
 };
 use skyhook_base::{
-    decode::{self, Context, Decode, Node, Reach, one_of},
-    enums::{Kinds, NamedEnum},
+    decode::{
+        self, Context, Decode, Node, Reach, SecretSource, Shape, SourceChoice, Sources, one_of,
+    },
+    enums::NamedEnum,
+    host::Platform,
+    path::TargetPath,
 };
 
 #[cfg(windows)]
@@ -34,10 +33,10 @@ pub type Secret = Zeroizing<String>;
 const MAX_COMMAND_OUTPUT: usize = 64 * 1024;
 const MAX_FILE_BYTES: u64 = 4096;
 
-// A configured credential and where it is read from.
-#[derive(Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Kinds)]
+// A configured credential and where it is read from. Its serde spelling of the sources is
+// `SecretSource`'s, which the tests below hold it to.
+#[derive(Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-#[kinds(name = CredentialKind)]
 pub enum Credential {
     /// Environment variable holding the value
     Env(String),
@@ -50,9 +49,41 @@ pub enum Credential {
     Literal(String),
 }
 
-/// The sources a credential mapping can name: every kind but the literal value.
-fn sources() -> impl Iterator<Item = CredentialKind> {
-    (CredentialKind::ALL.into_iter()).filter(|kind| *kind != CredentialKind::Literal)
+/// What a credential is: its value itself, or read from a source, as `SecretSource` spells
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialKind {
+    Literal,
+    Source(SecretSource),
+}
+
+impl NamedEnum for CredentialKind {
+    const ALL: &'static [Self] = &[
+        Self::Literal,
+        Self::Source(SecretSource::ALL[0]),
+        Self::Source(SecretSource::ALL[1]),
+        Self::Source(SecretSource::ALL[2]),
+    ];
+    const NAMES: &'static [&'static str] = &[
+        "literal",
+        SecretSource::NAMES[0],
+        SecretSource::NAMES[1],
+        SecretSource::NAMES[2],
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Literal => Self::NAMES[0],
+            Self::Source(source) => source.as_str(),
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value == Self::NAMES[0] {
+            true => Some(Self::Literal),
+            false => SecretSource::parse(value).map(Self::Source),
+        }
+    }
 }
 
 /// A string is the value itself; a mapping names exactly one source, each refusal
@@ -62,9 +93,9 @@ impl Decode for Credential {
         if let Some(text) = node.as_str() {
             return Some(Self::Literal(text.to_owned()));
         }
-        let names = Vec::from_iter(sources().map(CredentialKind::as_str));
+        let names = SecretSource::NAMES;
         if node.as_map().is_none() {
-            let expected = one_of(&names);
+            let expected = one_of(names);
             cx.expected(
                 node,
                 &format!("a literal string or a mapping with one of {expected}"),
@@ -74,8 +105,8 @@ impl Decode for Credential {
         decode::variant(
             node,
             cx,
-            &names,
-            |key, value, cx| match CredentialKind::parse(key)? {
+            names,
+            |key, value, cx| match SecretSource::parse(key)? {
                 // The document's author may not have the process that reads it consult
                 // its environment, its files or its commands.
                 _ if cx.reach(value) == Reach::Document => {
@@ -83,12 +114,27 @@ impl Decode for Credential {
                     cx.error(value, message);
                     None
                 }
-                CredentialKind::Env => String::decode(value, cx).map(Self::Env),
-                CredentialKind::Command => CommandLine::decode(value, cx).map(Self::Command),
-                CredentialKind::File => TargetPath::decode(value, cx).map(Self::File),
-                CredentialKind::Literal => unreachable!("a mapping names no literal"),
+                SecretSource::Env => String::decode(value, cx).map(Self::Env),
+                SecretSource::Command => CommandLine::decode(value, cx).map(Self::Command),
+                SecretSource::File => TargetPath::decode(value, cx).map(Self::File),
             },
         )
+    }
+
+    /// A document that may not have the process consult anything for it writes only
+    /// the value itself.
+    fn describe(reach: Reach) -> Shape {
+        let source = |source: SecretSource| match source {
+            SecretSource::Env => SourceChoice::new(source, "Environment variable", Shape::Text),
+            SecretSource::Command => {
+                SourceChoice::new(source, "Command", CommandLine::describe(reach))
+            }
+            SecretSource::File => SourceChoice::new(source, "File", TargetPath::describe(reach)),
+        };
+        Shape::Secret(match reach {
+            Reach::Process => Sources::Any(SecretSource::ALL.iter().copied().map(source).collect()),
+            Reach::Document => Sources::None,
+        })
     }
 }
 
@@ -227,6 +273,15 @@ impl Credential {
         }
     }
 
+    pub fn kind(&self) -> CredentialKind {
+        match self {
+            Self::Literal(_) => CredentialKind::Literal,
+            Self::Env(_) => CredentialKind::Source(SecretSource::Env),
+            Self::Command(_) => CredentialKind::Source(SecretSource::Command),
+            Self::File(_) => CredentialKind::Source(SecretSource::File),
+        }
+    }
+
     /// A literal's text.
     pub fn literal(&self) -> Option<&str> {
         match self {
@@ -257,12 +312,16 @@ impl Credential {
     ) -> Option<Self> {
         Some(match (kind, text, file, argv.is_empty()) {
             (CredentialKind::Literal, Some(value), None, true) => Self::Literal(value),
-            (CredentialKind::Env, Some(name), None, true) => Self::Env(name),
-            (CredentialKind::Command, Some(text), None, true) => {
+            (CredentialKind::Source(SecretSource::Env), Some(name), None, true) => Self::Env(name),
+            (CredentialKind::Source(SecretSource::Command), Some(text), None, true) => {
                 Self::Command(CommandLine::Shell(text))
             }
-            (CredentialKind::Command, None, None, _) => Self::Command(CommandLine::Argv(argv)),
-            (CredentialKind::File, None, Some(path), true) => Self::File(path),
+            (CredentialKind::Source(SecretSource::Command), None, None, _) => {
+                Self::Command(CommandLine::Argv(argv))
+            }
+            (CredentialKind::Source(SecretSource::File), None, Some(path), true) => {
+                Self::File(path)
+            }
             _ => return None,
         })
     }
@@ -327,41 +386,44 @@ async fn run(command: &CommandLine) -> Result<Secret, CommandProblem> {
 
 /// A private file's contents.
 async fn read_file(path: &TargetPath) -> Result<Secret, FileProblem> {
-    let path = expand_home(path).ok_or(FileProblem::NoHome)?;
+    let path = crate::fs::expand_home(path).ok_or(FileProblem::NoHome)?;
     Ok(value(&private_file(&path).await?)?)
 }
 
 /// The bytes of the private file at `path`, which holds no more than a credential
 /// does. A file other users could read or replace is refused.
 pub async fn private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, FileProblem> {
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions and does not mutate process state.
+    return private_file_of(path, unsafe { libc::geteuid() }).await;
+    #[cfg(windows)]
+    {
+        let file = crate::fs::open_regular(path, MAX_FILE_BYTES).await?;
+        check_private(&file)?;
+        let bytes = crate::fs::read_to_limit(file, MAX_FILE_BYTES).await?;
+        Ok(Zeroizing::new(bytes))
+    }
+}
+
+/// [`private_file`], private to the user `owner` rather than to this process's: read by
+/// root for another user, a file that user does not own is refused.
+#[cfg(unix)]
+pub async fn private_file_of(path: &Path, owner: u32) -> Result<Zeroizing<Vec<u8>>, FileProblem> {
     let file = crate::fs::open_regular(path, MAX_FILE_BYTES).await?;
-    check_private(&file)?;
+    check_private(&file, owner)?;
     let bytes = crate::fs::read_to_limit(file, MAX_FILE_BYTES).await?;
     Ok(Zeroizing::new(bytes))
 }
 
-/// `path` with a leading `~/` naming the home directory, as OpenSSH reads key paths, by
-/// this machine's rules; none when there is no home directory.
-pub(crate) fn expand_home(path: &TargetPath) -> Option<PathBuf> {
-    match path.home_relative(Platform::current().os) {
-        Some(rest) => {
-            let mut expanded = std::env::home_dir()?.into_os_string();
-            expanded.push(rest);
-            Some(expanded.into())
-        }
-        None => Some(path.native().to_owned()),
-    }
-}
-
-/// Like OpenSSH for private keys, refuse a file other users could read or replace.
+/// Like OpenSSH for private keys, refuse a file that is not `owner`'s, or that other
+/// users could read or replace.
 #[cfg(unix)]
-fn check_private(file: &std::fs::File) -> Result<(), FileProblem> {
+fn check_private(file: &std::fs::File, owner: u32) -> Result<(), FileProblem> {
     use std::os::unix::fs::MetadataExt as _;
     let metadata = file
         .metadata()
         .map_err(|error| FileProblem::File(error.into()))?;
-    // SAFETY: geteuid has no preconditions and does not mutate process state.
-    if metadata.uid() != unsafe { libc::geteuid() } {
+    if metadata.uid() != owner {
         return Err(FileProblem::NotOwned);
     }
     if metadata.mode() & 0o077 != 0 {
@@ -433,6 +495,81 @@ mod tests {
         }
     }
 
+    /// A credential is described as its value and, where the process may consult what a
+    /// document names, the sources it may be read from instead, a command as shell text
+    /// or a program and its arguments; and, bound to a machine its writer owns, those
+    /// sources there alone. Each decodes exactly where it is described.
+    #[test]
+    fn a_credential_is_described_with_the_sources_its_reach_admits() {
+        use serde_json::json;
+        let argv = Shape::List {
+            item: Box::new(Shape::Text),
+            empty: true,
+        };
+        let command = Shape::Either(vec![Shape::Text, argv]);
+        let sources = vec![
+            SourceChoice::new(SecretSource::Env, "Environment variable", Shape::Text),
+            SourceChoice::new(SecretSource::Command, "Command", command),
+            SourceChoice::new(SecretSource::File, "File", Shape::Text),
+        ];
+        let any = Shape::Secret(Sources::Any(sources.clone()));
+        assert_eq!(Credential::describe(Reach::Process), any);
+        let none = Shape::Secret(Sources::None);
+        assert_eq!(Credential::describe(Reach::Document), none);
+        let mut bound = Credential::describe(Reach::Process);
+        bound.bind();
+        assert_eq!(bound, Shape::Secret(Sources::Bound(sources)));
+        let written = [
+            json!({"env": "KEY"}),
+            json!({"command": "pass show x"}),
+            json!({"command": ["pass", "show", "x"]}),
+            json!({"file": "~/pw"}),
+        ];
+        let machine = skyhook_base::machine::MachineId(1);
+        let at = decode::Bound {
+            path: decode::Path::default(),
+            machine,
+        };
+        let walks = [
+            (Reach::Process, Vec::new(), true),
+            (Reach::Document, Vec::new(), false),
+            (Reach::Document, vec![at], true),
+        ];
+        for (reach, bound, sourced) in walks {
+            let decodes = |value| {
+                let cx = Context::reaching(reach, bound.clone());
+                crate::tests::decodes::<Credential>(value, cx)
+            };
+            assert!(decodes(json!("plain")));
+            for source in &written {
+                assert_eq!(
+                    decodes(source.clone()),
+                    sourced,
+                    "{source} {reach:?} {bound:?}"
+                );
+            }
+        }
+        // The file's spelling of each source is the description's, which is what a front
+        // end writes, and a credential serializes by it too.
+        let spelled = Vec::from_iter(
+            written
+                .iter()
+                .filter_map(|value| value.as_object()?.keys().next().cloned()),
+        );
+        assert_eq!(spelled, ["env", "command", "command", "file"]);
+        assert_eq!(SecretSource::NAMES, ["env", "command", "file"]);
+        let credentials = [
+            Credential::Env("KEY".into()),
+            Credential::Command(CommandLine::Shell("pass show x".into())),
+            Credential::File("~/pw".into()),
+        ];
+        for (credential, source) in credentials.iter().zip(SecretSource::ALL) {
+            let value = serde_json::to_value(credential).unwrap();
+            assert!(value.get(source.as_str()).is_some(), "{value}");
+            assert_eq!(credential.kind(), CredentialKind::Source(source));
+        }
+    }
+
     /// A file is admitted as home-relative exactly when this machine reads it from the
     /// home directory.
     #[test]
@@ -441,7 +578,7 @@ mod tests {
         for path in ["~/pw", "~//pw", "~pw", "~", "~user/pw", r"~\pw"] {
             let file = Credential::File(path.into());
             let admitted = file.admit().is_ok();
-            let expanded = expand_home(&path.into()).unwrap();
+            let expanded = crate::fs::expand_home(&path.into()).unwrap();
             assert_eq!(admitted, expanded.starts_with(&home), "{path}");
         }
     }

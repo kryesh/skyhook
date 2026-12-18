@@ -2,12 +2,14 @@
 
 use std::fmt;
 
+use skyhook::db::{DbResult, bytes};
 use skyhook_base::hex::{Digest, Sha256};
 
 /// A secret the server issues and its holder presents: 256 random bits, written as 64
-/// hexadecimal digits. A store keeps only its SHA-256 and finds what the token stands
-/// for by that, so a token is never compared byte by byte with what a caller sent, and
-/// none can be read back out of a store.
+/// hexadecimal digits. A store finds what a token stands for by its SHA-256 alone, so a
+/// token is never compared byte by byte with what a caller sent. Of a sign-in the store
+/// keeps nothing else, so none can be read back out of it; an enrolment token is kept
+/// beside its hash, to be shown again.
 pub(crate) struct Token(Digest<32>);
 
 impl Token {
@@ -23,6 +25,15 @@ impl Token {
 
     pub(crate) fn reveal(&self) -> String {
         self.0.to_string()
+    }
+
+    /// An enrolment token as a store keeps it.
+    pub(crate) fn stored(token: Vec<u8>) -> DbResult<Self> {
+        Ok(Self(Digest::from_bytes(bytes(token)?)))
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
     }
 
     /// What a store keeps of the token.

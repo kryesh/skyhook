@@ -1,42 +1,45 @@
 //! What a viewer asks a session to do.
-use crate::display::local::{Open, Viewer};
+use crate::display::local::{Open, Setup, Viewer};
 use crate::product;
 use skyhook_display::Attendance;
 use skyhook_display::job::JobState;
 use skyhook_display::session::SessionPhase;
 use skyhook_display::{
-    Activate, Begin, CancelJob, Continue, Continued, Interrupt, Note, Noted, Opening, Prompt,
-    Rename, Scripted, SetTitle, Shutdown, StartScript,
+    Activate, Begin, CancelJob, Continue, Continued, Interrupt, Note, Noted, Prompt, Rename,
+    Scripted, SetTitle, Shutdown, StartScript,
 };
 use skyhook_display::{Perform, Refusal};
 
-/// Run what the product does before a new session's first input, once however many
-/// viewers begin, switch the root to the model named if any, and read the scope the
-/// session runs under. A reopened session is set up as it next runs.
+/// Begin the session, switch the root to the model named if any, and read the scope the
+/// session runs under.
 impl Perform<Viewer> for Begin {
     async fn perform(self, on: &Viewer) -> Result<Self::Reply, Refusal> {
-        let Open {
-            sessions,
-            session,
-            extension,
-            opening,
-            begun,
-            ..
-        } = &**on.open();
-        if let Opening::New { scope, .. } = opening {
-            let opened = async {
-                let context = product::SessionContext {
-                    sessions,
-                    opening: product::Opening::New(scope.as_ref()),
-                };
-                extension.opened(session, context).await
+        let open = on.open();
+        open.begin().await?;
+        if let Some(choice) = &self.choice {
+            open.session.activate_on(choice).await?;
+        }
+        Ok(open.extension.scope(&open.session).await?)
+    }
+}
+
+impl Open {
+    /// Run what the product does before a new session's first input, once however many
+    /// begin it, its opening or its viewers. A reopened session is set up as it next
+    /// runs.
+    pub(in crate::display) async fn begin(&self) -> Result<(), Refusal> {
+        let Setup::New { scope, begun } = &self.setup else {
+            return Ok(());
+        };
+        let opened = async {
+            let context = product::SessionContext {
+                sessions: &self.sessions,
+                opening: product::Opening::New(scope.as_ref()),
             };
-            begun.get_or_try_init(|| opened).await?;
-        }
-        if let Some(model) = &self.model {
-            session.activate_on(model).await?;
-        }
-        Ok(extension.scope(session).await?)
+            self.extension.opened(&self.session, context).await
+        };
+        begun.get_or_try_init(|| opened).await?;
+        Ok(())
     }
 }
 
@@ -108,8 +111,8 @@ impl Perform<Viewer> for StartScript {
 impl Perform<Viewer> for Prompt {
     async fn perform(self, on: &Viewer) -> Result<String, Refusal> {
         let session = on.session();
-        let selection = session.selection(self.model.as_ref(), self.mode.as_ref())?;
-        let prompt = session.prompt_with_options(self.text, &self.attachments, selection);
+        let selection = session.selection(self.choice.as_ref(), self.mode.as_ref())?;
+        let prompt = session.prompt_with_options(self.text, self.attachments, selection);
         Ok(prompt.await?)
     }
 }
@@ -117,7 +120,7 @@ impl Perform<Viewer> for Prompt {
 impl Perform<Viewer> for Continue {
     async fn perform(self, on: &Viewer) -> Result<Continued, Refusal> {
         let session = on.session();
-        let selection = session.continuing(&self.model, &self.mode)?;
+        let selection = session.continuing(&self.choice, &self.mode)?;
         let named = selection.model.is_some() || selection.mode.is_some();
         let taken = session.continuation(selection).await?;
         if taken.is_empty() {
@@ -125,19 +128,19 @@ impl Perform<Viewer> for Continue {
         }
         let revision = session.store().revision();
         Ok(match taken.answer {
-            Some(_) => Continued::Root { revision },
-            None => Continued::Children {
+            None if taken.children_resumed > 0 => Continued::Children {
                 resumed: taken.children_resumed,
                 unapplied: named && !taken.applied,
                 revision,
             },
+            _ => Continued::Root { revision },
         })
     }
 }
 
 impl Perform<Viewer> for Activate {
     async fn perform(self, on: &Viewer) -> Result<(), Refusal> {
-        Ok(on.session().activate_on(&self.model).await?)
+        Ok(on.session().activate_on(&self.choice).await?)
     }
 }
 
@@ -204,11 +207,16 @@ pub(in crate::display) mod tests {
         root: &std::path::Path,
     ) -> (Sessions, mpsc::UnboundedReceiver<()>) {
         let config = test_config().into_runtime().unwrap();
-        let first = config.select_model(&"test/first".parse().unwrap());
+        let first = config.select(
+            &"test/first"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
+        );
         let (asked, requests) = mpsc::unbounded_channel();
         let factory = Arc::new(Unanswering(
             Unanswered(asked),
-            first.unwrap().profile().clone(),
+            first.unwrap().model().profile().clone(),
         ));
         let startup = producing(startup(root, &config), factory);
         (Sessions::own(skyhook(), startup, hosting(root)), requests)
@@ -222,7 +230,7 @@ pub(in crate::display) mod tests {
         let prompt = Prompt {
             text: text.to_owned(),
             attachments: Vec::new(),
-            model: None,
+            choice: None,
             mode: None,
         };
         let viewer = viewer.clone();
@@ -240,8 +248,8 @@ pub(in crate::display) mod tests {
         bounded(requests.recv()).await.unwrap();
         assert_eq!(bounded(viewer.call(Interrupt)).await.unwrap(), 1);
         bounded(prompted).await.unwrap().unwrap_err();
-        let (model, mode) = root_runs(&viewer).await;
-        let continued = bounded(viewer.call(Continue { model, mode })).await;
+        let (choice, mode) = root_runs(&viewer).await;
+        let continued = bounded(viewer.call(Continue { choice, mode })).await;
         assert!(matches!(continued.unwrap(), Continued::Root { .. }));
         assert_eq!(bounded(viewer.call(Interrupt)).await.unwrap(), 1);
         viewer.session().shutdown().await.unwrap();
@@ -319,17 +327,17 @@ pub(in crate::display) mod tests {
         let (sessions, connector, kept) = remote(root.path(), "");
         let id = close(&new(&sessions).await).await;
         unlocked(&kept, id).await;
-        connector.holding.store(true, SeqCst);
+        connector.connections.holding.store(true, SeqCst);
         let viewer = sessions.open(Opening::resume(id, skyhook_display::Attendance::Attended));
         let viewer = bounded(viewer).await.unwrap();
         let starting = tokio::spawn(async move {
             let source = "return 1;".to_owned();
             viewer.call(StartScript { source }).await
         });
-        bounded(connector.entered.notified()).await;
+        bounded(connector.connections.entered.notified()).await;
         starting.abort();
         let _ = starting.await;
-        connector.permits.add_permits(1);
+        connector.connections.permits.add_permits(1);
         unlocked(&kept, id).await;
         let journal = kept.join(id.to_string()).join("session.db");
         let jobs = skyhook_base::blocking(move || {

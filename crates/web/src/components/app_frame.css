@@ -1,0 +1,18 @@
+/* AppFrame */
+.app-frame {
+  min-height: 100%; display: flex; flex-wrap: wrap; background: var(--sk-base); color: var(--sk-ink);
+  font-family: var(--sk-font-body); font-size: var(--sk-text-body); line-height: var(--sk-leading-body);
+}
+.app-frame-rail {
+  flex: 1 1 var(--sk-w-rail); display: grid; background: var(--sk-panel); border-right: 1px solid var(--sk-hairline);
+}
+.app-frame-main { flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; }
+@container sk-screen (max-width: 600px) {
+  .app-frame { flex-direction: column; flex-wrap: nowrap; }
+  .app-frame-main { flex: 1 0 auto; }
+  .app-frame-rail {
+    order: 1; flex: none; position: sticky; bottom: 0; z-index: 10; border-right: none;
+    border-top: 1px solid var(--sk-hairline); background: var(--sk-base);
+  }
+  .app-frame-pushed .app-frame-rail { display: none; }
+}

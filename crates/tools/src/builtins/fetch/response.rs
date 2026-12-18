@@ -3,7 +3,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use super::progress::FetchProgress;
 use super::{ResponseBody, ResponseFormat, entity, html};
-use skyhook_worker::diagnostic::{Operation, Subject};
+use skyhook_base::failure::{Operation, Subject};
 use skyhook_worker::op::HttpRequestUrl;
 
 pub(super) async fn response_body(
@@ -72,7 +72,7 @@ mod tests {
         let read = |bytes: &[u8], content_type, format| {
             let bytes = bytes.to_vec();
             async move {
-                let mut progress = FetchProgress::new();
+                let mut progress = FetchProgress::new(None);
                 let body = response_body(bytes, content_type, url, format, &mut progress).await;
                 let step = progress.failure(CallError::failed("probe")).diagnostic();
                 (body, step.context.operation)

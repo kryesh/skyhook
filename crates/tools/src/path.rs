@@ -3,8 +3,11 @@
 use crate::diagnostic::FailureSite;
 use crate::error::AdmissionError;
 use crate::target::ExecutionLocation;
-use skyhook_worker::diagnostic::{Effects, Failure, PathFact, PathRole, Subject};
-use skyhook_worker::op::{PathKind, Resolution, Resolve, Resolved, ResolvedPath, TargetPath};
+use skyhook_base::failure::Failure;
+use skyhook_base::failure::{Effects, PathFact, PathRole, Subject};
+use skyhook_base::path::{Resolution, Resolved};
+use skyhook_base::path::{ResolvedPath, TargetPath};
+use skyhook_worker::op::{PathKind, Resolve};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathAccess {
@@ -46,6 +49,12 @@ impl<'a> PathArgument<'a> {
     pub const fn exact(mut self) -> Self {
         self.scope = PathScope::Exact;
         self
+    }
+
+    /// The path the call may write, as it stands (once admitted, as its target
+    /// resolved it), and how it is used; none for one it only reads.
+    pub fn written(&self) -> Option<(&TargetPath, PathKind)> {
+        (self.access == PathAccess::Write).then_some((&*self.path, self.kind))
     }
 }
 
@@ -161,9 +170,9 @@ mod tests {
     use super::*;
     use crate::diagnostic::{Cause, FailureSite};
     use crate::output::OutputContext;
-    use crate::spec::tests::{CapturedOutput, call, run_named};
+    use crate::spec::tests::{CapturedOutput, call, run_spec};
     use crate::target::ExecutionLocation;
-    use skyhook_worker::diagnostic::{Effects, Operation, PathRole, Subject};
+    use skyhook_base::failure::{Effects, Operation, PathRole, Subject};
 
     /// A path that does not resolve fails in preflight, before any approval.
     #[tokio::test]
@@ -173,14 +182,18 @@ mod tests {
         let local = skyhook_worker::local::Local::new(root.path().to_owned());
         let call = call(root.path(), output.clone(), Default::default());
         let arguments = serde_json::json!({"path":"missing"});
-        let missing = run_named(&local, "read", arguments, call)
-            .await
-            .unwrap_err()
-            .diagnostic();
+        let missing = run_spec::<crate::builtins::Read>(
+            &local,
+            serde_json::from_value(arguments).unwrap(),
+            call,
+        )
+        .await
+        .unwrap_err()
+        .diagnostic();
         assert_matches!(
             missing.cause,
-            Cause::Io(skyhook_worker::op::OsError {
-                kind: skyhook_worker::op::IoKind::NotFound,
+            Cause::Io(skyhook_base::failure::OsError {
+                kind: skyhook_base::failure::IoKind::NotFound,
                 ..
             })
         );
@@ -211,7 +224,7 @@ mod tests {
             .collect();
         let mut path = TargetPath::from("alias");
         let argument = PathArgument::new(&mut path, PathAccess::Read, PathKind::Existing);
-        let fault = skyhook_worker::diagnostic::Fault::Unspelled {
+        let fault = skyhook_base::failure::Fault::Unspelled {
             native: native.clone(),
         };
         let resolved = Resolved {

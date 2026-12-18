@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use skyhook::agent::{HarnessConfig, HostSession, HostStateFuture, SessionHandle};
 use skyhook_display::identity::{AgentId, SessionId};
@@ -17,7 +17,7 @@ use crate::{
     files,
     product::RunRequest,
     prompts, research_view,
-    store::{Coverage, EventId, RunFacts, RunOptions, RunState, Store, TaskJobs, Workable},
+    store::{EventId, RunFacts, RunOptions, RunState, Store, TaskJobs, Workable},
     tools,
 };
 
@@ -154,9 +154,8 @@ impl SessionFactory for ResearchFactory {
                 options,
                 workable: Workable::of(&config.modes.modes),
                 artifacts: Default::default(),
-                facts: Cached::default(),
-                coverage: Cached::default(),
-                page: Cached::default(),
+                facts: Arc::default(),
+                page: Mutex::default(),
                 opened: research_view::Opened::now(),
                 quiet: Default::default(),
             });
@@ -177,46 +176,107 @@ pub(crate) struct ResearchSession {
     workable: Workable,
     /// The run's artifacts directory, as its root spelled it when the orchestrator's host
     /// state first named it.
-    artifacts: tokio::sync::OnceCell<skyhook_worker::op::TargetPath>,
+    artifacts: tokio::sync::OnceCell<skyhook_base::path::TargetPath>,
     /// The run's facts the orchestrator's host state or the Research page last read, reused
     /// until research or a task's job moves on.
-    facts: Cached<Watermark, RunFacts>,
-    /// What the run holds as the Research page last read it, reused until research is written:
-    /// no job's state bears on it.
-    coverage: Cached<Generation, Coverage>,
-    /// The last Research page, with what it was read at and for: an unchanged store,
-    /// disclosure and uptime read nothing.
-    page: Cached<(Watermark, Disclosed, research_view::Uptime), Page>,
+    facts: Arc<Cached<Watermark, RunFacts>>,
+    /// The last completed page. The host takes one page at a time.
+    page: Mutex<Option<Arc<Displayed>>>,
     opened: research_view::Opened,
     /// Each agent found with nothing to be told at a research generation and cursor: it stays
     /// so until research is written.
-    quiet: std::sync::Mutex<std::collections::HashMap<AgentId, (u64, Option<HostCursor>)>>,
+    quiet: Mutex<std::collections::HashMap<AgentId, (u64, Option<HostCursor>)>>,
 }
 
-/// The last value read, with the key it was read under.
-struct Cached<K, T>(std::sync::Mutex<Option<(K, Arc<T>)>>);
+/// A disclosure change needs the same state, including the open tests of candidates
+/// that may not have been visible on the previous page.
+struct Displayed {
+    mark: Watermark,
+    open: Disclosed,
+    state: Arc<RunState>,
+    page: Arc<Page>,
+}
 
-impl<K, T> Default for Cached<K, T> {
-    fn default() -> Self {
-        Self(std::sync::Mutex::default())
+impl Displayed {
+    fn read(
+        previous: Option<&Arc<Self>>,
+        store: &Store,
+        mark: Watermark,
+        facts: Arc<RunFacts>,
+        open: Disclosed,
+        opened: research_view::Opened,
+    ) -> crate::store::Result<Arc<Self>> {
+        let same = previous.filter(|last| last.mark == mark);
+        if let Some(last) = same
+            && last.open == open
+        {
+            return Ok(Arc::clone(last));
+        }
+        let state = match same {
+            Some(last) => Arc::clone(&last.state),
+            None => {
+                let coverage = previous
+                    .filter(|last| last.mark.research == mark.research)
+                    .map(|last| Arc::clone(&last.state.coverage));
+                Arc::new(store.page_state(facts, coverage)?)
+            }
+        };
+        let reuse = same.map(|last| (&last.open, last.page.as_ref()));
+        let page = state.page_from(store, &open, Some(opened), reuse)?;
+        Ok(Arc::new(Self {
+            mark,
+            open,
+            state,
+            page: Arc::new(page),
+        }))
     }
 }
 
-impl<K: PartialEq, T> Cached<K, T> {
-    /// The value read under `key`, read again by `read` once the key moved on.
-    async fn get(
+/// Only readers of the same key share work. A later key can replace it immediately.
+struct Cached<K, T>(Mutex<Option<(K, SharedRead<T>)>>);
+
+type SharedRead<T> = Arc<tokio::sync::Mutex<Option<Arc<T>>>>;
+
+enum Read<R, W> {
+    Ready(R),
+    Waiting(W),
+}
+
+impl<K, T> Default for Cached<K, T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<K: Clone + PartialEq, T> Cached<K, T> {
+    /// Never occupy a reader waiting for another reader. Hand the pending read back
+    /// to the async caller, which can wait and try in a new snapshot.
+    fn get<E>(
         &self,
-        key: K,
-        read: impl Future<Output = Result<T, Error>>,
-    ) -> Result<Arc<T>, Error> {
-        if let Some((cached, value)) = &*self.0.lock().expect("research cache")
-            && *cached == key
-        {
-            return Ok(Arc::clone(value));
+        key: &K,
+        read: impl FnOnce(Option<(K, Arc<T>)>) -> Result<T, E>,
+    ) -> Result<Read<Arc<T>, SharedRead<T>>, E> {
+        let (shared, previous) = {
+            let mut slot = self.0.lock().expect("research cache");
+            match &*slot {
+                Some((cached, shared)) if cached == key => (Arc::clone(shared), None),
+                _ => {
+                    let shared = Arc::default();
+                    let previous = slot.replace((key.clone(), Arc::clone(&shared)));
+                    (shared, previous)
+                }
+            }
+        };
+        let Ok(mut value) = shared.try_lock() else {
+            return Ok(Read::Waiting(shared));
+        };
+        if let Some(done) = &*value {
+            return Ok(Read::Ready(Arc::clone(done)));
         }
-        let value = Arc::new(read.await?);
-        *self.0.lock().expect("research cache") = Some((key, Arc::clone(&value)));
-        Ok(value)
+        let previous = previous.and_then(|(key, cell)| Some((key, cell.try_lock().ok()?.clone()?)));
+        let result = Arc::new(read(previous)?);
+        *value = Some(Arc::clone(&result));
+        Ok(Read::Ready(result))
     }
 }
 
@@ -225,6 +285,7 @@ impl<K: PartialEq, T> Cached<K, T> {
 struct Generation {
     session: SessionId,
     generation: Option<u64>,
+    through: Option<EventId>,
 }
 
 /// One session's research as of its write generation and where its tasks' jobs stand: a task's
@@ -237,17 +298,15 @@ struct Watermark {
 }
 
 impl Watermark {
-    /// Read before the snapshot it keys begins, so a value cached under it is never older.
-    async fn of(store: &Store) -> Result<Self, Error> {
-        let research = Generation {
-            session: store.id(),
-            generation: store.generation(),
-        };
-        let reader = store.clone();
-        let tasks = store
-            .reading(move || reader.task_jobs().map_err(Error::from))
-            .await?;
-        Ok(Self { research, tasks })
+    fn of(store: &Store, generation: Option<u64>) -> crate::store::Result<Self> {
+        Ok(Self {
+            research: Generation {
+                session: store.id(),
+                generation,
+                through: store.through()?,
+            },
+            tasks: store.task_jobs()?,
+        })
     }
 }
 
@@ -316,38 +375,16 @@ impl SessionExtension for ResearchSession {
 
     fn refresh(
         &self,
-        _view: usize,
+        view: usize,
         session: SessionHandle,
         open: Disclosed,
     ) -> HookFuture<'_, Arc<Page>> {
         Box::pin(async move {
+            if view >= research_view::VIEWS.len() {
+                return Err(skyhook::product::unoffered());
+            }
             let store = Store::of_session(session.store().extension())?;
-            let (mark, uptime) = (Watermark::of(&store).await?, self.opened.uptime());
-            let read = async {
-                let facts =
-                    cached(&self.facts, mark.clone(), store.clone(), Store::run_facts).await?;
-                let coverage = cached(
-                    &self.coverage,
-                    mark.research,
-                    store.clone(),
-                    Store::coverage,
-                )
-                .await?;
-                let (reader, open) = (store.clone(), open.clone());
-                store
-                    .reading(move || {
-                        let state = RunState {
-                            facts,
-                            coverage,
-                            open_tests: reader.open_tests()?,
-                        };
-                        (state.page(&reader, &open, Some(uptime))).map_err(Error::from)
-                    })
-                    .await
-            };
-            self.page
-                .get((mark.clone(), open.clone(), uptime), read)
-                .await
+            self.display(store, open).await
         })
     }
 
@@ -403,22 +440,60 @@ impl ResearchSession {
         let store = Store::of(session.tables);
         let artifacts = files::artifact_root(session.root, store.id());
         let artifacts = self.artifacts.get_or_try_init(|| artifacts).await?;
-        let mark = Watermark::of(&store).await?;
-        let facts = cached(&self.facts, mark, store, Store::run_facts).await?;
+        let facts = self.project(store, |_, _, facts| Ok(facts)).await?;
         Ok(facts.state(artifacts))
     }
-}
 
-/// What `read` gives for the session's research, reused while it stands at `mark`.
-async fn cached<K: PartialEq, T: Send + Sync + 'static>(
-    cache: &Cached<K, T>,
-    mark: K,
-    store: Store,
-    read: fn(&Store) -> crate::store::Result<T>,
-) -> Result<Arc<T>, Error> {
-    let reader = store.clone();
-    let read = store.reading(move || read(&reader).map_err(Error::from));
-    cache.get(mark, read).await
+    async fn display(&self, store: Store, open: Disclosed) -> Result<Arc<Page>, Error> {
+        let previous = self.page.lock().expect("research page").clone();
+        let opened = self.opened;
+        let shown = self
+            .project(store, move |store, mark, facts| {
+                Displayed::read(previous.as_ref(), store, mark, facts, open, opened)
+            })
+            .await?;
+        let page = Arc::clone(&shown.page);
+        *self.page.lock().expect("research page") = Some(shown);
+        Ok(page)
+    }
+
+    /// Pin the watermark, the projections it names and all section and detail reads
+    /// to one snapshot. A write while drawing it prompts the next refresh, not a retry.
+    async fn project<T: Send + 'static>(
+        &self,
+        store: Store,
+        mut project: impl FnOnce(&Store, Watermark, Arc<RunFacts>) -> crate::store::Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T, Error> {
+        loop {
+            let (reader, cache) = (store.clone(), self.facts.clone());
+            let read = move || {
+                // Sample before BEGIN: a newer announcement must not name an older snapshot.
+                let generation = reader.generation();
+                reader.read(|_| {
+                    let mark = Watermark::of(&reader, generation)?;
+                    let facts = cache.get(&mark, |previous| match previous {
+                        Some((prior, facts)) if prior.research == mark.research => {
+                            reader.refresh_facts(&facts)
+                        }
+                        _ => reader.run_facts(),
+                    })?;
+                    match facts {
+                        Read::Ready(facts) => project(&reader, mark, facts).map(Read::Ready),
+                        Read::Waiting(waiting) => Ok(Read::Waiting((waiting, project))),
+                    }
+                })
+            };
+            match store.reading(read).await? {
+                Read::Ready(done) => return Ok(done),
+                Read::Waiting((waiting, retry)) => {
+                    project = retry;
+                    drop(waiting.lock().await);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -439,6 +514,40 @@ mod tests {
         },
         tools::tests::{Fixture, bounded, capabilities},
     };
+
+    #[test]
+    fn concurrent_readers_share_a_read_without_holding_up_the_next_key() {
+        let cache = Cached::default();
+        let get = |key| cache.get(&key, |_| Ok::<_, ()>("next")).unwrap();
+        let mut next = None;
+        let first = cache
+            .get(&1, |_| {
+                assert!(matches!(get(1), Read::Waiting(_)));
+                next = Some(get(2));
+                Ok::<_, ()>("first")
+            })
+            .unwrap();
+        assert!(matches!(first, Read::Ready(value) if *value == "first"));
+        let (Some(Read::Ready(next)), Read::Ready(current)) = (next, get(2)) else {
+            panic!("the second read completes independently");
+        };
+        assert!(Arc::ptr_eq(&next, &current));
+    }
+
+    #[test]
+    fn a_waiter_retries_an_unfinished_read() {
+        let cache = Cached::default();
+        let retry = || cache.get(&1, |_| Ok::<_, ()>("retry")).unwrap();
+        assert!(
+            cache
+                .get(&1, |_| {
+                    assert!(matches!(retry(), Read::Waiting(_)));
+                    Err(())
+                })
+                .is_err()
+        );
+        assert!(matches!(retry(), Read::Ready(value) if *value == "retry"));
+    }
 
     /// `opening` in `workspace`, where the fixtures' harnesses also keep their sessions.
     fn context<'a>(workspace: &'a Path, opening: Opening<'a>) -> SessionContext<'a> {
@@ -477,9 +586,8 @@ mod tests {
             options: RunOptions::default(),
             workable: crate::store::tests::workable(),
             artifacts: Default::default(),
-            facts: Cached::default(),
-            coverage: Cached::default(),
-            page: Cached::default(),
+            facts: Arc::default(),
+            page: Mutex::default(),
             opened: research_view::Opened::now(),
             quiet: Default::default(),
         }
@@ -686,10 +794,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path();
         let workers = std::num::NonZeroU16::new(3).unwrap();
-        let started = ResearchFactory(RunOptions {
-            workers,
-            ..RunOptions::default()
-        });
+        let threshold = Severity::Medium;
+        let started = ResearchFactory(RunOptions { workers, threshold });
         let (session, _) = open(&started, builder(workspace), workspace, Opening::New(None)).await;
         let id = session.id();
         session.shutdown().await.unwrap();
@@ -704,8 +810,10 @@ mod tests {
             FieldKind::Choice(choice) => choice.options()[choice.selected()].clone(),
             FieldKind::Integer { value, .. } => value.to_string(),
         });
-        let threshold = RunOptions::default().threshold.as_str().to_owned();
-        assert_eq!(shown.collect::<Vec<_>>(), [threshold, workers.to_string()]);
+        assert_eq!(
+            shown.collect::<Vec<_>>(),
+            [threshold.to_string(), workers.to_string()]
+        );
         viewed.shutdown().await.unwrap();
         viewed.close().await.unwrap();
 
@@ -826,6 +934,52 @@ mod tests {
         }
     }
 
+    /// Changing what is open gives the same page as a fresh read, even when a write
+    /// changed a section the viewer left alone.
+    #[tokio::test]
+    async fn changing_disclosure_matches_a_fresh_page() {
+        use crate::store::tests::component;
+        use skyhook_display::product::page::{RecordKey, SectionKey, Toggle};
+
+        let fixture = Fixture::new(capabilities([])).await;
+        let session = &fixture.session;
+        let host = host();
+        let store = Store::of_session(session.store().extension()).unwrap();
+        let root = session.root_agent();
+        let id = component(&store, root, "decoder");
+        let check = async |open: &Disclosed| {
+            let page = host
+                .refresh(0, session.clone(), open.clone())
+                .await
+                .unwrap();
+            let fresh = store
+                .run_state()
+                .unwrap()
+                .page(&store, open, Some(host.opened))
+                .unwrap();
+            assert_eq!(*page, fresh);
+            let again = host
+                .refresh(0, session.clone(), open.clone())
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&page, &again));
+        };
+        const COMPONENTS: SectionKey = SectionKey::new("components");
+        let mut open = Disclosed::default();
+        open.apply(&Toggle::Section(COMPONENTS));
+        check(&open).await;
+        open.apply(&Toggle::Record(COMPONENTS, RecordKey(id.to_string())));
+        check(&open).await;
+        let paths = Toggle::Section(SectionKey::new("paths"));
+        open.apply(&paths);
+        check(&open).await;
+        component(&store, root, "parser");
+        open.apply(&paths);
+        check(&open).await;
+        session.shutdown().await.unwrap();
+        session.close().await.unwrap();
+    }
+
     /// Only the root's state carries the run, a child's is a plain agent's, and its plan line and
     /// the Research page follow a task's job ending, which the journal records with no research
     /// write, while what they are cached under stands through any other job's run.
@@ -868,7 +1022,17 @@ mod tests {
         };
         // The Tasks panel's running sweeps.
         let running = async || {
-            let page = (host.refresh(0, session.clone(), Disclosed::default()).await).unwrap();
+            let open = Disclosed::default();
+            let page = host
+                .refresh(0, session.clone(), open.clone())
+                .await
+                .unwrap();
+            let fresh = store
+                .run_state()
+                .unwrap()
+                .page(&store, &open, Some(host.opened))
+                .unwrap();
+            assert_eq!(*page, fresh);
             let tasks = (page.blocks.iter())
                 .find_map(|block| match block {
                     Block::Panels(panels) => panels.iter().find(|panel| panel.title == "Tasks"),
@@ -878,9 +1042,14 @@ mod tests {
             let sweep = tasks.rows.iter().find(|row| row.label == "sweep").unwrap();
             sweep.values[0].text.clone()
         };
-        let mark = Watermark::of(&store).await.unwrap();
+        let mark = async || {
+            host.project(store.clone(), |_, mark, _| Ok(mark))
+                .await
+                .unwrap()
+        };
+        let before = mark().await;
         session.run_script("return 1;").await.unwrap();
-        assert!(Watermark::of(&store).await.unwrap() == mark);
+        assert!(mark().await == before);
         let script = session.run_script("return (await tool.agent({prompt: 'Sweep.'})).state;");
         let working = async {
             bounded(provider.invoked.notified()).await;

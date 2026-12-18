@@ -1,0 +1,10 @@
+/* The machines screen: the hosts to browse beside the one shown */
+.machines { flex: 1; display: flex; flex-wrap: wrap; align-content: flex-start; min-height: 0; }
+.machines-list {
+  flex: 1 1 640px; min-width: 0; display: flex; flex-direction: column; gap: 12px; padding: 10px 12px;
+  background: var(--sk-panel); border-right: 1px solid var(--sk-hairline); font-size: var(--sk-text-small);
+}
+.machines-shown { flex: 999 1 520px; min-width: 0; display: flex; flex-direction: column; gap: 13px; padding: 13px 16px 16px; }
+@container sk-screen (max-width: 600px) { .machines-list { padding: 10px 8px; } }
+/* A phone's cards, one host to a card */
+.machines-cards { display: flex; flex-direction: column; padding: 0 12px 10px; }

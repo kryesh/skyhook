@@ -48,8 +48,8 @@ pub use login::{
 };
 pub use logins::{LoginFuture, LoginStore, LoginTurn, SavedLogin, UnfileableName};
 pub use models::{
-    AccessPrograms, AccessProgramsPatch, ImageLimitSettings, ImageLimitSettingsPatch, ModelSpec,
-    Request, RequestPatch, RequestSettings, ResponseSetting, ServiceTier,
+    AccessPrograms, AccessProgramsPatch, CodecSetting, ImageLimitSettings, ImageLimitSettingsPatch,
+    ModelSpec, Request, RequestPatch, RequestSettings, ServiceTier,
 };
 pub use placements::{PlacementError, PlacementKey, Placements, PlacementsPatch};
 
@@ -174,17 +174,21 @@ pub enum DialectError {
 
 /// What every dialect's settings provide.
 pub(crate) trait DialectConfig {
+    /// The codecs the dialect speaks; a model of a dialect that speaks one alone
+    /// need not name it.
+    const CODECS: &'static [CodecName];
+
+    /// The settings no model of the dialect carries, whatever its codec.
+    const WITHHELD: &'static [CodecSetting] = &[];
+
     /// The API root an entry without `base_url` uses.
-    fn base_url() -> BaseUrl
-    where
-        Self: Sized,
-    {
+    fn base_url() -> BaseUrl {
         BaseUrl::Required
     }
 
-    /// Resolve wire conventions after inheritance. Connection and model-profile
-    /// validation are shared.
-    fn admit(&self, codec: CodecName) -> Result<Wire, DialectError>;
+    /// Resolve wire conventions after inheritance for `codec`, one of
+    /// [`Self::CODECS`]. Connection and model-profile validation are shared.
+    fn admit(&self, codec: CodecName) -> Wire;
 }
 
 /// Build the provider at the admitted endpoint. Header sources compose in
@@ -263,8 +267,8 @@ pub(crate) mod tests {
         codec: CodecName,
         common: &Common,
     ) -> HttpProvider {
-        let mut wire = settings.admit(codec).unwrap();
-        wire.codec = placements.apply(wire.codec).unwrap();
+        let mut wire = settings.admit(codec);
+        wire.codec = placements.apply(wire.codec);
         let connection = common.admit(BaseUrl::Required).unwrap();
         let credentials = connection.credentials(wire.key);
         let mut resources = Resources::default();
@@ -302,7 +306,7 @@ pub(crate) mod tests {
         C: DialectConfig + skyhook_base::decode::Decode,
     {
         let settings = skyhook_config::yaml::parse::<C>(yaml).unwrap();
-        settings.admit(codec).unwrap().scope
+        settings.admit(codec).scope
     }
 
     /// The kind `settings` read a rejection of `codec` as.
@@ -313,7 +317,7 @@ pub(crate) mod tests {
         body: serde_json::Value,
         retry_after: Option<std::time::Duration>,
     ) -> skyhook_display::provider::ProviderErrorKind {
-        let wire = settings.admit(codec).unwrap();
+        let wire = settings.admit(codec);
         let rejection = crate::provider::http::transport::Rejection {
             status,
             body,
@@ -329,7 +333,7 @@ pub(crate) mod tests {
         codec: CodecName,
         event: serde_json::Value,
     ) -> skyhook_display::provider::ProviderErrorKind {
-        let wire = settings.admit(codec).unwrap();
+        let wire = settings.admit(codec);
         let scope = crate::provider::codec::common::tests::scope();
         let signals = wire.transport.errors;
         let mut decoder = wire.codec.decoder("model".into(), scope, b"", signals);
@@ -341,29 +345,6 @@ pub(crate) mod tests {
         skyhook_display::provider::protocol::ModelRequest {
             max_output_tokens: std::num::NonZeroU64::new(16).unwrap(),
             ..crate::provider::codec::common::tests::request("test-model")
-        }
-    }
-
-    #[test]
-    fn dialects_refuse_codecs_they_do_not_speak() {
-        use CodecName::*;
-        let anthropic = anthropic::Config::default();
-        let codex = codex::Config::default();
-        for (settings, dialect, codec) in [
-            (
-                &anthropic as &dyn DialectConfig,
-                Dialect::Anthropic,
-                ChatCompletions,
-            ),
-            (&anthropic, Dialect::Anthropic, Responses),
-            (&openai::Config::default(), Dialect::Openai, Messages),
-            (&codex, Dialect::Codex, ChatCompletions),
-            (&codex, Dialect::Codex, Messages),
-        ] {
-            assert_eq!(
-                settings.admit(codec).unwrap_err(),
-                DialectError::UnsupportedCodec { dialect, codec }
-            );
         }
     }
 

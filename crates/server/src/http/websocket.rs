@@ -81,7 +81,7 @@ pub(crate) async fn serve(app: App, purpose: Purpose, socket: impl Socket) {
     match purpose {
         Purpose::Control(_) => app.links.control(accepted).await,
         Purpose::Stream => app.links.redeem(accepted).await,
-        Purpose::Display => display::tethered(app, accepted).await,
+        Purpose::Display => display::peer(app, accepted).await,
     }
 }
 

@@ -1,6 +1,8 @@
 //! The TLS every HTTP client of Skyhook's uses: the bundled Mozilla root list, so the
 //! same servers are trusted on any machine, plus this machine's own store where it has
-//! one.
+//! one. Every HTTP client of the `reqwest` kind starts from [`named_builder`], and so
+//! sends [`skyhook_base::USER_AGENT`] in each request that names no `User-Agent` of its
+//! own.
 
 use std::sync::{Arc, OnceLock};
 
@@ -11,7 +13,12 @@ use rustls::{
 
 /// A client builder trusting the Mozilla roots and this machine's store.
 pub fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().use_preconfigured_tls(client_config(trusted().clone()))
+    named_builder().use_preconfigured_tls(client_config(trusted().clone()))
+}
+
+/// A client builder that says it is Skyhook, still to be told what it trusts.
+pub fn named_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().user_agent(skyhook_base::USER_AGENT)
 }
 
 /// The Mozilla roots and this machine's store, loaded once.
@@ -68,6 +75,29 @@ pub(crate) mod tests {
         let unparsable = CertificateDer::from(b"not a certificate".to_vec());
         let extended = roots([certificate.cert.der().clone(), unparsable]);
         assert_eq!(extended.len(), mozilla.len() + 1);
+    }
+
+    /// A request from a client of the shared builder says it is Skyhook.
+    #[tokio::test]
+    async fn a_client_says_it_is_skyhook() {
+        use crate::tests::{bounded, read_request};
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            let response = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+            socket.write_all(response).await.unwrap();
+            request
+        });
+        let client = named_builder().no_proxy().build().unwrap();
+        bounded(client.get(&url).send()).await.unwrap();
+        let request = bounded(server).await.unwrap();
+        let agent = format!("\r\nuser-agent: {}\r\n", skyhook_base::USER_AGENT);
+        assert!(request.contains(&agent), "{request}");
     }
 
     /// Serves `connections` TLS accepts; returns (rejected handshakes, requests).

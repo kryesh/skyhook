@@ -6,68 +6,127 @@ use std::{
     num::NonZeroU64,
 };
 
-use super::{
-    contract::profiles,
-    decode::*,
-    encode::*,
-    message::Messages,
-    pages::{paged, paged_sql},
-    *,
-};
+use super::{decode::*, encode::*, message::Messages, pages::sorted_keys, *};
+use crate::db::failure_at;
 use skyhook_display::identity::AgentId;
 use skyhook_display::session::ResponseOutcome;
+use skyhook_display::{RequestAt, RequestColumn};
 use skyhook_display::{
-    provider::protocol::Usage,
+    provider::protocol::{ItemKind, ReasoningSpan, Usage},
     session::{
         AttemptFailure, AttemptRef, CompactionCheckpoint, CompactionFailure, CompactionFault,
-        CompactionTrigger, CompletedOutcome, EntryKind, Failure, FailureKind, FailureRun,
-        FaultKind, MessageRole, Page, ProfileSnapshot, RequestNumber, RequestPhase, RequestRecord,
-        RequestSeq, SessionEvent, TodoItem, requests::PhaseKind,
+        CompactionTrigger, CompletedOutcome, Failure, FailureKind, FailureRun, FaultKind,
+        MessageRole, ProfileSnapshot, RequestNumber, RequestPhase, RequestRecord, RequestRow,
+        RequestSeq, RetryDelay, SessionEvent, SortedPage, TodoItem, requests::PhaseKind,
     },
 };
 
-/// Write each request's row as the request fold leaves it, in the transaction of the
-/// records that changed it.
-pub(super) fn write_requests(
-    db: &Db,
-    requests: &BTreeMap<RequestSeq, RequestRecord>,
-) -> DbResult<()> {
-    for (request, record) in requests {
-        let phase = &record.phase;
-        let (message, reported) = match phase {
-            RequestPhase::Open { message, usage, .. } => (*message, *usage),
-            RequestPhase::Completed { usage, .. } => (None, *usage),
-            RequestPhase::Requested
-            | RequestPhase::Retrying { .. }
-            | RequestPhase::Failed { .. }
-            | RequestPhase::Interrupted { .. } => (None, None),
-        };
-        let (usage, counts) = (record.usage, reported.unwrap_or_default());
-        db.execute(
-            "INSERT OR REPLACE INTO request_state (request, number, phase, phased, attempts, \
-               attempt, message, input_tokens, cached_input_tokens, cache_write_input_tokens, \
-               output_tokens, reported, reported_input_tokens, reported_cached_input_tokens, \
-               reported_cache_write_input_tokens, reported_output_tokens) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                *request,
-                record.number.0.get(),
-                phase.kind(),
-                record.phased,
-                record.attempts,
-                phase.last_attempt(),
-                message,
-                usage.input_tokens,
-                usage.cached_input_tokens,
-                usage.cache_write_input_tokens,
-                usage.output_tokens,
-                reported.is_some(),
-                counts.input_tokens,
-                counts.cached_input_tokens,
-                counts.cache_write_input_tokens,
-                counts.output_tokens
-            ],
-        )?;
+impl Encoder {
+    /// Write each request's row as the request fold leaves it, in the transaction of
+    /// the records that changed it.
+    pub(super) fn write_requests(
+        &mut self,
+        db: &Db,
+        requests: &BTreeMap<RequestSeq, RequestRecord>,
+    ) -> DbResult<()> {
+        for (request, record) in requests {
+            write_request(db, *request, record, self.agent(db, &record.agent)?)?;
+        }
+        Ok(())
+    }
+}
+
+/// Write `request`'s row in place. Each column a list of requests sorts on is set only
+/// where its value moved, so only the indexes of what moved are written: how long it
+/// took moves only with its phase, and its phase with the columns the row's rules tie to
+/// it, so each statement leaves a row those rules admit.
+fn write_request(db: &Db, request: RequestSeq, record: &RequestRecord, agent: i64) -> DbResult<()> {
+    let phase = &record.phase;
+    let (message, reported) = match phase {
+        RequestPhase::Open { message, usage, .. } => (*message, *usage),
+        RequestPhase::Completed { reply, usage, .. } => (*reply, *usage),
+        RequestPhase::Requested
+        | RequestPhase::Retrying { .. }
+        | RequestPhase::Failed { .. }
+        | RequestPhase::Interrupted { .. } => (None, None),
+    };
+    let (usage, counts) = (record.usage, reported.unwrap_or_default());
+    let (kind, took) = (phase.kind(), record.took_millis());
+    let tied = || {
+        params![
+            phase.last_attempt(),
+            message,
+            reported.is_some(),
+            counts.input_tokens,
+            counts.cached_input_tokens,
+            counts.cache_write_input_tokens,
+            counts.output_tokens
+        ]
+    };
+    let mut moved = params![request, kind, took];
+    moved.extend(tied());
+    db.execute(
+        "UPDATE request_state SET phase = ?2, took_millis = ?3, attempt = ?4, message = ?5, \
+           reported = ?6, reported_input_tokens = ?7, reported_cached_input_tokens = ?8, \
+           reported_cache_write_input_tokens = ?9, reported_output_tokens = ?10 \
+         WHERE request = ?1 AND took_millis IS NOT ?3",
+        moved,
+    )?;
+    let mut moved = params![request, kind];
+    moved.extend(tied());
+    db.execute(
+        "UPDATE request_state SET phase = ?2, attempt = ?3, message = ?4, reported = ?5, \
+           reported_input_tokens = ?6, reported_cached_input_tokens = ?7, \
+           reported_cache_write_input_tokens = ?8, reported_output_tokens = ?9 \
+         WHERE request = ?1 AND phase IS NOT ?2",
+        moved,
+    )?;
+    let mut row = params![
+        request,
+        agent,
+        record.number.0.get(),
+        kind,
+        record.phased,
+        record.attempts,
+        usage.input_tokens,
+        usage.cached_input_tokens,
+        usage.cache_write_input_tokens,
+        usage.output_tokens,
+        took
+    ];
+    row.extend(tied());
+    db.execute(
+        "INSERT INTO request_state (request, agent, number, phase, phased, attempts, \
+           input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens, \
+           took_millis, attempt, message, reported, reported_input_tokens, \
+           reported_cached_input_tokens, reported_cache_write_input_tokens, \
+           reported_output_tokens) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+           ?18) \
+         ON CONFLICT (request) DO UPDATE SET phased = ?5, cached_input_tokens = ?8, \
+           cache_write_input_tokens = ?9, attempt = ?12, message = ?13, reported = ?14, \
+           reported_input_tokens = ?15, reported_cached_input_tokens = ?16, \
+           reported_cache_write_input_tokens = ?17, reported_output_tokens = ?18",
+        row,
+    )?;
+    let sorted = [
+        (
+            "UPDATE request_state SET attempts = ?2 WHERE request = ?1 AND attempts IS NOT ?2",
+            params![request, record.attempts],
+        ),
+        (
+            "UPDATE request_state SET input_tokens = ?2 \
+             WHERE request = ?1 AND input_tokens IS NOT ?2",
+            params![request, usage.input_tokens],
+        ),
+        (
+            "UPDATE request_state SET output_tokens = ?2 \
+             WHERE request = ?1 AND output_tokens IS NOT ?2",
+            params![request, usage.output_tokens],
+        ),
+    ];
+    for (sql, params) in sorted {
+        db.execute(sql, params)?;
     }
     Ok(())
 }
@@ -90,7 +149,9 @@ pub(super) fn reported_at(row: &Row, at: i32) -> DbResult<Option<Usage>> {
 }
 
 /// Requests' rows `s`, each with its requesting entry `e`, filtered by `$filter`, as
-/// [`request_record`] reads them.
+/// [`request_record`] reads them. The mode an agent made a request in is its latest
+/// mode entry at or before it. Merge the two ordered `entry_agent_kind` scans:
+/// `kind IN (...)` sorts all earlier switches again for every request.
 macro_rules! request_rows {
     ($filter:literal) => {
         concat!(
@@ -100,7 +161,14 @@ macro_rules! request_rows {
                s.input_tokens, s.cached_input_tokens, s.cache_write_input_tokens, \
                s.output_tokens, s.reported, s.reported_input_tokens, \
                s.reported_cached_input_tokens, s.reported_cache_write_input_tokens, \
-               s.reported_output_tokens, e.agent, s.number \
+               s.reported_output_tokens, e.agent, s.number, \
+               (SELECT mode_name FROM ( \
+                  SELECT m.mode_name, me.seq FROM entry me JOIN agent_mode m ON m.entry = me.seq \
+                  WHERE me.agent = e.agent AND me.kind = 'agent_started' AND me.seq <= e.seq \
+                  UNION ALL \
+                  SELECT m.mode_name, me.seq FROM entry me JOIN agent_mode m ON m.entry = me.seq \
+                  WHERE me.agent = e.agent AND me.kind = 'mode_changed' AND me.seq <= e.seq \
+                  ORDER BY seq DESC LIMIT 1)) \
              FROM entry e JOIN request_state s ON s.request = e.seq \
              JOIN model_request r ON r.entry = e.seq JOIN model_context c ON c.entry = r.context \
              JOIN entry p ON p.seq = s.phased LEFT JOIN failure f ON f.entry = s.phased \
@@ -110,32 +178,31 @@ macro_rules! request_rows {
     };
 }
 
-/// Up to `limit` of `agent`'s requests at `page`, as the request fold leaves them.
+/// Up to `limit` of `agent`'s requests at `sorted`'s page, in its order, as the request
+/// fold leaves them.
 pub(in crate::session) fn requests(
     db: &Db,
     agent: &AgentId,
-    page: Page<RequestSeq>,
+    sorted: SortedPage<RequestColumn, RequestAt>,
     limit: usize,
-) -> DbResult<Vec<(RequestSeq, RequestRecord)>> {
+) -> DbResult<(Vec<RequestRow>, Option<RequestAt>)> {
     let Some(row) = agent_row(db, agent)? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
-    let profiles = profiles(db)?;
-    let mut requests = paged(
-        db,
-        page,
-        paged_sql!(
-            request_rows!(""),
-            "e.agent = ?2 AND e.kind = ?3",
-            "e.seq",
-            "?1"
-        ),
-        params![row, EntryKind::ModelRequested],
-        limit,
-        |row| request_record(row, agent, &profiles),
-    )?;
-    retried(db, &mut requests)?;
-    Ok(requests)
+    let (keys, next) = sorted_keys(db, row, sorted, limit)?;
+    let seqs: Vec<RecordSeq> = keys.iter().map(|&request| request.into()).collect();
+    let mut read = requests_at(db, agent, &seqs)?;
+    let rows = keys
+        .into_iter()
+        .map(|request| {
+            let record = read.remove(&request);
+            Ok((
+                request,
+                record.ok_or_else(|| corrupt("a listed request has no row"))?,
+            ))
+        })
+        .collect::<DbResult<_>>()?;
+    Ok((rows, next))
 }
 
 /// `agent`'s requests at `requests`, as the request fold leaves them.
@@ -147,12 +214,20 @@ pub(super) fn requests_at(
     if requests.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let profiles = profiles(db)?;
+    let ids = json(&requests)?;
+    let profiles = contract::profiles_for(
+        db,
+        &Scope::Only(ids.clone()),
+        message::Owner::Related(
+            "WHERE p.id IN (SELECT c.profile FROM model_request r \
+             JOIN model_context c ON c.entry = r.context WHERE r.entry {keys})",
+        ),
+    )?;
     let sql = request_rows!("WHERE e.seq IN (SELECT value FROM json_each(?1))");
-    let mut rows = db.query(sql, params![json(&requests)?], |row| {
+    let mut rows = db.query(sql, params![&ids], |row| {
         request_record(row, agent, &profiles)
     })?;
-    retried(db, &mut rows)?;
+    retried(db, &mut rows, ids)?;
     Ok(rows.into_iter().collect())
 }
 
@@ -160,7 +235,8 @@ pub(super) fn requests_at(
 #[derive(Clone, Copy)]
 pub(super) enum Named {
     Latest,
-    Gauged,
+    /// A gauge still showing a request other than the latest.
+    OtherGauge,
 }
 
 /// The request of each agent `agents` names by row that its state row names `which`,
@@ -168,58 +244,71 @@ pub(super) enum Named {
 pub(super) fn named_requests(
     db: &Db,
     agents: &HashMap<i64, AgentId>,
+    profiles: &HashMap<i64, ProfileSnapshot>,
     which: Named,
 ) -> DbResult<Vec<(RequestSeq, RequestRecord)>> {
-    let profiles = profiles(db)?;
     let sql = match which {
         Named::Latest => request_rows!("JOIN agent_state g ON g.request = e.seq"),
-        Named::Gauged => request_rows!("JOIN agent_state g ON g.gauged = e.seq"),
+        Named::OtherGauge => {
+            request_rows!("JOIN agent_state g ON g.gauged = e.seq WHERE g.gauged IS NOT g.request")
+        }
     };
     let mut requests = db.query(sql, Vec::new(), |row| {
         let agent = agents.get(&row.get::<i64>(27)?);
         let agent = agent.ok_or_else(|| corrupt("a request names no agent"))?;
-        request_record(row, agent, &profiles)
+        request_record(row, agent, profiles)
     })?;
-    retried(db, &mut requests)?;
+    let ids: Vec<_> = requests.iter().map(|(request, _)| *request).collect();
+    retried(db, &mut requests, json(&ids)?)?;
     Ok(requests)
 }
 
 /// Read each of `records`' retried runs from their rows.
-fn retried(db: &Db, records: &mut [(RequestSeq, RequestRecord)]) -> DbResult<()> {
+fn retried(db: &Db, records: &mut [(RequestSeq, RequestRecord)], ids: String) -> DbResult<()> {
     let mut records: HashMap<_, _> = (records.iter_mut())
         .map(|(request, record)| (*request, record))
         .collect();
     if records.is_empty() {
         return Ok(());
     }
-    let requests: Vec<_> = records.keys().copied().collect();
-    let runs = db.query(
-        "SELECT r.request, r.first, r.last, f.failure, f.provider, f.detail \
+    // Each run's attempts in order, its first carrying the run's failure.
+    db.scan(
+        "SELECT r.request, r.first, r.last, a.attempt, f.failure, f.provider, f.detail, \
+           f.retry_millis \
          FROM retried_run r \
-         JOIN model_attempt a ON a.request = r.request AND a.attempt = r.first \
+         JOIN model_attempt a ON a.request = r.request AND a.attempt BETWEEN r.first AND r.last \
          JOIN attempt_outcome o ON o.attempt = a.entry JOIN failure f ON f.entry = o.entry \
-         WHERE r.request IN (SELECT value FROM json_each(?1)) ORDER BY r.request, r.first",
-        params![json(&requests)?],
+         WHERE r.request IN (SELECT value FROM json_each(?1)) \
+         ORDER BY r.request, r.first, a.attempt",
+        params![ids],
         |row| {
-            let Failure::Provider(message, kind) = failure_at(row, 3)? else {
-                return Err(corrupt("only a model's provider failure retries"));
-            };
-            let run = FailureRun {
-                failure: kind.error(message),
-                first: row.get(1)?,
-                last: row.get(2)?,
-            };
-            Ok((sequence(row.get(0)?).request(), run))
+            let request = sequence(row.get(0)?).request();
+            let (first, attempt) = (row.get::<u64>(1)?, row.get::<u64>(3)?);
+            let delay = row.get::<Option<u64>>(7)?;
+            let delay = delay.ok_or_else(|| corrupt("a retried attempt names no delay"))?;
+            let delay = RetryDelay::from(std::time::Duration::from_millis(delay));
+            let record = records
+                .get_mut(&request)
+                .ok_or_else(|| corrupt("a run names no request"))?;
+            if attempt == first {
+                let Failure::Provider(message, kind) = failure_at(row, 4)? else {
+                    return Err(corrupt("only a model's provider failure retries"));
+                };
+                record.retried.push(FailureRun {
+                    failure: kind.error(message),
+                    first,
+                    last: row.get(2)?,
+                    delays: Vec::new(),
+                });
+            }
+            let run = record
+                .retried
+                .last_mut()
+                .ok_or_else(|| corrupt("a run's attempt precedes its first"))?;
+            run.delays.push(delay);
+            Ok(std::ops::ControlFlow::Continue(()))
         },
-    )?;
-    for (request, run) in runs {
-        let record = records.get_mut(&request);
-        record
-            .ok_or_else(|| corrupt("a run names no request"))?
-            .retried
-            .push(run);
-    }
-    Ok(())
+    )
 }
 
 /// A request of `agent` selected by [`request_rows`].
@@ -260,6 +349,7 @@ fn request_record(
             attempt: attempt.ok_or_else(unlike)?,
             at,
             usage: reported,
+            reply: message_at(row, 11)?,
         },
     };
     let profile = profiles.get(&row.get(4)?);
@@ -272,6 +362,11 @@ fn request_record(
         profile: profile
             .cloned()
             .ok_or_else(|| corrupt("a context names no profile"))?,
+        mode: row
+            .get::<Option<String>>(29)?
+            .map(|mode| mode.parse())
+            .transpose()
+            .map_err(|_| corrupt("a request's mode is not a mode name"))?,
         through: message_at(row, 5)?,
         requested_millis: row.get(1)?,
         attempts: row.get(9)?,
@@ -338,6 +433,7 @@ impl Encoder {
                 attempt,
                 message,
                 outcome: ended,
+                reasoning,
             } => {
                 outcome(db, seq, *attempt)?;
                 let cut_reason = match ended {
@@ -357,8 +453,25 @@ impl Encoder {
                     "INSERT INTO model_response (entry, message, outcome, cut_reason) \
                      VALUES (?1, ?2, ?3, ?4)",
                     params![seq, message, ended.kind(), cut_reason],
-                )
-                .map(drop)
+                )?;
+                for span in reasoning {
+                    let timed = db.execute(
+                        "INSERT INTO reasoning_span (item, began, ended) \
+                         SELECT id, ?3, ?4 FROM assistant_item \
+                         WHERE message = ?1 AND provider_id = ?2 AND kind = ?5",
+                        params![
+                            message,
+                            span.item.as_str(),
+                            span.began,
+                            span.ended,
+                            ItemKind::Reasoning
+                        ],
+                    )?;
+                    if timed == 0 {
+                        return Err(rejected("a reasoning span names no reasoning item"));
+                    }
+                }
+                Ok(())
             }
             SessionEvent::CompactionFailed { failure, error } => {
                 compaction_failure(db, seq, failure, error)
@@ -408,29 +521,13 @@ impl Encoder {
 }
 
 fn failure(db: &Db, seq: u64, failure: &Failure, retry_millis: Option<u64>) -> DbResult<()> {
-    let (detail, provider) = match failure {
-        Failure::Refused(detail) | Failure::Other(detail) => (Some(detail), None),
-        Failure::OutputLimit => (None, None),
-        Failure::Provider(message, kind) => (Some(message), Some(*kind)),
-    };
+    let (kind, provider, detail) = crate::db::failure_cells(failure);
     db.execute(
         "INSERT INTO failure (entry, failure, detail, provider, retry_millis) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![seq, failure.kind(), detail, provider, retry_millis],
+        params![seq, kind, detail, provider, retry_millis],
     )
     .map(drop)
-}
-
-/// A failure selected as (failure, provider, detail) from column `at`.
-pub(super) fn failure_at(row: &Row, at: i32) -> DbResult<Failure> {
-    let (provider, detail) = (optional_enum_column(row, at + 1)?, row.get(at + 2)?);
-    Ok(match (enum_column(row, at)?, detail, provider) {
-        (FailureKind::Refused, Some(detail), None) => Failure::Refused(detail),
-        (FailureKind::OutputLimit, None, None) => Failure::OutputLimit,
-        (FailureKind::Provider, Some(message), Some(kind)) => Failure::Provider(message, kind),
-        (FailureKind::Other, Some(detail), None) => Failure::Other(detail),
-        _ => return Err(corrupt("failure detail does not match its kind")),
-    })
 }
 
 /// A compaction fault selected as (fault, detail) from column `at`.
@@ -534,7 +631,7 @@ pub(super) fn events(
         events.scoped(
             "SELECT request, message FROM model_request_tail {scope} ORDER BY request, position",
             "request",
-        )?,
+        ),
         |row| messages.message(row.get(1)?),
     )?;
     events.load(
@@ -558,7 +655,7 @@ pub(super) fn events(
             "SELECT compaction, source FROM compaction_retained {scope} \
              ORDER BY compaction, source",
             "compaction",
-        )?,
+        ),
         |row| Ok(sequence(row.get(1)?).message()),
     )?;
     // The attempt each outcome ended; what a kind's own row leaves ended interrupted.
@@ -568,7 +665,7 @@ pub(super) fn events(
             "SELECT o.entry, a.request, a.attempt FROM attempt_outcome o \
              JOIN model_attempt a ON a.entry = o.attempt {scope}",
             "o.entry",
-        )?,
+        ),
         |row| attempt(row, 1),
     )?;
     events.load(
@@ -624,13 +721,35 @@ pub(super) fn events(
             )
         },
     )?;
+    let mut reasoning = grouped(
+        events.db,
+        events.scoped(
+            "SELECT r.entry, i.provider_id, s.began, s.ended, i.kind FROM model_response r \
+             JOIN assistant_item i ON i.message = r.message \
+             JOIN reasoning_span s ON s.item = i.id {scope} ORDER BY r.entry, i.position",
+            "r.entry",
+        ),
+        |row| {
+            if enum_column::<ItemKind>(row, 4)? != ItemKind::Reasoning {
+                return Err(corrupt(
+                    "a reasoning span times an item that is not reasoning",
+                ));
+            }
+            Ok(ReasoningSpan {
+                item: parsed(row.get(1)?)?,
+                began: row.get(2)?,
+                ended: row.get(3)?,
+            })
+        },
+    )?;
     events.load(
         "SELECT r.entry, m.entry, r.outcome, r.cut_reason FROM model_response r \
          JOIN message_commit m ON m.message = r.message {scope}",
         "r.entry",
         |row| {
+            let entry = row.get(0)?;
             Ok(SessionEvent::ResponseCompleted {
-                attempt: ended(&mut outcomes, row.get(0)?)?,
+                attempt: ended(&mut outcomes, entry)?,
                 message: sequence(row.get(1)?).message(),
                 outcome: match (enum_column(row, 2)?, optional_enum_column(row, 3)?) {
                     (ResponseOutcome::Answer, None) => CompletedOutcome::Answer,
@@ -638,6 +757,7 @@ pub(super) fn events(
                     (ResponseOutcome::Cut, Some(reason)) => CompletedOutcome::Cut(reason),
                     _ => return Err(corrupt("response outcome does not match its cut reason")),
                 },
+                reasoning: take(&mut reasoning, entry),
             })
         },
     )?;
@@ -729,11 +849,13 @@ mod tests {
         assert_matches!(fixture.decode(), Err(DbError::Corrupt(_)));
     }
 
-    /// A request's retried failures read back from its rows in the runs the fold
-    /// leaves, a run per change of failure, whether attempts commit apart or together.
+    /// Pages of requests sorted by their output tokens start where the page before
+    /// ended, across requests that output alike and once the row a page ended on output
+    /// more since, a request with no report counting none.
     #[test]
-    fn retried_failures_read_back_in_the_runs_the_fold_leaves() {
-        use skyhook_display::provider::ProviderErrorKind::{RateLimited, Unavailable};
+    fn pages_sorted_by_output_start_where_the_page_before_ended() {
+        use skyhook_display::Direction;
+        use skyhook_display::session::SortedStart::{After, First};
         let mut fixture = Fixture::new();
         let root = fixture.start("/w");
         let context = fixture.one(
@@ -742,48 +864,158 @@ mod tests {
                 context: crate::tests::model_context(ModelPurpose::Agent, profile()),
             },
         );
+        let requests: Vec<_> = (0..4)
+            .map(|_| fixture.one(root.clone(), requested(context)).request())
+            .collect();
+        let output = |at: usize, tokens: Option<i64>| {
+            let set = "UPDATE request_state SET output_tokens = ?2 WHERE request = ?1";
+            (fixture.db.execute(set, params![requests[at], tokens])).unwrap();
+        };
+        for (at, tokens) in [Some(7), None, Some(7), Some(3)].into_iter().enumerate() {
+            output(at, tokens);
+        }
+        let read = |start| {
+            let sorted = SortedPage {
+                start,
+                direction: Direction::Ascending,
+            };
+            let (rows, next) = super::requests(&fixture.db, &root, sorted, 2).unwrap();
+            (
+                rows.into_iter().map(|(seq, _)| seq).collect::<Vec<_>>(),
+                next,
+            )
+        };
+        let (first, next) = read(First(RequestColumn::Output));
+        assert_eq!(first, [requests[1], requests[3]]);
+        // The row that ended the page has moved past both tied rows since.
+        output(3, Some(50));
+        let (second, next) = read(After(next.unwrap()));
+        assert_eq!(second, [requests[0], requests[2]]);
+        let (last, next) = read(After(next.unwrap()));
+        assert_eq!(last, [requests[3]]);
+        assert!(next.is_none());
+    }
+
+    /// A request's retried failures read back from its rows in the runs the fold
+    /// leaves, a run per change of failure with each attempt's delay, whether attempts
+    /// commit apart or together; and with the mode its agent ran in when it was made.
+    #[test]
+    fn retried_failures_read_back_in_the_runs_the_fold_leaves() {
+        use crate::session::tests::{committed, usage};
+        use skyhook_display::{
+            product::Presentation,
+            provider::ProviderErrorKind::{RateLimited, Unavailable},
+            session::Message,
+        };
+        let mut fixture = Fixture::new();
+        let root = fixture.start("/w");
+        let look: skyhook_display::config::mode::ModeName = "look".parse().unwrap();
+        let capabilities = skyhook_display::tool::policy::CapabilitySet::empty();
+        let definition = skyhook_display::config::mode::Edition {
+            capabilities: capabilities.clone().try_into().unwrap(),
+            instructions: None,
+            hint: None,
+        };
+        let mode = skyhook_display::session::ModeSelection {
+            name: look.clone(),
+            definition: Some(definition),
+        };
+        fixture.one(
+            root.clone(),
+            SessionEvent::ModeChanged { mode, capabilities },
+        );
+        let context = fixture.one(
+            root.clone(),
+            SessionEvent::ModelContext {
+                context: crate::tests::model_context(ModelPurpose::Agent, profile()),
+            },
+        );
         let request = fixture.one(root.clone(), requested(context)).request();
-        let failed =
-            |attempt, kind: skyhook_display::provider::ProviderErrorKind, message: &str| {
-                SessionEvent::ModelFailed {
-                    attempt: AttemptRef { request, attempt },
-                    failure: AttemptFailure::Retrying {
-                        message: message.into(),
-                        kind,
-                        delay: std::time::Duration::from_millis(5).into(),
-                    },
-                }
-            };
-        fixture.one(root.clone(), attempt(request, 1));
-        fixture.one(root.clone(), failed(1, Unavailable, "busy"));
-        let together = [
-            attempt(request, 2),
-            failed(2, Unavailable, "busy"),
-            attempt(request, 3),
-            failed(3, RateLimited, "429"),
+        let failures = [
+            (Unavailable, "busy"),
+            (Unavailable, "busy"),
+            (RateLimited, "429"),
+            (Unavailable, "busy"),
         ];
-        let together = together.into_iter().map(|event| (root.clone(), event));
-        fixture.commit(together.collect()).unwrap();
-        fixture.one(root.clone(), attempt(request, 4));
-        fixture.one(root.clone(), failed(4, Unavailable, "busy"));
-        let run =
-            |kind: skyhook_display::provider::ProviderErrorKind, message: &str, first, last| {
-                let failure = kind.error(message);
-                FailureRun {
-                    failure,
-                    first,
-                    last,
-                }
+        let mut events = Vec::new();
+        for (n, (kind, message)) in (1..).zip(failures) {
+            let failed = SessionEvent::ModelFailed {
+                attempt: AttemptRef {
+                    request,
+                    attempt: n,
+                },
+                failure: AttemptFailure::Retrying {
+                    message: message.into(),
+                    kind,
+                    delay: std::time::Duration::from_secs(n).into(),
+                },
             };
-        let runs = [
-            run(Unavailable, "busy", 1, 2),
-            run(RateLimited, "429", 3, 3),
-            run(Unavailable, "busy", 4, 4),
-        ];
-        let mut folded = crate::session::tests::fold(&fixture.records).requests;
-        let folded = folded.remove(&request).unwrap();
-        assert_eq!(folded.retried, runs);
-        let read = requests(&fixture.db, &root, Page::First, 10).unwrap();
-        assert_eq!(read, [(request, folded)]);
+            events.extend([attempt(request, n), failed].map(|event| (root.clone(), event)));
+        }
+        // Each commit ends in a different phase or changes the length of a run.
+        // Check the page at each cut, not only after later writes could repair it.
+        let first = skyhook_display::session::Page::First;
+        for length in [1, 1, 4, 1, 1] {
+            fixture.commit(events.drain(..length).collect()).unwrap();
+            let folded = crate::session::tests::fold(&fixture.records).requests;
+            let (read, _) = requests(&fixture.db, &root, first.into(), 10).unwrap();
+            assert_eq!(read, Vec::from_iter(folded));
+            let row = &read[0].1;
+            assert_eq!(row.mode.as_ref(), Some(&look));
+            let n = failures.len() - events.len().div_ceil(2);
+            let mut at = 1;
+            let mut runs = row.retried.iter();
+            for run in failures[..n].chunk_by(|a, b| a == b) {
+                let read = runs.next().unwrap();
+                let (kind, message) = run[0];
+                let end = at + run.len() as u64;
+                assert_eq!(read.failure, kind.error(message));
+                assert_eq!((read.first, read.last), (at, end - 1));
+                assert!(
+                    read.delays
+                        .iter()
+                        .map(|d| d.millis())
+                        .eq((at..end).map(|n| n * 1000))
+                );
+                at = end;
+            }
+            assert!(runs.next().is_none());
+        }
+
+        // The gauge follows the completed request even after it leaves the ledger.
+        fixture.one(root.clone(), attempt(request, 5));
+        let reported = SessionEvent::usage(request, usage(100, 20, 7)).unwrap();
+        fixture.one(root.clone(), reported);
+        let message = fixture.one(root.clone(), committed(Message::Assistant(Vec::new())));
+        fixture.one(
+            root.clone(),
+            SessionEvent::ResponseCompleted {
+                attempt: AttemptRef {
+                    request,
+                    attempt: 5,
+                },
+                message: message.message(),
+                outcome: CompletedOutcome::Answer,
+                reasoning: Vec::new(),
+            },
+        );
+        let reopen =
+            |fixture: &Fixture| opening(&fixture.db, root.session(), Presentation::Workbench);
+        let check = |fixture: &Fixture, latest| {
+            let read = reopen(fixture).unwrap();
+            assert_eq!(read.context.get(&root).unwrap().tokens, 127);
+            let folded = crate::session::tests::fold(&fixture.records).requests;
+            assert!(read.ledger.iter().eq([(latest, &folded[&latest])]));
+        };
+        check(&fixture, request);
+        let next = fixture.one(root.clone(), requested(context)).request();
+        check(&fixture, next);
+
+        // A historical gauge must still validate its retried failures.
+        fixture
+            .db
+            .batch("UPDATE failure SET retry_millis = NULL")
+            .unwrap();
+        assert_matches!(reopen(&fixture).err(), Some(DbError::Corrupt(_)));
     }
 }

@@ -9,8 +9,8 @@ macro_rules! live_candidate {
         concat!(
             "EXISTS (SELECT 1 FROM candidate_core lc WHERE lc.candidate=",
             $c,
-            " AND lc.merged_into IS NULL AND NOT (lc.reviewed_current AND \
-             ifnull(lc.verdict IN ('disproved','excluded'),0)))"
+            " AND lc.merged_into IS NULL AND NOT (ifnull(lc.verdict IN ('disproved','excluded'),0) \
+             AND lc.reviewed_current))"
         )
     };
 }
@@ -135,9 +135,11 @@ macro_rules! chain_owed {
              ct.node=cs.state AND ct.status='recorded' WHERE cs.flaw=co.node) AND (NOT EXISTS \
              (SELECT 1 FROM task_node cl WHERE cl.phase='chain' AND cl.node=co.node) OR (SELECT \
              max(cr.event) FROM flaw_state cs JOIN state ct ON ct.node=cs.state AND \
-             ct.status='recorded' JOIN path_state cr ON cr.state=cs.state AND cr.access='read' \
-             JOIN path cp ON cp.node=cr.path AND cp.status!='retracted' WHERE cs.flaw=co.node AND \
-             NOT ",
+             ct.status='recorded' JOIN ",
+            // Read each path's accesses together, sharing the distinct events across flaws.
+            "(SELECT DISTINCT ps.state,ps.event FROM path cp CROSS JOIN path_state ps ON \
+             ps.path=cp.node WHERE cp.status!='retracted' AND ps.access='read') cr ON \
+             cr.state=cs.state WHERE cs.flaw=co.node AND NOT ",
             $crate::store::ledger::standing::owns!("chain", "cr.event", "co.node"),
             ")>(SELECT max(cl.basis) FROM task_node cl WHERE cl.phase='chain' AND \
              cl.node=co.node)))))"

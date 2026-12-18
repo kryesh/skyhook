@@ -8,15 +8,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use skyhook_base::{
+    failure::{Failure, Fault, Operation, Subject, Unkeepable},
+    files::{Entry, EntryKind},
+    host::Os,
+    path::TargetPath,
+};
 use skyhook_root::Digest;
-use skyhook_worker::diagnostic::{Failure, Fault, Operation, Subject, Unkeepable};
 use skyhook_worker::fs::{FileKind, PermissionPolicy};
-use skyhook_worker::op::{self, EntryKind, Input, Mode, TargetPath};
-use skyhook_worker::target::{Os, Target};
+use skyhook_worker::op::{self, Input, Mode};
+use skyhook_worker::target::Target;
 
 use crate::job::CancellationToken;
+use crate::remote::Caller;
 use crate::target::{RootMachine, files};
 use crate::tool::{ToolError, target_tools::ExecutionTarget};
+use skyhook_display::config::Revision;
 use skyhook_display::identity::SessionId;
 
 /// The copies a session keeps on its root of skills its host holds, brought in step one
@@ -49,7 +56,10 @@ impl Copies {
         directory: &TargetPath,
     ) -> Result<TargetPath, ToolError> {
         let _one = self.one.lock().await;
-        let target = root.machine().reached(&CancellationToken::new()).await?;
+        let target = root
+            .machine()
+            .reached(&CancellationToken::new(), Caller::Session)
+            .await?;
         let facts = target.facts();
         let cache = facts.cache.ok_or_else(|| {
             let subject = Subject::Label("skill copies".into());
@@ -126,7 +136,7 @@ impl Copies {
         let digest = Digest {
             files: theirs.collect(),
         };
-        let theirs = root.run(digest).await?.end().await??;
+        let theirs = root.run(digest, Caller::Session).await?.end().await??;
         let ours = kept.iter().map(|path| text(&host.join(path)));
         let here = skyhook_root::Root::from(skyhook_worker::local::Local::new(host.clone()));
         let digest = Digest {
@@ -138,7 +148,7 @@ impl Copies {
             .collect();
         for (path, node) in &held {
             let mode = match *node {
-                Node::File(mode, _) => mode,
+                Node::File(mode, ..) => mode,
                 // A file's write makes the directories above it, so only one that holds
                 // nothing is made by itself.
                 Node::Directory => {
@@ -165,6 +175,7 @@ impl Copies {
                 path: on_root[path.as_str()].clone(),
                 content: op::Content::Streamed(Input::new(opened.into_async())),
                 mode,
+                expected: None,
             };
             target.run(write).await?.end().await??;
         }
@@ -180,7 +191,7 @@ const SKILLS: &str = "skills";
 async fn listing(
     target: &ExecutionTarget,
     directory: &TargetPath,
-) -> Result<impl Iterator<Item = op::Entry>, ToolError> {
+) -> Result<impl Iterator<Item = Entry>, ToolError> {
     match files::list(target, directory).await? {
         Ok(entries) => Ok(entries.into_iter()),
         Err(failure) if files::absent(&failure) => Ok(Vec::new().into_iter()),
@@ -222,15 +233,43 @@ async fn remove(target: &ExecutionTarget, path: TargetPath) -> Result<(), ToolEr
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Node {
     Directory,
-    /// A regular file, with its permission bits, which a Windows file has none of, and
-    /// its bytes.
-    File(Option<Mode>, u64),
+    /// A regular file, with its permission bits, which a Windows file has none of, its
+    /// bytes, and which file it is when.
+    File(Option<Mode>, u64, Stamp),
+}
+
+/// Which file an entry is, and when it last changed: a file a staged write replaces is
+/// another, and one changed in place has changed since.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stamp {
+    file: u64,
+    modified: i128,
+}
+
+impl Stamp {
+    pub fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let file = std::os::unix::fs::MetadataExt::ino(metadata);
+        #[cfg(not(unix))]
+        let file = 0;
+        let modified = (metadata.modified().ok())
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_nanos() as i128);
+        Self { file, modified }
+    }
+
+    /// What the file is now, of `bytes` bytes, which a later change of it is not.
+    pub fn revision(self, bytes: u64) -> Revision {
+        let Self { file, modified } = self;
+        Revision::new(format!("{file:x}-{bytes:x}-{modified:x}"))
+    }
 }
 
 /// What the skill's directory `directory` holds on this machine, by each entry's path
 /// from there with `/` between its names: its directories and regular files. A link is
 /// never followed and no part of a skill, nor is any other entry, so a copy of the skill
-/// and a listing of its files hold neither.
+/// and a listing of its files hold neither. An entry gone by the time it is read, as one
+/// a change made meanwhile removed, is held as it now is: not at all.
 pub fn held(directory: &Path) -> Result<BTreeMap<String, Node>, Failure> {
     let mut held = BTreeMap::new();
     let mut pending = vec![(directory.to_owned(), String::new())];
@@ -242,7 +281,13 @@ pub fn held(directory: &Path) -> Result<BTreeMap<String, Node>, Failure> {
                 error,
             )
         };
-        for entry in std::fs::read_dir(&listed).map_err(failed)? {
+        let entries = match std::fs::read_dir(&listed) {
+            Err(error) if !relative.is_empty() && error.kind() == io::ErrorKind::NotFound => {
+                continue;
+            }
+            entries => entries.map_err(failed)?,
+        };
+        for entry in entries {
             let entry = entry.map_err(failed)?;
             let native = entry.path();
             let inspecting = |error| {
@@ -257,14 +302,17 @@ pub fn held(directory: &Path) -> Result<BTreeMap<String, Node>, Failure> {
                 inspecting(io::Error::new(io::ErrorKind::InvalidInput, unnamed))
             })?;
             let path = joined(&relative, &name);
-            let metadata = entry.metadata().map_err(inspecting)?;
+            let metadata = match entry.metadata() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                metadata => metadata.map_err(inspecting)?,
+            };
             match FileKind::from(metadata.file_type()) {
                 FileKind::Directory => {
                     pending.push((native, path.clone()));
                     held.insert(path, Node::Directory);
                 }
                 FileKind::File => {
-                    let file = Node::File(mode(&metadata), metadata.len());
+                    let file = Node::File(mode(&metadata), metadata.len(), Stamp::of(&metadata));
                     held.insert(path, file);
                 }
                 FileKind::Symlink | FileKind::Other => {}
@@ -389,7 +437,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::remote::ServingConnector;
+    use crate::remote::tests::ServingConnector;
     use crate::target::TargetRouter;
     use crate::tests::{TestRuntime, bounded};
     use crate::tool::{ToolRegistryBuilder, executor::ToolExecutor};
@@ -641,7 +689,7 @@ mod tests {
                 .map(|(path, node)| ((*path).to_owned(), *node))
                 .collect()
         };
-        let text = Node::File(None, 0);
+        let text = Node::File(None, 0, Stamp::default());
         let kept = tree(&[
             ("docs", Node::Directory),
             ("docs/readme.md", text),

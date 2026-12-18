@@ -2,71 +2,13 @@
 
 use super::*;
 
-#[derive(Clone, Copy)]
-pub(super) enum CollectionPurpose {
-    /// Host collectors retain the handler's native payload.
-    Native,
-    /// The public script contract is the same envelope as model calls, but
-    /// with complete captured data rather than an automatic preview.
-    Public,
-}
-
-use crate::tool::catalog::ToolResultPolicy;
-
 impl ToolExecutor {
-    pub(super) async fn collect_model_started(&self, started: StartedExecution) -> Reported {
-        let StartedExecution::Foreground(job, ..) = started else {
-            return self
-                .collect_result(started, CollectionPurpose::Public, None)
-                .await;
-        };
-        let jobs = &self.shared.jobs;
-        let waited = match jobs.wait_foreground(job, None).await {
-            Ok((waited, _)) => waited,
-            Err(error) => return Err(job_error(error)).into(),
-        };
-        if !waited.state.is_terminal() {
-            return Ok(released_call(job, &waited)).into();
-        }
-        let presented = jobs.present_output_with(
-            crate::job::output::OutputArgs::new(job),
-            crate::job::CancellationToken::new(),
-            self.diagnostic_viewer(),
-            crate::job::output::OutputOptions::Model {
-                kind: skyhook_display::job::ViewKind::Response,
-                reader: None,
-                fit: crate::job::output::Fit::Preview,
-                reach: None,
-            },
-        );
-        let presented = match presented.await {
-            Ok(presented) => presented,
-            Err(error) => return Err(error).into(),
-        };
-        let acknowledges = presented.acknowledges;
-        let (state, output, images) = presented.into_parts();
-        let result = ExecutionResult {
-            job,
-            background: false,
-            is_error: matches!(
-                state,
-                JobState::Failed | JobState::Cancelled | JobState::Interrupted
-            ),
-            output: ToolOutput::new(output).with_images(images),
-        };
-        Reported {
-            outcome: Ok(result),
-            acknowledges,
-            policy: ToolResultPolicy::Value,
-        }
-    }
-
     /// Collect `started`'s outcome; the result it reports is held for job
     /// `reader` as the wait for it decides, when a job reads it.
     pub(super) async fn collect_result(
         &self,
         started: StartedExecution,
-        purpose: CollectionPurpose,
+        kind: InvocationKind,
         reader: Option<JobId>,
     ) -> Reported {
         let jobs = &self.shared.jobs;
@@ -80,30 +22,41 @@ impl ToolExecutor {
                 return Reported {
                     outcome: Err(error),
                     acknowledges,
-                    policy: ToolResultPolicy::Value,
+                    schema: None,
                 };
             }
             StartedExecution::Background(launched) => {
-                let value = launched
-                    .metadata_view(self.diagnostic_viewer())
-                    .into_value();
-                return Ok(ExecutionResult {
-                    job: launched.id,
-                    background: true,
-                    is_error: false,
-                    output: ToolOutput::new(value),
-                })
-                .into();
+                let view = launched.metadata_view(self.diagnostic_viewer());
+                return Ok(released(launched.id, view)).into();
             }
         };
         let (envelope, delivery) = match jobs.wait_foreground(job, reader).await {
             Ok(waited) => waited,
             Err(error) => return Err(job_error(error)).into(),
         };
+        if matches!(kind, InvocationKind::Model) {
+            if !envelope.state.is_terminal() {
+                return Ok(released_call(job, &envelope)).into();
+            }
+            let view = match jobs.response(&envelope, self.diagnostic_viewer()).await {
+                Ok(view) => view,
+                Err(error) => return Err(error).into(),
+            };
+            return Reported {
+                outcome: Ok(ExecutionResult {
+                    job,
+                    background: false,
+                    is_error: envelope.state != JobState::Completed,
+                    output: ToolOutput::new(view).with_images(envelope.images),
+                }),
+                acknowledges: delivery,
+                schema: None,
+            };
+        }
         if !envelope.state.is_terminal() {
-            let view = match purpose {
-                CollectionPurpose::Public => envelope.response_view(self.diagnostic_viewer(), None),
-                CollectionPurpose::Native => envelope.metadata_view(self.diagnostic_viewer()),
+            let view = match kind {
+                InvocationKind::Host => envelope.metadata_view(self.diagnostic_viewer()),
+                _ => envelope.response_view(self.diagnostic_viewer(), None),
             };
             return Ok(released(job, view)).into();
         }
@@ -112,37 +65,51 @@ impl ToolExecutor {
             Ok(result) => result,
             Err(error) => return Err(job_error(error)).into(),
         };
+        let inspection = match policy {
+            ToolResultPolicy::JobView(target) if envelope.state == JobState::Completed => {
+                Some(target)
+            }
+            _ => None,
+        };
+        let schema = match (kind, inspection) {
+            // Scripts read results whole. Pages and pending views have no result.
+            (InvocationKind::Script, Some(target))
+                if result
+                    .as_ref()
+                    .is_some_and(|output| output.value.get("result").is_some()) =>
+            {
+                jobs.output_schema(target).await.ok().flatten()
+            }
+            (InvocationKind::Script, None) => envelope.spec.output_schema.clone(),
+            _ => None,
+        };
         Reported {
-            outcome: self.finished_result(job, envelope, result, purpose, policy),
+            outcome: self.finished_result(envelope, result, kind, inspection.is_some()),
             acknowledges: delivery,
-            policy,
+            schema,
         }
     }
 
-    /// The result reporting a finished foreground job.
+    /// The invocation's state, not an inspected job's, determines is_error.
     fn finished_result(
         &self,
-        job: JobId,
         envelope: skyhook_display::job::JobEnvelope,
         result: Option<ToolOutput>,
-        purpose: CollectionPurpose,
-        policy: ToolResultPolicy,
+        kind: InvocationKind,
+        inspection: bool,
     ) -> Result<ExecutionResult, ToolError> {
-        let images = envelope.images.clone();
-        if let CollectionPurpose::Public = purpose {
-            // A successful output query already returns the target view. The
-            // invocation's state, not the target's, determines is_error.
-            let is_error = envelope.state != JobState::Completed;
-            let output = if !is_error && policy == ToolResultPolicy::JobView {
-                let output = result.ok_or_else(|| {
+        let job = envelope.id;
+        let is_error = envelope.state != JobState::Completed;
+        if !matches!(kind, InvocationKind::Host) {
+            let output = if inspection {
+                let mut output = result.ok_or_else(|| {
                     ToolError::failed("job-output query completed without a response")
                 })?;
-                let presented = output
+                output.presented = output
                     .presented
                     .within(&skyhook_tools::output::FieldPointer::result());
-                ToolOutput::new(output.value).with_presented(presented)
+                output
             } else {
-                // The saved result's fields sit at the same pointers in the envelope.
                 let (result, presented) = result
                     .map(|output| (output.value, output.presented))
                     .unzip();
@@ -153,10 +120,11 @@ impl ToolExecutor {
                 job,
                 background: false,
                 is_error,
-                output: output.with_images(images),
+                output: output.with_images(envelope.images),
             });
         }
-        if envelope.state == JobState::Completed {
+        let images = envelope.images;
+        if !is_error {
             let output = result.unwrap_or_else(|| ToolOutput::new(Value::Null));
             Ok(ExecutionResult {
                 job,
@@ -190,7 +158,7 @@ pub(super) fn released_call(
     released(job, envelope.released_view(release))
 }
 
-/// The result of a foreground call that let go of its unfinished job.
+/// The handle returned for an unfinished job, whether launched or released.
 fn released(job: JobId, view: skyhook_display::job::JobView) -> ExecutionResult {
     ExecutionResult {
         job,
@@ -206,9 +174,8 @@ fn released(job: JobId, view: skyhook_display::job::JobView) -> ExecutionResult 
 pub(crate) struct Reported {
     pub(crate) outcome: Result<ExecutionResult, ToolError>,
     pub(crate) acknowledges: Option<crate::job::Delivery>,
-    /// The result policy of the invocation whose job the outcome reports, or a value
-    /// for an outcome reported before or without one.
-    pub(crate) policy: ToolResultPolicy,
+    /// The schema of the whole result a script receives, including inspections.
+    pub(crate) schema: Option<Arc<Value>>,
 }
 
 impl From<Result<ExecutionResult, ToolError>> for Reported {
@@ -216,7 +183,7 @@ impl From<Result<ExecutionResult, ToolError>> for Reported {
         Self {
             outcome,
             acknowledges: None,
-            policy: ToolResultPolicy::Value,
+            schema: None,
         }
     }
 }
@@ -237,17 +204,6 @@ pub(crate) enum StartedExecution {
     /// A start that ended its job with this failure, which its call reports as
     /// that job's end.
     Failed(JobId, ToolError),
-}
-
-impl StartedExecution {
-    /// The result policy of a foreground job's invocation; a background launch
-    /// answers with its job as launched, and a failed start with its failure.
-    pub(super) fn policy(&self) -> ToolResultPolicy {
-        match self {
-            Self::Foreground(_, policy, _) => *policy,
-            Self::Background(_) | Self::Failed(..) => ToolResultPolicy::Value,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -419,8 +375,10 @@ mod tests {
         let payload = json!({"data": null});
         complete(&runtime, job, payload.clone()).await;
         let started = || StartedExecution::Background(launched.clone());
-        let model = executor.collect_model_started(started()).await;
-        let script = (executor.collect_result(started(), CollectionPurpose::Public, None)).await;
+        let model = executor
+            .collect_result(started(), InvocationKind::Model, None)
+            .await;
+        let script = (executor.collect_result(started(), InvocationKind::Script, None)).await;
         let (model, script) = (model.outcome.unwrap(), script.outcome.unwrap());
         assert_eq!(model.output.value, script.output.value);
         assert!(model.background && script.background);

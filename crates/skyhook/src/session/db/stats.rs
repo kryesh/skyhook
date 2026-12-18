@@ -1,152 +1,502 @@
-//! What session statistics aggregate, read by index: each agent's start, model and
-//! outcome as its state row names them, its tool calls, jobs and compactions counted in
-//! SQL, and its requests a page at a time.
+//! Session accounting from the current-state rows, bounded by the agents, models
+//! and tools being reported rather than the number of requests.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::fmt::Write as _;
+use std::ops::ControlFlow::Continue;
 
 use super::{
     agent_state::{PROFILED, outcome_at},
-    decode::*,
+    decode::{job_at, model_ref},
+    requests::usage_at,
     *,
 };
-use skyhook_display::identity::AgentId;
+use skyhook_display::identity::{AgentId, SessionId};
 use skyhook_display::job::JobRole;
-use skyhook_display::{
-    provider::model::ModelRef,
-    session::{
-        EntryKind, RequestRecord, RequestSeq,
-        stats::{AgentOutcome, JobCounts, ToolStats},
-    },
-};
-use skyhook_worker::job::JobId;
+use skyhook_display::provider::model::ModelRef;
+use skyhook_display::session::{EntryKind, ModelPurpose, stats::*};
 
-/// What an agent's start records, the model it last applied, its owner job's name, and
-/// how its work last ended since its latest request, with when.
-pub(in crate::session) struct Started {
-    pub started_millis: i64,
-    pub model: ModelRef,
-    pub owner_job: Option<JobId>,
-    pub name: Option<String>,
-    pub outcome: AgentOutcome,
+pub(in crate::session) fn read(db: &Db, session: SessionId) -> DbResult<SessionStats> {
+    let ids = agent_paths(db, session, Scope::All)?;
+    let mut rows = agents(db, &ids)?;
+    let models = requests(db, &mut rows)?;
+    let mut tools: BTreeMap<String, ToolStats> = BTreeMap::new();
+    let mut totals = Totals::default();
+    // Parents sort before their children. The later of two same-named siblings
+    // carries its child index, including in the paths of its descendants.
+    let mut ordered: Vec<_> = ids.into_iter().collect();
+    ordered.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+    let mut agents: BTreeMap<AgentId, AgentStats> = BTreeMap::new();
+    let mut paths = HashSet::new();
+    for (row, id) in ordered {
+        let Some(mut stats) = rows.remove(&row) else {
+            continue;
+        };
+        if let Some(parent) = id.parent().and_then(|p| agents.get_mut(&p)) {
+            parent.children += 1;
+            stats.parent = Some(parent.path.clone());
+            stats.path = format!("{}/{}", parent.path.trim_end_matches('/'), stats.name);
+            if !paths.insert(stats.path.clone()) {
+                let _ = write!(stats.path, "#{}", id.path().last().unwrap_or(&0));
+            }
+        } else {
+            stats.path = "/".into();
+        }
+        totals.agents += 1;
+        totals.usage.merge(stats.usage);
+        totals.requests.add(stats.requests);
+        totals.compactions.add(stats.compactions);
+        totals.jobs.add(stats.jobs);
+        for (name, tool) in &stats.tools {
+            tools.entry(name.clone()).or_default().add(*tool);
+            totals.tool_calls.add(*tool);
+        }
+        agents.insert(id, stats);
+    }
+    // Activation and closing date what they settle at the last activity.
+    let (started, finished) = db
+        .query_row(
+            "SELECT coalesce((SELECT created_millis FROM entry ORDER BY seq LIMIT 1), 0), \
+           coalesce(max(created_millis), 0) FROM entry",
+            Vec::new(),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+        .unwrap_or_default();
+    Ok(SessionStats {
+        session,
+        host: host(db, session)?,
+        initial_prompt: root_prompt(db)?,
+        started: time(started),
+        finished: time(finished),
+        agents: agents.into_values().collect(),
+        models,
+        tools,
+        totals,
+    })
 }
 
-/// Every agent's start, keyed by agent row, as its state row names it.
-pub(in crate::session) fn starts(db: &Db) -> DbResult<HashMap<i64, Started>> {
-    let rows = db.query(
+fn agents(db: &Db, ids: &HashMap<i64, AgentId>) -> DbResult<HashMap<i64, AgentStats>> {
+    let mut agents = HashMap::with_capacity(ids.len());
+    db.scan(
         format!(
-            "SELECT a.id, e.created_millis, p.provider, p.name, a.owner_job, j.name, \
-               s.outcome, f.failure, f.provider, f.detail, x.created_millis \
+            "SELECT a.id, e.created_millis, m.provider, m.name, a.owner_job, j.name, \
+               s.outcome, f.failure, f.provider, f.detail, x.created_millis, \
+               (SELECT count(*) FROM entry WHERE agent = a.id AND kind = ?2), \
+               (SELECT count(*) FROM entry WHERE agent = a.id AND kind = ?3) \
              FROM agent_state s JOIN agent a ON a.id = s.agent \
              JOIN entry e ON e.agent = a.id AND e.kind = ?1 \
-             JOIN model_profile p ON p.id = {PROFILED} LEFT JOIN job j ON j.id = a.owner_job \
+             JOIN model_profile p ON p.id = {PROFILED} JOIN model m ON m.id = p.model \
+             LEFT JOIN job j ON j.id = a.owner_job \
              LEFT JOIN entry x ON x.seq = s.outcome_entry \
              LEFT JOIN failure f ON f.entry = s.outcome_entry"
         ),
-        params![EntryKind::AgentStarted],
+        params![
+            EntryKind::AgentStarted,
+            EntryKind::Compaction,
+            EntryKind::CompactionFailed
+        ],
         |row| {
-            let owner_job = job_at(row, 4)?;
-            let outcome = outcome_at(row, 6)?;
-            let outcome =
-                outcome.map(|outcome| DbResult::Ok(AgentOutcome::of(outcome, row.get(10)?)));
-            Ok((
-                row.get::<i64>(0)?,
-                Started {
-                    started_millis: row.get(1)?,
-                    model: model_ref(&row.get::<String>(2)?, &row.get::<String>(3)?)?,
-                    owner_job,
-                    name: row.get(5)?,
-                    outcome: outcome.transpose()?.unwrap_or_default(),
-                },
-            ))
-        },
-    )?;
-    Ok(rows.into_iter().collect())
-}
-
-/// The tool calls of the agent at `row` by tool name: how many, how many results were
-/// errors, and how many no result answers.
-pub(in crate::session) fn calls(db: &Db, row: i64) -> DbResult<BTreeMap<String, ToolStats>> {
-    let calls = db.query(
-        "SELECT c.name, count(*), coalesce(sum(r.is_error), 0), count(*) - count(r.message) \
-         FROM entry e JOIN message_commit mc ON mc.entry = e.seq \
-         JOIN assistant_item i ON i.message = mc.message JOIN tool_call c ON c.item = i.id \
-         LEFT JOIN tool_result r ON r.call = c.item \
-         WHERE e.agent = ?1 AND e.kind = ?2 GROUP BY c.name",
-        params![row, EntryKind::MessageCommitted],
-        |row| {
-            let calls = ToolStats {
-                calls: u64_of(row.get(1)?),
-                errors: u64_of(row.get(2)?),
-                unanswered: u64_of(row.get(3)?),
+            let key = row.get::<i64>(0)?;
+            let id = &ids[&key];
+            let outcome = match outcome_at(row, 6)? {
+                Some(outcome) => AgentOutcome::of(outcome, row.get(10)?),
+                None => AgentOutcome::Running,
             };
-            Ok((row.get(0)?, calls))
+            agents.insert(
+                key,
+                AgentStats {
+                    started: time(row.get(1)?),
+                    model: Some(model_ref(&row.get::<String>(2)?, &row.get::<String>(3)?)?),
+                    owner_job: job_at(row, 4)?,
+                    name: row
+                        .get::<Option<String>>(5)?
+                        .unwrap_or_else(|| id.default_name()),
+                    depth: id.depth(),
+                    outcome,
+                    compactions: CompactionStats {
+                        requested: 0,
+                        completed: row.get(11)?,
+                        failed: row.get(12)?,
+                    },
+                    ..AgentStats::default()
+                },
+            );
+            DbResult::Ok(Continue(()))
         },
     )?;
-    Ok(calls.into_iter().collect())
-}
-
-/// How many jobs of each role the agent at `row` created.
-pub(in crate::session) fn jobs(db: &Db, row: i64) -> DbResult<JobCounts> {
-    let roles = db.query(
-        "SELECT j.role, count(*) FROM entry e JOIN job j ON j.created = e.seq \
-         WHERE e.agent = ?1 AND e.kind = ?2 GROUP BY j.role",
-        params![row, EntryKind::JobCreated],
-        |row| Ok((enum_column(row, 0)?, u64_of(row.get(1)?))),
+    // Start at the calls: scanning the journal for commits visits every other event too.
+    db.scan(
+        "SELECT e.agent, c.name, count(*), coalesce(sum(r.is_error), 0), count(*) - count(r.message) \
+         FROM tool_call c CROSS JOIN assistant_item i ON i.id = c.item \
+         CROSS JOIN message_commit mc ON mc.message = i.message \
+         CROSS JOIN entry e ON e.seq = mc.entry \
+         LEFT JOIN tool_result r ON r.call = c.item \
+         WHERE e.kind = ?1 GROUP BY e.agent, c.name",
+        params![EntryKind::MessageCommitted],
+        |row| {
+            if let Some(agent) = agents.get_mut(&row.get::<i64>(0)?) {
+                let tool = ToolStats {
+                    calls: row.get(2)?,
+                    errors: row.get(3)?,
+                    unanswered: row.get(4)?,
+                };
+                agent.tools.insert(row.get(1)?, tool);
+            }
+            DbResult::Ok(Continue(()))
+        },
     )?;
-    let mut counts = JobCounts::default();
-    for (role, count) in roles {
-        *match role {
-            JobRole::Tool | JobRole::Wait => &mut counts.tools,
-            JobRole::Agent => &mut counts.agents,
-            JobRole::Script => &mut counts.scripts,
-            JobRole::Question => &mut counts.questions,
-        } += count;
-    }
-    Ok(counts)
-}
-
-/// How many entries of `kind` the agent at `row` journaled.
-pub(in crate::session) fn count(db: &Db, row: i64, kind: EntryKind) -> DbResult<u64> {
-    let count = db.query_row(
-        "SELECT count(*) FROM entry WHERE agent = ?1 AND kind = ?2",
-        params![row, kind],
-        |row| Ok(u64_of(row.get(0)?)),
-    )?;
-    Ok(count.unwrap_or_default())
-}
-
-/// When the first entry was journaled, and the latest time any entry was dated.
-pub(in crate::session) fn span(db: &Db) -> DbResult<(i64, i64)> {
-    let span = db.query_row(
-        "SELECT coalesce((SELECT created_millis FROM entry ORDER BY seq LIMIT 1), 0), \
-           coalesce(max(created_millis), 0) FROM entry",
+    db.scan(
+        "SELECT agent, role, count(*) FROM job GROUP BY agent, role",
         Vec::new(),
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| {
+            if let Some(agent) = agents.get_mut(&row.get::<i64>(0)?) {
+                *match enum_column(row, 1)? {
+                    JobRole::Tool | JobRole::Wait => &mut agent.jobs.tools,
+                    JobRole::Agent => &mut agent.jobs.agents,
+                    JobRole::Script => &mut agent.jobs.scripts,
+                    JobRole::Question => &mut agent.jobs.questions,
+                } += row.get::<u64>(2)?;
+            }
+            DbResult::Ok(Continue(()))
+        },
     )?;
-    Ok(span.unwrap_or_default())
+    Ok(agents)
 }
 
-/// Every request of `agent`, a page at a time, as [`super::requests`] reads them.
-pub(in crate::session) fn each_request(
+/// The context names the request's historical profile; usage includes all attempts
+/// and compactions, while only agent-purpose requests count toward request outcomes.
+fn requests(
     db: &Db,
-    agent: &AgentId,
-    mut each: impl FnMut(RequestSeq, RequestRecord),
-) -> DbResult<()> {
-    const PAGE: usize = 256;
-    let mut page = skyhook_display::session::Page::First;
-    loop {
-        let requests = super::requests(db, agent, page, PAGE)?;
-        let full = requests.len() == PAGE;
-        let Some((last, _)) = requests.last() else {
-            return Ok(());
-        };
-        page = skyhook_display::session::Page::After(*last);
-        requests
-            .into_iter()
-            .for_each(|(seq, request)| each(seq, request));
-        // A short page is the last.
-        if !full {
-            return Ok(());
+    agents: &mut HashMap<i64, AgentStats>,
+) -> DbResult<BTreeMap<ModelRef, ModelStats>> {
+    let mut models = HashMap::new();
+    db.scan(
+        "SELECT s.agent, c.purpose, s.phase, s.attempts, s.input_tokens, s.cached_input_tokens, \
+             s.cache_write_input_tokens, s.output_tokens, p.model \
+         FROM request_state s JOIN model_request r ON r.entry = s.request \
+         JOIN model_context c ON c.entry = r.context JOIN model_profile p ON p.id = c.profile",
+        Vec::new(),
+        |row| {
+            let Some(agent) = agents.get_mut(&row.get::<i64>(0)?) else {
+                return Ok(Continue(()));
+            };
+            // Resolve the name once per model, not on every request using it.
+            let (_, model) = match models.entry(row.get::<i64>(8)?) {
+                Entry::Occupied(m) => m.into_mut(),
+                Entry::Vacant(m) => {
+                    let Some(name) = db.query_row(
+                        "SELECT provider, name FROM model WHERE id = ?1",
+                        params![*m.key()],
+                        |row| model_ref(row.get_str(0)?, row.get_str(1)?),
+                    )?
+                    else {
+                        return Ok(Continue(()));
+                    };
+                    m.insert((name, ModelStats::default()))
+                }
+            };
+            let usage = usage_at(row, 4)?;
+            agent.usage.add(usage);
+            model.usage.add(usage);
+            match enum_column(row, 1)? {
+                ModelPurpose::Compaction => agent.compactions.requested += 1,
+                ModelPurpose::Agent => {
+                    let counts = RequestStats::of(enum_column(row, 2)?, row.get(3)?);
+                    agent.requests.add(counts);
+                    model.requests.add(counts);
+                }
+            }
+            DbResult::Ok(Continue(()))
+        },
+    )?;
+    Ok(models.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{
+        db::tests::Fixture,
+        tests::{attempt, child_started, committed, profile, requested, text_message, usage},
+    };
+    use serde_json::json;
+    use skyhook_base::job::JobId;
+    use skyhook_display::{
+        job::{JobEnd, JobSpec},
+        provider::protocol::{AssistantItem, ToolCall, ToolResult, Usage, UsageTotals},
+        session::{
+            AttemptFailure, AttemptRef, CompletedOutcome, Failure, FailureReport, Message,
+            SessionEvent,
+        },
+    };
+    use skyhook_tools::target::ExecutionLocation;
+    use std::assert_matches;
+
+    impl Fixture {
+        fn stats(&self) -> SessionStats {
+            read(&self.db, self.records[0].agent.session()).unwrap()
         }
+
+        fn worker(&mut self, root: &AgentId, index: u32) -> AgentId {
+            let job = JobId::new(index.into()).unwrap();
+            let location = ExecutionLocation::root("/w".into());
+            let spec = JobSpec {
+                role: JobRole::Agent,
+                name: Some("worker".parse().unwrap()),
+                accepts_input: true,
+                location: location.clone(),
+                ..crate::tests::job_spec("agent")
+            };
+            self.one(
+                root.clone(),
+                SessionEvent::JobCreated {
+                    job,
+                    spec: spec.into(),
+                },
+            );
+            let child = root.child(index);
+            self.one(child.clone(), child_started(Some(job), location));
+            child
+        }
+
+        fn begin(&mut self, agent: &AgentId, context: RecordSeq) -> AttemptRef {
+            let request = self.one(agent.clone(), requested(context)).request();
+            self.one(agent.clone(), attempt(request, 1));
+            AttemptRef {
+                request,
+                attempt: 1,
+            }
+        }
+
+        fn respond(&mut self, agent: &AgentId, attempt: AttemptRef, tools: &[&str]) {
+            let (items, outcome) = if tools.is_empty() {
+                (
+                    vec![AssistantItem::text("answer", 0, "done")],
+                    CompletedOutcome::Answer,
+                )
+            } else {
+                let items = tools
+                    .iter()
+                    .enumerate()
+                    .map(|(position, &name)| {
+                        let call = ToolCall::new(name, name, json!({})).unwrap();
+                        AssistantItem::tool_call(format!("item-{name}"), position as u32, call)
+                    })
+                    .collect();
+                (items, CompletedOutcome::ToolUse)
+            };
+            let message = self
+                .one(agent.clone(), committed(Message::Assistant(items)))
+                .message();
+            self.one(
+                agent.clone(),
+                SessionEvent::ResponseCompleted {
+                    attempt,
+                    message,
+                    outcome,
+                    reasoning: Vec::new(),
+                },
+            );
+        }
+    }
+
+    fn context(model: &str) -> SessionEvent {
+        let mut profile = profile();
+        profile.name = model.parse().unwrap();
+        SessionEvent::ModelContext {
+            context: crate::tests::model_context(ModelPurpose::Agent, profile),
+        }
+    }
+
+    fn result(name: &str, is_error: bool) -> SessionEvent {
+        committed(Message::Tool(ToolResult {
+            call_id: name.into(),
+            name: name.into(),
+            result: json!({}),
+            images: Vec::new(),
+            is_error,
+        }))
+    }
+
+    #[test]
+    fn shutdown_keeps_final_outcomes_and_sibling_paths_stay_distinct() {
+        let mut f = Fixture::new();
+        let root = f.start("/w");
+        let first = f.worker(&root, 1);
+        let second = f.worker(&root, 2);
+        // The root failed mid-turn, after calling a tool.
+        let ctx = f.one(root.clone(), context("test/big"));
+        let request = f.begin(&root, ctx);
+        f.respond(&root, request, &["read"]);
+        let used = SessionEvent::usage(request.request, usage(100, 40, 7)).unwrap();
+        f.one(root.clone(), used);
+        assert_eq!(f.stats().agents[0].outcome, AgentOutcome::Running);
+        let failure = Failure::Other("boom".into());
+        let boom = FailureReport::from(failure.clone());
+        f.one(root.clone(), SessionEvent::AgentFailed { failure });
+        // The first child answered but was never completed; the second completed.
+        let ctx = f.one(first.clone(), context("test/small"));
+        let request = f.begin(&first, ctx);
+        f.respond(&first, request, &[]);
+        f.one(second.clone(), SessionEvent::AgentCompleted);
+        for agent in [first, second, root] {
+            f.one(agent, SessionEvent::AgentInterrupted);
+        }
+        let stats = f.stats();
+        let outcome = |index: usize| stats.agents[index].outcome.clone();
+        assert_matches!(outcome(0), AgentOutcome::Failed { failure, .. } if failure == boom);
+        assert_matches!(outcome(1), AgentOutcome::Interrupted { .. });
+        assert_matches!(outcome(2), AgentOutcome::Completed { .. });
+        for agent in &stats.agents {
+            assert!(agent.outcome.finished_at().is_some());
+        }
+        assert_eq!(stats.agents[1].path, "/worker");
+        assert_eq!(stats.agents[2].path, "/worker#2");
+        assert_eq!(stats.agents[0].tools["read"].unanswered, 1);
+        for (index, model) in [(0, "test/big"), (1, "test/small")] {
+            let model = model.parse::<ModelRef>().unwrap();
+            assert_eq!(stats.models[&model].requests, stats.agents[index].requests);
+            assert_eq!(stats.models[&model].usage, stats.agents[index].usage);
+        }
+    }
+
+    #[test]
+    fn journal_is_summarised_per_agent_model_and_tool() {
+        let mut f = Fixture::new();
+        let root = f.start("/w");
+        let prompt = "survey\0the\n  repo";
+        f.one(root.clone(), committed(text_message(prompt)));
+        let ctx = f.one(root.clone(), context("test/big"));
+        let first = f.begin(&root, ctx);
+        let failure = AttemptFailure::Final(Failure::Other("flaky".into()));
+        f.one(
+            root.clone(),
+            SessionEvent::ModelFailed {
+                attempt: first,
+                failure,
+            },
+        );
+        assert_eq!(f.stats().totals.requests.failed, 1);
+        let request = first.request;
+        f.one(root.clone(), attempt(request, 2));
+        let retry = AttemptRef {
+            request,
+            attempt: 2,
+        };
+        f.respond(&root, retry, &["read", "exec"]);
+        let used = usage(100, 40, 7);
+        f.one(root.clone(), SessionEvent::usage(request, used).unwrap());
+        f.one(root.clone(), result("read", true));
+        let job = JobId::new(1).unwrap();
+        let child = f.worker(&root, 1);
+        let child_context = f.one(child.clone(), context("test/big"));
+        let open = f.begin(&child, child_context);
+        f.one(child.clone(), SessionEvent::ModelAttemptInterrupted(open));
+        let reported = Usage {
+            input_tokens: Some(5),
+            output_tokens: Some(1),
+            ..Usage::default()
+        };
+        f.one(
+            child.clone(),
+            SessionEvent::usage(open.request, reported).unwrap(),
+        );
+        // An interruption retains a completed child until its next request.
+        f.one(child.clone(), SessionEvent::AgentCompleted);
+        f.one(child.clone(), SessionEvent::AgentInterrupted);
+        let completed_at = match f.stats().agents[1].outcome {
+            AgentOutcome::Completed { at } => at,
+            ref outcome => panic!("retained child reported {outcome:?}"),
+        };
+        // A call in a request's tail isn't a committed call by the child.
+        let mut next = requested(child_context);
+        let SessionEvent::ModelRequested { tail, .. } = &mut next else {
+            unreachable!()
+        };
+        let call = ToolCall::new("example", "read", json!({})).unwrap();
+        tail.push(Message::Assistant(vec![AssistantItem::tool_call(
+            "example", 0, call,
+        )]));
+        f.one(child.clone(), next);
+        assert_eq!(f.stats().agents[1].outcome, AgentOutcome::Running);
+        f.one(child, SessionEvent::AgentInterrupted);
+        f.one(
+            root.clone(),
+            SessionEvent::JobFinished {
+                job,
+                state: JobEnd::Interrupted,
+                diagnostic: None,
+                images: Vec::new(),
+                outcome: None,
+            },
+        );
+        let exec = f.stats().agents[0].tools["exec"];
+        assert_eq!((exec.calls, exec.errors, exec.unanswered), (1, 0, 1));
+        f.one(root.clone(), result("exec", false));
+        // The idle root is done when shutdown interrupts it.
+        let ended = f.begin(&root, ctx);
+        f.respond(&root, ended, &[]);
+        f.one(root, SessionEvent::AgentInterrupted);
+        let stats = f.stats();
+        assert_eq!(stats.initial_prompt.as_deref(), Some(prompt));
+        assert_eq!(stats.agents.len(), 2);
+        let (root_stats, child_stats) = (&stats.agents[0], &stats.agents[1]);
+        assert_eq!(
+            (root_stats.path.as_str(), root_stats.name.as_str()),
+            ("/", "root")
+        );
+        assert_eq!(
+            (child_stats.path.as_str(), child_stats.name.as_str()),
+            ("/worker", "worker")
+        );
+        assert_eq!(child_stats.parent.as_deref(), Some("/"));
+        assert_eq!((root_stats.depth, child_stats.depth), (0, 1));
+        assert_eq!(child_stats.owner_job, Some(job));
+        assert_eq!(root_stats.children, 1);
+        let big: ModelRef = "test/big".parse().unwrap();
+        assert_eq!(root_stats.model, Some(profile().name));
+        assert_matches!(root_stats.outcome, AgentOutcome::Completed { .. });
+        assert_matches!(
+            child_stats.outcome,
+            AgentOutcome::Interrupted { at } if at >= completed_at
+        );
+        assert!(child_stats.started >= stats.started && stats.finished >= root_stats.started);
+        assert_eq!(
+            root_stats.requests,
+            RequestStats {
+                requested: 2,
+                completed: 2,
+                failed: 0,
+                interrupted: 0,
+                attempts: 3,
+            }
+        );
+        // Both child requests were cut short: one mid-attempt, one before any attempt.
+        assert_eq!(child_stats.requests.requested, 2);
+        assert_eq!(child_stats.requests.interrupted, 2);
+        assert_eq!(stats.totals.requests.requested, 4);
+        let mut total = UsageTotals::default();
+        total.add(used);
+        assert_eq!(root_stats.usage, total);
+        total.add(reported);
+        assert_eq!(child_stats.usage.input_tokens, 5);
+        assert_eq!(root_stats.jobs.agents, 1);
+        let read = root_stats.tools["read"];
+        let exec = root_stats.tools["exec"];
+        assert_eq!((read.calls, read.errors, read.unanswered), (1, 1, 0));
+        assert_eq!((exec.calls, exec.errors, exec.unanswered), (1, 0, 0));
+        // The request's context names the profile, not the agent's current selection.
+        assert_eq!(stats.models.keys().collect::<Vec<_>>(), [&big]);
+        assert_eq!(stats.models[&big].usage, total);
+        assert_eq!(stats.models[&big].requests, stats.totals.requests);
+        assert_eq!(stats.totals.requests.completed, 2);
+        assert_eq!(stats.totals.requests.attempts, 4);
+        assert_eq!(stats.totals.usage, total);
+        assert_eq!(stats.totals.tool_calls.calls, 2);
+        assert_eq!(stats.tools.len(), 2);
+        assert_eq!(stats.totals.agents, 2);
+        let json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(json["agents"][1]["outcome"]["state"], "interrupted");
+        assert_eq!(json["agents"][0]["tools"]["read"]["errors"], 1);
     }
 }

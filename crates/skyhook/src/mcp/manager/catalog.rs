@@ -4,8 +4,8 @@ use super::StartupError;
 use rmcp::model::{PaginatedRequestParams, Tool};
 use std::collections::HashSet;
 
-pub(super) const MAX_TOOLS: usize = 1024;
-pub(super) const MAX_TOOL_BYTES: usize = 256 * 1024;
+const MAX_TOOLS: usize = 1024;
+const MAX_TOOL_BYTES: usize = 256 * 1024;
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 /// A broken server must not exhaust memory by generating endless cursors.
 const MAX_PAGES: usize = 1000;
@@ -14,8 +14,6 @@ const MAX_CURSOR_BYTES: usize = 4096;
 /// A discovery bound a server's catalog broke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DiscoveryLimit {
-    #[error("tool schema/metadata exceeds size limit")]
-    ToolSize,
     #[error("tool catalog exceeds size limit")]
     CatalogSize,
     #[error("duplicate tool name in discovery")]
@@ -36,39 +34,48 @@ pub(super) fn bounded_json_size(value: &impl serde::Serialize, limit: usize) -> 
     Some(counter.bytes)
 }
 
-pub(super) async fn discover(client: &Client) -> Result<Vec<Tool>, StartupError> {
+#[derive(Debug, Default)]
+pub(super) struct Discovery {
+    pub(super) tools: Vec<Tool>,
+    pub(super) oversized: Vec<String>,
+}
+
+pub(super) async fn discover(client: &Client) -> Result<Discovery, StartupError> {
     // A resources/prompts-only server must not receive unsupported tools/list.
     if client
         .peer_info()
         .is_none_or(|info| info.capabilities.tools.is_none())
     {
-        return Ok(Vec::new());
+        return Ok(Discovery::default());
     }
-    let mut tools = Vec::new();
-    let mut bytes = 0;
+    let mut discovery = Discovery::default();
+    let mut remaining = MAX_CATALOG_BYTES;
     let mut names = HashSet::new();
     let mut cursors = HashSet::new();
-    let mut cursor = None;
+    let mut params = None;
     for _ in 0..MAX_PAGES {
-        let params = cursor
-            .take()
-            .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
         let page = client
             .list_tools(params)
             .await
             .map_err(|error| StartupError::Discovery(super::request_error(error)))?;
         for tool in page.tools {
-            bytes += bounded_json_size(&tool, MAX_TOOL_BYTES).ok_or(DiscoveryLimit::ToolSize)?;
-            if tools.len() >= MAX_TOOLS || bytes > MAX_CATALOG_BYTES {
+            // Skipped entries still count against the whole catalog, across pages.
+            if names.len() >= MAX_TOOLS {
                 return Err(DiscoveryLimit::CatalogSize.into());
             }
+            let size = bounded_json_size(&tool, remaining).ok_or(DiscoveryLimit::CatalogSize)?;
+            remaining -= size;
             if !names.insert(tool.name.to_string()) {
                 return Err(DiscoveryLimit::DuplicateName.into());
             }
-            tools.push(tool);
+            if size > MAX_TOOL_BYTES {
+                discovery.oversized.push(tool.name.into_owned());
+            } else {
+                discovery.tools.push(tool);
+            }
         }
         let Some(next) = page.next_cursor else {
-            return Ok(tools);
+            return Ok(discovery);
         };
         if next.len() > MAX_CURSOR_BYTES {
             return Err(DiscoveryLimit::CursorSize.into());
@@ -76,7 +83,7 @@ pub(super) async fn discover(client: &Client) -> Result<Vec<Tool>, StartupError>
         if !cursors.insert(next.clone()) {
             return Err(DiscoveryLimit::RepeatedCursor.into());
         }
-        cursor = Some(next);
+        params = Some(PaginatedRequestParams::default().with_cursor(Some(next)));
     }
     Err(DiscoveryLimit::Pages.into())
 }
@@ -98,7 +105,7 @@ mod tests {
     async fn discovered(
         tools: bool,
         listed: Value,
-    ) -> (Result<Vec<Tool>, StartupError>, Vec<Value>) {
+    ) -> (Result<Discovery, StartupError>, Vec<Value>) {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
             let (read, mut write) = tokio::io::split(server);
@@ -137,14 +144,22 @@ mod tests {
     #[tokio::test]
     async fn discovery_limits_skip_and_reap_unusable_servers() {
         let tool = |name: String| json!({"name": name, "inputSchema": {"type": "object"}});
-        let huge = json!({"name": "huge", "description": "x".repeat(MAX_TOOL_BYTES),
-            "inputSchema": {"type": "object"}});
-        let many: Vec<_> = (0..=MAX_TOOLS)
+        // An oversized entry still consumes both count and byte budgets.
+        let mut many: Vec<_> = (0..=MAX_TOOLS)
             .map(|index| tool(format!("tool_{index}")))
             .collect();
+        many[0]["description"] = "x".repeat(MAX_TOOL_BYTES).into();
+        let mut large = [tool("one".into()), tool("two".into())];
+        for entry in &mut large {
+            entry["description"] = "x".repeat(MAX_CATALOG_BYTES / 2).into();
+        }
         for (listed, limit) in [
-            (json!({"tools": [huge]}), DiscoveryLimit::ToolSize),
+            (json!({"tools": large}), DiscoveryLimit::CatalogSize),
             (json!({"tools": many}), DiscoveryLimit::CatalogSize),
+            (
+                json!({"tools": [tool("same".into()), tool("same".into())]}),
+                DiscoveryLimit::DuplicateName,
+            ),
             (
                 json!({"tools": [], "nextCursor": "repeat"}),
                 DiscoveryLimit::RepeatedCursor,
@@ -189,7 +204,7 @@ mod tests {
     #[tokio::test]
     async fn resources_only_server_gets_no_tools_requests() {
         let (result, requests) = discovered(false, Value::Null).await;
-        assert!(result.unwrap().is_empty());
+        assert!(result.unwrap().tools.is_empty());
         let methods: Vec<_> = (requests.iter())
             .filter_map(|request| request["method"].as_str())
             .collect();

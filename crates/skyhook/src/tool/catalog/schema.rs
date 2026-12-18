@@ -1,16 +1,13 @@
 //! Validation and normalization of tool names and their input and output schemas.
 
-use std::collections::BTreeSet;
-
 use serde_json::{Map, Value};
-
+use skyhook_display::config::delegation::Delegates;
 use skyhook_display::tool::policy::CapabilitySet;
 
 use super::{
     RegistryError,
     envelope::BACKGROUND,
     options::{ConditionalProperty, SchemaOrigin},
-    surface::Compiled,
 };
 
 /// The longest tool name every provider accepts.
@@ -47,39 +44,47 @@ pub(super) fn check_conditional(
     }
 }
 
-/// Add each conditional property its capabilities allow. A required property
-/// nothing allows leaves the schema unsatisfiable, reported as `false`.
+/// A required property with nothing to offer leaves the schema unsatisfiable.
 pub(super) fn add_conditional(
     schema: &mut Value,
     properties: &[ConditionalProperty],
     capabilities: &CapabilitySet,
+    offer: Option<&Delegates>,
 ) -> bool {
     for (pointer, name, property) in properties {
-        match property(capabilities) {
-            Some(property) => add_nested_schema_property(schema, pointer, name, property),
-            None if is_required(schema, pointer, name) => return false,
-            None => {}
+        let object = schema
+            .pointer_mut(pointer)
+            .expect("registered conditional properties name schema objects");
+        if let Some(value) = property(capabilities, offer) {
+            object["properties"][name] = value;
+        } else if object["required"]
+            .as_array()
+            .is_some_and(|required| required.iter().any(|key| key == name))
+        {
+            return false;
         }
     }
     true
 }
 
-fn is_required(schema: &Value, pointer: &str, name: &str) -> bool {
-    schema
-        .pointer(pointer)
-        .and_then(|object| object.get("required"))
-        .and_then(Value::as_array)
-        .is_some_and(|required| required.iter().any(|required| required == name))
-}
-
-/// Put an object's tag properties (a `const` or single-value `enum`) before the
-/// rest. A decoder constrained to the schema in property order could otherwise
-/// never reach a variant whose tag is not written first.
-pub(super) fn tags_first(schema: &mut Value) {
+/// Native defaults permit omission. Put tags first so a decoder constrained to
+/// property order can still choose the variant when writing its tag.
+pub(super) fn prepare_input(schema: &mut Value, origin: SchemaOrigin) {
     for_each_subschema(schema, &mut |schema| {
         let Some(Value::Object(properties)) = schema.get_mut("properties") else {
             return;
         };
+        let mut fields = std::mem::take(properties);
+        if origin == SchemaOrigin::Native
+            && let Some(Value::Array(required)) = schema.get_mut("required")
+        {
+            required.retain(|name| {
+                name.as_str()
+                    .and_then(|name| fields.get(name))
+                    .and_then(|field| field.get("default"))
+                    .is_none()
+            });
+        }
         let is_tag = |property: &Value| {
             property.get("const").is_some()
                 || property
@@ -87,36 +92,18 @@ pub(super) fn tags_first(schema: &mut Value) {
                     .and_then(Value::as_array)
                     .is_some_and(|values| values.len() == 1)
         };
-        let (tags, rest): (Vec<_>, Vec<_>) = std::mem::take(properties)
-            .into_iter()
-            .partition(|(_, property)| is_tag(property));
-        properties.extend(tags.into_iter().chain(rest));
+        if fields.values().any(is_tag) {
+            let (tags, rest): (Vec<_>, Vec<_>) = fields
+                .into_iter()
+                .partition(|(_, property)| is_tag(property));
+            fields = tags.into_iter().chain(rest).collect();
+        }
+        schema["properties"] = Value::Object(fields);
     });
 }
 
-pub(super) fn add_schema_property(schema: &mut Value, name: &str, property: Value) {
-    schema
-        .as_object_mut()
-        .expect("registered schemas have object roots")
-        .entry("properties")
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .expect("validated schema properties are objects")
-        .insert(name.to_owned(), property);
-}
-
-/// Add a property to the object schema at a JSON pointer (`""` is the root).
-/// Registration guarantees the pointer names an object.
-fn add_nested_schema_property(schema: &mut Value, pointer: &str, name: &str, property: Value) {
-    let object = schema
-        .pointer_mut(pointer)
-        .expect("registered conditional inputs name schema objects");
-    add_schema_property(object, name, property);
-}
-
-/// Check `schema` is an object schema without the reserved background property, and,
-/// unless `compiled` is [`Compiled::OnFirstUse`], that it compiles.
-pub(super) fn validate_schema(schema: &Value, compiled: Compiled) -> Result<(), RegistryError> {
+/// External schemas must compile at registration; typed ones are checked by test.
+pub(super) fn validate_schema(schema: &Value, origin: SchemaOrigin) -> Result<(), RegistryError> {
     let object = schema
         .as_object()
         .ok_or_else(|| RegistryError::Schema("root must be an object".to_owned()))?;
@@ -126,16 +113,12 @@ pub(super) fn validate_schema(schema: &Value, compiled: Compiled) -> Result<(), 
     if schema["properties"].get(BACKGROUND).is_some() {
         return Err(RegistryError::ReservedBackground);
     }
-    if compiled == Compiled::AsOffered {
-        compile_schema(schema)?;
+    if origin == SchemaOrigin::External {
+        skyhook_tools::arguments::argument_validator(schema).map_err(|reason| {
+            RegistryError::Schema(format!("input schema does not compile: {reason}"))
+        })?;
     }
     Ok(())
-}
-
-pub(super) fn compile_schema(schema: &Value) -> Result<(), RegistryError> {
-    skyhook_tools::arguments::argument_validator(schema)
-        .map(drop)
-        .map_err(|reason| RegistryError::Schema(format!("input schema does not compile: {reason}")))
 }
 
 pub(super) fn validate_output_schema(schema: &Value) -> Result<(), RegistryError> {
@@ -146,18 +129,6 @@ pub(super) fn validate_output_schema(schema: &Value) -> Result<(), RegistryError
             "output schema root must be an object or boolean".to_owned(),
         ))
     }
-}
-
-pub(super) fn add_background(schema: &mut Value) {
-    add_schema_property(
-        schema,
-        BACKGROUND,
-        serde_json::json!({
-            "type": "boolean",
-            "default": false,
-            "description": "Run in background"
-        }),
-    );
 }
 
 /// Visit `schema` and every nested schema node, never literal
@@ -209,26 +180,6 @@ fn for_each_subschema(schema: &mut Value, visit: &mut impl FnMut(&mut Value)) {
     }
 }
 
-/// A documented default always permits omission from tool input.
-pub(super) fn optional_defaults(schema: &mut Value) {
-    for_each_subschema(schema, &mut |schema| {
-        let Some(object) = schema.as_object_mut() else {
-            return;
-        };
-        let defaults: BTreeSet<String> = object
-            .get("properties")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .filter(|(_, field)| field.get("default").is_some())
-            .map(|(name, _)| name.clone())
-            .collect();
-        if let Some(required) = object.get_mut("required").and_then(Value::as_array_mut) {
-            required.retain(|name| !name.as_str().is_some_and(|name| defaults.contains(name)));
-        }
-    });
-}
-
 /// Normalize a native result schema as [`sanitize_schema_inner`] does, keeping titles: results
 /// never reach providers, and a title names its type in tool descriptions.
 pub(super) fn normalize_result_schema(value: &mut Value) {
@@ -262,9 +213,9 @@ fn strip_annotations(value: &mut Value, annotations: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::ToolRegistryBuilder;
     use crate::tool::catalog::AgentLevel;
     use crate::tool::catalog::{ToolOptions, ToolSpec};
-    use crate::tool::{ToolOutput, ToolRegistryBuilder};
     use serde_json::json;
 
     #[test]
@@ -369,15 +320,10 @@ mod tests {
     fn tool(schema: Value, options: ToolOptions) -> ToolSpec {
         let mut builder = ToolRegistryBuilder::default();
         builder
-            .register_schema("test", "test", schema, options, |_, _| {
-                let invoke = |_| async { Ok(ToolOutput::new(Value::Null)) };
-                Ok(super::super::Admitted::host(super::super::Invocation::new(
-                    invoke,
-                )))
-            })
+            .register_schema("test", "test", schema, options, |_, _| unreachable!())
             .unwrap();
         let tool = builder.build().get("test").unwrap();
-        tool.spec(&CapabilitySet::default(), AgentLevel::Root)
+        tool.spec(&CapabilitySet::default(), None, AgentLevel::Root)
             .unwrap()
     }
 
@@ -389,7 +335,7 @@ mod tests {
                 .background()
                 .output_schema(Value::Bool(true)),
         );
-        assert_eq!(tool.result_schema.unwrap(), json!({}));
+        assert_eq!(*tool.result_schema.unwrap(), json!({}));
     }
 
     #[test]

@@ -32,15 +32,14 @@ pub async fn print<P: Product<Launch: Default + Sync> + Clone>(
     output: &mut impl Write,
 ) -> Result<(), Error> {
     let profile = product.profile();
-    let page = match mode {
-        Mode::Tethered(tethering) => {
-            let schema = product.schema();
-            let through = tether::through(tethering, &profile, schema, &workspace, async |at| {
+    let page = match mode.served() {
+        Some(served) => {
+            let through = tether::through(served, &profile, &workspace, async |at| {
                 read(at, &profile, shown).await
             });
             through.await?
         }
-        Mode::Local => {
+        None => {
             let config = SourceArgs {
                 workspace,
                 config: None,
@@ -52,8 +51,8 @@ pub async fn print<P: Product<Launch: Default + Sync> + Clone>(
             let hosting = crate::workspace::hosting(workspace, crate::shims::catalog()?).await?;
             let startup = Startup {
                 host,
-                remembered: (None, None),
                 approvals: Approvals::Mode,
+                workspace: Default::default(),
             };
             let sessions = Sessions::own(std::sync::Arc::new(product.clone()), startup, hosting);
             read(&sessions, &profile, shown).await?

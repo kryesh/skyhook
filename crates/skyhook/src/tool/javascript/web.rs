@@ -260,7 +260,7 @@ impl v8::ValueSerializerImpl for Cloning {
 
 impl v8::ValueDeserializerImpl for Cloning {}
 
-fn throw(
+pub(super) fn throw(
     scope: &mut v8::PinScope<'_, '_>,
     kind: impl for<'a> Fn(&v8::PinScope<'a, '_>, v8::Local<'a, v8::String>) -> v8::Local<'a, v8::Value>,
     message: &str,
@@ -331,7 +331,7 @@ return {distinct: copy !== graph && copy.map !== map, cyclic: copy.map.get("self
             (
                 r#"
 const fired = [], logged = [];
-let ticks = 0, capped;
+let ticks = 0;
 __skyhookConsoleLog = message => { logged.push(message.split("\n")[0]); };
 clearTimeout(setTimeout(() => fired.push("cleared"), 0));
 clearTimeout(12345);
@@ -342,11 +342,9 @@ await new Promise(resolve => setTimeout((a, b) => { fired.push(a + b); resolve()
 await new Promise(resolve => {
   const id = setInterval(() => { if (++ticks === 3) { clearInterval(id); resolve(); } }, -5);
 });
-try { setTimeout(() => {}, 1800001); } catch (error) { capped = error instanceof TypeError; }
-return {fired, ticks, logged, capped};
+return {fired, ticks, logged};
 "#,
-                json!({"fired": [3], "ticks": 3, "logged": ["Uncaught late", "Uncaught micro", "Uncaught rejected"],
-                       "capped": true}),
+                json!({"fired": [3], "ticks": 3, "logged": ["Uncaught late", "Uncaught micro", "Uncaught rejected"]}),
             ),
             // Scripts run in UTC, while an explicit zone still applies.
             (

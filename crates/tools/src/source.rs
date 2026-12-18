@@ -4,7 +4,8 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::CallError;
-use skyhook_worker::op::{Content, Input, TargetPath};
+use skyhook_base::path::TargetPath;
+use skyhook_worker::op::{Content, Input};
 
 /// An opened source.
 #[derive(Clone, Debug)]

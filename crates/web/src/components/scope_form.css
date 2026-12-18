@@ -1,0 +1,9 @@
+/* ScopeForm */
+.scope-form {
+  box-sizing: border-box; width: 100%; min-width: 0; margin: 0; padding: 0; border: 0; display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), max-content)); gap: 9px 16px;
+  font-family: var(--sk-font-body); font-size: var(--sk-text-body); line-height: var(--sk-leading-body);
+  color: var(--sk-ink); background: var(--sk-base);
+}
+.scope-form-field { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.scope-form-number { width: 96px; display: grid; }

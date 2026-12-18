@@ -1,8 +1,8 @@
 //! Preserve upstream JSON Schema semantics while reserving the host job envelope.
 use crate::tool::catalog::BACKGROUND;
 use serde_json::{Map, Value, json};
+use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_tools::{arguments::NoExternalArgumentSchemas, error::AdmissionError};
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
 
 /// An upstream input schema as the registry admits it: the upstream root itself,
 /// or an envelope holding the whole upstream input under `arguments`.
@@ -140,7 +140,7 @@ mod tests {
             .register_schema("mcp", "", arguments.schema.clone(), options, admit)
             .map_err(|error| error.to_string())?;
         let tool = builder.build().get("mcp").unwrap();
-        let spec = tool.spec(&CapabilitySet::default(), AgentLevel::Root);
+        let spec = tool.spec(&CapabilitySet::default(), None, AgentLevel::Root);
         Ok((spec.map_err(|error| error.to_string())?, arguments))
     }
 

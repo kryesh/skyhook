@@ -1,48 +1,71 @@
 //! The display interface: what a front end opens sessions from, reads them through and
-//! sends them its commands with, as data both ends share. It holds a session's records
+//! sends them its commands with, as data both ends share: what the server and every front end
+//! hold in common, and nothing only one front end uses. It holds a session's records
 //! and what folding them shows, each operation a front end sends with the reply it names,
 //! the wire they cross by, and the client of a session served at the other end of a
 //! connection. Each request either answers is a type naming its reply, an [`Operation`];
 //! performing one is the serving end's. It builds for a browser tab as well, where
 //! nothing runs on another thread and the host drives the connection.
+pub mod accounts;
 pub mod agent;
 mod catalog;
+pub mod code;
 pub mod codec;
 pub mod config;
 pub mod identity;
 pub mod interaction;
 pub mod job;
+pub mod markdown;
 pub mod mcp;
 mod ops;
 pub mod product;
 pub mod provider;
+pub mod reasoning;
 mod refusal;
 pub mod remote;
 pub mod session;
 pub mod tool;
 mod updates;
 pub mod wire;
+pub mod words;
 
 pub use catalog::{
-    Backend, Catalog, CatalogMcp, CatalogModel, Draft, DraftCatalog, ModeEntry, Offered,
+    Backend, Catalog, CatalogMcp, CatalogModel, Draft, DraftCatalog, DraftPlace, Listed, ModeEntry,
+    Offered, Offering, Picked,
 };
 pub use ops::account::{Account, Accounted, Described};
 pub use ops::commands::{
-    Activate, Begin, CancelJob, Continue, Continued, Interrupt, Note, Noted, Prompt, Rename,
-    Scripted, SetTitle, Shutdown, StartScript,
+    Activate, Begin, CancelJob, Continue, Continued, Interrupt, Note, Noted, Prompt, Rename, Rest,
+    Save, SaveId, SavePiece, Saved, Scripted, SetTitle, Shutdown, StartScript,
+};
+pub use ops::files::{
+    Base, Diff, Differences, Edit, Edits, FileRead, FilesPush, Find, PageEnd, READ_BYTES, ReadFile,
+    Tree,
+};
+pub use ops::hosts::{
+    Client, HostDelta, HostId, Hosts, HostsPush, Machine, MachineOwner, OutOfDate, PeerStatus,
+    PeerVersion, Serving, Terminal, Visibility,
+};
+pub use ops::list::{
+    Chats, Counting, Cursor, Direction, Filter, FilterCounts, Found, Groups, List, ListDelta,
+    ListPage, ListPush, ListQuery, NotAPage, NotASearch, NotGroups, OnHost, Order, PageRows,
+    PlaceOrder, Position, RowChange, RowDelta, Search, SessionActivity, SessionList, SortKey,
+    Sorted, Start, StateGroup, Told, Window,
 };
 pub use ops::logins::{
     Attempt, AttemptId, Authorizing, Checked, DeviceCode, Kept, ProviderLogin, Settle,
 };
-pub use ops::pages::{Inspect, PageRead, PageRev, Paged, Survey};
+pub use ops::pages::{Inspect, Supplied, Survey};
 pub use ops::prompts::{Answer, SetApprovals};
-pub use ops::queue::{Enqueue, Enqueued, Queued, Withdraw};
+pub use ops::queue::{EditRow, Enqueue, Enqueued, FinishEdit, Queued, Withdraw};
 pub use ops::reads::{
-    AgentGrants, ChildPage, Grants, Load, Loaded, Outcome, Outline, Outlined, Output, Read, Title,
-    Want, shown,
+    AgentGrants, Blob, ChildPage, Grants, Inspected, JobAt, JobColumn, JobRows, JobValue, JobViews,
+    Load, Loaded, Outcome, Outline, Outlined, Output, OutputPush, Read, Replies, RequestAt,
+    RequestColumn, RequestValue, Title, Want, shown,
 };
 pub use ops::sessions::{
-    ClientId, Held, List, Machines, SessionRow, Site, Stats, StatsList, Uprooted,
+    ClientId, Directories, Held, SessionRow, Shelter, Site, Stats, StatsList, Uprooted, Workspaces,
+    WorkspacesAfter, WorkspacesPage,
 };
 pub use refusal::Refusal;
 pub use updates::{Change, Closure, Growth, Missed, Piece, Streamed, Update};
@@ -51,11 +74,9 @@ use crate::config::mode::ModeName;
 use crate::identity::{AgentId, HostName, SessionId};
 use crate::interaction::ApprovalMode;
 use crate::product::form::ScopeReply;
-use crate::provider::model::ModelRef;
 use crate::tool::policy::ModeCapabilities;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use skyhook_worker::op::TargetPath;
-use skyhook_worker::target::Platform;
+use skyhook_base::path::TargetPath;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -94,33 +115,16 @@ pub enum Place {
 }
 
 /// A session rooted on a machine stays on that machine whatever it is later called.
-pub use skyhook_config::target::MachineId;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Machine {
-    pub id: MachineId,
-    pub name: String,
-    pub owner: MachineOwner,
-    pub platform: Platform,
-    /// Whether it is connected to its host now. A new session is refused on one that is
-    /// not; a session already rooted on one waits for it.
-    pub online: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MachineOwner {
-    /// The host's own, which it lets accounts use.
-    System,
-    /// The named account's own.
-    Account(String),
-}
+pub use skyhook_base::machine::MachineId;
 
 /// A session opened afresh runs as its opening's `attendance` says, until it next closes;
 /// one opened already is joined as it runs, whatever the joining opening says.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+// One opening is made for each session opened: boxing it would add an allocation for
+// nothing. Allowed rather than expected, as a browser's narrower pointers keep it under.
+#[allow(clippy::large_enum_variant)]
 pub enum Opening {
-    /// A new session of `product` in `place`, whose root starts on `model` in `mode`,
+    /// A new session of `product` in `place`, whose root starts on `choice` in `mode`,
     /// one of that catalog's modes, or with none as the launch was prepared, with the
     /// answers to the catalog's scope form when the front end sent them, starting in the
     /// approval mode `approvals` names, or in the catalog's when it names none, and
@@ -129,23 +133,34 @@ pub enum Opening {
     /// nobody attends the session. A mode is what a front end chooses of what the root
     /// may do. What it blocks, a capability the product declares or a built-in one, no
     /// agent of the session is granted: it is removed from every mode, for the root and
-    /// every child, and kept with the session: a resume does not change it.
+    /// every child, and kept with the session: a resume does not change it. Its
+    /// `message`, where it carries one, is the root's first: opened, the session holds it
+    /// committed, and its first turn runs on it once its host keeps the session; refused,
+    /// nothing of the session is left.
     New {
         product: HostName,
         place: Place,
         scope: Option<ScopeReply>,
-        model: ModelRef,
+        choice: crate::config::delegation::ModelChoice,
         mode: Option<ModeName>,
         approvals: Option<ApprovalMode>,
         mcp: BTreeSet<String>,
         attendance: Attendance,
         blocked: ModeCapabilities,
+        message: Option<FirstMessage>,
     },
     /// A kept session, which blocks what it was created blocking.
     Resume {
         session: SessionId,
         attendance: Attendance,
     },
+}
+
+/// What a new session's first message says, sent on its opening's model and in its mode.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FirstMessage {
+    pub text: String,
+    pub attachments: Vec<skyhook_media::Attachment>,
 }
 
 impl Opening {
@@ -179,6 +194,8 @@ pub enum Attendance {
 pub struct ViewerFacts {
     pub id: SessionId,
     pub root: AgentId,
+    /// Why this opening can only be read, if it has no root to run on.
+    pub read_only: Option<String>,
     /// What the session is offered, its product among it: its models, its modes without
     /// what it blocks, whether its approval mode is a choice, and its MCP servers.
     pub catalog: Arc<Catalog>,

@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use crate::identity::AgentId;
 use crate::session::{
-    CompletedOutcome, EventRecord, Failure, ModelPurpose, RequestSeq, ResidentLedger, SessionEvent,
+    AgentSummary, AgentsPage, CompletedOutcome, EventRecord, Failure, ModelPurpose, RequestSeq,
+    ResidentLedger, SessionEvent,
 };
 use skyhook_base::enums::Kinds;
 
@@ -64,35 +65,60 @@ pub fn gauged<'a>(
     }
 }
 
-/// Agents inside a turn, with when it began (epoch milliseconds): from the first
-/// model request after the last turn ended, until a response ends it without
-/// calling tools or the agent stops.
+/// Each agent's turns as its records leave them (epoch milliseconds): one runs from the
+/// first model request after the last turn ended until a response ends it without calling
+/// tools or the agent stops, each record's own time, so a turn reads the same live and
+/// read again.
 #[derive(Clone, Debug, Default)]
-pub struct Turns(HashMap<AgentId, i64>);
+pub struct Turns {
+    /// When each agent inside a turn began it.
+    open: HashMap<AgentId, i64>,
+    /// When each agent's latest finished turn began and ended.
+    finished: HashMap<AgentId, (i64, i64)>,
+}
 
 impl Turns {
-    /// Fold one record after `ledger` has, returning when the turn it ended began.
-    pub fn observe(&mut self, record: &EventRecord, ledger: &ResidentLedger) -> Option<i64> {
-        match turn_step(record, ledger)? {
-            TurnStep::Begins => {
-                (self.0)
+    /// The turns `page` read.
+    pub fn read(page: &AgentsPage) -> Self {
+        let mut turns = Self::default();
+        for AgentSummary {
+            agent,
+            turn,
+            finished,
+            ..
+        } in &page.agents
+        {
+            turns.open.extend(turn.map(|turn| (agent.clone(), turn)));
+            (turns.finished).extend(finished.map(|finished| (agent.clone(), finished)));
+        }
+        turns
+    }
+
+    /// Fold one record after `ledger` has.
+    pub fn observe(&mut self, record: &EventRecord, ledger: &ResidentLedger) {
+        match turn_step(record, ledger) {
+            Some(TurnStep::Begins) => {
+                (self.open)
                     .entry(record.agent.clone())
                     .or_insert(record.timestamp_millis);
-                None
             }
-            TurnStep::Ends => self.0.remove(&record.agent),
+            Some(TurnStep::Ends) => {
+                if let Some(began) = self.open.remove(&record.agent) {
+                    let turn = (began, record.timestamp_millis);
+                    self.finished.insert(record.agent.clone(), turn);
+                }
+            }
+            None => {}
         }
     }
 
     /// When the agent's open turn began.
     pub fn started(&self, agent: &AgentId) -> Option<i64> {
-        self.0.get(agent).copied()
+        self.open.get(agent).copied()
     }
-}
 
-/// Agents inside a turn, with when it began.
-impl FromIterator<(AgentId, i64)> for Turns {
-    fn from_iter<I: IntoIterator<Item = (AgentId, i64)>>(turns: I) -> Self {
-        Self(turns.into_iter().collect())
+    /// When the agent's latest finished turn began and ended.
+    pub fn finished(&self, agent: &AgentId) -> Option<(i64, i64)> {
+        self.finished.get(agent).copied()
     }
 }

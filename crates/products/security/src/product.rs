@@ -6,15 +6,15 @@ use skyhook::{
     session::{Schema, SessionError, SessionStore},
 };
 use skyhook_base::enums::NamedEnum;
+use skyhook_base::label::escape_controls;
 use skyhook_display::identity::{HostName, SessionId};
 use skyhook_display::product::{
-    Profile, RootMode, Rooting,
+    Badge, BadgeTone, OwnDelegation, Presentation, Profile, RootMode, Rooting,
     form::ScopeForm,
     page::{
         Align, Block, Cell, Column, Disclosed, Page, Record, RecordKey, Section, SectionKey, Tone,
     },
 };
-use skyhook_tools::diagnostic::escape_controls;
 
 use crate::{
     config::SecurityConfig,
@@ -71,10 +71,21 @@ impl Product for Security {
             required: crate::modes::marks()
                 .swap_remove(&crate::modes::root())
                 .expect("the root mode is embedded"),
+            badge: Some(Badge {
+                label: "SEC".into(),
+                tone: BadgeTone::Pink,
+            }),
+            presentation: Presentation::Workbench,
+            delegation: Some(OwnDelegation {
+                name: crate::config::DELEGATION
+                    .parse()
+                    .expect("a delegation's name"),
+                section: crate::config::MODELS.parse().expect("a section's name"),
+            }),
         }
     }
 
-    fn schema(&self) -> Schema {
+    fn tables(&self) -> Schema {
         crate::store::SCHEMA
     }
 
@@ -177,6 +188,7 @@ async fn survey(sessions: &Path, ids: Vec<SessionId>, open: Disclosed) -> Result
         title: title.to_owned(),
         priority,
         align,
+        sort: None,
     });
     Ok(Page {
         blocks: vec![Block::Section(Section {

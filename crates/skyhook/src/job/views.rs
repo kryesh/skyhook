@@ -6,9 +6,9 @@ use skyhook_tools::diagnostic::DiagnosticViewer;
 /// An agent's live work, as an interrupt and a `wait` each need to see it.
 #[derive(Default)]
 pub(crate) struct LiveWork {
-    /// A foreground child agent that an interrupt retains: one no blocking job
-    /// launched, as cancelling that job would cancel it too.
-    pub(crate) children: bool,
+    /// The foreground child agents an interrupt retains: those no blocking job
+    /// launched, as cancelling that job would cancel them too.
+    pub(crate) children: Vec<JobId>,
     /// Foreground non-agent jobs. They hold the turn and have no resume point, so an
     /// interrupt cancels them; retained children and background work survive it.
     pub(crate) blocking: Vec<JobId>,
@@ -18,23 +18,12 @@ pub(crate) struct LiveWork {
     pub(crate) holding: Option<JobId>,
 }
 
-/// What a `wait` decides on, as its owner's jobs stand.
+/// What resolves a `wait`. Model calls share a request boundary; a script
+/// reports each event only once across its waits.
 pub(crate) enum Waiting {
-    /// Its caller was cancelled.
     Cancelled,
-    /// Foreground work holds the agent, which cannot act until it returns.
-    Deferred,
-    Open {
-        /// Another call of the model's response that called it has ended.
-        answered: bool,
-        /// Something is pending that the caller has not been shown yet.
-        unseen: bool,
-        /// The input revision a script caller was last shown; the model is shown
-        /// input at its request boundary instead.
-        seen_input: Option<u64>,
-        /// The newest pending stamp, which a script shown this decision has seen.
-        stamp: u64,
-    },
+    Model,
+    Script(JobId, WaitFloor),
 }
 
 impl Jobs {
@@ -59,7 +48,7 @@ impl Jobs {
                 continue;
             }
             match entry.child() {
-                Some(_) if !launched_by_blocking(self, entry) => work.children = true,
+                Some(_) if !launched_by_blocking(self, entry) => work.children.push(id),
                 Some(_) => {}
                 None => work.blocking.push(id),
             }
@@ -68,20 +57,6 @@ impl Jobs {
             }
         }
         work
-    }
-}
-
-impl Jobs {
-    /// Whether `owner` still waits in the foreground on a child agent's job besides
-    /// `job`: one no cancellation is already ending.
-    pub(crate) fn waits_on_another_child(&self, owner: &AgentId, job: JobId) -> bool {
-        (self.live(owner)).any(|(id, entry)| {
-            id != job
-                && entry.child().is_some()
-                && !entry.cancelling()
-                && !effectively_background(self, id)
-                && !launched_by_blocking(self, entry)
-        })
     }
 }
 
@@ -124,26 +99,10 @@ pub(super) fn effectively_background(jobs: &Jobs, id: JobId) -> bool {
     false
 }
 
-/// The script hosting a `wait`, with what it was last shown across its waits.
-fn script_host(jobs: &Jobs, caller: JobId) -> Option<(JobId, Option<WaitFloor>)> {
-    let host = jobs.get(caller)?.spec.parent?;
-    match jobs.get(host)?.role {
-        RoleState::Script { wait_floor } => Some((host, wait_floor)),
-        _ => None,
-    }
-}
-
 impl Jobs {
     /// What hosts are shown of `job`.
     pub(crate) fn view(&self, job: JobId) -> Option<JobEnvelope> {
         Some(self.get(job)?.envelope(job))
-    }
-
-    /// Whether `job`, a `wait`, has parked: its deadline is set.
-    #[cfg(test)]
-    pub(crate) fn parked(&self, job: JobId) -> bool {
-        let parked = |entry: &JobFacts| matches!(entry.role, RoleState::Wait { parked: true });
-        self.get(job).is_some_and(parked)
     }
 
     /// What hosts are shown of every held job.
@@ -157,11 +116,15 @@ impl Jobs {
     /// foreground child invocations, and every live one of `holders`, whatever
     /// its phase.
     pub(crate) fn releases(&self, root: &AgentId, holders: &[AgentId]) -> Vec<(JobId, AgentId)> {
+        // An agent whose script has ended holds nothing.
         let held = (holders.iter())
+            .filter(|holder| !self.orphan(holder))
             .flat_map(|holder| self.live(holder))
             .chain(self.live(root).filter(|(_, entry)| entry.suspended()));
+        // What a script issued that has ended reports to nobody.
         let links: std::collections::BTreeMap<_, _> = held
             .filter(|(id, entry)| entry.child().is_some() && !effectively_background(self, *id))
+            .filter(|(_, entry)| !self.orphaned(entry))
             .map(|(id, entry)| (id, entry.agent.clone()))
             .collect();
         links.into_iter().collect()
@@ -182,11 +145,31 @@ impl Jobs {
         self.live(owner).next().is_some()
     }
 
+    /// An unfinished job keeps the session open, as does an interrupted call
+    /// holding input for a child it has yet to install.
+    pub(crate) fn keeps_open(&self) -> bool {
+        let mut live = self.owners().flat_map(|owner| self.live(owner));
+        live.any(|(_, entry)| {
+            entry.end().is_none()
+                || entry
+                    .live
+                    .handles
+                    .as_ref()
+                    .is_some_and(|handles| !handles.pending.is_empty())
+        })
+    }
+
     /// Stop every child invocation that has yet to take the work that begins it,
     /// as an interrupt stops a running turn, whether or not its owner has a loop;
     /// returns how many it stopped.
     pub(crate) fn preempt_unbegun(&mut self) -> usize {
-        let jobs = self.starting_in(Start::Pending).collect::<Vec<_>>();
+        let unbegun = |entry: &JobFacts| {
+            entry.end().is_none()
+                && entry
+                    .child()
+                    .is_some_and(|child| child.start == Start::Pending)
+        };
+        let jobs: Vec<_> = self.select(unbegun).into_iter().map(|(id, _)| id).collect();
         for &job in &jobs {
             self.modify(job, |entry, _| {
                 entry
@@ -199,26 +182,25 @@ impl Jobs {
 
     /// The running jobs whose child invocation an interrupt stopped before it began.
     pub(crate) fn preempted(&self) -> impl Iterator<Item = JobId> {
-        self.starting_in(Start::Preempted)
+        self.select(JobFacts::preempted)
+            .into_iter()
+            .map(|(id, _)| id)
     }
 
-    fn starting_in(&self, start: Start) -> impl Iterator<Item = JobId> {
-        let at = |entry: &JobFacts| {
-            entry.end().is_none() && entry.child().is_some_and(|child| child.start == start)
+    /// Let the invocations of `jobs` an interrupt stopped before they began begin
+    /// after all; returns how many.
+    pub(super) fn resume_preempted(&mut self, jobs: &[JobId]) -> usize {
+        let begin = |entry: &mut JobFacts, _: &Stamps| {
+            let child = entry
+                .child_mut()
+                .filter(|child| child.start == Start::Preempted)?;
+            child.start = Start::Pending;
+            Some(())
         };
-        self.select(at).into_iter().map(|(id, _)| id)
-    }
-
-    /// Let the invocations an interrupt stopped before they began begin; returns
-    /// how many.
-    pub(super) fn resume_preempted(&mut self) -> usize {
-        let jobs: Vec<_> = self.preempted().collect();
-        for &job in &jobs {
-            self.modify(job, |entry, _| {
-                entry.child_mut().map(|child| child.start = Start::Pending)
-            });
-        }
-        jobs.len()
+        let begun = jobs
+            .iter()
+            .filter_map(|job| self.modify(*job, begin).flatten());
+        begun.count()
     }
 
     /// Mark `caller`, a `wait`, parked: concurrent waits do not defer to it.
@@ -230,38 +212,53 @@ impl Jobs {
         });
     }
 
-    /// How `owner`'s jobs decide a `wait` by `caller`: foreground work defers it;
-    /// a script is shown each pending delivery once; and the model is also woken by
-    /// another call of its own response that ended, with or without a job, whose
-    /// outcome then returns with this batch.
-    pub(crate) fn waiting(&self, owner: &AgentId, caller: JobId) -> Waiting {
+    /// Foreground work defers a wait. Input wakes it at once; deliveries once
+    /// their window releases. Only the model is also woken by another call of
+    /// its own response ending, with or without a job.
+    pub(crate) fn waiting(
+        &self,
+        owner: &AgentId,
+        caller: JobId,
+        input: u64,
+        has_input: bool,
+        settled: bool,
+    ) -> Option<Waiting> {
         let Some(entry) = self.get(caller).filter(|entry| !entry.cancel_requested()) else {
-            return Waiting::Cancelled;
+            return Some(Waiting::Cancelled);
         };
         if self.live_work(owner).holding.is_some() {
-            return Waiting::Deferred;
+            return None;
         }
-        let floor = script_host(self, caller).map(|(_, floor)| floor);
+        let pending = settled.then(|| self.newest_pending(owner)).flatten();
+        if let Some(host) = entry.spec.parent
+            && let Some(RoleState::Script { wait_floor }) = self.get(host).map(|job| &job.role)
+        {
+            let unseen =
+                pending.is_some_and(|stamp| wait_floor.is_none_or(|seen| stamp > seen.stamp));
+            let ready = has_input && wait_floor.is_none_or(|seen| input != seen.input);
+            let floor = WaitFloor {
+                stamp: self.stamps.now(),
+                input,
+            };
+            return (ready || unseen).then_some(Waiting::Script(host, floor));
+        }
         // The caller's own result commits only once it has returned.
-        let answered = floor.is_none()
-            && (entry.spec.origin.as_ref())
-                .is_some_and(|origin| self.answered.get(owner) == Some(&origin.message));
-        let since = floor.flatten().map_or(0, |floor| floor.stamp);
-        let pending = self
-            .newest_pending(owner)
-            .is_some_and(|stamp| stamp > since);
-        Waiting::Open {
-            answered,
-            unseen: pending,
-            seen_input: floor.flatten().map(|floor| floor.input),
-            stamp: self.stamps.now(),
-        }
+        let answered = (entry.spec.origin.as_ref())
+            .is_some_and(|origin| self.answered.get(owner) == Some(&origin.message));
+        (answered || has_input || pending.is_some()).then_some(Waiting::Model)
     }
 
     /// Whether `job` still holds its agent: live, and its own call waits on it.
     pub(crate) fn blocks(&self, job: JobId) -> bool {
         self.get(job)
             .is_some_and(|entry| entry.live() && !entry.background)
+    }
+
+    /// Whether `job` waits to start, as for its approval.
+    pub(crate) fn unstarted(&self, job: JobId) -> bool {
+        let unstarted =
+            |entry: &JobFacts| matches!(entry.state(), JobState::Queued | JobState::Pending);
+        self.get(job).is_some_and(unstarted)
     }
 
     /// Whether background work of `owner` has an outcome or a question pending for it:
@@ -272,11 +269,8 @@ impl Jobs {
         })
     }
 
-    /// Record what a script's `wait` by `caller` was shown, so it is not told twice.
-    pub(crate) fn shown(&mut self, caller: JobId, shown: WaitFloor) {
-        let Some((host, _)) = script_host(self, caller) else {
-            return;
-        };
+    /// Record what a script's `wait` reported, so it is not told twice.
+    pub(crate) fn shown(&mut self, host: JobId, shown: WaitFloor) {
         self.modify(host, |host, _| {
             if let RoleState::Script { wait_floor } = &mut host.role {
                 *wait_floor = Some(shown);
@@ -327,15 +321,6 @@ impl JobManager {
         })
     }
 
-    /// The committed response whose call launched job `id` directly.
-    pub(crate) async fn call_origin(
-        &self,
-        id: JobId,
-    ) -> Option<skyhook_display::session::MessageSeq> {
-        let origin = self.entry(id, |entry| Some(entry.spec.origin.as_ref()?.message));
-        origin.await.ok().flatten()
-    }
-
     pub async fn snapshot(&self, id: JobId) -> Result<JobEnvelope, JobError> {
         self.entry(id, |entry| entry.envelope(id)).await
     }
@@ -355,14 +340,6 @@ impl JobManager {
             entry.live.handles.as_ref().map(|h| h.cancellation.clone())
         });
         handles.await?.ok_or(JobError::AlreadyTerminal(id))
-    }
-
-    /// Every job of `owner`, in id order: held, or as the journal leaves it. A
-    /// read of the owner's whole history.
-    #[cfg(test)]
-    pub(crate) async fn list(&self, owner: &AgentId) -> Result<Vec<JobEnvelope>, JobError> {
-        let (jobs, _) = self.newest(owner, Vec::new(), usize::MAX).await?;
-        Ok(jobs)
     }
 
     /// The newest `limit` of `owner`'s jobs but those `except` names, in id order,
@@ -401,15 +378,6 @@ impl JobManager {
         })
     }
 
-    pub(crate) fn is_effectively_background(&self, id: JobId) -> Result<bool, JobError> {
-        self.facts(|jobs| {
-            if !jobs.contains(id) {
-                return Err(JobError::Unknown(id));
-            }
-            Ok(effectively_background(jobs, id))
-        })
-    }
-
     pub async fn is_background(&self, id: JobId) -> Result<bool, JobError> {
         self.entry(id, |entry| entry.background).await
     }
@@ -418,6 +386,23 @@ impl JobManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Jobs {
+        /// Whether `job`, a `wait`, has parked: its deadline is set.
+        pub(crate) fn parked(&self, job: JobId) -> bool {
+            let parked = |entry: &JobFacts| matches!(entry.role, RoleState::Wait { parked: true });
+            self.get(job).is_some_and(parked)
+        }
+    }
+
+    impl JobManager {
+        /// Every job of `owner`, in id order: held, or as the journal leaves it. A
+        /// read of the owner's whole history.
+        pub(crate) async fn list(&self, owner: &AgentId) -> Result<Vec<JobEnvelope>, JobError> {
+            let (jobs, _) = self.newest(owner, Vec::new(), usize::MAX).await?;
+            Ok(jobs)
+        }
+    }
 
     #[tokio::test]
     async fn active_launches_stop_at_agent_boundaries_and_prefer_the_nearest_call() {
@@ -476,62 +461,5 @@ mod tests {
                 (shell.id(), Some(child_origin))
             ]
         );
-    }
-
-    /// What a script was shown depends only on what was pending when it looked, not
-    /// on when the wake revision catches up: a notification becomes pending before
-    /// its wake is forwarded, and must not be reported to the same script twice.
-    #[tokio::test]
-    async fn a_script_is_shown_each_pending_notification_once() {
-        let runtime = crate::tests::TestRuntime::new().await;
-        let (jobs, root) = (&runtime.jobs, &runtime.agent);
-        let complete = async |value: &str| {
-            let spec = JobSpec {
-                background: true,
-                ..crate::tests::job_spec("fixture")
-            };
-            let id = jobs.test_running(root, spec).await.into_test_id();
-            let value = crate::tool::ToolOutput::new(serde_json::json!({"value": value}));
-            jobs.finish(id, JobOutcome::Completed(value.into()))
-                .await
-                .unwrap();
-        };
-        let script = JobSpec {
-            role: JobRole::Script,
-            ..crate::tests::job_spec("script")
-        };
-        let script = jobs.test_create(root, script).await;
-        let wait = || JobSpec {
-            role: JobRole::Wait,
-            ..crate::tests::job_spec("wait")
-        };
-        let hosted = || JobSpec {
-            parent: Some(script),
-            ..wait()
-        };
-        let unseen = async |caller: JobId, shown: bool| {
-            let root = root.clone();
-            let decide = move |state: &mut crate::session::CoreState| {
-                state.jobs.park(caller);
-                let Waiting::Open { unseen, stamp, .. } = state.jobs.waiting(&root, caller) else {
-                    return false;
-                };
-                if shown {
-                    state.jobs.shown(caller, WaitFloor { stamp, input: 0 });
-                }
-                unseen
-            };
-            runtime.store.live(decide).await
-        };
-        complete("first").await;
-        let first = jobs.test_create(root, hosted()).await;
-        assert!(unseen(first, true).await);
-        let second = jobs.test_create(root, hosted()).await;
-        assert!(!unseen(second, false).await);
-        complete("second").await;
-        assert!(unseen(second, false).await);
-        // A model caller has no script floor: its request boundary consumes instead.
-        let model = jobs.test_create(root, wait()).await;
-        assert!(unseen(model, false).await);
     }
 }

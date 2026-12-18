@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use skyhook::db::{Db, enum_column, params};
 use skyhook_base::enums::NamedEnum;
-use skyhook_worker::job::JobId;
+use skyhook_base::job::JobId;
 
 use crate::store::*;
 
@@ -70,7 +70,7 @@ pub(crate) struct Synthesis {
 }
 
 /// Every subject each phase owes with no task of it live, offered or exhausted.
-pub(in crate::store) type OwedWork = BTreeMap<Phase, Vec<queues::Owed>>;
+type OwedWork = BTreeMap<Phase, Vec<queues::Owed>>;
 
 fn owed_work(db: &Db, spent: &queues::Spent) -> Result<OwedWork> {
     (Phase::ALL.into_iter())
@@ -79,7 +79,7 @@ fn owed_work(db: &Db, spent: &queues::Spent) -> Result<OwedWork> {
 }
 
 /// How many of a phase's `owed` subjects may still start: those not exhausted.
-pub(in crate::store) fn offered(owed: &[queues::Owed]) -> u64 {
+fn offered(owed: &[queues::Owed]) -> u64 {
     owed.iter().filter(|owed| !owed.exhausted).count() as u64
 }
 
@@ -94,11 +94,12 @@ fn running(db: &Db) -> Result<BTreeMap<Phase, u64>> {
     )
 }
 
-/// The deployment premises for the user to answer, as `p.node` and `n.title`, while a live
-/// candidate rests on one: carrying a proposal, or undecided and not left open while the
-/// candidate's review waits on it or its unproven verdict stands on it.
-macro_rules! asked {
-    () => {
+/// The deployment premises for the user to answer, oldest first, while a live candidate rests on
+/// one: carrying a proposal, or undecided and not left open while the candidate's review waits on
+/// it or its unproven verdict stands on it.
+fn asked(db: &Db) -> Result<Vec<Asked>> {
+    rows(
+        db,
         concat!(
             "SELECT p.node,n.title FROM premise_standing p JOIN node n ON n.id=p.node WHERE \
              p.scope='deployment' AND n.merged_into IS NULL AND EXISTS (SELECT 1 FROM (",
@@ -108,9 +109,16 @@ macro_rules! asked {
             queues::review_owed!("ap.candidate"),
             " OR EXISTS (SELECT 1 FROM candidate_core ak WHERE ak.candidate=ap.candidate AND ",
             queues::unproven!("ak"),
-            ")))))"
-        )
-    };
+            "))))) ORDER BY p.node"
+        ),
+        Vec::new(),
+        |row| {
+            Ok(Asked {
+                premise: PremiseId(row.get(0)?),
+                title: row.get(1)?,
+            })
+        },
+    )
 }
 
 /// The live recorded components no live path steps through but a retracted one, as `c.node`.
@@ -146,13 +154,12 @@ macro_rules! uncovered_interfaces {
 
 pub(in crate::store) fn summary(db: &Db) -> Result<Summary> {
     Ok(Summary {
-        owed: owed_work(db, &queues::Spent::default())?,
-        running: running(db)?,
-        asked: count(
-            db,
-            concat!("SELECT count(*) FROM (", asked!(), ")"),
-            Vec::new(),
-        )?,
+        owed: Phase::ALL
+            .into_iter()
+            .map(|phase| Ok((phase, queues::summary(db, phase)?)))
+            .collect::<Result<_>>()?,
+        running: Summary::running_subjects(db)?,
+        asked: asked(db)?,
         uncovered: count(
             db,
             concat!("SELECT count(*) FROM (", uncovered_interfaces!(), ")"),
@@ -211,17 +218,7 @@ fn synthesis(db: &Db, spent: &queues::Spent) -> Result<(Synthesis, Vec<Option<Jo
         unproven,
         running: running(db)?,
         exhausted,
-        asked: rows(
-            db,
-            concat!(asked!(), " ORDER BY p.node"),
-            Vec::new(),
-            |row| {
-                Ok(Asked {
-                    premise: PremiseId(row.get(0)?),
-                    title: row.get(1)?,
-                })
-            },
-        )?,
+        asked: asked(db)?,
         unreached: rows(
             db,
             concat!(unreached!(), " ORDER BY c.node"),

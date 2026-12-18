@@ -185,7 +185,7 @@ pub(super) fn register(builder: &mut ToolRegistryBuilder) -> Result<(), Registry
         "research_history",
         paged!(
             "Every event, or the events naming one node",
-            "[{id, kind, agent, at, note?, nodes: [{node, effect}]}]"
+            "[{id, kind, agent, at, note?, nodes: [{node, effect}], transfers?: [{kind: \"file\" | \"interface\", name, from, to}]}]"
         ),
         Documented::Described,
     )

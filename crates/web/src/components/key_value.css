@@ -1,0 +1,10 @@
+/* KeyValue: in the grid each pair is two cells of the list's own grid. */
+.key-value {
+  box-sizing: border-box; width: 100%; min-width: 0; margin: 0; display: grid; gap: 3px 8px;
+  font-family: var(--sk-font-body); font-size: var(--sk-text-small); line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.key-value-inline { display: flex; flex-wrap: wrap; gap: 3px 13px; }
+.key-value-pair { display: contents; }
+.key-value-inline .key-value-pair { display: flex; gap: 4px; min-width: 0; }
+.key-value-label { color: var(--sk-ink-muted); white-space: nowrap; }
+.key-value-value { margin: 0; min-width: 0; overflow-wrap: anywhere; }

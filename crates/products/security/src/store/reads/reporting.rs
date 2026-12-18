@@ -1,9 +1,12 @@
-//! What each current report states, and the confirmed flaws no report covers.
+//! The run's reportable roots and the confirmed flaws no finding covers.
+
+use std::{collections::BTreeSet, ops::ControlFlow};
 
 use serde::Serialize;
 use skyhook::db::{Db, enum_column, params};
 
 use crate::cvss::{Cvss40, Severity};
+use crate::store::work::synthesis;
 use crate::store::*;
 
 use super::vector_column;
@@ -57,6 +60,9 @@ pub(crate) struct ReportedScenario {
     pub(crate) confidence: ConfidenceTier,
     /// The premises of its chain the user left open, which a conditional scenario rests on.
     pub(crate) conditions: Vec<PremiseRef>,
+    /// The undecided premises of its chain the user did not leave open, which an unproven
+    /// scenario waits on.
+    pub(crate) unsettled: Vec<PremiseRef>,
     pub(crate) test: Option<ReportedTest>,
 }
 
@@ -68,16 +74,18 @@ pub(crate) struct CurrentReport {
     pub(crate) cwe: Option<u32>,
     pub(crate) title: String,
     pub(crate) body: String,
-    /// The most severe first.
+    /// Those standing validated, noted or conditional, then those standing unproven, each most
+    /// severe first.
     pub(crate) scenarios: Vec<ReportedScenario>,
 }
 
-fn scenarios(db: &Db, root: FlawId) -> Result<Vec<ReportedScenario>> {
+/// Root `root`'s scenarios, among the run's premises the user left `open`.
+fn scenarios(db: &Db, root: FlawId, open: &[PremiseRef]) -> Result<Vec<ReportedScenario>> {
     let mut scenarios = rows(
         db,
         "SELECT s.candidate,n.title,c.vector,s.severity,s.state,s.confidence FROM \
          finding_scenario s JOIN candidate_result c ON c.candidate=s.candidate JOIN node n ON \
-         n.id=s.candidate WHERE s.root=?1 ORDER BY s.rank DESC,s.candidate",
+         n.id=s.candidate WHERE s.root=?1 ORDER BY s.state='unproven',s.rank DESC,s.candidate",
         params![root],
         |row| {
             Ok(ReportedScenario {
@@ -90,6 +98,7 @@ fn scenarios(db: &Db, root: FlawId) -> Result<Vec<ReportedScenario>> {
                 actions: Vec::new(),
                 chain: Vec::new(),
                 conditions: Vec::new(),
+                unsettled: Vec::new(),
                 test: None,
             })
         },
@@ -113,7 +122,9 @@ fn scenarios(db: &Db, root: FlawId) -> Result<Vec<ReportedScenario>> {
             params![scenario.candidate],
             |row| Ok(FlawId(row.get(0)?)),
         )?;
-        scenario.conditions = super::left_open_premises(db, scenario.candidate.into())?;
+        (scenario.conditions, scenario.unsettled) =
+            (super::undecided_premises(db, scenario.candidate.into())?.into_iter())
+                .partition(|premise| open.iter().any(|open| open.id == premise.id));
         scenario.test = optional(
             db,
             concat!(
@@ -165,7 +176,8 @@ pub(crate) enum HardeningReason {
     },
 }
 
-/// A confirmed flaw no current finding reports: hardening, not a finding.
+/// A confirmed flaw no scenario standing validated, noted or conditional holds: hardening, not
+/// a finding, though the report of an unproven scenario holding it states it too.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Hardening {
     pub(crate) flaw: FlawId,
@@ -176,20 +188,73 @@ pub(crate) struct Hardening {
     pub(crate) reason: HardeningReason,
 }
 
+/// What bounded the run's reports.
+pub(crate) struct Limits {
+    pub(crate) summary: Summary,
+    /// The phases the session's modes cannot work, which owe nothing.
+    pub(crate) unworkable: Vec<Phase>,
+    pub(crate) left_open: Vec<PremiseRef>,
+}
+
+fn limits(db: &Db, left_open: Vec<PremiseRef>) -> Result<Limits> {
+    let workable: Vec<Phase> = rows(db, "SELECT phase FROM run_phase", Vec::new(), |row| {
+        Ok(enum_column(row, 0)?)
+    })?;
+    Ok(Limits {
+        summary: synthesis::summary(db)?,
+        unworkable: (Phase::ALL.into_iter())
+            .filter(|phase| !workable.contains(phase))
+            .collect(),
+        left_open,
+    })
+}
+
+/// A reportable root without a current report. Any existing finding is stale;
+/// the title and chain references come from the live records, not that finding.
+#[derive(Serialize)]
+pub(crate) struct Unpublished {
+    pub(crate) root: FlawId,
+    pub(crate) title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) finding: Option<FindingId>,
+    pub(crate) unproven: bool,
+    pub(crate) other_flaws: BTreeSet<FlawId>,
+}
+
 /// What the run's reports render, as one snapshot holds it.
 pub(crate) struct Reporting {
     /// Every current finding, oldest first, with what it states of its scenarios.
     pub(crate) reports: Vec<CurrentReport>,
-    /// Every live confirmed flaw no scenario of a finding holds, oldest first.
+    pub(crate) pending: Vec<Unpublished>,
+    pub(crate) stale: Vec<Unpublished>,
+    /// Oldest first.
     pub(crate) hardening: Vec<Hardening>,
+    pub(crate) limits: Limits,
+}
+
+impl Reporting {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.reports.is_empty()
+            && self.pending.is_empty()
+            && self.stale.is_empty()
+            && self.hardening.is_empty()
+    }
 }
 
 impl Store {
     pub(crate) fn reporting(&self) -> Result<Reporting> {
         self.read(|db| {
+            let left_open = super::left_open(db)?;
+            let reports = current_reports(db, &left_open)?;
+            let (pending, stale) = unpublished(db, &reports)?
+                .into_iter()
+                .partition(|root| root.finding.is_none());
             Ok(Reporting {
-                reports: current_reports(db)?,
+                reports,
+                pending,
+                stale,
                 hardening: hardening(db)?,
+                limits: limits(db, left_open)?,
             })
         })
     }
@@ -209,7 +274,7 @@ fn hardening(db: &Db) -> Result<Vec<Hardening>> {
             location_joins!("f.location"),
             " WHERE f.status=?1 AND n.merged_into IS NULL AND NOT EXISTS (SELECT 1 FROM \
              candidate_flaw cf JOIN finding_scenario s ON s.candidate=cf.candidate WHERE \
-             cf.flaw=f.node) ORDER BY f.node"
+             cf.flaw=f.node AND s.state!='unproven') ORDER BY f.node"
         ),
         params![FlawStatus::Confirmed],
         |row| {
@@ -231,7 +296,7 @@ fn hardening(db: &Db) -> Result<Vec<Hardening>> {
     )
 }
 
-fn current_reports(db: &Db) -> Result<Vec<CurrentReport>> {
+fn current_reports(db: &Db, open: &[PremiseRef]) -> Result<Vec<CurrentReport>> {
     let mut reports = rows(
         db,
         concat!(
@@ -253,7 +318,41 @@ fn current_reports(db: &Db) -> Result<Vec<CurrentReport>> {
         },
     )?;
     for report in &mut reports {
-        report.scenarios = scenarios(db, report.root)?;
+        report.scenarios = scenarios(db, report.root, open)?;
     }
     Ok(reports)
+}
+
+/// Account for the rest of the same scenario groups that determine hardening.
+/// A chain can take several flaws out of hardening, but owes just one report
+/// for its root, even when other scenarios share that root.
+fn unpublished(db: &Db, reports: &[CurrentReport]) -> Result<Vec<Unpublished>> {
+    let current: Vec<_> = reports.iter().map(|report| report.root).collect();
+    let mut roots = Vec::<Unpublished>::new();
+    db.scan(
+        "SELECT s.root,n.title,f.node,s.state='unproven',cf.flaw FROM finding_scenario s \
+         JOIN node n ON n.id=s.root LEFT JOIN finding f ON f.root=s.root \
+         LEFT JOIN candidate_flaw cf ON cf.candidate=s.candidate AND cf.position>0 \
+         WHERE s.root NOT IN (SELECT value FROM json_each(?1)) ORDER BY s.root",
+        params![json_list(&current)?],
+        |row| -> Result<_> {
+            let root = FlawId(row.get(0)?);
+            let entry = match roots.last_mut() {
+                Some(entry) if entry.root == root => entry,
+                _ => roots.push_mut(Unpublished {
+                    root,
+                    title: row.get(1)?,
+                    finding: row.get::<Option<i64>>(2)?.map(FindingId),
+                    unproven: true,
+                    other_flaws: BTreeSet::new(),
+                }),
+            };
+            entry.unproven &= row.get::<bool>(3)?;
+            if let Some(flaw) = row.get::<Option<i64>>(4)? {
+                entry.other_flaws.insert(FlawId(flaw));
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    Ok(roots)
 }

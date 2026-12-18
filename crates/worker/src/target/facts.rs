@@ -1,89 +1,9 @@
 //! What a target reports about itself.
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
-use skyhook_base::enums::NamedEnum;
-
-use crate::op::TargetPath;
-
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Os {
-    Linux,
-    Windows,
-}
-
-impl Os {
-    /// The shell that runs shell text here, as an agent's context names it.
-    pub const fn shell(self) -> &'static str {
-        match self {
-            Self::Linux => "sh",
-            Self::Windows => "powershell-5.1",
-        }
-    }
-
-    /// What an executable's file name ends with here.
-    pub const fn executable_suffix(self) -> &'static str {
-        match self {
-            Self::Linux => "",
-            Self::Windows => ".exe",
-        }
-    }
-}
-
-/// `uname -m` aliases parse to the canonical spelling.
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, NamedEnum)]
-#[serde(rename_all = "snake_case")]
-pub enum Arch {
-    #[serde(alias = "amd64")]
-    X86_64,
-    #[serde(alias = "arm64")]
-    Aarch64,
-}
-
-/// A machine's operating system and architecture.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct Platform {
-    pub os: Os,
-    pub arch: Arch,
-}
-
-impl Platform {
-    /// The platform `name` spells as `<os>-<arch>`, as it is displayed.
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
-        let (os, arch) = name.split_once('-')?;
-        Some(Self {
-            os: os.parse().ok()?,
-            arch: arch.parse().ok()?,
-        })
-    }
-
-    /// This machine's.
-    pub const fn current() -> Self {
-        Self {
-            os: if cfg!(windows) {
-                Os::Windows
-            } else {
-                Os::Linux
-            },
-            arch: if cfg!(target_arch = "aarch64") {
-                Arch::Aarch64
-            } else {
-                Arch::X86_64
-            },
-        }
-    }
-}
-
-impl fmt::Display for Platform {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}-{}", self.os, self.arch)
-    }
-}
+use skyhook_base::host::Platform;
+use skyhook_base::path::TargetPath;
 
 /// This machine's name, as it knows itself; empty when it has none to give.
-#[cfg(not(target_family = "wasm"))]
 pub fn computer_name() -> String {
     #[cfg(unix)]
     {
@@ -109,7 +29,7 @@ pub fn computer_name() -> String {
 /// there need of its environment.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Facts {
-    /// Shell text runs in its operating system's [`Os::shell`].
+    /// Shell text runs in its operating system's [`Os::shell`](skyhook_base::host::Os::shell).
     pub platform: Platform,
     pub zone: TimeZone,
     /// The connection's authorization root, as the target resolved it.
@@ -128,7 +48,6 @@ pub struct TimeZone {
 }
 
 /// Where the clock reads a zone `TZ` names, as `chrono::Local` looks for it.
-#[cfg(not(target_family = "wasm"))]
 const ZONE_DIRECTORIES: [&str; 4] = [
     "/usr/share/zoneinfo",
     "/share/zoneinfo",
@@ -136,7 +55,6 @@ const ZONE_DIRECTORIES: [&str; 4] = [
     "/usr/share/lib/zoneinfo",
 ];
 
-#[cfg(not(target_family = "wasm"))]
 impl TimeZone {
     /// This machine's zone now, named as the clock that gives its offset selects it.
     pub fn local() -> Self {
@@ -151,7 +69,6 @@ impl TimeZone {
 
 /// The zone `tz`, the `TZ` value, selects: the zone it names, `:` aside; none when it
 /// gives a rule or nothing rather than a name; the `system` zone without it.
-#[cfg(not(target_family = "wasm"))]
 fn zone_name(
     tz: Option<&str>,
     is_zone: impl Fn(&str) -> bool,
@@ -165,7 +82,6 @@ fn zone_name(
 }
 
 /// Whether `name` is a zone of the tz database the clock reads.
-#[cfg(not(target_family = "wasm"))]
 fn is_zone(name: &str) -> bool {
     let relative = std::path::Path::new(name);
     let within = relative
@@ -181,16 +97,6 @@ fn is_zone(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn platforms_parse_canonical_spellings_and_aliases() {
-        let platform = Platform::parse("linux-x86_64").unwrap();
-        assert_eq!(platform.to_string(), "linux-x86_64");
-        assert_eq!(Platform::parse("linux-amd64"), Some(platform));
-        assert_eq!("arm64".parse::<Arch>().unwrap(), Arch::Aarch64);
-        assert!(Platform::parse("linux-riscv64").is_none());
-        assert!(Platform::parse("darwin-x86_64").is_none());
-    }
 
     /// `TZ` selects the zone it names, as the clock does, and only an offset when it
     /// gives a rule; without it the system's zone is named.

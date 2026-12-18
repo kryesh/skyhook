@@ -20,7 +20,7 @@ pub(super) struct Chunk {
 
 #[derive(Deserialize)]
 pub(super) struct Choice {
-    #[serde(default, deserialize_with = "delta_or_default")]
+    #[serde(default, deserialize_with = "object_or_default")]
     pub delta: Delta,
     #[serde(default, deserialize_with = "lenient")]
     pub finish_reason: Option<String>,
@@ -42,10 +42,10 @@ pub(super) struct Delta {
     /// Signed thinking blocks sent by some proxies, each carrying a fragment of
     /// its `thinking` text and, in a trailing delta, its `signature`.
     #[serde(default, deserialize_with = "lenient_objects")]
-    pub thinking_blocks: Option<Vec<Native<ThinkingBlock>>>,
+    pub thinking_blocks: Vec<Native<ThinkingBlock>>,
     /// A router's reasoning objects, each continued across deltas while it receives output.
     #[serde(default, deserialize_with = "lenient_objects")]
-    pub reasoning_details: Option<Vec<Native<Detail>>>,
+    pub reasoning_details: Vec<Native<Detail>>,
     #[serde(default, deserialize_with = "lenient_tool_calls")]
     pub tool_calls: Option<Vec<ToolDelta>>,
 }
@@ -69,7 +69,6 @@ impl Delta {
     fn fragments(&self) -> impl Iterator<Item = &str> {
         self.thinking_blocks
             .iter()
-            .flatten()
             .filter(|block| !block.view.completes())
             .filter_map(|block| block.view.text())
     }
@@ -78,13 +77,10 @@ impl Delta {
     /// thinking text or a block completion, or a detail entry of any kind.
     fn has_native_reasoning(&self, format: ReasoningFormat) -> bool {
         match format {
-            ReasoningFormat::ThinkingBlocks => self.thinking_blocks.iter().flatten().any(|block| {
+            ReasoningFormat::ThinkingBlocks => self.thinking_blocks.iter().any(|block| {
                 block.view.completes() || block.view.text().is_some_and(|text| !text.is_empty())
             }),
-            ReasoningFormat::Details => self
-                .reasoning_details
-                .as_ref()
-                .is_some_and(|details| !details.is_empty()),
+            ReasoningFormat::Details => !self.reasoning_details.is_empty(),
             ReasoningFormat::Text => false,
         }
     }
@@ -236,11 +232,11 @@ pub(super) struct ToolDelta {
     pub index: Option<u64>,
     #[serde(default, deserialize_with = "lenient")]
     pub id: Option<String>,
-    #[serde(default, deserialize_with = "lenient_function")]
-    pub function: Option<Function>,
+    #[serde(default, deserialize_with = "object_or_default")]
+    pub function: Function,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 pub(super) struct Function {
     #[serde(default, deserialize_with = "lenient")]
     pub name: Option<String>,
@@ -257,8 +253,10 @@ fn object_as<T: DeserializeOwned>(value: Value) -> Option<T> {
         .flatten()
 }
 
-fn delta_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Delta, D::Error> {
-    lenient_delta(deserializer).map(Option::unwrap_or_default)
+fn object_or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(object_as(Value::deserialize(deserializer)?).unwrap_or_default())
 }
 
 /// Text, or an array of content parts whose `text` fields are concatenated.
@@ -281,21 +279,19 @@ fn lenient_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Str
 /// Native reasoning objects typed by `parse`; other entries are ignored.
 fn lenient_objects<'de, D: Deserializer<'de>, T: ParseNative>(
     deserializer: D,
-) -> Result<Option<Vec<Native<T>>>, D::Error> {
+) -> Result<Vec<Native<T>>, D::Error> {
     Ok(match Value::deserialize(deserializer)? {
-        Value::Array(blocks) => Some(
-            blocks
-                .into_iter()
-                .filter_map(|block| match block {
-                    Value::Object(raw) => Some(Native {
-                        view: T::parse(&raw),
-                        raw,
-                    }),
-                    _ => None,
-                })
-                .collect(),
-        ),
-        _ => None,
+        Value::Array(blocks) => blocks
+            .into_iter()
+            .filter_map(|block| match block {
+                Value::Object(raw) => Some(Native {
+                    view: T::parse(&raw),
+                    raw,
+                }),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     })
 }
 
@@ -311,12 +307,6 @@ fn arguments_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<S
         Value::Null => None,
         value => Some(value.to_string()),
     })
-}
-
-fn lenient_function<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Function>, D::Error> {
-    Ok(object_as(Value::deserialize(deserializer)?))
 }
 
 fn lenient_tool_calls<'de, D: Deserializer<'de>>(

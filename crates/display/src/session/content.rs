@@ -13,10 +13,10 @@ use crate::{
     session::TodoItem,
 };
 use skyhook_base::enums::Kinds;
+use skyhook_base::job::JobId;
 use skyhook_config::target::TargetRef;
 use skyhook_media::AttachmentRef;
 use skyhook_tools::target::ExecutionLocation;
-use skyhook_worker::job::JobId;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Kinds)]
 #[serde(tag = "role", content = "content", rename_all = "snake_case")]
@@ -86,6 +86,19 @@ impl Message {
             })
     }
 
+    /// Whether it tells of files a person saved.
+    pub fn tells_edits(&self) -> bool {
+        let Self::User(parts) = self else {
+            return false;
+        };
+        (parts.iter())
+            .flat_map(|part| match part {
+                UserPart::JobEvents { events } => events.as_slice(),
+                _ => &[],
+            })
+            .any(|event| matches!(event, JobEvent::Edited { .. }))
+    }
+
     /// Drop replay bound to the conversation that produced it, keeping display text. Changing
     /// that conversation, as compaction or a mode switch does, invalidates such replay; other
     /// replay is kept.
@@ -151,7 +164,7 @@ pub struct RuntimeState {
     /// When the request was made; the state shows it in UTC, to the second.
     pub time: chrono::DateTime<chrono::Utc>,
     pub jobs: Vec<StateJob>,
-    /// A model request's unfinished todos, or a summary's whole list.
+    /// The entire list in the order used for positional status updates.
     pub todos: Vec<TodoItem>,
     /// The agent's own location; a job shows a target or workspace only where it differs.
     pub location: ExecutionLocation,
@@ -179,7 +192,7 @@ pub struct StateJob {
     pub state: JobState,
     /// None when the agent may not see targets.
     pub target: Option<TargetRef>,
-    pub workspace: skyhook_worker::op::TargetPath,
+    pub workspace: skyhook_base::path::TargetPath,
     pub age_seconds: u64,
     pub children: Vec<StateJob>,
 }
@@ -201,8 +214,9 @@ impl StateJobKind {
     }
 }
 
-/// One entry of a job-events notification: a child's reply, a job's presented view, or
-/// what the host had for the agent as its request was made.
+/// One entry of a job-events notification: a child's reply, a job's presented view, what
+/// the host had for the agent as its request was made, or the files a person viewing the
+/// session saved since the agent was last told.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Kinds)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[kinds(name = JobEventKind)]
@@ -210,6 +224,10 @@ pub enum JobEvent {
     Message(AgentMessage),
     Job(Box<JobView>),
     Host(HostEvent),
+    /// Each file saved, once, in path order, at the path its root resolved.
+    Edited {
+        paths: Vec<skyhook_base::path::TargetPath>,
+    },
 }
 
 impl JobEvent {
@@ -218,10 +236,14 @@ impl JobEvent {
         match self {
             Self::Message(message) => Some(message.id),
             Self::Job(view) => view.id,
-            Self::Host(_) => None,
+            Self::Host(_) | Self::Edited { .. } => None,
         }
     }
 }
+
+/// What the model reads with the files a person saved.
+const EDITED: &str = "A person saved these files. Read them again before relying on what you \
+                      read of them earlier.";
 
 /// A position in a host's own ordered log, opaque to the harness: a non-negative integer, which
 /// the journal stores as it is.
@@ -298,6 +320,10 @@ enum Sent<'a> {
     Message(SentMessage<'a>),
     Job(&'a JobView),
     Host(&'a HostView),
+    Edited {
+        text: &'static str,
+        paths: &'a [skyhook_base::path::TargetPath],
+    },
 }
 
 impl<'a> From<&'a JobEvent> for Sent<'a> {
@@ -306,6 +332,10 @@ impl<'a> From<&'a JobEvent> for Sent<'a> {
             JobEvent::Message(message) => Self::Message(message.sent()),
             JobEvent::Job(view) => Self::Job(view),
             JobEvent::Host(host) => Self::Host(&host.view),
+            JobEvent::Edited { paths } => Self::Edited {
+                text: EDITED,
+                paths,
+            },
         }
     }
 }
@@ -477,6 +507,16 @@ mod tests {
         let crossed: Vec<JobEvent> = crate::codec::decode(&crossed).unwrap();
         assert_eq!(crossed, events);
         let sent = r#"[{"kind":"message","id":3,"name":"worker","text":"done"}]"#;
+        assert_eq!(job_events_text(&events), JOB_EVENTS.wrap(sent));
+    }
+
+    /// The files a person saved read as one event naming each, after what happened to
+    /// them and what that leaves the model to do.
+    #[test]
+    fn saved_files_read_as_what_a_person_did() {
+        let paths = vec!["/work/a.rs".into(), "/work/b.rs".into()];
+        let sent = r#"[{"kind":"edited","text":"A person saved these files. Read them again before relying on what you read of them earlier.","paths":["/work/a.rs","/work/b.rs"]}]"#;
+        let events = [JobEvent::Edited { paths }];
         assert_eq!(job_events_text(&events), JOB_EVENTS.wrap(sent));
     }
 

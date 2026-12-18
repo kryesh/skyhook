@@ -50,7 +50,7 @@ pub struct MalformedResource(ResourceKind);
 
 impl ResourceId {
     #[must_use]
-    pub fn workspace(target: &TargetRef, workspace: &skyhook_worker::op::TargetPath) -> Self {
+    pub fn workspace(target: &TargetRef, workspace: &skyhook_base::path::TargetPath) -> Self {
         Self::Workspace {
             target: target.clone(),
             path: workspace.as_str().to_owned(),
@@ -85,29 +85,37 @@ impl ResourceId {
         }
     }
 
-    /// What a permission is used on, as a person reads it after its capability's title:
-    /// a target other than the root is named.
-    fn described(&self) -> String {
-        let on = |target: &TargetRef| match target {
-            TargetRef::Root => String::new(),
-            TargetRef::Named(name) => format!(" on {name}"),
-        };
-        match self {
-            Self::Workspace { target, path } => format!("in {path}{}", on(target)),
-            Self::Path { target, components } => format!("{}{}", spelled(components), on(target)),
-            Self::Network { target, origin } => format!("{origin}{}", on(target)),
+    /// What a permission is used on, as a person reads it after its capability's title, in
+    /// its parts: a target other than the root is named.
+    pub fn described(&self) -> Described<'_> {
+        fn on(target: &TargetRef) -> Option<&TargetName> {
+            match target {
+                TargetRef::Root => None,
+                TargetRef::Named(name) => Some(name),
+            }
+        }
+        let (lead, subject, target) = match self {
+            Self::Workspace { target, path } => (Some("in"), path.clone(), on(target)),
+            Self::Path { target, components } => (None, spelled(components), on(target)),
+            Self::Network { target, origin } => (None, origin.clone(), on(target)),
             Self::Route { destination, hops } => {
                 let via: Vec<_> = (hops.iter())
                     .map(|(hop, _)| hop.as_str())
                     .filter(|hop| *hop != destination.as_str())
                     .collect();
-                match via.is_empty() {
-                    true => format!("connect to {destination}"),
-                    false => format!("connect to {destination} via {}", via.join(", ")),
-                }
+                let subject = match via.is_empty() {
+                    true => destination.to_string(),
+                    false => format!("{destination} via {}", via.join(", ")),
+                };
+                (Some("connect to"), subject, None)
             }
-            Self::Session { name } => format!("session {name}"),
-            Self::Mcp { server, tool } => format!("{server}/{tool}"),
+            Self::Session { name } => (Some("session"), name.clone(), None),
+            Self::Mcp { server, tool } => (None, format!("{server}/{tool}"), None),
+        };
+        Described {
+            lead,
+            subject,
+            target,
         }
     }
 
@@ -185,6 +193,27 @@ impl TryFrom<ResourceWire> for ResourceId {
     }
 }
 
+/// What a resource is, as a person reads it: the words before it, what it is (a path, an
+/// origin, a destination, a name), and the target it is on other than the root.
+pub struct Described<'a> {
+    lead: Option<&'static str>,
+    pub subject: String,
+    pub target: Option<&'a TargetName>,
+}
+
+impl std::fmt::Display for Described<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(lead) = self.lead {
+            write!(f, "{lead} ")?;
+        }
+        f.write_str(&self.subject)?;
+        match self.target {
+            Some(target) => write!(f, " on {target}"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// A path's components joined as its target spelled them: with the separator its root
 /// is, and none after a prefix or a root.
 fn spelled(components: &[String]) -> String {
@@ -220,7 +249,7 @@ pub enum ApprovalCoverage {
     Descendants,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct ApprovalGrant {
     pub capability: Capability,
     pub resource: ResourceId,
@@ -384,7 +413,7 @@ mod tests {
     /// Each resource a permission can be used on reads as a sentence after its
     /// capability's title, naming a target other than the root; a host capability
     /// reads by the title its product declares, and the detail adds what a proposed
-    /// grant covers.
+    /// grant covers. Its parts hold what it is on apart from the target it names.
     #[test]
     fn a_permission_reads_as_what_it_permits_on_what() {
         let name = |name: &str| name.parse::<TargetName>().unwrap();
@@ -470,6 +499,27 @@ mod tests {
             assert_eq!(permission.sentence(&declared), sentence);
             assert_eq!(permission.detail(&declared), format!("{sentence}{covers}"));
         }
+        let parts = |resource: ResourceId| {
+            let described = resource.described();
+            (described.subject, described.target.map(ToString::to_string))
+        };
+        let on_build = parts(path(&build, &["/", "work"]));
+        assert_eq!(on_build, ("/work".to_owned(), Some("build-1".to_owned())));
+        let routed = parts(ResourceId::route(
+            name("build-1"),
+            vec![(name("gateway"), 3)],
+        ));
+        assert_eq!(routed, ("build-1 via gateway".to_owned(), None));
+        let worked = parts(ResourceId::workspace(&build, &"/work".into()));
+        assert_eq!(worked, ("/work".to_owned(), Some("build-1".to_owned())));
+        let fetched = parts(ResourceId::network(&build, "https://example.test"));
+        assert_eq!(
+            fetched,
+            (
+                "https://example.test".to_owned(),
+                Some("build-1".to_owned())
+            )
+        );
     }
 
     #[test]

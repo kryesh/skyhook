@@ -348,9 +348,24 @@ fn fold(
 ) -> Result<()> {
     match kind {
         NodeKind::Component => {
+            // A merge moves ownership but preserves the original assignment events.
+            for (record, move_all) in [
+                (
+                    "INSERT INTO file_transfer(event,file,previous,recipient) \
+                     SELECT ?1,file,?2,?3 FROM component_file WHERE component=?2",
+                    "UPDATE component_file SET component=?2 WHERE component=?1",
+                ),
+                (
+                    "INSERT INTO interface_transfer(event,interface,previous,recipient) \
+                     SELECT ?1,interface,?2,?3 FROM component_interface WHERE component=?2",
+                    "UPDATE component_interface SET component=?2 WHERE component=?1",
+                ),
+            ] {
+                if db.execute(record, params![event, from, into])? > 0 {
+                    db.execute(move_all, params![from, into])?;
+                }
+            }
             let edges = [
-                repoint!("component_file", "component", "NULL"),
-                repoint!("component_interface", "component", "NULL"),
                 repoint!("path_step", "component", "path"),
                 repoint!("flaw", "component", "node"),
             ];
@@ -491,7 +506,7 @@ mod tests {
     use super::*;
     use crate::store::tests::{
         HIGH, assess, begun, candidate, component, daemon, decide, end_job, fixture, flaw,
-        last_event, marks, path, path_from, premise, restep, scenario, text, verdict,
+        last_event, marks, path, path_from, premise, restep, scenario, text, upserted, verdict,
     };
     use crate::store::work::queues::tests::queued;
 
@@ -654,11 +669,11 @@ mod tests {
             actions: vec![one.path, one.path].try_into().unwrap(),
             chain: vec![between].try_into().unwrap(),
         };
-        let twice: CandidateId = (store.upsert(&actor, &Upsert::Create(NewNode::Candidate(twice))))
-            .unwrap()
-            .0
-            .try_into()
-            .unwrap();
+        let twice: CandidateId = upserted(
+            store
+                .upsert(&actor, &Upsert::Create(NewNode::Candidate(twice)))
+                .unwrap(),
+        );
         merge(Merge {
             node: twice.into(),
             into: both.into(),
@@ -1050,6 +1065,17 @@ mod tests {
         };
         assert_eq!(component.files, ["one/lib.c", "two/lib.c"]);
         assert_eq!(component.interfaces.len(), 2);
+        let history = store
+            .history(Some(one.component.into()), Page::default())
+            .unwrap();
+        let transfer = serde_json::json!(history.last().unwrap());
+        assert_eq!(
+            transfer["transfers"],
+            serde_json::json!([
+                {"kind": "file", "name": "one/lib.c", "from": one.component, "to": two.component},
+                {"kind": "interface", "name": "one-api", "from": one.component, "to": two.component}
+            ])
+        );
         assert_eq!(
             (component.paths.iter().map(|path| path.id)).collect::<Vec<_>>(),
             [NodeId::from(two.path), probes[0].into()],

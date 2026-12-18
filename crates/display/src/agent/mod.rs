@@ -3,7 +3,7 @@ mod interaction;
 
 pub use interaction::{
     HeaderError, MAX_HEADER, Question, QuestionAnswer, QuestionHeader, QuestionOption,
-    QuestionOutput, QuestionReply,
+    QuestionOutput, QuestionReply, Written,
 };
 
 /// A queued message's name, which no other the loaded session queued has: each
@@ -19,7 +19,21 @@ pub struct RowId(pub u64);
 pub enum Seen {
     /// It had folded the session's observation through this revision.
     At(u64),
-    /// They are prompts a stop held, given back to be edited: they wait with what a
-    /// stop holds.
+    /// Wait with whatever a stop holds, regardless of revision.
     Held,
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::Question;
+
+    /// A question titled `header` without options.
+    pub(crate) fn question(header: &str) -> Question {
+        Question {
+            header: header.parse().unwrap(),
+            prompt: "Question?".parse().unwrap(),
+            options: Vec::new(),
+            multiple: false,
+        }
+    }
 }

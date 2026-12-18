@@ -1,7 +1,8 @@
 //! The handshake that authenticates every connection of a link, whatever it is for.
 //! Each message is MessagePack in one binary message, fields in order:
 //!
-//! 1. The server sends a challenge: a nonce it made for this connection.
+//! 1. The server sends a challenge: a nonce it made for this connection and whether
+//!    the proof must name the server.
 //! 2. The peer answers with its proof: its public key, its signature over the bytes
 //!    below, the version it speaks, what it is, and an enrolment token if it has one.
 //! 3. The server answers with its verdict: admitted, with the name it lists the peer
@@ -14,17 +15,17 @@
 //!
 //! ```text
 //! "skyhook-link-proof\0"     this handshake's tag
-//! length, u32 big-endian     of the server's URL
-//! the server's URL           as the peer was configured with it, as `ServerUrl` writes it
+//! length, u32 big-endian     of the server's URL, zero when not required
+//! the server's URL           if required, as the peer's `ServerUrl` writes it
 //! purpose, one byte          1 machine control, 2 client control, 3 stream, 4 display
 //! link version               u32 big-endian
 //! protocol version           u32 big-endian
 //! nonce, 32 bytes            the challenge's
 //! ```
 //!
-//! So a proof is good for one connection (the nonce), at the server the peer meant to
-//! reach (a server that relays another's challenge is known by another URL), at one
-//! endpoint (the purpose), and it states its version under the peer's signature.
+//! A proof answers one challenge for one purpose and states the version under the
+//! peer's signature. A server with a configured URL also binds the proof to the
+//! destination the peer meant to reach. The challenge never supplies that URL.
 //!
 //! A server compares nothing secret here: whom it admits, and whether an enrolment
 //! token is one it issued, is its own to decide from what the peer [proved](Proven).
@@ -32,7 +33,8 @@
 use std::io;
 
 use serde::{Deserialize, Serialize};
-use skyhook_worker::target::Platform;
+use skyhook_base::host::Platform;
+use skyhook_config::target::MachineName;
 
 use crate::{
     endpoint::{Endpoint, Purpose, ServerUrl, Version},
@@ -48,6 +50,7 @@ type Nonce = [u8; 32];
 struct Challenge {
     #[serde(with = "serde_bytes")]
     nonce: Nonce,
+    bind_url: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -63,16 +66,15 @@ struct Proof<'a> {
 
 #[derive(Deserialize, Serialize)]
 enum Verdict {
-    Admitted { name: String },
+    Admitted { name: MachineName },
     Refused(Refusal),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, Deserialize, Serialize)]
 pub enum Refusal {
-    /// The proof's signature is not the key's over what this endpoint expects: the
-    /// peer does not hold the key, was configured with another URL than the server
-    /// knows itself by, or made its proof for another purpose.
-    #[error("the server could not verify this peer's signature for its URL and endpoint")]
+    /// The signature does not match the key, the challenge, the purpose or the
+    /// server's configured URL.
+    #[error("the server could not verify this peer's signature for this endpoint")]
     Signature,
     #[error("this peer is not enrolled and presented no enrolment token")]
     Unknown,
@@ -93,8 +95,13 @@ pub enum Refusal {
 }
 
 /// The bytes a proof signs; see the [module](self).
-fn signed(server: &ServerUrl, purpose: Purpose, version: Version, nonce: &Nonce) -> Vec<u8> {
-    let url = server.as_str().as_bytes();
+fn signed(
+    server: Option<&ServerUrl>,
+    purpose: Purpose,
+    version: Version,
+    nonce: &Nonce,
+) -> Vec<u8> {
+    let url = server.map_or("", ServerUrl::as_str).as_bytes();
     let length = u32::try_from(url.len()).expect("a URL is far shorter than 4 GiB");
     [
         TAG,
@@ -126,11 +133,12 @@ pub(crate) async fn present(
     identity: &Identity,
     name: &str,
     token: Option<&str>,
-) -> Result<String, Unadmitted> {
+) -> Result<MachineName, Unadmitted> {
     let challenge = receive(socket).await?;
-    let Challenge { nonce } = decode(&challenge)?;
+    let Challenge { nonce, bind_url } = decode(&challenge)?;
     let version = endpoint.version();
-    let message = signed(endpoint.server, endpoint.purpose, version, &nonce);
+    let server = bind_url.then_some(endpoint.server);
+    let message = signed(server, endpoint.purpose, version, &nonce);
     let proof = Proof {
         key: identity.public_key(),
         signature: identity.sign(&message),
@@ -155,8 +163,8 @@ pub struct Proven<S> {
 }
 
 /// What a peer that proved it holds `key` says of itself: enough for a server to decide
-/// whom it admits. The version it states is the server's to compare with its own.
-#[derive(Debug)]
+/// whom it admits. The version it states is the server's to compare with its own. It
+/// has no `Debug`, which would write out the token.
 pub struct Presented {
     pub key: PublicKey,
     /// A name to show for it, such as its host name.
@@ -168,19 +176,23 @@ pub struct Presented {
     pub version: Version,
 }
 
-/// The server's half, first: challenge the peer on `socket` and check its proof for
-/// `endpoint`. A proof its key did not sign for this endpoint is refused here, and the
-/// peer told so. A peer that does not answer the challenge in time fails the socket as
-/// timed out.
+/// Challenge the peer and verify its signature for this connection's `purpose` and,
+/// when configured, the server's public URL. A peer that does not answer the
+/// challenge in time fails the socket as timed out.
 pub async fn challenge<S: Socket>(
     mut socket: S,
-    endpoint: &Endpoint<'_>,
+    purpose: Purpose,
+    server: Option<&ServerUrl>,
 ) -> Result<Proven<S>, Unadmitted> {
     let nonce = random();
-    send(&mut socket, &Challenge { nonce }).await?;
+    let challenge = Challenge {
+        nonce,
+        bind_url: server.is_some(),
+    };
+    send(&mut socket, &challenge).await?;
     let message = receive(&mut socket).await?;
     let proof: Proof = decode(&message)?;
-    let message = signed(endpoint.server, endpoint.purpose, proof.version, &nonce);
+    let message = signed(server, purpose, proof.version, &nonce);
     if !proof.key.signed(&message, &proof.signature) {
         return Err(refuse(&mut socket, Refusal::Signature).await);
     }
@@ -196,7 +208,7 @@ pub async fn challenge<S: Socket>(
 
 impl<S: Socket> Proven<S> {
     /// Admit the peer, telling it `name`, the name the server lists it by.
-    pub async fn admit(mut self, name: String) -> io::Result<S> {
+    pub async fn admit(mut self, name: MachineName) -> io::Result<S> {
         send(&mut self.socket, &Verdict::Admitted { name }).await?;
         Ok(self.socket)
     }
@@ -237,22 +249,22 @@ mod tests {
     }
 
     /// What the peer and the server came to in one handshake: a peer dialing `dialed`,
-    /// presenting `token`, and a server at `served` that lists what the peer proved as
+    /// presenting `token`, and a server requiring `served` that lists what the peer proved as
     /// `listed`, or refuses it for `refusal`.
     async fn shake(
         dialed: Endpoint<'_>,
-        served: Endpoint<'_>,
+        served: Option<&ServerUrl>,
         identity: &Identity,
         token: Option<&str>,
         refusal: Option<Refusal>,
     ) -> (
-        Result<String, Unadmitted>,
+        Result<MachineName, Unadmitted>,
         Result<(PublicKey, Option<String>, Version), Unadmitted>,
     ) {
         let (mut near, far) = pair();
         let presenting = present(&mut near, &dialed, identity, "peer", token);
         let deciding = async {
-            let proven = challenge(far, &served).await?;
+            let proven = challenge(far, CONTROL, served).await?;
             let Presented {
                 key,
                 ref token,
@@ -262,7 +274,10 @@ mod tests {
             let proved = (key, token.clone(), version);
             match refusal {
                 Some(refusal) => Err(proven.refuse(refusal).await),
-                None => Ok(proven.admit("listed".into()).await.map(|_| proved)?),
+                None => Ok(proven
+                    .admit("listed".parse().unwrap())
+                    .await
+                    .map(|_| proved)?),
             }
         };
         bounded(async { tokio::join!(presenting, deciding) }).await
@@ -270,8 +285,8 @@ mod tests {
 
     /// A proof checked for the endpoint it was made for shows the server the peer's key,
     /// token and version, and the peer is told the server's verdict: the name it is
-    /// listed by, or why it is refused. A proof made for another endpoint or another
-    /// server's URL is refused, as is one by a peer that presents a key it does not hold.
+    /// listed by, or why it is refused. A URL only has to match when the server sets one.
+    /// The purpose and the key must always match.
     #[tokio::test]
     async fn a_proof_made_for_its_endpoint_shows_who_the_peer_is_and_hears_the_verdict() {
         let identity = Identity::generate();
@@ -282,8 +297,8 @@ mod tests {
             protocol,
             ..control
         };
-        let (presented, proved) = shake(newer, control, &identity, Some(TOKEN), None).await;
-        assert_eq!(presented.unwrap(), "listed");
+        let (presented, proved) = shake(newer, Some(&server), &identity, Some(TOKEN), None).await;
+        assert_eq!(presented.unwrap().as_str(), "listed");
         let stated = (
             identity.public_key(),
             Some(TOKEN.to_owned()),
@@ -293,14 +308,21 @@ mod tests {
         let refusal = Refusal::Version {
             server: control.version(),
         };
-        let (presented, _) = shake(newer, control, &identity, None, Some(refusal)).await;
+        let (presented, _) = shake(newer, Some(&server), &identity, None, Some(refusal)).await;
         assert!(matches!(presented, Err(Unadmitted::Refused(told)) if told == refusal));
-        for dialed in [
-            endpoint(&server, Purpose::Stream),
-            endpoint(&server, Purpose::Control(Role::Client)),
-            endpoint(&other, CONTROL),
+        let alias = endpoint(&other, CONTROL);
+        let (presented, proved) = shake(alias, None, &identity, None, None).await;
+        assert_eq!(presented.unwrap().as_str(), "listed");
+        assert_eq!(proved.unwrap().0, identity.public_key());
+        for (dialed, required) in [
+            (endpoint(&server, Purpose::Stream), None),
+            (
+                endpoint(&server, Purpose::Control(Role::Client)),
+                Some(&server),
+            ),
+            (alias, Some(&server)),
         ] {
-            let (presented, proved) = shake(dialed, control, &identity, None, None).await;
+            let (presented, proved) = shake(dialed, required, &identity, None, None).await;
             let signature =
                 |told: &Unadmitted| matches!(told, Unadmitted::Refused(Refusal::Signature));
             let refused = presented.err().is_some_and(|told| signature(&told));
@@ -312,9 +334,9 @@ mod tests {
 
         let (mut near, far) = pair();
         let forging = async {
-            let Challenge { nonce } = decode(&receive(&mut near).await.unwrap()).unwrap();
+            let Challenge { nonce, .. } = decode(&receive(&mut near).await.unwrap()).unwrap();
             let version = control.version();
-            let message = signed(&server, CONTROL, version, &nonce);
+            let message = signed(None, CONTROL, version, &nonce);
             let proof = Proof {
                 key: identity.public_key(),
                 signature: Identity::generate().sign(&message),
@@ -325,7 +347,8 @@ mod tests {
             };
             send(&mut near, &proof).await.unwrap();
         };
-        let (proven, ()) = bounded(async { tokio::join!(challenge(far, &control), forging) }).await;
+        let (proven, ()) =
+            bounded(async { tokio::join!(challenge(far, CONTROL, None), forging) }).await;
         assert!(matches!(
             proven,
             Err(Unadmitted::Refused(Refusal::Signature))
@@ -352,7 +375,7 @@ mod tests {
         };
         let proven = silenced(async {
             tokio::select! {
-                proven = challenge(far, &control) => proven,
+                proven = challenge(far, CONTROL, None) => proven,
                 _ = pinging => unreachable!("the pings never end"),
             }
         });
@@ -361,7 +384,7 @@ mod tests {
         // Too little room for the challenge, and nobody reading at the other end.
         let (_near, far) = tokio::io::duplex(16);
         let far = Tungstenite::new(WebSocketStream::from_raw_socket(far, End::Server, None).await);
-        let proven = silenced(challenge(far, &control)).await;
+        let proven = silenced(challenge(far, CONTROL, None)).await;
         assert!(matches!(proven, Err(Unadmitted::Socket(error)) if timed_out(&error)));
 
         let (mut near, _far) = pair();

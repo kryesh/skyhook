@@ -121,10 +121,7 @@ impl Report {
 /// Each run, oldest first: its attempts, then its class and its message, whose lines
 /// align past the widest label.
 fn listing(runs: &[Run]) -> String {
-    let label = |run: &Run| match run.first == run.last {
-        true => format!("attempt {}", run.first),
-        false => format!("attempts {}–{}", run.first, run.last),
-    };
+    let label = |run: &Run| skyhook_display::words::attempts(run.first, run.last);
     let labels: Vec<_> = runs.iter().map(label).collect();
     let width = labels.iter().map(|label| label.chars().count()).max();
     let width = width.unwrap_or_default() + 2;
@@ -151,10 +148,7 @@ fn sent(record: &RequestRecord, catalog: &Catalog) -> [String; 2] {
         .reasoning
         .map(|effort| format!("reasoning {effort}"));
     let request: Vec<_> = compaction.into_iter().chain(reasoning).collect();
-    let backend = catalog
-        .models
-        .get(name)
-        .and_then(|model| model.backend.as_ref());
+    let backend = catalog.model(name).and_then(|model| model.backend.as_ref());
     let endpoint = backend.map(|backend| format!("{} · {}", backend.root, backend.codec));
     [request.join(" · "), endpoint.unwrap_or_default()]
 }
@@ -163,7 +157,7 @@ fn sent(record: &RequestRecord, catalog: &Catalog) -> [String; 2] {
 pub(super) fn failure_entry(key: EntryKey, failure: &Failure, view: &View) -> Entry {
     let report = Report::from(failure);
     let open = view.is_expanded(&key, true);
-    let title = report.title("Turn failed", None);
+    let title = report.title(skyhook_display::words::TURN_FAILED, None);
     Entry::disclosed(key, title, open, Surface::Error, || {
         report.body(&[], &[], &[])
     })

@@ -47,15 +47,16 @@ macro_rules! unscoped {
 }
 pub(in crate::store) use unscoped;
 
-/// `$reach` selects some path as `path`, and each enters outside the scope.
+/// `$reach` selects some path as `path`, and each enters outside the scope. Stop at the first
+/// in-scope path rather than checking every step through a shared component for each flaw.
 macro_rules! only_outside {
     ($reach:expr) => {
         concat!(
-            "ifnull((SELECT min(",
-            $crate::store::work::scope::unscoped!("ro.path"),
-            ") FROM (",
+            "EXISTS (WITH ro AS NOT MATERIALIZED (",
             $reach,
-            ") ro),0)"
+            ") SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM ro WHERE NOT ",
+            $crate::store::work::scope::unscoped!("ro.path"),
+            ") AND EXISTS (SELECT 1 FROM ro))"
         )
     };
 }

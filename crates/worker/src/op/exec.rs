@@ -3,8 +3,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Pipe, TargetPath};
 use crate::fs::spill::SpillName;
+use skyhook_base::{
+    path::TargetPath,
+    process::{ExitStatus, Pipe},
+};
 
 /// What a process runs.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -40,20 +43,6 @@ pub struct StreamSpill {
     pub live: Duration,
     pub stdout: SpillName,
     pub stderr: SpillName,
-}
-
-#[cfg(test)]
-impl StreamSpill {
-    /// Streams sent whole, however long.
-    pub(crate) fn never() -> Self {
-        Self {
-            inline: u64::MAX,
-            tail: 0,
-            live: Duration::ZERO,
-            stdout: SpillName::unique(&"test", "stdout"),
-            stderr: SpillName::unique(&"test", "stderr"),
-        }
-    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -120,36 +109,7 @@ pub enum StreamRest {
     /// Kept in a file.
     Spilled(SpilledStream),
     /// Its file could not be kept, and the rest was discarded.
-    Lost(crate::diagnostic::Fault),
-}
-
-/// How a terminated process ended: with an exit code (Windows' 32-bit codes as
-/// `i32`), or by a signal, which only unix has; spelled as a tool's result shows it.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq)]
-pub enum ExitStatus {
-    #[serde(rename = "code")]
-    Exited(i32),
-    #[serde(rename = "signal")]
-    Terminated(i32),
-}
-
-impl From<std::process::ExitStatus> for ExitStatus {
-    fn from(status: std::process::ExitStatus) -> Self {
-        #[cfg(unix)]
-        if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-            return Self::Terminated(signal);
-        }
-        Self::Exited(status.code().unwrap_or_default())
-    }
-}
-
-impl std::fmt::Display for ExitStatus {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Exited(code) => write!(formatter, "exit status: {code}"),
-            Self::Terminated(signal) => write!(formatter, "signal: {signal}"),
-        }
-    }
+    Lost(skyhook_base::failure::Fault),
 }
 
 /// How a process ended, and what became of the output not sent as events.

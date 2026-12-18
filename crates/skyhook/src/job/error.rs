@@ -76,6 +76,8 @@ pub enum JobError {
     UnkeyedAnswers,
     #[error("answer contains no pending question headers")]
     UnmatchedAnswers,
+    #[error("unknown question header `{0}`")]
+    UnknownQuestion(String),
     #[error(
         "the answer to `{header}` must be {}",
         if *multiple {

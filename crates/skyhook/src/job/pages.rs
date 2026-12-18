@@ -3,35 +3,34 @@
 
 use super::{JobError, JobManager, Settled};
 use crate::session::SessionError;
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::job::JobEnvelope;
-use skyhook_display::session::Page;
-use skyhook_worker::job::JobId;
-
-/// Which jobs a page lists.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum JobScope {
-    /// The jobs `owner` created that do not nest under a parent
-    /// ([`JobEnvelope::nests`]): the roots of its view.
-    Roots(AgentId),
-    /// A parent's children, whoever created them.
-    Children(JobId),
-}
+use skyhook_display::session::{Page, SortedPage};
+use skyhook_display::{JobAt, JobColumn};
 
 impl JobManager {
-    /// Up to `limit` jobs of `scope` at `page`, in id order: as the session holds them,
-    /// or as the journal leaves them.
-    pub async fn page(
+    /// An owner's jobs that nest under no parent. The continuation is the index's,
+    /// taken before reading the jobs as the session holds them now.
+    pub async fn roots(
         &self,
-        scope: JobScope,
+        owner: AgentId,
+        sorted: SortedPage<JobColumn, JobAt>,
+        limit: usize,
+    ) -> Result<(Vec<JobEnvelope>, Option<JobAt>), JobError> {
+        self.listed_with(move |journal| journal.root_jobs(&owner, sorted, limit))
+            .await
+    }
+
+    /// A parent's children, whoever created them, in id order.
+    pub async fn children(
+        &self,
+        parent: JobId,
         page: Page<JobId>,
         limit: usize,
     ) -> Result<Vec<JobEnvelope>, JobError> {
-        self.listed(move |journal| match &scope {
-            JobScope::Roots(owner) => journal.root_jobs(owner, page, limit),
-            JobScope::Children(parent) => journal.child_jobs(*parent, page, limit),
-        })
-        .await
+        self.listed(move |journal| journal.child_jobs(parent, page, limit))
+            .await
     }
 
     /// The jobs `ids` names that exist, in id order.
@@ -41,7 +40,8 @@ impl JobManager {
         self.listed(move |_| Ok(ids)).await
     }
 
-    /// The jobs `list` lists, as the session holds them or the journal leaves them.
+    /// The jobs `list` lists, in its order, as the session holds them or the journal
+    /// leaves them.
     pub(super) async fn listed(
         &self,
         list: impl FnOnce(&crate::session::Journal) -> Result<Vec<JobId>, SessionError> + Send + 'static,
@@ -70,7 +70,12 @@ impl JobManager {
             });
             let settled = Settled::read(&journal, &settled)?;
             jobs.extend(settled.into_iter().map(|(id, entry)| entry.envelope(id)));
-            jobs.sort_by_key(|job| job.id);
+            let place: std::collections::HashMap<_, _> = listed
+                .iter()
+                .enumerate()
+                .map(|(at, id)| (*id, at))
+                .collect();
+            jobs.sort_by_key(|job| place.get(&job.id).copied());
             Ok::<_, SessionError>((jobs, read))
         };
         Ok(self.store().reads().hold(page).await?)
@@ -98,7 +103,7 @@ mod tests {
             store,
             agent,
             jobs,
-        } = TestRuntime::on_disk().await;
+        } = TestRuntime::new().await;
         let append = async |event| store.append(agent.clone(), event).await.unwrap();
         let id = |id: u64| JobId::new(id).unwrap();
         let started = async |job| {
@@ -119,6 +124,7 @@ mod tests {
                 state,
                 diagnostic,
                 images,
+                outcome: None,
             })
             .await;
             append(SessionEvent::JobClaimed { job }).await;
@@ -136,21 +142,19 @@ mod tests {
         append(child).await;
         let listed =
             |page: Vec<JobEnvelope>| page.into_iter().map(|job| job.id).collect::<Vec<_>>();
-        let roots = jobs
-            .page(JobScope::Roots(agent.clone()), Page::First, 64)
+        let (first, next) = jobs
+            .roots(agent.clone(), Page::First.into(), 3)
             .await
             .unwrap();
-        assert_eq!(listed(roots), (1..=6).map(id).collect::<Vec<_>>());
-        let next = jobs.page(JobScope::Roots(agent.clone()), Page::After(id(2)), 2);
-        assert_eq!(listed(next.await.unwrap()), [id(3), id(4)]);
-        let before = jobs.page(JobScope::Roots(agent.clone()), Page::Before(id(4)), 2);
-        assert_eq!(listed(before.await.unwrap()), [id(2), id(3)]);
-        let last = jobs.page(JobScope::Roots(agent.clone()), Page::Last, 2);
-        assert_eq!(listed(last.await.unwrap()), [id(5), id(6)]);
-        let children = jobs
-            .page(JobScope::Children(id(1)), Page::First, 64)
-            .await
-            .unwrap();
+        assert_eq!(listed(first), [id(1), id(2), id(3)]);
+        let rest = SortedPage {
+            direction: skyhook_display::Direction::Ascending,
+            start: skyhook_display::session::SortedStart::After(next.unwrap()),
+        };
+        let (rest, next) = jobs.roots(agent.clone(), rest, 3).await.unwrap();
+        assert_eq!(listed(rest), [id(4), id(5), id(6)]);
+        assert!(next.is_none());
+        let children = jobs.children(id(1), Page::First, 64).await.unwrap();
         assert_eq!(listed(children), [id(7)]);
         let told = std::iter::from_fn(|| updates.try_recv().ok())
             .any(|update| matches!(update.event, RuntimeEvent::Job(job) if job.id == id(7)));

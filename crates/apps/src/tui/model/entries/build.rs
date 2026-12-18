@@ -1,18 +1,19 @@
 //! The entries one source of a history shows.
 use super::super::jobs::{call_entry, job_entry};
-use super::super::live::{ReasoningStatus, block_key, reasoning_entries, response_entries};
-use super::super::notifications::job_event_entries;
+use super::super::live::{block_key, reasoning_entries, response_entries};
+use super::super::notifications::job_event_entry;
 use super::super::requests::{request_entry, request_timing};
 use super::super::{Entry, EntryKey, EntryView, ResponseRef, Surface, Tab, Title};
 use super::{Built, Dep, Inputs, Place, Source, ToolGroup, status_entry};
-use crate::tui::format::{Clean, Timing, number, pretty, span};
+use crate::tui::format::{Clean, Timing, pretty, span};
+use skyhook_base::job::JobId;
 use skyhook_display::provider::protocol::{AssistantItem, BlockRef};
+use skyhook_display::reasoning::ReasoningStatus;
 use skyhook_display::session::{
-    CompactionCheckpoint, CompactionTrigger, EventRecord, JobEvent, Message, PageFacts,
-    SessionEvent, UserPart,
+    CompactionCheckpoint, CompactionFailure, EventRecord, Message, PageFacts, SessionEvent,
+    UserPart,
 };
 use skyhook_display::session::{CompactionFault, Failure};
-use skyhook_worker::job::JobId;
 use std::fmt::Write as _;
 
 /// A job's card, indented under its parents, and its tool group.
@@ -141,7 +142,6 @@ fn conversation(
         all_details,
         ..
     } = presentation;
-    let agent_name = projection.agent_name(agent);
     let key = EntryKey::Record(record.sequence);
     let Some(presented) = Presented::of(&record.event) else {
         return;
@@ -161,6 +161,7 @@ fn conversation(
                 && response.settlement().is_some()
             {
                 let since = requested.requested_millis;
+                let agent_name = projection.agent_name(agent);
                 for entry in response_entries(request, response, view, agent_name, since) {
                     built.push(entry, None);
                 }
@@ -183,19 +184,19 @@ fn conversation(
                         ("Attachment", pretty(attachment), Surface::User)
                     }
                     UserPart::JobEvents { events } => {
-                        let jobs = events.iter().filter_map(JobEvent::job);
-                        built.deps.extend(jobs.map(Dep::Job));
                         let group = ToolGroup::Notification(record.sequence, i);
-                        let entries = job_event_entries(
-                            record.sequence,
-                            i,
-                            events,
-                            inputs,
-                            view,
-                            all_details,
-                        );
-                        for entry in entries {
-                            built.push(entry, Some(group));
+                        for (index, event) in events.iter().enumerate() {
+                            let key = EntryKey::Notification {
+                                record: record.sequence,
+                                block: i,
+                                event: index,
+                            };
+                            let job = event.job().and_then(|id| {
+                                built.deps.push(Dep::Job(id));
+                                inputs.job(&id)
+                            });
+                            let open = view.is_expanded(&key, all_details);
+                            built.push(job_event_entry(key, event, job, open), Some(group));
                         }
                         continue;
                     }
@@ -217,12 +218,7 @@ fn conversation(
         }
         Presented::Compaction(checkpoint) => {
             let open = view.is_expanded(&key, false);
-            let title = match checkpoint.trigger {
-                CompactionTrigger::Occupancy(tokens) => {
-                    format!("Context compacted at {} tokens", number(tokens))
-                }
-                CompactionTrigger::Overflow => "Context compacted after it overflowed".to_owned(),
-            };
+            let title = checkpoint.trigger.status();
             let body = || format!("Summary and retained sources\n{}", pretty(checkpoint));
             built.push(
                 Entry::disclosed(key, title, open, Surface::Muted, body),
@@ -238,7 +234,7 @@ fn conversation(
         }
         Presented::CompactionFailed(error) => {
             let open = view.is_expanded(&key, true);
-            let title = "Compaction failed; previous context retained";
+            let title = CompactionFailure::STATUS;
             let entry = Entry::disclosed(key, title, open, Surface::Error, || error.to_string());
             built.push(entry, None);
         }
@@ -269,34 +265,7 @@ fn assistant(
     let request = answer.map(|answer| answer.request);
     built.deps.extend(request.map(Dep::Request));
     let response = request.map_or(ResponseRef::Message(message), ResponseRef::Request);
-    let footer = request
-        .and_then(|request| inputs.request(request))
-        .map(|request| {
-            let mut footer = request.profile.profile.model.as_str().to_owned();
-            // Once the answer settles: how long it took, and its whole turn
-            // when that began with an earlier request.
-            if let Timing::Took { since, until } = request_timing(request) {
-                let _ = write!(footer, " · {}", span(since, until));
-                if let Some(turn) = answer.and_then(|answer| answer.turn)
-                    && turn < since
-                {
-                    let _ = write!(footer, " · turn {}", span(turn, until));
-                }
-            }
-            Clean::from(footer)
-        });
-    // The model footer sits under the last visible text of an answer; a working
-    // turn (one with calls) has none.
-    let final_text = (!items.iter().any(|item| item.call().is_some()))
-        .then(|| {
-            items.iter().rev().find_map(|item| match item {
-                AssistantItem::Text { blocks, .. } => {
-                    blocks.iter().rfind(|block| !block.text.trim().is_empty())
-                }
-                _ => None,
-            })
-        })
-        .flatten();
+    let mut final_text = None;
     for item in items {
         match item {
             AssistantItem::Text { id, blocks, .. } => {
@@ -305,15 +274,13 @@ fn assistant(
                         item: id.clone(),
                         block: block.id.clone(),
                     };
-                    let mut entry = Entry::titled(
+                    let entry = Entry::titled(
                         block_key(response, &block_ref),
                         Title::plain(agent_name),
                         block.text.clone(),
                         Surface::Agent,
                     );
-                    if final_text.is_some_and(|last| std::ptr::eq(last, block)) {
-                        entry.footer.clone_from(&footer);
-                    }
+                    final_text = Some(built.entries.len());
                     built.push(entry, None);
                 }
             }
@@ -349,6 +316,28 @@ fn assistant(
             }
         }
     }
+    // Only an answer gets a footer, under its last visible text block.
+    if let Some(index) = final_text
+        && let Some(answer) = answer
+        && !items.iter().any(|item| item.call().is_some())
+        && let Some(request) = inputs.request(answer.request)
+    {
+        let model = request.profile.profile.model.as_str();
+        built.entries[index].footer = Some(footer(model, request_timing(request), answer.turn));
+    }
+}
+
+fn footer(model: &str, timing: Timing, turn: Option<i64>) -> Clean {
+    let mut footer = model.to_owned();
+    if let Timing::Took { since, until } = timing {
+        let _ = write!(footer, " · {}", span(since, until));
+        if let Some(turn) = turn
+            && turn < since
+        {
+            let _ = write!(footer, " · turn {}", span(turn, until));
+        }
+    }
+    Clean::from(footer)
 }
 
 /// The tool group of the card at `place`: its root job's, which a response's call
@@ -365,5 +354,26 @@ fn group(place: &Place, inputs: Inputs<'_>) -> Option<ToolGroup> {
             }))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answer_footers_time_their_response_and_a_longer_turn() {
+        let timing = Timing::Took {
+            since: 20,
+            until: 50,
+        };
+        for (run, turn, expected) in [
+            (Timing::Since(20), Some(0), "fixture"),
+            (timing, None, "fixture · 30ms"),
+            (timing, Some(20), "fixture · 30ms"),
+            (timing, Some(0), "fixture · 30ms · turn 50ms"),
+        ] {
+            assert_eq!(&*footer("fixture", run, turn), expected);
+        }
     }
 }

@@ -27,6 +27,8 @@ pub(super) fn seed(dictionaries: &Dictionaries<'_>) -> DbResult<()> {
     use crate::job::AnswerKind;
     use crate::target::Source;
     use skyhook_base::enums::NamedEnum;
+    use skyhook_base::failure::IoKind;
+    use skyhook_base::failure::{Effects, Operation, PathRole, SubjectKind};
     use skyhook_config::target::SshAuthKind;
     use skyhook_display::job::JobRole;
     use skyhook_display::session::ResponseOutcome;
@@ -36,12 +38,14 @@ pub(super) fn seed(dictionaries: &Dictionaries<'_>) -> DbResult<()> {
             model::{Effort, StateMode},
             protocol::{Binding, HistoryLifetime, ItemKind, ReplayFormat},
         },
-        session::{EntryKind, ModelPurpose, TitleSource, TodoStatus, Truncation},
+        session::{
+            ChangeAuthorKind, ChangeKind, EntryKind, ModelPurpose, TitleSource, TodoStatus,
+            Truncation,
+        },
     };
     use skyhook_media::ImageFormat;
     use skyhook_tools::diagnostic::{CauseKind, ConnectionFault, RequestEffects, SiteKind};
-    use skyhook_worker::diagnostic::{Effects, Operation, PathRole, SubjectKind};
-    use skyhook_worker::{op::IoKind, secret::CredentialKind};
+    use skyhook_worker::secret::CredentialKind;
     capabilities(db, seeding)?;
     dictionaries.flagged("entry_kind", ["activity"], &EntryKind::ALL, |kind| {
         [kind.is_activity()]
@@ -52,8 +56,8 @@ pub(super) fn seed(dictionaries: &Dictionaries<'_>) -> DbResult<()> {
     dictionaries.names("ssh_auth", &SshAuthKind::ALL)?;
     dictionaries.names("winrm_auth", &skyhook_worker::origin::winrm::AuthKind::ALL)?;
     dictionaries.names("winrm_tls", &skyhook_worker::origin::winrm::TlsKind::ALL)?;
-    dictionaries.names("os", &skyhook_worker::target::Os::ALL)?;
-    dictionaries.names("credential_source", &CredentialKind::ALL)?;
+    dictionaries.names("os", &skyhook_base::host::Os::ALL)?;
+    dictionaries.names("credential_source", CredentialKind::ALL)?;
     dictionaries.names("state_mode", &StateMode::ALL)?;
     dictionaries.names("reasoning_effort", &Effort::ALL)?;
     dictionaries.names("model_purpose", &ModelPurpose::ALL)?;
@@ -116,6 +120,9 @@ pub(super) fn seed(dictionaries: &Dictionaries<'_>) -> DbResult<()> {
         "checkpoint_error",
         &skyhook_display::session::CheckpointError::ALL,
     )?;
+    dictionaries.names("change_author", &ChangeAuthorKind::ALL)?;
+    dictionaries.names("change_kind", &ChangeKind::ALL)?;
+    dictionaries.names("exit_kind", &skyhook_base::process::ExitKind::ALL)?;
     Ok(())
 }
 

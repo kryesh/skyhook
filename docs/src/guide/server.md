@@ -5,28 +5,35 @@ and keeps everything it stores under one data directory. Run it behind a reverse
 terminates TLS. It keeps accounts and signs their holders in, by password or through an
 [OIDC provider](#signing-in-with-oidc), keeps their [configuration](#configuration), enrols the
 [machines and clients](#machines-and-clients) that connect out to it, hosts their
-[sessions](#sessions), and is managed through a JSON API.
+[sessions](#sessions), serves its [web client](#the-web-client), and is managed through a JSON
+API.
 
 ## Running it
 
+To listen on `127.0.0.1:8080` for direct access from the same machine:
+
 ```sh
 SKYHOOK_DATA_DIR=/var/lib/skyhook \
-SKYHOOK_PUBLIC_URL=https://skyhook.example \
+SKYHOOK_HTTP_IP=127.0.0.1 \
+SKYHOOK_HTTP_PORT=8080 \
 SKYHOOK_ADMIN_NAME=root \
 SKYHOOK_ADMIN_PASSWORD='$argon2id$v=19$m=65536,t=3,p=1$<salt>$<hash>' \
 skyhook-server
 ```
 
-From a checkout, `cargo run -p skyhook-server` builds and runs it.
+From a checkout, `cargo run -p skyhook-server` builds and runs a debug build of it, which serves
+the web client [`just build-web`](../development/setup.md#common-tasks) built before it started,
+and none without one; `just build-server-release` leaves a
+[release build](../development/setup.md#release-builds) of it in `bin/`.
 
 The server is configured by environment variables alone:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SKYHOOK_DATA_DIR` | required | The [data directory](#the-data-directory). |
-| `SKYHOOK_PUBLIC_URL` | required | The URL its users reach the server at, through the proxy: `http` or `https` and a host, with a port and a path if the deployment has them. The server cannot learn it from the requests the proxy hands it, and takes from it whether browsers reach it over TLS and which origin its own pages have. It is also the URL machines and clients connect to, which [each must name exactly](#what-crosses-the-link). |
 | `SKYHOOK_HTTP_IP` | `127.0.0.1` | The address to listen at. The default is reachable from the server's own machine only; set `0.0.0.0` or `::` where the proxy is on another. |
 | `SKYHOOK_HTTP_PORT` | `8080` | The port to listen at. |
+| `SKYHOOK_PUBLIC_URL` | unset | The `http` or `https` URL browsers, machines and clients must use, including any port and path. It does not change where the server listens. |
 | `SKYHOOK_ADMIN_NAME`, `SKYHOOK_ADMIN_PASSWORD` | unset | The [first admin](#the-first-admin)'s name and the Argon2id hash of its password, read together at a new data directory's first start alone. |
 | `SKYHOOK_DAEMONS_DIR` | unset | The directory of the [daemon binaries](#downloading-the-daemon) the server hands out. |
 | `SKYHOOK_SHIMS_DIR` | unset | The directory of the [shims](#shims) the SSH and WinRM targets of [sessions on machines](#sessions-on-machines) are started with, each named `<os>-<arch>`, such as `linux-x86_64`. |
@@ -36,14 +43,30 @@ The server is configured by environment variables alone:
 | `SKYHOOK_OIDC_ROLE_SCOPE` | unset | A scope to ask the provider for as well, for the [role claim](#admins-by-role). Only with the issuer, client id and client secret. |
 | `SKYHOOK_OIDC_ROLE_CLAIM` | `groups` | The ID token claim that carries [roles](#admins-by-role). Only with the issuer, client id and client secret. |
 | `SKYHOOK_OIDC_ADMIN_ROLE` | unset | The role in that claim that signs in an [admin](#admins-by-role). Only with the issuer, client id and client secret. |
+| `SKYHOOK_SIGN_IN` | unset | `oidc` to sign in through the OIDC provider [alone](#oidc-alone), with no passwords. Unset, accounts sign in by password, and through OIDC as well where it is configured. |
 
 A variable set to nothing counts as unset. The server does not start on a value it cannot use,
 and says which variable it is.
 
+Without `SKYHOOK_PUBLIC_URL`, browsers and peers can use any address that reaches the server.
+For example, `SKYHOOK_HTTP_IP=0.0.0.0 just run-server` accepts both `http://localhost:8080`
+and a LAN address such as `http://192.168.1.10:8080`. The server does not check the origin of
+requests signed in by cookie or bind [peer signatures](#what-crosses-the-link) to a URL. It
+still uses HTTP at the listening IP and port for the address it reports and for OIDC redirects.
+
+Set `SKYHOOK_PUBLIC_URL` to require one address, such as `https://skyhook.example` or
+`https://skyhook.example/hosted` behind a reverse proxy. That URL determines the required
+browser origin and peer URL, secure cookies, the web client's base path and OIDC redirects.
+
 The server serves its paths from the root: a proxy that publishes it under a path removes that
-path from the requests it passes on. Machines, clients and front ends connect by WebSocket, so
+path from the requests it passes on. The server serves its web client itself, so the proxy
+serves no page of its own for it. Machines, clients and front ends connect by WebSocket, so
 the proxy must pass WebSocket upgrades through for the paths under `/link/`, which include a
-command line's display connection, and for `/display`.
+command line's display connection, and for `/display`. Give the server an origin of its own,
+a host name the proxy serves nothing else at: to a browser, every page of another application
+on the same origin, such as one the proxy serves under another path, is one of the server's
+own pages, and acts with the full reach of whoever is signed in, reading every answer, the
+enrolment token among them, and making every change.
 
 `--json` writes the log as JSON lines instead of text; `--hash-password` prints the hash the
 [first admin](#the-first-admin) is given; `--help` and `--version` print and exit.
@@ -51,11 +74,12 @@ command line's display connection, and for `/display`.
 The log goes to standard output, a line for each event: the address listened at, every request
 with its method, path, status, duration in milliseconds and the account it acted as, every
 sign-in and every refused sign-in, with the reason, every account an OIDC sign-in creates or
-gives another role, every new enrolment token, every machine and client that is enrolled,
-with whose it is, every machine renamed, every peer that connects, disconnects, is revoked or
-is deleted, and every one that is refused, with the reason, every file of the
-[shims directory](#shims) skipped, every change to a configuration layer and every
-one refused, with the paths refused, and the seed's import. A configuration change is logged
+gives another role, every enrolment token made on request, every machine and client that is
+enrolled, with whose it is, every machine renamed, every peer that connects, disconnects, is
+revoked or is deleted, and every one that is refused, with the reason, every entry but a hidden
+one that the [shims](#shims) and [daemons](#downloading-the-daemon) directories skip, every
+change to a
+configuration layer and every one refused, with the paths refused, and the seed's import. A configuration change is logged
 by its account, layer, document and entry, never by what it wrote, which may hold a credential.
 No password, token, cookie, enrolment token, client secret or code from the OIDC provider is
 ever logged, nor the name of a refused sign-in that matched no account, which may be a password
@@ -77,9 +101,10 @@ it is waiting for. A second stop signal ends the server at once.
 ## The image
 
 `just image` builds the server as a container image, `skyhook-server`, tagged with its version,
-such as `skyhook-server:0.8.0`, and `latest`, for the platform of the machine that builds it;
+such as `skyhook-server:0.8.2`, and `latest`, for the platform of the machine that builds it;
 see [release builds](../development/setup.md#release-builds). The image holds the server,
-which is one statically linked program, the [daemons](#downloading-the-daemon) and
+which is one statically linked program with its [web client](#the-web-client) inside, the
+[daemons](#downloading-the-daemon) and
 [shims](#shims) of its own version, and an empty `/data`. It has no shell and no other program.
 
 The image sets what its containers have in common, so a container is given the public URL, a
@@ -102,7 +127,7 @@ deployment's to raise where its machines and terminals take longer to say their 
 | Variable | In the image |
 | --- | --- |
 | `SKYHOOK_DATA_DIR` | `/data`. Everything the server keeps is there, so mount a volume at it: without one, all of it goes with the container. |
-| `SKYHOOK_DAEMONS_DIR` | `/daemons`, which holds the daemon for every platform. |
+| `SKYHOOK_DAEMONS_DIR` | `/daemons`, with one gzip-compressed file per platform (`<os>-<arch>.gz`) for [authenticated downloads](#downloading-the-daemon). |
 | `SKYHOOK_SHIMS_DIR` | `/shims`, which holds the shim for every platform. |
 | `SKYHOOK_HTTP_IP` | `0.0.0.0`, every address of the container: nothing outside a container reaches its loopback. |
 | `SKYHOOK_HTTP_PORT` | `8080`, the port the image exposes. |
@@ -129,10 +154,10 @@ following; `lock` and `system.db` are made as it first starts, the rest as each 
 
 | File | Holds |
 | --- | --- |
-| `system.db` | Accounts, the hashes of their passwords and of their sign-in tokens, the OIDC identity each was made for; the machines and clients enrolled, with their public keys; which accounts each machine is granted to; the hashes of the enrolment tokens; the system layer and each account's layer: its [configuration](#configuration), [instruction text](#skills-and-instruction-text) and provider logins; which account each [session](#sessions) is of, its product and its place, and for a session on a machine, the machine and the workspace there, or that the machine was deleted. |
+| `system.db` | Accounts, the hashes of their passwords and of their sign-in tokens, the OIDC identity each was made for; the machines and clients enrolled, with their public keys; which accounts each machine is granted to; the enrolment tokens, each beside its hash; the system layer and each account's layer: its [configuration](#configuration), [instruction text](#skills-and-instruction-text) and provider logins; which account each [session](#sessions) is of, its product and its place, and for a session on a machine, the machine and the workspace there, or that the machine was deleted; and what the session list shows of each session: the first prompt it was sent, its title, its mode, for a chat the first line of its newest answer, and its state. |
 | `lock` | Nothing: a running server holds a lock on it. |
 | `skills/` | The system layer's [skills](#skills-and-instruction-text), a directory each. |
-| `staging/` | Files the API is receiving for a skill, each until it lands in its skill; emptied when the server starts. |
+| `.skyhook+staging/` | Private uploads in progress, in the layer's `skills/` or its nearest existing parent. |
 | `users/<id>/` | One account's files, in a directory named by the account's number, which no other account is ever given: its layer's skills in `skills/`, its [sessions](#where-sessions-are-kept) in `sessions/`, and output of their tools too large for their journals in `spill/`. It is removed once the account's deletion is done; a server that stopped between the two removes it as it next starts. |
 
 One server at a time uses a data directory. A second server started on a directory another
@@ -146,12 +171,35 @@ the directory made while the server runs is no backup to rely on: the databases 
 that do not fit together. Stop the server and copy the directory, or copy it from an atomic
 snapshot of the filesystem it is on, which holds every file as it was at one moment, as a
 crash then would have left them; leave out the `-shm` files, which SQLite makes again.
-Keep the directory from other users: a password hash can be guessed against offline, and a
-configuration can hold credentials.
+Keep the directory from other users: a password hash can be guessed against offline, a
+configuration can hold credentials, and the [enrolment tokens](#enrolment-tokens) are kept as
+they are, so whoever reads the directory or a backup of it can enrol peers as any account. If
+a copy may have leaked, replace the system's token and each account's, one by one
+(`POST /machines/enrolment-token`, and `POST /accounts/{name}/enrolment-token` for every
+account): nothing replaces them all at once.
 
-A store is written in the format of the build that created it. A server finding one in another
-format does not start, and names the file and both formats: stores are never converted. Run
-the build that wrote it, or start from an empty directory.
+Back up the whole directory before changing builds. At startup the server upgrades a supported
+older `system.db` before finishing recorded deletions. It upgrades
+[session journals](sessions-and-context.md#session-lifecycle) only as they are reopened. Each
+upgrade commits in full or not at all, one database at a time. There is no downgrade.
+Databases from before the
+[first supported formats](../development/architecture.md#database-formats-and-upgrades) are
+not converted, even where an earlier development build used the same format number.
+
+An unsupported `system.db` stops startup. To use it, run the build that wrote it. When `users/`
+is not empty, a missing or blank `system.db` also stops startup, as does a store that has not
+finished its first start or has never held an account. After deletion of the last account,
+the server can still finish removing its files on the next start. It must be able to list
+`users/` if present, so it can avoid reusing account numbers.
+
+Restore the whole directory together, not just `system.db`. An older store can pass these
+checks. The server still trusts the owners and pending deletions in that store.
+Deleting an account removes its whole directory. If removal fails, the server logs the
+failure and retries at the next start.
+
+If the log warns of an unrecorded account, session or spill directory, the server has left
+it in place. It does not list those sessions or give that account number to a new account.
+Check the backup before restoring: the journals alone cannot tell the server who owns them.
 
 ## Accounts
 
@@ -200,10 +248,16 @@ nobody could sign in to, does not start either:
 /var/lib/skyhook is new and nobody could sign in to it: set SKYHOOK_ADMIN_NAME and SKYHOOK_ADMIN_PASSWORD, or the SKYHOOK_OIDC_* variables
 ```
 
-Nothing of the directory is used up then, and its next start is still its first. A server none
-of whose admins can sign in is entered again by an OIDC account given [the admin
-role](#admins-by-role), where a provider and an admin role are configured, and otherwise only
-by starting on a new data directory.
+Nothing of the directory is used up then, and its next start is still its first. Where
+accounts sign in through [OIDC alone](#oidc-alone), `SKYHOOK_ADMIN_PASSWORD` is refused at every
+start.
+
+**OIDC can start without an admin.** If you supply neither a first admin nor
+`SKYHOOK_OIDC_ADMIN_ROLE`, the server logs a warning when the first start completes. OIDC
+creates only users, including the first person to sign in. Setting the first admin's name and
+password on a later start will not create an account. To give someone admin access later on
+that data directory, configure an [OIDC admin role](#admins-by-role) and have them sign in
+with that role.
 
 ### Signing in
 
@@ -216,7 +270,7 @@ curl -X POST https://skyhook.example/api/v1/sign-in \
 ```json
 {
   "token": "9bed738da6571e40dfa2dc1cf5461dc3e741ed8542a034b3771ffd63ac39a373",
-  "account": {"name": "root", "role": "admin", "created": "2026-11-13T08:03:41.313Z", "nickname": null, "kind": "local", "password": true}
+  "account": {"name": "root", "role": "admin", "created": 1794557021313, "nickname": null, "kind": "local", "password": true}
 }
 ```
 
@@ -236,20 +290,24 @@ opened, for as long as the connection stays open. The time of a sign-in's last u
 within the hour, and to within the day while a display connection holds it.
 
 A change of an account's password, by its holder or by an admin, ends every sign-in to the
-account but the one that made the change, and the account's
-[enrolment token](#enrolment-tokens). The clients and machines already enrolled stay enrolled:
-whoever held the password could have asked for the account's token and enrolled one with it.
+account but the one that made the change, and [replaces](#enrolment-tokens) the account's
+enrolment token. The clients and machines already enrolled stay enrolled: whoever held the
+password could have read the account's token and enrolled one with it.
 After changing a password that may have been stolen, list your clients (`GET /clients`) and
 machines (`GET /machines`) and revoke any you did not register ([clients](#clients),
-[machines](#machines)).
+[machines](#machines)). Ending a sign-in that may have been stolen leaves the account's
+enrolment token as it is, though that sign-in could have read it, and under
+[OIDC alone](#oidc-alone) no password change replaces it: replace the token too
+(`POST /account/enrolment-token`).
 
 The answer to `sign-in` also sets the token as a cookie, for browsers: `skyhook_sign_in`,
 `HttpOnly` and `SameSite=Strict`; when the public URL is `https` it is `Secure` as well and
-named `__Host-skyhook_sign_in`. A request that presents the cookie, not a bearer token, and
-changes anything (any method but `GET`, `HEAD`, `OPTIONS` and `TRACE`) must carry an `Origin` header equal to the
-public URL's origin, as a browser sends from the server's own pages; otherwise it is refused
-as `cross_origin`. A request with an `Authorization: Bearer` header is judged by that header
-alone, whatever cookie comes with it.
+named `__Host-skyhook_sign_in`. When `SKYHOOK_PUBLIC_URL` is set, a request signed in by cookie
+that changes anything (any method but `GET`, `HEAD`, `OPTIONS` and `TRACE`) must carry an
+`Origin` header equal to that URL's origin. A missing or different origin is refused as
+`cross_origin`. With no public URL configured, the server does not check `Origin`. A request
+with an `Authorization: Bearer` header is judged by that header alone, whatever cookie comes
+with it.
 
 ### Signing in with OIDC
 
@@ -266,8 +324,11 @@ A browser signs in by opening `/sign-in/oidc`. The server sends it to the provid
 the scopes `openid email profile`, and the one `SKYHOOK_OIDC_ROLE_SCOPE` names when it is set,
 and the provider sends it back to the redirect URI. If the provider vouches for someone, the
 server sets the same sign-in cookie a password sign-in sets and sends the browser to the root of
-the public URL. If not, it answers with a [refusal](#refusals). A sign-in must be finished
-within ten minutes, in the browser that began it, and its answer counts once.
+the public URL. If not, or if the sign-in cannot begin, it sends the browser to the root of the
+public URL as well, with the [refusal](#refusals)'s `error` in the query, such as
+`https://skyhook.example/?sign_in=oidc_denied`, and nothing else of why: the log has the rest.
+A sign-in must be finished within ten minutes, in the browser that began it, and its answer
+counts once.
 
 The server asks the provider for its discovery document at the first sign-in, and keeps what
 it says until it restarts; the provider's keys it fetches again when those it has do not
@@ -280,7 +341,7 @@ secret is posted in the request's form only where the provider takes nothing els
 
 OIDC needs no local account: a server with only the OIDC variables set starts with no accounts
 at all, and [the admin role](#admins-by-role), where it is set, decides who is an admin. Local
-accounts and the first admin work beside it.
+accounts and the first admin work beside it, unless OIDC signs in [alone](#oidc-alone).
 
 An OIDC account is found by its identity at the provider, the issuer and the subject the
 provider knows its holder by, never by its name. The first sign-in of an identity creates an
@@ -310,6 +371,25 @@ and the next sign-in creates the identity's own.
 An OIDC account is signed in to through OIDC alone. Neither an admin nor its holder can give it
 a password: either request is refused as `oidc_account`.
 
+#### OIDC alone
+
+With `SKYHOOK_SIGN_IN=oidc`, accounts are signed in to through the OIDC provider alone. The
+server does not start without the OIDC variables, nor with `SKYHOOK_ADMIN_PASSWORD` set:
+
+```text
+SKYHOOK_SIGN_IN is `oidc`, but OIDC sign-in is not configured: set SKYHOOK_OIDC_ISSUER, SKYHOOK_OIDC_CLIENT_ID and SKYHOOK_OIDC_CLIENT_SECRET
+SKYHOOK_SIGN_IN is `oidc`, under which no password signs in: unset SKYHOOK_ADMIN_PASSWORD
+```
+
+Any other value of `SKYHOOK_SIGN_IN` does not start it either. Once it runs, no password signs
+in, not even one a local account was given before, and none is set or changed: `sign-in`,
+`PUT /account/password` and `PUT /accounts/{name}/password` are refused as `no_passwords`. An
+admin creates no account, which is made by its holder's first sign-in instead: `POST /accounts`
+is refused as `no_local_accounts`. The local accounts the data directory already holds stay, and
+none is signed in to again; what they had before the switch stands until it ends as it would
+otherwise, or an admin deletes the account: their sign-ins, their
+[enrolment tokens](#enrolment-tokens), and the clients and machines enrolled with them.
+
 #### Admins by role
 
 With `SKYHOOK_OIDC_ADMIN_ROLE` set, such as to `skyhook-admins`, an ID token whose role claim,
@@ -328,6 +408,7 @@ of at most 64 KiB, and a field a request does not take is refused.
 
 | Request | Who | Body | Answer |
 | --- | --- | --- | --- |
+| `GET /server` | anyone | | `200`, what the server tells of itself |
 | `POST /sign-in` | anyone | `{"name", "password"}` | `200`, the token and the account |
 | `POST /sign-out` | signed in | | `204`; the sign-in has ended |
 | `GET /account` | signed in | | `200`, the caller's account |
@@ -340,14 +421,35 @@ of at most 64 KiB, and a field a request does not take is refused.
 | `PUT /accounts/{name}/role` | admin | `{"role"}` | `200`, the account |
 | `PUT /accounts/{name}/password` | admin | `{"password"}` | `204`; a local account |
 
-An account is `{"name", "role", "created", "nickname", "kind"}`, where `nickname` is `null`
-unless an OIDC provider gave one and `kind` is `"local"` or `"oidc"`; a local account also has
-`"password"`, `true` or `false` as it has one or not. A sign-in is
-`{"id", "created", "used", "current"}`, where `current` marks the one that asked. Times are
-RFC 3339 in UTC.
+An account is `{"name", "role", "created", "nickname", "kind"}`, where `created` is when it
+was made, in milliseconds since the Unix epoch, `nickname` is `null` unless an OIDC provider
+gave one and `kind` is `"local"` or `"oidc"`; a local account also has `"password"`, `true` or
+`false` as it has one or not. A sign-in is `{"id", "created", "used", "current"}`, where
+`current` marks the one that asked, and its times are RFC 3339 in UTC.
 
 An admin cannot delete its own account, and the last admin can be neither deleted nor made a
-user. A local account created without a password cannot sign in until an admin sets one.
+user. A local account created without a password cannot sign in until an admin sets one. Where
+OIDC signs in [alone](#oidc-alone), no password request and no account creation is served.
+
+`GET /server` tells anyone how to sign in: `{"sign_in": {"oidc", "password"}}`, each `true`
+when the server offers that way, and `build`, the build of the [web client](#the-web-client)
+it serves. To the holder of a sign-in it also gives `version`, the
+server's; `public_url`, the [configured URL](#running-it) or HTTP at the listening IP and
+port (`null` for an unconfigured wildcard listener); and
+`daemons`, the platforms it has a [daemon](#downloading-the-daemon) for, each
+`{"os", "arch"}`. To an admin it also gives `roles_follow_oidc`, whether each OIDC sign-in sets
+its account's role from [the role claim](#admins-by-role), over any role an admin gave it:
+
+```json
+{
+  "sign_in": {"oidc": true, "password": false},
+  "build": "5c1f0e9a2b7d4386",
+  "version": "0.8.2",
+  "public_url": "https://skyhook.example",
+  "daemons": [{"os": "linux", "arch": "x86_64"}, {"os": "windows", "arch": "x86_64"}],
+  "roles_follow_oidc": true
+}
+```
 
 ## Machines and clients
 
@@ -364,8 +466,11 @@ A peer does not sign in. It has a key pair of its own, and the server knows it b
 key. A key the server does not know is enrolled when its peer presents an
 [enrolment token](#enrolment-tokens) that enrols it; from then on the key alone admits it. A
 key is one peer of one kind and one owner until the peer is deleted: a machine's key is refused
-as a client's and a client's as a machine's, a machine that presents another owner's token
-stays the machine it is, and a revoked key is refused whatever token comes with it.
+at a client's control endpoint and a client's at a machine's, a machine that presents another
+owner's token stays the machine it is, and a revoked key is refused whatever token comes with
+it. An account's own machine's key is also admitted at the display endpoint, for a command line
+[attached](tethering.md#attached-to-a-daemons-server) through it, which reaches that machine's
+sessions of the account alone; a system machine's key is not known there.
 
 A revoked peer can be deleted, by whoever may revoke it; an enrolled one is refused as
 `enrolled`, so revoke it first. Its key is forgotten: presented again with a current
@@ -375,7 +480,8 @@ signed-in front end of the account opens one to read its conversation, jobs and 
 cannot run again: a prompt, a queued prompt or a continue is refused, saying that the machine or
 command line it is rooted on was deleted, and nothing is recorded. A terminal opens none.
 
-A peer is `{"id", "name", "key", "platform", "status", "enrolled", "online", "out_of_date"}`:
+A peer is `{"id", "name", "key", "platform", "status", "enrolled", "out_of_date", "totals"}`,
+listed in the order of its `id`:
 
 | Field | Meaning |
 | --- | --- |
@@ -384,25 +490,38 @@ A peer is `{"id", "name", "key", "platform", "status", "enrolled", "online", "ou
 | `key` | Its public key, as the daemon prints it when it starts. |
 | `platform` | `{"os", "arch"}`, as the peer reported them: `linux` or `windows`, `x86_64` or `aarch64`. |
 | `status` | `enrolled` or `revoked`. |
-| `enrolled` | When it was enrolled. |
-| `online` | Whether it is connected now. |
-| `out_of_date` | `null`, or `{"speaks", "server"}` while the peer is not connected because the server last refused it for its version: the versions it stated and the server's own, each `{"link", "protocol"}`. The server admits only a peer of its own version, so install that version on the peer. |
+| `enrolled` | When it was enrolled, in milliseconds since the Unix epoch. |
+| `out_of_date` | `null`, or `{"speaks", "server"}` while disconnected after a protocol mismatch. Each is `{"link", "protocol"}`: the versions the peer stated and those the server requires. Both protocol versions must match; release numbers need not. |
+| `totals` | How loaded the peer's machine is, as its daemon, or a client's newest connected terminal, last told: `{"cpu": {"share", "cores", "load"}, "memory": {"used", "total", "swap"}, "storage": {"used", "total"}}`. `share` is the thousandths of all its cores' time spent busy since it last read them, which for the first it tells is since it started; `load` is the one-minute load average in hundredths. Memory, swap and storage are in bytes, the storage being the filesystem that holds the home directory of the user the daemon or command line runs as. `load` and `swap` are `null` on Windows, and `storage` until it has been read, or while a read of it has not answered, when it shows the last one that did. A peer reads them every 5 seconds and tells them again once a figure has moved by a hundredth of its whole. `null` while the peer is offline, and until that daemon or terminal has told any. |
 
-A machine has three fields more: `owner`, `"system"` or `{"account": "<name>"}` for an account's
-own machine; `workspace`, the directory its calls as a [target](#machines-as-targets) run in, a
-path or `null` for its daemon user's home directory; and `target`, `"visible"` or `"hidden"`,
-whether it is a target at all. A client has an `account` field, the name of the account it acts
-as.
+A machine has seven fields more: `owner`, `"system"` or `{"account": "<name>"}` for an account's
+own machine; `connected`, when the server's connection to its daemon began, in milliseconds
+since the Unix epoch, or `null` while it is offline; `workspace`, the directory its calls as a
+[target](#machines-as-targets) run in, a path written as a
+[session's](#sessions-on-machines) is, or `null` for its daemon user's home directory;
+`target`, `"visible"` or `"hidden"`, whether it is a target at all; `uses`, whether the caller
+may use it, its own or granted it, which a revoked or offline one may still be; and `grants`,
+the names of the accounts a system machine is granted to, in an admin's listing, and `null`
+otherwise; and `terminals`, each command line attached through its key now,
+`{"connected", "serving"}`, when its connection began, `serving` always `null`. A new
+session can be opened on a machine the caller uses that is enrolled,
+connected and not out of date. A client has two: `account`, the name of the account it acts
+as, and `terminals`, each terminal running it now, `{"connected", "serving"}`: when its display
+connection began, and `{"root", "targets", "mcp"}`, the directory it serves and the targets
+and MCP servers of the configuration file it was started with, each by its name with its
+settings, a secret only as where it comes from; in an admin's listing of another account's
+client, each by its name with `{}`. A client
+with no terminal is offline.
 
 ### What crosses the link
 
-A daemon and a tethered command line connect to the server's public URL, the one
-`SKYHOOK_PUBLIC_URL` sets, and must name it exactly: each proves itself to the URL it was
-given, so one given another spelling of the same server, such as `http://localhost:8080` for
-`http://127.0.0.1:8080`, is refused as a signature the server could not verify. The public URL
-must therefore be one that every machine and command line resolves to the server, a container
-on the server's own host among them, whose loopback is not the host's: a name in DNS, or a
-proxy's. Their key pair proves who they are; it encrypts nothing. Only an
+A daemon or tethered command line proves it holds its key on every connection. When
+`SKYHOOK_PUBLIC_URL` is set, the proof also covers the URL the peer used. If the server
+expects `http://127.0.0.1:8080` and a peer uses `http://localhost:8080`, the server cannot
+verify the signature. Choose a URL every peer can reach, including peers in containers.
+When it is unset, peers can use different addresses.
+
+A peer's key pair proves who it is; it encrypts nothing. Only an
 `https` URL protects what they send: the connection is then TLS, with the server's certificate
 checked. Over an `http` URL all of it crosses the network in the clear, and the server warns
 of that as it starts, unless the URL is to its own machine.
@@ -412,8 +531,8 @@ Never sent over the link:
 - a peer's private key;
 - SSH private keys: a target's `key` is a path on the machine that starts its connections, and
   an SSH agent stays on its own machine;
-- provider logins, and the credentials of the system layer's providers, which stay on the
-  server;
+- provider logins, the credentials of the system layer's providers and the headers of
+  [central MCP servers](#central-mcp-servers), which stay on the server;
 - the value of a credential written as `env`, `file` or `command`: only the variable, file or
   command crosses, and the machine that starts the connection reads the value there.
 
@@ -421,29 +540,31 @@ Sent as the values themselves:
 
 - a password or key passphrase written as its value, to the machine that starts the
   connection, each time it connects: from the server's layers to a session's machine, or to the
-  machine a target names as its origin (an account's layer takes credentials only as values);
-- a value written in a machine's own configuration file, which the machine hands to its
-  session on the server and is sent back each time it connects;
+  machine a target names as its origin (an account's layer takes credentials only as values,
+  but in an entry [bound](#credentials-in-an-accounts-layer) to a machine of its own);
+- a value written in a machine's own configuration file or in its workspace's, which the
+  machine hands to its session on the server and is sent back each time it connects;
 - a credential given to `target_add`, which the session's journal also keeps;
-- an account's own credentials written as values, to that account's own command line when it
-  reads its configuration, as `dump config` does;
-- an MCP server's header written as its value, to the session's machine;
-- the enrolment token, once, to the server, which keeps only its hash; it enrols peers until it
-  is replaced.
+- the header written as its value of an MCP server the session's machine calls, to that
+  machine;
+- the enrolment token, to the server as the peer enrols; it enrols peers until it is
+  replaced.
 
 Besides credentials, everything a session reads, writes and runs on a machine crosses, and so
 does everything a tethered command line shows of its sessions. So write a credential as `env`,
 `file` or `command` where its value should not leave its machine, and give the server an
-`https` URL. The [trust model](../development/trust-model.md#credentials) says where each
-credential is read and what enforces it.
+`https` URL. The [trust model](../development/trust-model.md#credentials-a-configuration-holds)
+says where each credential is read and who uses it.
 
 ### Enrolment tokens
 
-There is one enrolment token for the system, and one for each account. None exists until it is
-first asked for:
+There is one enrolment token for the system, and one for each account, and each exists from
+the start: the system's from the server's first start, and an account's from the account's
+creation, by an admin, as the first admin or by its holder's first OIDC sign-in. An admin reads
+the system's token, and an account its own:
 
 ```sh
-curl -X POST https://skyhook.example/api/v1/machines/enrolment-token \
+curl https://skyhook.example/api/v1/machines/enrolment-token \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -451,10 +572,11 @@ curl -X POST https://skyhook.example/api/v1/machines/enrolment-token \
 {"token": "0d6d1f8a3c0f4f0e9a5b7c2d4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091"}
 ```
 
-Each such request makes a new token, shows it this once, and keeps only its hash. The token
-before it enrols nothing from then on; the peers it enrolled stay enrolled. An admin asks for
-the system's token and for any account's, and an account for its own. A change of an account's
-password ends its token too, so ask for a new one after it.
+A token reads the same until it is replaced. A `POST` to the same path replaces it with a new
+one and answers that, and a change of an account's password replaces the account's. The token
+before it enrols nothing from then on; the peers it enrolled stay enrolled. An admin replaces
+the system's token and any account's (`POST /accounts/{name}/enrolment-token`), which shows it
+the new one; it reads no account's token but its own.
 
 - The **system's token** enrols system machines, presented by a daemon. It enrols no client.
   Whoever holds it can add a system machine, which no account can use until an admin grants
@@ -465,9 +587,9 @@ password ends its token too, so ask for a new one after it.
 
 ### Machines
 
-To add a system machine, an admin asks for the system's token and starts the daemon on the
+To add a system machine, an admin reads the system's token and starts the daemon on the
 machine with it, as the [daemon's guide](daemon.md#enrolment) describes. To add a machine of
-your own, ask for your account's token and start the daemon with that instead. The machine then
+your own, read your account's token and start the daemon with that instead. The machine then
 shows in `GET /machines`. Check that its `key` is the one its daemon printed. A system machine
 is used by the accounts an admin grants it to:
 
@@ -485,8 +607,8 @@ Who may do what with a machine:
 | A user | is listed it and uses it once granted it | lists, uses, renames, revokes and deletes it | is told nothing of it |
 | An admin | lists, renames, revokes, deletes and grants it, and uses it once granted it | lists, uses, renames, revokes and deletes it | lists it, with its owner, renames, revokes and deletes it |
 
-An admin is listed every machine, the system's first, then each account's by its owner. A
-user is listed the system machines granted to it and its own. Being an admin lets an account
+An admin is listed every machine, and a user the system machines granted to it and its own,
+revoked ones among them with their `status`; both in the order of their ids. Being an admin lets an account
 use no machine it would not use otherwise: it uses the system machines granted to it and its
 own.
 
@@ -509,14 +631,19 @@ target, until the machine is revoked. When you withdraw a grant from someone you
 no longer trust, re-key the machine:
 
 1. Revoke the machine, `POST /machines/{id}/revoke`.
-2. On the machine, stop the daemon, remove `daemon.key` from its state directory, and start it
-   again with a current enrolment token: the system's for a system machine. It enrols as a new
-   machine under a new key.
-3. If the new machine was not enrolled under the old one's name, give it that name, as
+2. Stop the daemon. If its user could write to the executable or its directory, reinstall
+   the daemon from a trusted source before starting it again. A session could have replaced
+   the executable even with automatic updates disabled. See the
+   [trust model](../development/trust-model.md#the-daemon-installation).
+3. Remove `daemon.key` from the state directory and start the daemon with a current enrolment
+   token: the system's for a system machine. It enrols as a new machine under a new key.
+4. If the new machine was not enrolled under the old one's name, give it that name, as
    [machine names](#machine-names) shows, so the targets that name it follow it at each
    session's next opening. A revoked
    machine's name is free, so a daemon that asks for the old name is enrolled under it.
-4. Grant the new machine to the accounts that are to use it.
+5. Grant the new machine to the accounts that are to use it. Configure its
+   [machine-specific servers](#mcp-servers-per-machine) and defaults anew. A replacement
+   does not inherit the old machine's configuration.
 
 Sessions opened on the old machine stay bound to it; open new ones on the new machine.
 
@@ -535,8 +662,14 @@ enrolled, and it stops, saying the name is taken and to set `SKYHOOK_NAME` to an
 
 From then on its name is changed with `PATCH /machines/{id}`, by its owner for an account's
 own machine, and by an admin for any machine. A name another enrolled machine of the same owner
-has is refused as `name_taken`. The same change sets its `workspace`, which is never empty, and
-`target`; each field it leaves out stays as it is:
+has is refused as `name_taken`. An account's own machine also cannot take a name under
+which the account has configured a granted system machine. For example, if Alice has set
+`machines.build.mcp.db` on a granted machine, she cannot enrol or rename her own machine to
+`build` while that grant and setting stand. A rename of the system machine or a renewed
+grant that would cause the same conflict is refused too. Choose a different name or remove
+the conflicting settings first.
+
+The same `PATCH` can set `workspace` (never empty) and `target`. Omitted fields stay unchanged:
 
 ```sh
 curl -X PATCH https://skyhook.example/api/v1/machines/2 \
@@ -576,12 +709,18 @@ directory, and a display connection to the account's sessions, and a client may 
 terminals at once. A client is revoked by its account or by an admin, which stops the sessions
 its terminals root as each terminal's quit would, their viewers told "This session stopped:
 the command line running it was revoked", and once those have ended tells each terminal it was
-revoked and drops every connection the client has. A turn it started in another open
-session of its account, one it had joined, runs on, as any viewer's turn does once the viewer
-leaves. A revoked client is deleted by its account or by an admin, `DELETE /clients/{id}`.
-Deleting an account removes its clients and drops their connections.
+revoked and drops every connection the client has. A revoked client is deleted by its account
+or by an admin, `DELETE /clients/{id}`. Deleting an account removes its clients and drops their
+connections.
 
 ### Downloading the daemon
+
+If a Linux daemon exited with status 2, [automatic updates](daemon.md#automatic-updates)
+already installed a replacement. Restart it. For a manual update, **Machines** offers
+**Download daemon** for an out-of-date machine if the server carries its platform.
+Otherwise get the matching daemon from the server's release. If no public URL
+is configured and the server listens on `0.0.0.0` or `::`, the web client's install commands
+use the address you opened in your browser.
 
 ```sh
 curl -fLo skyhook-daemon https://skyhook.example/download/daemon/linux-x86_64 \
@@ -589,19 +728,60 @@ curl -fLo skyhook-daemon https://skyhook.example/download/daemon/linux-x86_64 \
 chmod +x skyhook-daemon
 ```
 
-`GET /download/daemon/<os>-<arch>` answers with the daemon for that platform to a caller that
-presents either a sign-in, as the API takes one, by bearer token or by cookie, or a current
-[enrolment token](#enrolment-tokens), the system's or an account's, as its bearer token, so a
-machine being set up needs nothing but the token it enrols with. Any other caller, one with a
-token since replaced among them, is refused as `signed_out`. The request
-changes nothing, so a cookie's request for it is not held to the server's origin. The server
-reads the daemon from the file of that name in `SKYHOOK_DAEMONS_DIR`, where each file is the
-`skyhook-daemon` executable for one platform: `linux-x86_64`, `linux-aarch64` or
-`windows-x86_64`. Put there the daemons of the server's own version, since a daemon of another
-is refused. A platform the directory has no file for answers `404`, as every platform does
-while the variable is unset, and a name that is none of the three is refused as
-[`request`](#refusals). The
-[image](#the-image) carries all three.
+**Stable download API (from 0.8.2).** `GET /download/daemon/<os>-<arch>` is relative to the
+server's base URL, not under `/api/v1`. For example, at `https://skyhook.example/hosted`,
+request `https://skyhook.example/hosted/download/daemon/linux-x86_64`. Use `linux-x86_64`,
+`linux-aarch64` or `windows-x86_64`. The path and authentication do not depend on the link
+protocol: an enrolled machine can fetch a compatible daemon even when it cannot connect.
+
+Every request, including a conditional request, needs one of:
+
+- a current sign-in, by bearer token or cookie as for the API (no origin check for this `GET`);
+- a current [enrolment token](#enrolment-tokens), the system's or an account's, as a bearer
+  token, as in the example;
+- a signature from the key of an enrolled, unrevoked machine, not a command line's key:
+
+  ```text
+  Authorization: Skyhook-Download <public-key>.<seconds>.<signature>
+  ```
+
+  `<public-key>` and `<signature>` are the raw Ed25519 public key and signature in lowercase
+  hexadecimal (64 and 128 digits respectively). `<seconds>` is the decimal Unix time in whole
+  seconds, within 300 seconds of the server's clock in either direction. Sign exactly these
+  UTF-8 bytes, with each `\n` standing for one LF byte and no final newline:
+
+  ```text
+  skyhook-download\n<seconds>\n/download/daemon/<os>-<arch>
+  ```
+
+  Use the same timestamp in both places. Include the leading slash but not the server's base
+  URL, including any deployment prefix such as `/hosted`. The proof authorizes only this
+  download path. It neither enrols the machine nor sends its private key. Use HTTPS: the
+  signature authenticates the request, not the server or the executable.
+
+To check and download in one request, send `If-None-Match: "sha256-<digest>"`, where
+`<digest>` is the SHA-256 of the installed executable as 64 lowercase hexadecimal digits.
+The server answers:
+
+- `200` with the executable as an `application/octet-stream` attachment, `skyhook-daemon`
+  (`skyhook-daemon.exe` on Windows), if the tag differs or no condition was given.
+- `304` without a body if the tag matches. The comparison ignores a `W/` prefix.
+- `401` `signed_out` without valid authentication, `400` `request` for a malformed platform
+  or `404` `no_daemon` for a platform the server does not carry. See [refusals](#refusals).
+
+Both `200` and `304` carry `Cache-Control: private, no-cache`, `Vary: Accept-Encoding` and an
+`ETag` for the **uncompressed executable**. For identity transfers the tag is
+`"sha256-<digest>"`. If `Accept-Encoding` includes `gzip` with a positive weight and the
+server carries a gzip file, the tag is `W/"sha256-<digest>"` and a `200` carries
+`Content-Encoding: gzip`. Decode before checking the digest or installing the file.
+
+**Staging downloads.** Put the daemons of the server's version in `SKYHOOK_DAEMONS_DIR`,
+each named for its platform, for example `linux-x86_64` or `linux-x86_64.gz` for a gzip file.
+If both are present the plain file wins. The [image](#the-image) carries all three platforms.
+The server reads the directory and the executables once at startup. Restart to publish
+changes. It skips hidden entries silently and other unrecognized entries with a warning.
+It cannot start if it cannot list the directory or read or decompress a selected file.
+With the variable unset, every platform answers `404` to an authenticated caller.
 
 ### The machine and client API
 
@@ -609,14 +789,15 @@ These paths are under `/api/v1` like the account API's, and take and answer JSON
 
 | Request | Who | Body | Answer |
 | --- | --- | --- | --- |
+| `GET /machines/enrolment-token` | admin | | `200`, `{"token"}`: the system's token |
 | `POST /machines/enrolment-token` | admin | | `200`, `{"token"}`: the system's new token |
+| `GET /account/enrolment-token` | signed in | | `200`, `{"token"}`: the caller's account's token |
 | `POST /account/enrolment-token` | signed in | | `200`, `{"token"}`: the caller's account's new token |
 | `POST /accounts/{name}/enrolment-token` | admin | | `200`, `{"token"}`: that account's new token |
 | `GET /machines` | signed in | | `200`, the machines the caller may see |
 | `PATCH /machines/{id}` | signed in | any of `{"name", "workspace", "target"}` | `204`; a machine of the caller's own, or for an admin any, has those settings |
 | `POST /machines/{id}/revoke` | signed in | | `204`; a machine of the caller's own, or for an admin any |
 | `DELETE /machines/{id}` | signed in | | `204`; a revoked machine of the caller's own, or for an admin any revoked machine, is gone |
-| `GET /machines/{id}/grants` | admin | | `200`, the names of the accounts the system machine is granted to |
 | `PUT /machines/{id}/grants/{account}` | admin | | `204`; the system machine is granted to the account |
 | `DELETE /machines/{id}/grants/{account}` | admin | | `204`; the system machine is granted to the account no more |
 | `GET /clients` | signed in | | `200`, the caller's clients, or for an admin everyone's |
@@ -628,7 +809,10 @@ These paths are under `/api/v1` like the account API's, and take and answer JSON
 The server keeps Skyhook's configuration itself, in two layers: the **system** layer, which an
 admin sets, and each account's own **user** layer over it. Where both set the same entry, the
 account's wins for that account, exactly as a workspace's `config.yaml` is laid over the user's
-on the command line. The server reads no configuration file but the [seed](#the-seed).
+on the command line. Of its own machine's files, the server reads no configuration file but
+the [seed](#the-seed); a workspace's `.skyhook/config.yaml` it reads through the root its
+sessions there have ([a workspace file on a
+server](../configuration/overview.md#a-workspace-file-on-a-server)).
 
 Each layer holds documents: `config`, the [configuration](../configuration/overview.md) every
 product shares, and one for each product the server hosts, with that product's own settings
@@ -637,15 +821,24 @@ product shares, and one for each product the server hosts, with that product's o
 is kept as rows:
 
 - An **entry**: one named entry of a section of them, such as the provider `local` of
-  `providers`, or a mode, a target or an MCP server. An account's entry replaces the system's of
-  the same name whole, in its place; the system's other entries stay.
+  `providers`, or a mode, a [delegation](../configuration/delegations.md), a target or an MCP
+  server. An account's entry replaces the system's of the same name whole, in its place; the
+  system's other entries stay.
 - A **value**: any other top-level key, such as `default_model`, `default_approvals` or
   `max_child_depth`, which an account's value replaces.
+- A **machine's row**: an `mcp` entry, or the `mcp_defaults` value, of one machine in
+  `config`'s [`machines`](#mcp-servers-per-machine) section, which an account's row of the same
+  machine and name replaces.
 
-A row is YAML text: the entry's or the value's own, without its key. The server keeps it as it
-was written and answers it so, and says where in it anything is refused. A section, an entry's
-name and a key are 1 to 200 printable characters with no space at either end, in a request's
-path and in the [seed](#the-seed) alike.
+A row is read and written as the value it writes, without its key, in JSON: what a form shows of
+it and what a save sends. The server keeps it as YAML, without comments, and keeps whatever it
+writes, a key with no setting among it, as it is written. A secret it writes as its value is
+read as `{"set": true}` and never as its value, and a save that writes `{"set": true}` in its
+place keeps the value the row holds there, or, written `{"set": true, "from": ["headers",
+"X-Old"]}`, the value the row holds at that path within it, as a renamed pair keeps its secret;
+a save that keeps a secret where the row holds none is refused there. A secret written as where
+it is read from is read as that. A section, an entry's name and a key are 1 to 200 printable characters with no space
+at either end, in a request's path and in the [seed](#the-seed) alike.
 
 ### What each layer may hold
 
@@ -654,10 +847,17 @@ decoding on its own; a change to an account's layer must leave that layer, and t
 under it, decoding as that account's configuration. Either way `default_mode` and
 `default_model` must still name a configured mode and model, as a launch requires, whether the
 change sets them or takes away what they name. A change that does not is refused, with what is
-refused and where, and changes nothing. A change is judged by the row it writes: deleting or
+refused and where, and changes nothing. A delegation, or `default_delegation`, that names what
+is not configured is not refused: a system change that removes a provider an account's
+delegation names is kept, and the account's sessions leave that model out and say so as they
+open. A mode or an MCP server may name a host capability any hosted product declares; it is
+not offered to the sessions of a product that does not declare it, as the
+[permissions guide](permissions.md#capabilities) describes, and is offered to every other
+product's. A change is judged by the row it writes: deleting or
 changing a target that another is routed through is not refused, in either layer, and the
 target it leaves unusable is marked with a [`fault`](#the-configuration-api) and left out of
-sessions.
+sessions. A change of several rows is judged once, by what all of them make together, and is
+made whole or not at all.
 
 A target's `origin` may name a target of the layers or a [machine](#machines-as-targets) the
 writer may name as it is written: in the system layer a system machine, and in an account's
@@ -668,17 +868,17 @@ machine, ``targets.db.via: target `db`: `via` must name a target of type `ssh`; 
 withdrawn later leaves the layer as it is: no launch and no change is refused for it, the target
 is no part of the account's sessions, and reading the layer marks the entry with a `fault`.
 
-A credential in an account's layer must be written as its value. One that names an environment
-variable (`env`), a file (`file`) or a command (`command`) is refused there, as
-``providers.mine.api_key.env: only a literal value is admitted here, not `env` ``, since one entry
-serves all of the account's sessions: a credential is read where its connection starts, which
-for a provider, and for anything of a session in the scratch place, is the server process,
-holding the server's own environment and every account's data. (For a session on a machine or
-in a terminal's directory, a target's or MCP server's credential would be read on the machine
-that starts the connection.) The system layer may use any of them.
+A machine's rows require a machine [enrolled with a token](daemon.md#enrolment) that the
+writer may root a session on, hidden ones included. A name the writer cannot use is refused
+as ``machines.buld-1: no machine named `buld-1` ``. The name in the API selects the machine
+when you save. Its `machines` entries and defaults follow its id through a rename, in both
+the system and account layers. Withdrawing a grant sets aside the account's rows until the
+same machine is granted again. Revocation takes its rows out of every layer; deleting the
+machine deletes them. Reusing a name never transfers them.
 
-An admin reads and changes the system layer, and only its own user layer: no account reads
-another's, and only an admin reads the system's rows. An account's sessions run with the
+An admin reads and changes the system layer and its own user layer, and is shown every other
+account's layer as that account writes it, a secret written as its value only as set, changing
+none of it; no other account reads another's, and only an admin reads the system's rows. An account's sessions run with the
 system's providers, models, modes and targets, so their names are not kept from it: a refusal
 of its change can name a system entry, its section and name and where within it, and can list
 the names of the system's entries that a setting could take. Nothing else of a system row's
@@ -697,15 +897,50 @@ its approval prompt, its job and the session's transcript. Where sharing a crede
 roots is not acceptable, give the target no credential of its own and authenticate it with an
 SSH agent, forwarded with
 [`forward_agent`](execution-targets.md#agents), or have accounts define their own targets in
-their layers. The [trust model](../development/trust-model.md#configuration-layers) lists what
-each layer may make a session do and what enforces it.
+their layers. The trust model says what an [admin](../development/trust-model.md#an-admins-sign-in)
+and an [account](../development/trust-model.md#an-accounts-sign-in) can do through their layers.
+
+#### Credentials in an account's layer
+
+A credential is read where its connection starts: for a provider, and for anything of a session
+in the scratch place, the server process, which holds the server's own environment and every
+account's data; for a target, the machine its `origin` names, or the session's root; for a
+machine's MCP server, the session's root; and for a central one, the server process, where an
+account's takes a value only. So a credential in an account's layer is written as its value,
+except in an entry **bound** to a machine the account owns, which that machine alone reads:
+
+- a row of that machine in `machines`;
+- a target whose `origin` names that machine, where no target of either layer has the name.
+
+There a credential may also name an environment variable (`env`), a file (`file`) or a command
+(`command`), which the machine reads, or runs, as its own user, wherever the session is rooted.
+Anywhere else such a credential is refused, as
+``providers.mine.api_key.env: only a literal value is admitted here, not `env` ``: a provider's
+key or header, an account's own server of the top level, a target started from a system machine,
+from another target or from the session's root, and a system machine's rows. The system layer
+may use any of them, the header of a central MCP server's among them, which the server process
+reads.
+
+A machine's rows stay with that machine. For a target, the server checks who owns the
+machine named by `origin` at each save and launch, including hidden or out-of-date machines.
+A target whose credential names a source while it is bound to none, as after its machine is
+revoked or renamed, or once a target of either layer takes the name, is left out of the
+account's sessions and marked with a [`fault`](#the-configuration-api). The system's target
+of that name does not take its place. A target whose own machine is hidden or out of
+date while a system machine of its name is granted to the account is marked the same way, and
+left out as below. Nothing else is refused for such an entry; saved again with its source, it
+is refused. Saved with its credential as its value, it is kept where its `origin` still names a
+target or machine the layer may route through, and refused as any target is where it names
+none.
+
+A bound target's credential is handed only to a connection its machine starts. A session leaves
+the target out where its `origin` cannot reach that machine, as while the account's own is
+hidden and a system machine takes its name.
 
 ### MCP servers per session
 
-Of the [MCP servers](../configuration/mcp.md) an account's configuration holds, each new
-session gets those its front end names as it opens it; a front end offers the ones on for the
-account, which the person may change. Two keys, valid in the server's layers alone, say which
-are on:
+For a new session the front end names the [MCP servers](../configuration/mcp.md) to use.
+Two settings in the server's layers control which names are preselected:
 
 ```yaml
 # An entry of `mcp`, in either layer: off for every account unless its choice says otherwise.
@@ -721,66 +956,204 @@ mcp_defaults:
   files: false
 ```
 
-A server is on for an account by its entry in the account's `mcp_defaults` if it has one, else
-by its own `default`, else on. An entry still replaces the system's of its name whole, so an
-account turns a system server on or off with `mcp_defaults`, never by redefining it, and a
-server a product defines the same way. A name in `mcp_defaults` that no server has is left alone. A configuration file, on the command line, a
-tethered terminal or a daemon, that sets either key is refused at load.
+A server's entry in `mcp_defaults` takes precedence over its own `default`. If neither is set,
+the server is on. Use `mcp_defaults` to change the selection for a system or product server:
+redefining the server replaces the whole entry. Names with no matching server are ignored.
 
-A session opened naming a server the account does not have, or, in the
-[scratch place](#the-scratch-place), one whose process the server would start, is refused. A
-server the session does not get is not started, and nothing of it reaches the model. Resumed,
-a session gets again the servers it was opened with, of those still configured, and none the
-account has configured or turned on since.
+Reopening a closed session uses **all** servers now available to its account, product and
+place, including new servers and those left out at creation. Joining an open session does
+not change its servers.
+
+A [tethered command line](tethering.md) also supplies the MCP servers from its own file.
+Both tethered and machine sessions get the servers in the workspace's `.skyhook/config.yaml`.
+These run on the root and replace same-named entries in full. See
+[which files accept the defaults](../configuration/mcp.md#servers-a-session-gets).
+
+### Central MCP servers
+
+The servers of the top level of `mcp`, in either layer, are central: the server's own process
+calls them, for every session that has them wherever it is rooted, so each is reached over HTTP
+and starts nothing. Its headers are read there too: a system server's from any source, which
+for `env`, `file` and `command` means the server's environment, files and user, and an
+account's written as values. The model sees a central server, its tools and their descriptions
+as it sees a server of the same entry run anywhere else, by its name alone.
+
+So the system layer gives no session a server that runs a command at the top level: such a
+server is set under each machine it runs on, and the sessions a tethered terminal roots take
+theirs from that terminal's own file and its directory's.
+
+An account's own central servers are offered to its sessions alone. A system central server
+is offered to the accounts it is granted to: to every account from the moment it is made,
+whether by a change or by the [seed](#the-seed), until an admin narrows it to accounts by name.
+An admin's sessions are offered every one.
+
+| Request | Who | Body | Answer |
+| --- | --- | --- | --- |
+| `GET /config/system/mcp/{name}/grants` | admin | | `200`, `{"every", "accounts"}`: whether every account may use the server, and the names of those granted it by name |
+| `PUT /config/system/mcp/{name}/grants/every` | admin | | `204`; every account may use the server |
+| `DELETE /config/system/mcp/{name}/grants/every` | admin | | `204`; only admins and the accounts granted it by name may |
+| `PUT /config/system/mcp/{name}/grants/accounts/{account}` | admin | | `204`; the account may use the server |
+| `DELETE /config/system/mcp/{name}/grants/accounts/{account}` | admin | | `204`; the account may no more, unless every account may or it is an admin |
+
+A grant is a change of the system layer, as a row's is: a [save of several
+rows](#the-configuration-api) takes one as the change `{"grant": "every"}` or
+`{"grant": {"account": "alice"}}`, and takes one back as `{"withdraw": …}`, beside the server's
+entry: a server made narrowed is the `put` that makes it, `{"withdraw": "every"}` and a grant of
+each account, in one save. A grant stays with its server through a change of it and a rename,
+and goes with it when it is deleted: a server deleted and made again is offered to every
+account. An account's sessions are offered the servers it is granted as each
+opens or is resumed: a session open as a grant is taken back keeps the server until it is next
+opened. From then on its agents are neither offered nor able to call the withdrawn tools.
+
+### MCP servers per machine
+
+The `machines` section, valid in the server's layers alone, holds the servers of the sessions
+rooted on one machine and an account's choice of them. For example, after enrolling
+`build-1`, the following rows can be set through the [configuration API](#the-configuration-api),
+not in the seed:
+
+```yaml
+machines:
+  build-1:
+    mcp:
+      postgres:
+        transport: stdio
+        start_command: [postgres-mcp]
+    mcp_defaults:
+      postgres: false
+```
+
+A machine's servers replace same-named top-level entries. Its `mcp_defaults` applies to the
+machine's servers; top-level defaults apply to the rest. The system layer can name only
+system machines. An account's layer resolves a name to its own machine first, even when
+hidden, then to a granted system machine. A session gets only rows saved for its root's id:
+both layers on a granted machine, the account's alone on its own.
+
+A server that runs a command, `stdio` or with a command to start while its address does not
+answer, is set under the machine it runs on, in either layer, and is refused at the top level,
+where every server is [central](#central-mcp-servers), as ``mcp.files: only a server reached over
+HTTP without a command to start is admitted here; one that runs a command is set under the
+machine it runs on, as `machines.<machine>.mcp.files` ``. An HTTP server that must be reached
+from a machine's network is set under that machine too.
+
+To move one, put its entry under the machine and delete the top-level one in a single save:
+
+```sh
+curl -X POST https://skyhook.example/api/v1/config/user/changes \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '[{"row": {"machine": "build-1", "section": "mcp", "name": "files"},
+        "change": {"put": {"transport": "stdio", "start_command": ["files-mcp"]}}},
+       {"row": {"section": "mcp", "name": "files"}, "change": "delete"}]'
+```
+
+The command line's configuration files refuse `machines` at load; a tethered terminal's file
+and a daemon's file do not read it.
+
+An opening that names an unavailable server is refused. In the
+[scratch place](#the-scratch-place) only central servers are available.
 
 ### The seed
 
 With `SKYHOOK_SEED_CONFIG` naming a `config.yaml`, the server imports it into the system layer
 at its first start on a new data directory; each product's settings come from the file beside
 it named after the product, such as `skyhook-security.yaml`, if there is one. Each entry and
-value of the files becomes a row, written out again as YAML, without the files' comments. The
-files are checked as any change is, and each target's route among the seed's targets too: a
-route the seed breaks is refused wherever it is, but for a name the seed does not define, which
-may be a machine linked later and is [marked](#the-configuration-api) until one is. The seed is
-imported at the data directory's first start, with the [first admin](#the-first-admin): a server
-whose seed is refused does not start, saying where, and creates no admin either, so its next
-start is still the first. From then on the files are never read again, however the system
-layer is changed later, and a start that names a seed says in its log that it is not read:
-change the configuration through the API. A seed need hold no credential: a provider entry is
-accepted without its key, a key written as `env` is read only when a session uses the provider,
-and a seed may be the empty mapping `{}`, so its entries can be completed through the API later.
-An empty file is no mapping, and is refused.
+value of the files becomes a row, written out again as YAML without the files' comments.
+No machine is enrolled at first start. The seed cannot declare machines in `machines`, and
+its targets' routes must resolve within the seed. [Enrol the daemon](daemon.md#enrolment)
+with a token, then use the API to set the machine's rows or route a target through it.
+
+The seed and first admin are imported together. A refused seed stops startup without creating
+an admin, so the next start is still the first. After a successful import the server ignores
+seed files and logs that fact if you still name one. Make later changes through the API.
+
+A seed may be an empty mapping (`{}`), but not an empty file. A provider can be added without
+its key; a key supplied through `env` is read only when a session uses that provider.
+[Central MCP servers](#central-mcp-servers) are offered to every account until an admin
+narrows access. A startup command is invalid at the top level: configure it per machine
+after enrolment.
 
 ### The configuration API
 
 These paths are under `/api/v1` like the others. `{layer}` is `system` or `user`, the caller's
 own; `{product}` is a hosted product's name. A product's settings are at
 `/products/{product}/{layer}` where the shared configuration is at `/config/{layer}`.
+The 64 KiB JSON body limit applies to the whole request, including a batch of changes.
 
 | Request | Who | Body | Answer |
 | --- | --- | --- | --- |
-| `GET /config/{layer}` | admin for `system` | | `200`, `{"entries": [{"section", "name", "body", "fault"?}], "values": [{"key", "body"}]}` |
-| `PUT /config/{layer}/{section}/{name}` | admin for `system` | `{"body"}` | `204`; the entry has the text |
+| `GET /schema/config/{layer}` | admin for `system` | | `200`, `{"writer", "shape"}`: what the layer may write of the configuration |
+| `GET /config/{layer}` | admin for `system` | | `200`, `{"entries": [{"machine"?, "section", "name", "value", "revision", "fault"?}], "values": [{"machine"?, "key", "value", "revision"}]}` |
+| `PUT /config/{layer}/{section}/{name}` | admin for `system` | `{"value"}` | `204`; the entry has the value |
 | `DELETE /config/{layer}/{section}/{name}` | admin for `system` | | `204`; the layer has the entry no more |
-| `PUT /config/{layer}/{key}` | admin for `system` | `{"body"}` | `204`; the value has the text |
+| `PUT /config/{layer}/{key}` | admin for `system` | `{"value"}` | `204`; the value is set |
 | `DELETE /config/{layer}/{key}` | admin for `system` | | `204` |
-| `GET`, `PUT`, `DELETE /products/{product}/{layer}/…` | admin for `system` | as above | as above, for the product's settings |
+| `PUT`, `DELETE /config/{layer}/machines/{machine}/{section}/{name}` and `…/machines/{machine}/{key}` | admin for `system` | as above | as above, for the machine's rows |
+| `POST /config/{layer}/changes` | admin for `system` | `[{"row", "change", "expected"?}]` | `200`, `[{"row", "revision"}]`: every change is made, in order, or none, and each row it left written is named with the revision it is at, which a change of it next names |
+| `GET /config/system/mcp/{name}/grants`, `PUT` and `DELETE` of its `…/every` and `…/accounts/{account}` | admin | | whom a [central MCP server](#central-mcp-servers) is granted to |
+| `GET /schema/products/{product}/{layer}`; `GET`, `PUT`, `DELETE`, `POST /products/{product}/{layer}/…` | admin for `system` | as above | as above, for the product's settings, which hold no machine's rows |
 | `POST /config/{layer}/providers/{name}/login` | admin for `system` | | `200`, `{"url", "code", "attempt"}`: a [sign-in](#provider-logins) of the entry has begun |
 | `GET /config/{layer}/providers/{name}/login` | admin for `system` | | `200`, the entry's [login](#provider-logins) and its sign-in |
 | `DELETE /config/{layer}/providers/{name}/login` | admin for `system` | | `204`; the entry is [signed out](#provider-logins) |
+| `DELETE /config/{layer}/providers/{name}/login/attempt` | admin for `system` | | `204`; the entry's sign-in under way ends, and its kept login stays |
 | `POST /config/{layer}/providers/{name}/login/check` | admin for `system` | | `200`, what the service made of the entry's [login](#provider-logins) |
 
 ```sh
 curl -X PUT https://skyhook.example/api/v1/config/user/providers/local \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"body": "dialect: compatible\ncodec: chat_completions\nbase_url: http://gpu:8000/v1\nmodels:\n  qwen: {model: qwen, max_context: 131072, max_output: 8192}\n"}'
+  -d '{"value": {"dialect": "compatible", "codec": "chat_completions",
+                  "base_url": "http://gpu:8000/v1",
+                  "models": {"qwen": {"model": "qwen", "max_context": 131072, "max_output": 8192}}}}'
 ```
 
-A target entry that a session would leave out for its route carries a `fault`, absent
-otherwise, naming the link of its route that is at fault:
+A save of several rows takes each as `"row"`, `{"section", "name"}` for an entry or `{"key"}`
+for a value, with `"machine"` for a machine's, and its `"change"`: `{"put": value}`, `"delete"`,
+or `{"rename": "name"}` for an entry, and for a system central MCP server's entry `{"grant": …}`
+and `{"withdraw": …}` ([central MCP servers](#central-mcp-servers)); either of any other row is
+refused, as ``only an entry of the system layer's `mcp` is granted to accounts``. The changes
+are made in order, each to what those before it made. A rename gives the entry the new name in its place, and what the server keeps of the
+entry, a provider's [login](#provider-logins), stays with it; a sign-in under way ends, as with
+any change of the entry. A rename to a name the layer has is refused, and so is a value's.
+Nothing that names the entry is renamed with it:
+
+- `default_model` and `default_mode` are refused unless the same save names the new name;
+- a delegation naming a renamed provider's model leaves that model out, and a
+  `default_delegation` naming a renamed delegation leaves new sessions on `default_model`, each
+  said as a session opens;
+- a target routed through a renamed target is marked with a `fault` and left out of sessions,
+  as after a delete;
+- a product's settings naming a renamed provider's model, such as `skyhook-security`'s
+  `models`, are refused as that product's sessions open;
+- a choice of the old name in `mcp_defaults` applies to no server.
+
+Each row is listed with its `revision`, which a put or a rename of the row moves and which
+is never one the row, or another row of its name, had before; granting or withdrawing a
+central server does not move it. A save may name what it read: a `PUT` or `DELETE` of a row
+with `If-Match` naming the row's revision as an `ETag` quotes it (`If-Match: "17"`),
+`If-Match: *` for whatever row is there, or `If-None-Match: *` for a row that is not there
+yet; and a change of a save of several rows with `"expected"` beside it: `{"revision": "17"}`,
+`"any"` or `"absent"`. Where a row named is otherwise when the save is made, as after another
+client's save, the whole save is refused `412` `stale`, as ``mcp.db changed since it was
+read``, and changes nothing: read the row again and save over what it is now. A save that
+states a condition the server cannot read, or one that does not hold, is refused so too and
+changes nothing; it is never made unconditionally. A save that names nothing is made over
+whatever is there.
+
+A layer's schema is what a form of the document is drawn from: each setting with its label,
+group, what leaving it out does, whether null is a choice of its own, where it applies, and the
+shape of its value, a secret by the sources the layer may name: `none`, `any` of them, or the
+ones it may name only in an entry [`bound`](#credentials-in-an-accounts-layer) to a machine the
+account owns,
+and a capability among those the hosted products declare. `writer` is the least trusted layer that writes the document; asking
+the schema of a layer that does not is refused.
+
+An entry that a session would leave out carries a `fault`, absent otherwise: a target naming
+the link of its route that is at fault, and an account's entry whose credential names a
+source naming what no machine of the account's own is:
 
 | Fault | When |
 | --- | --- |
+| `{"unowned_origin": "build-1"}` | Its credential names an environment variable, a file or a command, and its `origin` names no machine the account owns, names one a target of the layers has the name of, or names one whose name the account's sessions reach another machine by, as while it is hidden or out of date. |
+| `{"unowned_machine": "build-1"}` | A machine's row whose credential names an environment variable, a file or a command, where the account owns no machine of that name. |
 | `{"unknown_origin": "ci-1"}` | Its `origin` names neither a target of the layers nor a machine the layer may name now. |
 | `{"unknown_via": "jump-2"}` | Its `via` names neither a target of the layers nor a machine the layer may name now. |
 | `{"unjumpable_via": "gpu"}` | Its `via` names a machine, or a target no SSH connection jumps through, such as a WinRM target. |
@@ -794,10 +1167,13 @@ and machines, and an account's against its layer over the system's and the machi
 account may use.
 
 A refused change answers `422` `invalid_config` with `diagnostics`, one for each refusal:
-`{"layer", "section", "name", "line", "column", "path", "message"}`, or `"key"` in place of
-`"section"` and `"name"` for a value, and neither for what is refused of a document as a whole. The line and column are within that row's text, and the
-layer is the one whose row is refused, which for a change to an account's layer can be the
-system's when the two do not fit together.
+`{"layer", "section", "name", "path", "message"}`, or `"key"` in place of `"section"` and
+`"name"` for a value, with `"machine"` for a machine's row, and none of them for what is refused
+of a document, a section or a machine as a whole. `path` is the refused setting's path from the
+document's root, each step a key or a list's index, and the layer is the one whose row is
+refused, which for a change to an account's layer can be the system's when the two do not fit
+together. A row the document has no place for answers `400` `request` with its one diagnostic
+at that row.
 
 ## Skills and instruction text
 
@@ -822,54 +1198,93 @@ directory's, ASCII letters, digits, `-`, `_` and `.`; its `SKILL.md` is UTF-8 te
 1 MiB whose front matter, if any, is a mapping, with a `description` or prose to describe the
 skill by; anything else in its directory is a file of the skill, of any size. Where both layers
 have a skill of one name, an account has its own; it has the system's others as well. A
-directory that is not a skill is skipped: a listing of a layer tells a caller who may change
-that layer, an admin for the system's and an account for its own, which directory or file it
-skipped, by its path within the layer's `skills/`, and why, and the server's log records each in
-full. Each listing reads the directories as they are then, so a change made by any means shows
-at once.
+directory that is not a skill is skipped. Whoever may change its layer, an admin for the
+system's and an account for its own, is shown it, with why and with its files, among the
+layer's skills, and may put it right by its name there: give it a `SKILL.md`, rename it, or
+delete it; nobody else reads it. The server's log records each in full. Why a directory is
+skipped:
 
-An admin may manage the system's skills as files: put directories under `<data>/skills` by
-hand. The server only reads them, and nothing depends on a skill having been made through the
-API. Keep them on the data directory's own volume: a file put through the API is staged in the
-data directory and committed into its skill by a rename, so a server whose `<data>/skills` is
-on another filesystem stops as it starts, saying so. A file left by an upload a crash interrupted is removed when
-the server next starts.
+| `reason` | Why |
+| --- | --- |
+| `"not_a_directory"` | It is a file, not a directory. |
+| `"name"` | Its name is not a skill's. |
+| `"no_instructions"` | It holds no `SKILL.md`. |
+| `"escapes"` | Its `SKILL.md` is a link leading outside it. |
+| `"instructions_not_a_file"` | Its `SKILL.md` is a directory, or anything else that is not a regular file. |
+| `"too_large"` | Its `SKILL.md` is larger than 1 MiB. |
+| `"not_text"` | Its `SKILL.md` is not UTF-8. |
+| `"unterminated"` | Its `SKILL.md`'s front matter is not closed. |
+| `{"frontmatter": "…"}` | Its `SKILL.md`'s front matter is not a mapping, as the YAML reader says. |
+| `"no_description"` | Its `SKILL.md` has no `description` and no prose to describe it by. |
+| `{"unreadable": "…"}` | It is no skill for another reason, and it or a directory within it could not be read, for this reason. |
+
+A skill a directory within which could not be read is a skill still: sessions are offered it,
+and every reader of its layer is shown it with no files, its `state`
+`{"unlisted": {"description", "reason"}}`.
+
+A directory whose name is not UTF-8 is skipped for its name, and listed, and named in the API,
+with `%` and each byte of its name that is not UTF-8 written as `%` and two hex digits, as any
+name holding a `%` is: `bad%FF`, sent in a path as `bad%25FF`. Each listing reads the
+directories as they are then, so a change made by any means shows at once; a
+[subscription](#the-display-endpoint) is pushed each change made through the API, and shows a
+change made by hand once it begins after it.
+
+An admin can put skills under `<data>/skills` by hand. A layer's `skills/` can be on a
+separate volume, even a read-only one. The server can start and read those skills without
+write access. To upload files, the server needs to write to the layer's `skills/` as well
+as to the destination directory. It reserves `.skyhook+staging/` there for uploads, outside
+all skills, so the final rename stays on one filesystem. At startup it tries to remove
+uploads left by a crash.
 
 Every account reads the system's skills and instruction text, which only an admin changes, and
-its own, which no other account reads, an admin's included. They are kept as they were put and
-never run by the server.
+its own, which no other account reads but an admin. An admin is shown every other account's
+skills, of its directories those that are skills, and its instruction text, changing none of
+them. They are kept as they were put and never run by the server.
 
 ### The skills API
 
 These paths are under `/api/v1` like the others. `{layer}` is `system` or `user`, the caller's
-own. `{path}` is a file's path within its skill: relative, without `..`, and leading nowhere
+own. `{skill}` is a directory of the layer's skills by its name there, a skill's or one that was
+skipped; a new directory is made only by a skill's name. `{path}` is a file's path within its
+skill: relative, without `..`, and leading nowhere
 outside the skill's directory, through a link either. A skill's files are its regular files;
 a link is not one of them, wherever it leads, so it is not listed, as a skill's copy on a
 machine holds no link. A `SKILL.md` that is a link is the file it leads to: a `PUT` to either is
 checked as a `SKILL.md`, and neither the link, nor that file, nor a directory holding it is
 deleted alone. A file's bytes are the whole body of its
-`PUT`, of any length, and of the answer to its `GET`; an instruction text travels as the
-configuration's rows do, as `{"body"}`.
+`PUT`, of any length, and of the answer to its `GET`; an instruction text travels as
+`{"body"}`.
 
 | Request | Who | Body | Answer |
 | --- | --- | --- | --- |
-| `GET /skills` | signed in | | `200`, the caller's skills from both layers: `{"skills": [{"name", "description"}]}` |
-| `GET /skills/{layer}` | signed in | | `200`, the layer's skills, the same way; to a caller who may change the layer, also what was skipped there: `"skipped": [{"path", "reason"}]` |
-| `GET /skills/{layer}/{skill}` | signed in | | `200`, `{"name", "description", "files": [{"path", "bytes"}]}`: each of its files by the `{path}` its routes take, `SKILL.md` first and the rest in path order |
-| `DELETE /skills/{layer}/{skill}` | admin for `system` | | `204`; the skill's directory and all it holds are gone |
-| `GET /skills/{layer}/{skill}/{path}` | signed in | | `200`, the file's bytes |
-| `PUT /skills/{layer}/{skill}/{path}` | admin for `system` | the file's bytes | `204`; the file has them, in the directories the path names, made if missing |
+| `GET /skills` | signed in | | `200`, the caller's skills from both layers: `{"skills": [{"name", "description", "layer", "replaces"}]}`, `replaces` where an account's takes the place of the system's of its name |
+| `GET /skills/{layer}` | signed in | | `200`, `{"skills": [directory]}`: the layer's skills, each as `GET /skills/{layer}/{skill}` gives it, and to a caller who may change the layer what was skipped there |
+| `GET /skills/{layer}/{skill}` | signed in; admin for a skipped `system` one | | `200`, `{"layer", "name", "state", "files": [{"path", "bytes", "revision"}]}`: `state` `{"usable": {"description"}}`, `{"unlisted": {"description", "reason"}}` or `{"skipped": reason}`, and each of its files by the `{path}` its routes take, `SKILL.md` first and the rest in path order |
+| `PATCH /skills/{layer}/{skill}` | admin for `system` | `{"name"}` | `204`; the directory has that name, a skill's, and all it held |
+| `DELETE /skills/{layer}/{skill}` | admin for `system` | | `204`; the directory and all it holds are gone |
+| `GET /skills/{layer}/{skill}/{path}` | signed in; admin for a skipped `system` one | | `200`, the file's bytes, with its revision as `ETag` |
+| `PUT /skills/{layer}/{skill}/{path}` | admin for `system` | the file's bytes | `204`, with the revision the file is now at as `ETag`; the file has them, in the directories the path names, made if missing |
+| `PATCH /skills/{layer}/{skill}/{path}` | admin for `system` | `{"path"}` | `204`, and for a file the revision it is at as `ETag`; the file or directory is at that path in its skill, and nothing is at its old one |
 | `DELETE /skills/{layer}/{skill}/{path}` | admin for `system` | | `204`; the file or directory is gone, unless it is or holds the skill's `SKILL.md` |
+| `GET /accounts/{account}/skills/{skill}/{path}` | admin | | `200`, the file's bytes of the skill `{skill}` of the account named `{account}`, a skill and not one that was skipped, with its revision as `ETag` |
 | `GET /instructions` | signed in | | `200`, the caller's instruction texts in order: `[{"layer", "body"}]` |
 | `GET /instructions/{layer}` | signed in | | `200`, `{"body"}` |
 | `PUT /instructions/{layer}` | admin for `system` | `{"body"}` | `204` |
 | `DELETE /instructions/{layer}` | admin for `system` | | `204`; the layer has none |
 
-A `SKILL.md` that would not be read as one is refused, and leaves the skill as it was. A file is
-either all there or as it was before: a reader never sees part of an upload, the skill holds
-no file of it until it lands, so neither its listing nor a session loading it meanwhile sees
-it, and an upload abandoned before it ends leaves nothing. What the API writes is readable by the server's user
-alone.
+A file `PUT`, `PATCH` or `DELETE` can name one condition:
+
+- `If-Match: "<revision>"` requires the revision from the file's `ETag` or listing.
+- `If-Match: *` requires an existing file.
+- `If-None-Match: *` requires an unused path, for a create-only `PUT`.
+
+A failed condition returns `412` `stale` and changes nothing. Without these headers there is
+no precondition. A `PATCH` cannot overwrite an existing name (`409` `taken`), move a directory
+into itself (`400` `request`), move a skill's `SKILL.md` or put a different file in its place.
+
+An invalid `SKILL.md` leaves the skill unchanged. Readers, listings and session copies never
+see partial uploads. Only the server's user can read or write an uploaded file. An edit
+preserves the file's execute bits; new files are not executable.
 
 ```sh
 curl -X PUT https://skyhook.example/api/v1/skills/user/review/SKILL.md \
@@ -917,14 +1332,13 @@ place
   steer what it fetches next: run the server where that reach is acceptable;
 - runs no command and reaches no target: the products rooted there offer neither, and no
   target of either layer is handed to the session;
-- is handed no MCP server whose process the server would start, of either layer: a `stdio`
-  server, or an HTTP one with a command to start while it is unreachable. Those servers are
-  left out of the session, not shown to it as failed. An HTTP MCP server is handed to it, and
-  is reached from the server's process: at an address an account's own layer names, that is
-  whatever the server's network reaches, as with the session's own fetches.
+- is handed no MCP server but the [central](#central-mcp-servers) ones, which start nothing;
+  any other is left out of the session, not shown to it as failed. A central server is reached
+  from the server's process: at an address an account's own layer names, that is whatever the
+  server's network reaches, as with the session's own fetches.
 
-The [trust model](../development/trust-model.md#capabilities-and-approvals) says what enforces
-each of these.
+The [trust model](../development/trust-model.md#without-a-credential) says what bounds a
+session's model.
 
 Its skills are the system's and its account's, as the [skills](#skills-and-instruction-text)
 section says, offered at their directories on the server, so a session copies a skill's file
@@ -932,51 +1346,57 @@ into its scratch directory with `write` and a `source`. Its agents are given the
 text of both layers.
 
 A session in the scratch place has no owner. A viewer leaving, or its connection ending, stops
-nothing: a session no viewer is left on finishes the turn it is in, and then closes once
-nothing of it runs. A question it asks while nobody views it waits, with no time limit, for a
-viewer to connect and answer it. Resuming it opens it again.
+nothing. After the last viewer leaves, the session closes once nothing is running and no
+queued input remains. This includes messages waiting for an interrupted child, even one that
+hasn't started yet. A question it asks while nobody views it waits, with no time limit, for a
+viewer to connect and answer it. Resuming a closed session opens it again.
 
 ### Chat sessions
 
-`skyhook-chat`, shown as Skyhook Chat, is the product for conversations that need no
-workspace: its sessions are opened in the [scratch place](#the-scratch-place) by a signed-in
-front end, never on a machine or from a command line. They run in its one mode, `chat`, the
-default, which reads, writes, fetches, starts agents and uses MCP servers. The configuration's
-modes are not the chat product's: they are not offered to its sessions, and the `chat` mode is
-offered to no other product's.
+Skyhook Chat (`skyhook-chat`) is a separate product. A signed-in front end opens it only in
+the server's [scratch place](#the-scratch-place), never on a machine or from a command line.
+Its only mode is `chat`. Neither the system's nor the account's ordinary modes, default mode
+or `max_child_depth` set these choices for Chat.
 
-Its settings are the `skyhook-chat` product document (`/products/skyhook-chat/system/…` in the
-[configuration API](#the-configuration-api)), which only the system layer sets: a change to it
-in an account's layer is refused.
+Only the system layer can set the `skyhook-chat` product document
+(`/products/skyhook-chat/system/…` in the [configuration API](#the-configuration-api)).
+Each omitted setting takes the Chat default:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `capabilities` | `[read, write, network, agents, mcp]` | A list replaces the default. Only these five are accepted. Scratch restrictions still apply, including central MCP servers only. |
+| `instructions` | None | Extra instructions for every Chat agent, in addition to the system and account instruction text. |
+| `max_child_depth` | `1` | The session's agent may start children, but they cannot start their own. Delegation also requires `agents`. |
+
+For example, with this product document, Chat can read and fetch, but cannot write, delegate
+or use MCP servers, even if ordinary modes allow those actions:
 
 ```yaml
-# What the chat mode may do, of read, write, network, agents and mcp; all five when left out.
-capabilities: [read, write, network]
-# Added to the system prompt of every agent in the chat mode.
+capabilities: [read, network]
 instructions: Answer in the language the user writes in.
-# How deep a chat session's agents may delegate; 1 when left out.
-max_child_depth: 2
 ```
-
-Naming any other capability, such as `exec`, is refused where it is written.
-
-A chat session's agents delegate one deep unless the product's `max_child_depth` says
-otherwise: the session's own agent starts children, which start none. The configuration's
-`max_child_depth`, the system's or an account's, is not the chat product's.
 
 ### Sessions on machines
 
 A session on a machine is rooted on a [machine](#machines) the account may use, in a workspace
-directory the account names there: an absolute path as the machine writes it, or a relative
-one, which the machine resolves under the home directory of the user its daemon runs as
-(`%USERPROFILE%` on Windows), `..` included, as it would resolve any path. The session is kept
+directory the account names there: an absolute path as the machine writes it, `~` for the
+home directory of the user its daemon runs as (`%USERPROFILE%` on Windows), or a path under
+`~/` or a relative one, which the machine resolves under that home directory, `..` included,
+as it would resolve any path. The session is kept
 at the absolute path the machine resolved, so it goes on naming that directory whatever later
-changes on the machine. Its tools run on
+changes on the machine. As a workspace is typed, a front end may have the machine list the
+directories in the one typed so far, up to its last `/`, whose names begin with what follows
+it: by name, at most 50 of them, a link to a directory among them and a hidden one only for a
+name begun with `.`. The machine lists them as a new session in that directory would, as the
+daemon's user, without a session, and only for whom such a session may be opened; it lists
+none while it is offline or where the directory cannot be read. Its tools run on
 the machine, as the daemon's user, as they would on a computer of the account's own: it runs
 commands, reaches the targets its configuration names, which connect from the machine or from
-their [origin](#machines-as-targets), and starts its MCP servers there,
-each as its mode allows and as its [approval mode](#approval-modes) says. It is offered the configuration's own
-modes, `general` included, as a terminal is. Its provider logins, skills and instruction text
+their [origin](#machines-as-targets), and starts its MCP servers there but the
+[central](#central-mcp-servers) ones, which the server calls, each as its mode allows and as its [approval mode](#approval-modes) says. It is offered the configuration's own
+modes, `general` included, as a terminal is, with those of its workspace's
+`.skyhook/config.yaml` laid over them ([a workspace file on a
+server](../configuration/overview.md#a-workspace-file-on-a-server)). Its provider logins, skills and instruction text
 come from the server's layers, as for a session in the scratch place. A skill the session loads is copied onto
 the machine first, into the session's own directory in the daemon's user's cache directory, so
 its location is on the machine
@@ -985,8 +1405,13 @@ account that uses the machine run as that same user, so a skill an account loads
 machine can be read by other accounts' sessions there.
 
 The machines an account may use are the system machines granted to it and its own; being an
-admin adds none. On the display connection, a front end is listed them, each with its id, name,
-owner, platform and whether it is online; a revoked machine is not listed, an offline one is.
+admin adds none. On the display connection, a front end subscribes to the machines and clients
+its account is listed ([machines and clients](#machines-and-clients)).
+In the web form, typing a workspace selects its machine, even if it was the default. If the
+machine goes offline, the path stays with it. Selecting another machine clears the path.
+A model, delegation or mode you chose stays selected if it becomes unavailable, including when
+its provider signs out. Wait for it to return or choose a replacement before starting.
+
 A new session on a machine that is offline is refused at once, with
 ``The machine `<name>` is offline: open a session on it once its daemon is connected``, and one on
 a machine that was revoked, or whose daemon is out of date, with ``the machine `<name>` was
@@ -1007,7 +1432,8 @@ the machine afresh:
   was revoked.
 - **Out of date**: its work fails at once. A viewer's prompt is refused naming the link and
   protocol versions its daemon speaks and the server's; a call its model makes fails saying
-  only that the machine is no longer available to the session. Update the daemon.
+  only that the machine is no longer available to the session.
+  [Update the daemon](#downloading-the-daemon) or restart it if it exited with status 2.
 - **Not usable by the account**, its grant withdrawn: an open session stops, its viewers told
   "This session stopped: its account may no longer use its machine". It is not opened again
   until an admin grants the machine again; then it rests interrupted until a continue.
@@ -1035,9 +1461,9 @@ on the daemon's control connection and which then stands apart from it:
   running on it fail, as an SSH connection that drops fails a terminal session's, and the
   session's next call opens a new stream.
 
-Like a session in the scratch place, a session on a machine has no owner: a viewer leaving stops nothing, and
-the session closes once no viewer is left and nothing of it runs. A question or approval it asks
-while nobody views it waits, with no time limit, for a viewer to connect and answer it.
+Like a session in the scratch place, a session on a machine has no owner. After the last viewer
+leaves, it closes once nothing is running and no queued input remains. A question or approval it
+asks while nobody views it waits, with no time limit, for a viewer to connect and answer it.
 
 What a session on a machine reaches of the server's own files is the skills it is offered,
 through the `skill` tool, inside each skill's directory, and the copies of those it loads,
@@ -1055,9 +1481,9 @@ account's own has its name, which is then the target of that name. Its agents se
 `{"name": "build-1", "type": "daemon", "os": "linux", "source": "server", "workspace": "."}`:
 nothing of how it is reached. A call on one runs on the machine as its daemon's user, in its
 user's home directory unless the machine sets another workspace, and the machine serves only what any
-target is sent. The built-in `general` mode does not grant
-[`targets`](permissions.md#capabilities): a session is given machines as targets only in a mode
-of the layers that grants it.
+target is sent. The built-in `general` mode grants [`targets`](permissions.md#capabilities), so
+a session in it is given the machines as targets. A deployment that withholds them declares a
+`general` of its own without `targets`, or makes such a mode the `default_mode`.
 
 One name is one machine in a session. A target that any layer, the file of the machine the
 session is rooted on, or the session itself defines takes a machine's name in its place, and an
@@ -1066,8 +1492,9 @@ as its `origin`, and the machine is handed the target's settings and passwords, 
 is. Another account's own machine is never a target and never named.
 
 The machines are read as a session opens and as it is resumed. A session reaches a machine by
-its id, so a renamed machine is reached under its old name until the session next opens, and a
-machine given that name meanwhile is not reached by it. Every call reaches the machine afresh:
+its id, so a renamed machine is reached under its old name until the session next opens. On
+reopening, an existing [machine origin](execution-targets.md#machines) follows that id under
+the machine's new name, never a replacement under the old one. Every call reaches the machine afresh:
 
 - **Offline**: the call fails at once, saying the machine is offline, and so does a call on a
   target whose `origin` it is. A session's own root waits for its daemon instead.
@@ -1090,10 +1517,10 @@ Every target a connection passes through is handed what follows it: the target n
 a `via` target carries the connection to the target beyond it. So a target of the system's
 layer is part of an account's sessions only while every target it is routed through is the
 system's too: its `origin`, every `origin` along that chain, and every `via` target, a system
-machine among them. Where the account's own layer, or the configuration file of the machine the
-session is rooted on, redefines one of them, or the account's own machine has the name of a
+machine among them. Where the account's own layer, or a configuration file of the machine the
+session is rooted on, its own or the workspace's, redefines one of them, or the account's own machine has the name of a
 system machine among them, the system's target is left out of the session, with every target
-routed through it. Nothing is said of it in the session: it is simply not there.
+routed through it. The session warns which targets are unavailable and why.
 
 The account's own `bastion` is part of the session, for the account's own use. It may be
 anything a target of the account's own may be, a WinRM target or one with a password of its own
@@ -1101,8 +1528,8 @@ among them, though the system's route through it would then not hold: the accoun
 refused only for what is wrong with its own entries, never for a system target it leaves out,
 whichever was written first. A session that
 redefines such a target itself, with `target_add`, leaves the system's target out from then on,
-with every target routed through it: the session no longer lists, connects to or names any of
-them.
+with every target routed through it: the session updates its route warnings and no longer
+lists or connects to those targets.
 
 The other way round is allowed: an account's own target may start from, or jump through, a
 system target, such as a shared bastion, and reaches it as the system target is reached.
@@ -1117,17 +1544,19 @@ targets.
 
 The SSH and WinRM targets of a session on a machine are started with the shims in
 `SKYHOOK_SHIMS_DIR`, sent from the server through the machine, as a terminal starts its targets
-with the shims it carries. Every file there named `<os>-<arch>` is a shim; hidden files are
-passed over, and any other file is skipped with a warning in the server's log. With the variable unset the server
-offers no shims, and a target that needs one fails saying none is available.
+with the shims it carries. The server lists the directory once, as it starts. Every file there
+named `<os>-<arch>` is a shim; hidden entries are passed over, and anything else is skipped with
+a warning in the server's log. With the variable unset the server offers no shims, and a target
+that needs one fails saying none is available.
 
 ### Own sessions
 
 A [tethered command line](tethering.md) opens its product's sessions in the own place: the
 session's root is the directory its terminal serves, on the user's machine, reached over that
-terminal's control connection. Since nothing of it runs in the server's process, the account's
-configuration is handed to it whole: its commands, targets and MCP servers, process-backed ones
-included, run on that machine, and its calls are approved as its
+terminal's control connection. The account's configuration is handed to it whole: its
+commands, targets and MCP servers, process-backed ones included, run on that machine, but for
+its [central](#central-mcp-servers) MCP servers, which
+the server calls, and its calls are approved as its
 [approval mode](#approval-modes) says, as in a terminal. Its providers and their logins are the server's, as in the scratch place. Its skills and
 instruction text are the server's layers', with the workspace's skills and `AGENTS.md` read
 through the root; of the server's files, the session reads only the skills it is offered,
@@ -1140,27 +1569,27 @@ while nobody views it waits for a viewer to answer. When the terminal's control 
 lost, the terminal ends the streams it serves and the session stops at once, whoever else views
 it and though the terminal's display connection stands, its viewers told "This session stopped:
 the command line running it left". A stream of the session lost while the control connection
-stands fails the calls running on it, and the session's next call opens a new one. A stopped
-session resumes only from a terminal of
-the same client and product serving the same directory: another client, another product's
-command line, or another directory, does not list or resume it. A signed-in front end of the account lists such a session, joins it while it runs
-and drives it as a guest, and does not open one or resume one that has stopped. Once the client
-is deleted, its own sessions stay listed to signed-in front ends, which open them to be read,
-and they run no more, as a deleted machine's do; one open then stops, its viewers told why.
+stands fails the calls running on it, and the session's next call opens a new one.
+
+A signed-in front end of the same account lists these sessions and can join and drive a
+session running on its terminal. If the session has closed, the browser opens its saved
+history read-only, even if the client is still enrolled and online. All viewers of that
+opening share the read-only view. To run the session again, close those views, then resume
+from a terminal of the same client and product serving the same directory. Another client,
+product or directory does not list or resume it. Deleting the client leaves its sessions
+available to the account to read, but they can no longer run.
 
 ### Approval modes
 
-A session on a machine or in a command line's directory starts in the
-[approval mode](permissions.md#approval-policy) its opening names, or else in the one
-`default_approvals` sets in the account's configuration, the account's value over the
-system's, and `ask` when neither sets it; the terminal's own configuration file plays no part.
-The catalog of each product in those places tells a front end that mode, so it can show and
-choose one before the session exists. A session starts in `default_approvals` again each time
-it is loaded, after closing for want of viewers too. While it is loaded, any viewer of it, a connection of
-its account or its command line, switches the mode for every viewer, and every viewer is shown
-the mode it is in; in `allow` its calls run without anyone being asked, an approval already
-pending included. A session in the scratch place has no approval mode: its catalog offers
-none, and an opening that names one is refused.
+An attended session on a machine or in a terminal's directory starts in the
+[approval mode](permissions.md#approval-policy) chosen for the draft. The default comes from
+`default_approvals` in the account layer, then the system layer, then `ask`. The terminal's
+own file has no say. Any viewer can switch the mode for everyone in that live session.
+Switching to `allow` also approves pending calls. Reopening after unload restores the default.
+
+A batch job opening a session runs unattended: permitted calls run without asking, regardless
+of `default_approvals`. Joining an open session keeps its existing policy. Scratch sessions
+have no switchable mode and reject an opening that names one.
 
 ### Where sessions are kept
 
@@ -1168,6 +1597,11 @@ A session is kept in its account's directory, `users/<id>/sessions/<session>/`: 
 `session.db`, and for a session in the scratch place its scratch directory, `scratch/`. A session on a machine
 keeps its files in its workspace there. Deleting an account
 stops its open sessions and removes its sessions with its directory.
+
+The server lists sessions from its own records, without opening every journal. At startup it
+checks the journals of sessions left open or still awaiting their first summary. If it cannot
+read one, it keeps the session, shows it closed with the last summary it has and tries again
+at the next start. A listed session need not be readable by this build.
 
 ### Deleting a session
 
@@ -1211,11 +1645,15 @@ the provider's flows. In the device flow, whoever begins the sign-in is told whe
 the code to enter there, and the server waits for the service to accept the code. In the
 browser flow, begun from a [tethered command line](tethering.md#provider-logins), the server
 makes the authorization and the command line opens it in a browser and catches the browser's
-return on its own machine; the server accepts that return only from the account
-that began the sign-in, and only if it is the return of the authorization it made, and then
+return on its own machine; the server accepts that return only if it is the return of the
+authorization it made, and then
 exchanges it with the service itself. A front end signed in at the [display
 endpoint](#the-display-endpoint) is refused the browser flow, as the browser's return could
-never reach it, and signs in with the device flow. Either way the tokens never leave the server. An admin
+never reach it, and signs in with the device flow, naming the layer whose entry it signs in: its
+account's own, or on an admin's sign-in the system's, even where its own layer has an entry of
+the name. A tethered command line signs in the entry its account's configuration uses for the
+name: its own, else the system's, which only an admin's command line signs in. Either way the
+tokens never leave the server. An admin
 signs in the system's entries, and the login then serves every account's sessions on that
 provider, which all spend the quota of the one service account that signed in. An account
 signs in its own entries. A sign-in is begun from a tethered command line with `auth login`,
@@ -1255,9 +1693,12 @@ curl -X DELETE https://skyhook.example/api/v1/config/user/providers/work/login \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Signing an entry out forgets the login the server keeps for it and ends its sign-in under way;
-the entry stays. Its sessions find no login at their next request and fail as any session on a
-provider with no login does. Whoever may sign an entry in may sign it out, and check it.
+Cancelling an entry's sign-in, `DELETE …/login/attempt`, ends the sign-in under way, whose
+waiter is told `"cancelled"`, and keeps the login the entry keeps. Signing an entry out forgets the login the server keeps for it and
+ends its sign-in under way; the entry stays. Its sessions find no login at their next request and fail as any session on a
+provider with no login does. Whoever may sign an entry in may cancel its sign-in, sign it out, and check it. A path of a layer
+that defines no entry of the provider is refused `404` `no_entry`, whichever other layer defines
+one: an admin signs the system's in at its own path.
 
 One sign-in of an entry is under way at a time: beginning another replaces it. One whose code
 is never entered, or whose browser never returns, ends at the sign-in's time limit, fifteen
@@ -1267,8 +1708,9 @@ keeps nothing, and forgets a failed one's reason. One begun in the instant its e
 ends without a login once its code is accepted. A sign-in under way when the server stops ends
 with it and keeps nothing; a command line waiting for it loses its connection. A command line
 waiting for its sign-in is told the outcome of that sign-in, never another's: when it was
-replaced, or ended so, whatever another sign-in did since. A sign-in, its code and its outcome are seen only by the account that began it, and
-for a system entry by admins. The login is kept only if whoever began the sign-in may still
+replaced, or ended so, whatever another sign-in did since. A sign-in, its code and address
+among it, and its outcome are seen only by the account whose entry it is, and for a system
+entry by every admin. The login is kept only if whoever began the sign-in may still
 sign the entry in when the service accepts the code: a sign-in that has ended, an admin no
 longer one, or a revoked command line keeps nothing. The entry must be one the layer defines,
 of a dialect that signs in; any other is refused. The server talks to the entry's `auth_url`
@@ -1280,11 +1722,11 @@ token or a code.
 
 `GET /display` is switched to a WebSocket, which carries the display protocol a terminal's
 sessions speak, in binary messages. It is served only to a sign-in, presented as a browser's
-[cookie](#signing-in) or an `Authorization: Bearer` header: never in the URL. A request with
-the cookie must come from the server's own origin, as a change by cookie must, since a browser
-sends its cookie with a WebSocket opened from any page. A request without a sign-in, with the
-cookie from another origin, or that asks for no WebSocket is refused as the
-[API](#refusals) refuses it, and nothing it sends is read.
+[cookie](#signing-in) or an `Authorization: Bearer` header: never in the URL. A connection
+signed in by cookie follows the same origin rule as a change by cookie: the server checks
+`Origin` only when `SKYHOOK_PUBLIC_URL` is set. A failed origin check, a missing sign-in or a
+request for no WebSocket is refused as the [API](#refusals) refuses it, and nothing it sends
+is read.
 
 A tethered command line's display connection is `/link/display`, which its key admits by the
 link's handshake, as its control connection is, with no sign-in. It carries the same protocol,
@@ -1293,22 +1735,46 @@ Each of its calls is admitted only while the client is enrolled, and revoking th
 deleting its account drops it. A command line's own sessions are those its client
 rooted in that directory.
 
-On the connection the account's front end is offered each product in the kind of place it
-may open it (of those it can be rooted in, the scratch place and machines for a signed-in
-front end; for a command line, its own product in its own place), with that product's
-profile. What a new session would be offered it asks as the session is drafted, naming the
-product, the place, whether anyone attends the session and the capabilities it blocks: the
-product's modes and what each grants, its MCP server names and which of them are on for the
-account, and its models: each one's provider and name, the model its provider is asked for,
-its context size and whether it takes images, and the API address and codec only of a provider
-the account's own layer defines. It is given none of the system layer's bodies, and no
-credentials. A product the configuration cannot launch is offered like any other, and asking
-what a session of it would be offered is refused as opening it would be, with the
-configuration's diagnostics. A session's viewers are told what that session itself is offered,
-as it was when the session was opened, whether anyone attends it, and, beside its own
-warnings, what its product warned of the settings it was configured with. The connection is
-told when the account's sessions, its machines or its configuration change, by kind and with
-nothing of what changed, and the front end asks again for what it shows. The front end lists the
+A command line attached through the key of one of an account's own machines opens its own
+display connection at `/link/display`, which the machine's key admits, and says first only the
+product whose sessions it opens. It is the command line's one connection: it roots nothing. It
+is offered its product on that machine, lists, resumes and drafts the product's sessions rooted
+there, its directory's among them by the list's filter, and opens new ones there; any other
+session is answered as one that is not the account's, any other machine as one the account may
+not use. Of the account it reads the configuration and the skills its sessions launch with,
+as a tethered command line reads them; logins, provider sign-ins, and subscriptions to
+accounts, the configuration and hosts are answered as a host that keeps no account answers. Each of its calls is admitted only while the machine is enrolled.
+Revoking the machine ends it once the sessions rooted there have ended, told the machine was
+revoked; the daemon stopping in order ends it alike, told the machine's daemon stopped; deleting
+the account drops it. Signing out everywhere or changing the account's password ends nothing of
+it: only revoking the machine does.
+
+The display connection lists products by where the front end can open them: scratch or
+machines for a signed-in front end, its own product and directory for a tethered terminal,
+and its own product and machine for an attached command line. A draft specifies the product,
+place, workspace if known, attendance and blocked capabilities. A product can be listed even
+if it cannot launch. An invalid configuration, including a workspace file error, refuses the
+draft with the same diagnostics as opening the session.
+
+A valid draft lists modes and grants, MCP servers and defaults, and models with their
+provider, name, wire model, context size and image support. Only providers defined by the
+account disclose their API address and codec. No credentials or system configuration bodies
+are sent. Pickers omit models and delegations that run on signed-out providers. A terminal
+can still name one explicitly, but its first request fails without a login. The form
+preselects the configured choice if listed, then the default model, then the first listed
+model, or nothing if none is listed.
+
+Viewers see the session's catalog as it was at opening, its attendance and its session and
+product warnings. The connection
+subscribes to the configuration its account runs its sessions with: it is sent each entry the
+account reads (to an admin, beside each entry of its own the system's that it takes the place
+of, and with each [central MCP server](#central-mcp-servers) of the system's whom it is granted
+to), and of the shared configuration each provider login, instruction text and skill
+directory it reads (to an admin, each other account's instruction text too, and its skills
+where the connection asks for them), then each of those that changes, a skill only as the API changes it, and a
+draft's catalog again whenever a change, a sign-in or a sign-out among them, makes it another. Its session list, and the machines and clients it
+lists as `GET /machines` and `GET /clients` list them, it subscribes to: it is sent them, and
+then each row as it changes. The front end lists the
 account's sessions, each with its product and where it is rooted: the scratch place; a
 machine, by id and by name while the account may use it, and the workspace there; a command
 line, by id and name, and the directory its terminal served; or a machine or command line
@@ -1316,23 +1782,24 @@ that was deleted. It opens a new one, and resumes
 or joins one of its own: two connections of one account viewing one session are two viewers
 of it, each shown what the session asks, and the first answer to arrive is the session's.
 
-Of the sessions it lists, and of no other, a front end also reads, without opening them: each
-one's accounting, as `stats` reports it; a product's page of its sessions among them, such as
-the security product's runs; and one session's page, such as a run's Research page. A command
-line's listing is its own sessions in its directory, so it reads nothing of a session another
-client, or the same client in another directory, rooted. A front end also reads the
-configuration its account's sessions of a product run with, as one YAML document in which each
-entry and value the system's layer defines is named with no value, which is all a user may
-read of the system's layer.
+Of the sessions it lists, and of no other, a front end also reads, without opening them: live
+changes of turn state and outstanding approvals and questions; each one's accounting, as
+`stats` reports it; a product's page of its sessions among them, such as the security
+product's runs; and one session's page, such as a run's Research page. A tethered
+command line's listing is its own sessions in its directory, so it reads nothing of a session
+another client, or the same client in another directory, rooted; an attached one's is its
+product's sessions on its machine, in every directory. A front end also reads the
+configuration its account's sessions of a product it opens run with, as one YAML document in
+which each
+entry the system's layer defines is shown as its sessions run with it, and each value it
+defines is named with no value, which is all a user may read of the system's layer.
 
 The server sends messages in frames of at most 64 KiB, within the message limits of common
 reverse proxies, whatever size a message is: a prompt carries several files and images, each of
-the size a session admits. A connection holds at most 256 MiB of messages still arriving, in at
-most 64 of them, and a client that sends more is disconnected. One message is at most 256 MiB,
-and a client that sends a larger one is disconnected. The command line refuses a prompt whose
-attachments come to more before sending it, saying so, and its connection and other sessions
-carry on; send fewer or smaller attachments. It reads frames of at most
-1 MiB, and pings the client every 15 seconds; a connection on which it hears nothing for 40
+the size a session admits. One message is at most 256 MiB: the command line refuses a prompt
+whose attachments come to more before sending it, saying so, and its connection and other
+sessions carry on; send fewer or smaller attachments. The server reads frames of at most 1 MiB,
+and pings the client every 15 seconds; a connection on which it hears nothing for 40
 seconds, or that takes nothing it is sent for as long, is taken for lost.
 
 A connection that reaches the server after its sign-in ended, its client was revoked or its
@@ -1348,6 +1815,120 @@ The server logs each connection's start and end, with the account and why it end
 opened, resumed and closed, with the account, product, place and session, and each refused
 upgrade with why.
 
+## The web client
+
+Open the [configured public URL](#running-it) in a browser to sign in, or any address that
+reaches the server if none is set. Every `GET` of a path that is not one of the server's own
+(`/api/`, `/link/`,
+`/display`, `/download/`, `/sign-in/oidc`, `/healthz`, `/assets/` and `/favicon.ico`) answers
+the client's page,
+and the files it loads are under `/assets/`, named by the build they belong to. The client is
+part of a release server's program: it needs no files beside it, and it loads nothing from
+anywhere but the server. The page tells the browser so: it is served with a content security
+policy that
+lets it load scripts, styles and fonts, and connect, only to the server's own origin, and show
+images only from there or from data the page holds.
+
+An image in a session's conversation shows the file its address names on the session's
+machine, by a path, absolute or in the workspace, or a `file:` address of no host or
+`localhost`; a `data:` image shows itself; any other address, such as an `https` one, stays a
+link to it.
+
+The page's files are kept by the browser for good, since another build's are under other
+names; the page itself is asked for again each time it loads. A page left open across an
+upgrade normally reloads the server's build on its next connection. It does so at most
+once a minute until it connects. If you have unfinished drafts or edits, the tab already
+tried to reload within the minute, or the browser cannot store the reload time, the tab
+stays disconnected. Copy any work you want to keep before choosing **Reload**.
+
+Navigating away from the web client closes the connection and releases any message you
+were editing in the queue. Switching tabs does not. When you load or refresh the page,
+return with Back or Forward, or lose the connection, the page checks straight away
+whether you are signed in. As soon as the server confirms it, the page tries to connect.
+After a failed attempt, the page waits half a second before trying again. The wait
+doubles with each failure up to 30 seconds, even in the foreground.
+
+A browser that is not signed in is shown the sign-in screen, with the ways the server offers:
+single sign-on through the [OIDC provider](#signing-in-with-oidc), a password, or both. A
+single sign-on that does not sign the browser in returns to the screen saying why. Under
+`/docs` it is shown this documentation instead, with a link to sign in.
+
+Under **Settings → Account → Notifications**, choose which desktop notifications to receive
+in this browser. While the page is connected, notifications cover all your active sessions,
+including chats and sessions outside the recent list. **Needs you** reports new approvals or
+questions. If the turn fails or finishes at the same time, you get **Needs you** if enabled,
+otherwise **Turn failed** or **Turn finished** if enabled. Reconnecting does not replay missed
+notifications. Select a notification to open its session.
+
+Chats open at full width. Other sessions open side by side where there is room: Conversation,
+Requests and Jobs on the left, Agents, Files, Changes and the product's own views on the right.
+In a single pane, all these tabs share one strip, with Agents beside Conversation. The view
+toggle remembers the width of chats and the layout of other sessions separately in this browser.
+A narrow screen shows a single pane without changing that choice.
+
+**Files** directory listings and **Changes** diffs use the repository's Git index. Split
+indexes (`core.splitIndex`) are **unsupported**. If you see “a split index, whose shared index
+is not read”, Skyhook cannot show those views for that repository. This does not mean the
+index is corrupt.
+
+**Agents** shows the whole session as a tree, including finished agents. Select a row to see
+that agent's live todos, running jobs, brief and details. Its conversation, requests and jobs
+follow the selection, keeping your place in each agent's history. Select a running agent job
+to inspect its child without leaving the current tab. Other running jobs open in Jobs. The
+totals, scope and grants of the session stay with the tree, whichever agent you select.
+**Usage and context** shows the selected agent's context occupancy as a meter and token count.
+In **Environment**, root previews which MCP servers sending in the selected mode would add
+or remove. A child shows the servers its current mode grants.
+
+Open a tool call in Conversation or a job in Jobs to inspect its arguments and output.
+Expand nested fields or compare records with matching columns in a table. The copy icon
+beside **Arguments** or **Output** copies the data the browser received as JSON, including
+preview and truncation information but not additional pages you open. A code block's icon
+copies just its contents. The icon below a reply copies the whole response as Markdown.
+
+Consecutive job events share a collapsed row in the receiving agent's conversation.
+Expand it to see child messages and completions in delivery order. **Open in Jobs** shows
+the job as it stands now, even if it has run again since that event.
+
+Fold a branch with its chevron without changing the selection. In the tree, `↑` and `↓` move
+between visible agents, `Home` and `End` to the first and last. `←` folds a branch or moves to
+the parent; `→` opens a branch or moves to its first child. `Enter` shows the conversation.
+
+Switching sessions in the same signed-in tab keeps each session's selected agent, unsent
+message and attachments, model and mode picks, and unsaved file edits. Saving an edit still
+checks the file against the version you read. Reloading the page, signing out or
+reconnecting as another account discards this local work.
+
+In **Files**, edits preserve existing LF and CRLF line endings, even within a mixed file.
+New breaks follow the first ending in the file, or use LF if it has none. The file tree and
+**Changes** show changes to line endings alone. A hunk with different endings labels them
+`[LF]` and `[CRLF]`; `[no newline]` marks an unterminated last line.
+
+If a reopened session's mode now grants more capabilities, select the mode again to accept
+them or choose another before sending or continuing. Use **Choose mode** in the message box
+or tap the session title on a phone. This also works in Chat, even though it has only one mode.
+
+The message box sends to the root even while you inspect a child. Wait for files you chose
+or pasted to finish loading before sending or saving. While the root is busy, messages queue
+for its next model request. Sending a message or switching models or delegations during a
+retry countdown interrupts the wait. **Continue** resumes a stopped turn with the available
+messages, using your draft’s model and mode, not an unfinished edit’s. Look above the message box or in the session menu.
+
+Expand a preview to read the full message. In chat or the workbench you can remove a waiting
+message or choose **Edit**. This sets aside your draft, attachments and choices. The message's
+batch and all later messages wait across all viewers. **Interrupt** stays available. Choosing
+a model or mode while editing changes only that message. **Save** replaces it in place; **Cancel edit**
+keeps the original. Either brings your draft back.
+
+Leaving the session or disconnecting before saving or cancelling releases the original and
+keeps your changes under **Not sent** once any attachment reads finish. If you already
+pressed **Save** or **Cancel edit**, switching sessions lets it finish. Only a failed save
+brings the replacement back under **Not sent**.
+**Restore** brings an unsent message back into the box without merging it with your draft.
+
+Questions and approvals belong to the whole session. **Needs you** brings them back, including
+questions you dismissed. Sending a message leaves all questions and approvals open.
+
 ## Refusals
 
 A request that is not served answers `{"error", "message"}`, where `error` is one of the
@@ -1358,31 +1939,42 @@ following; a refused configuration change also carries
 | --- | --- | --- |
 | `401` | `signed_out` | No sign-in was presented, or it has ended. |
 | `401` | `credentials` | `sign-in` with a wrong name or password. |
-| `401` | `oidc_unverified` | The provider's ID token did not verify: another issuer's or client's, expired, of another sign-in, or not signed by the provider. |
-| `403` | `cross_origin` | A cookie's request that changes something, or its display connection, from another origin. |
+| `403` | `cross_origin` | A change or display connection signed in by cookie lacks the origin required by `SKYHOOK_PUBLIC_URL`. |
 | `403` | `not_admin` | Only an admin does this. |
 | `403` | `current_password` | `current` is not the account's password. |
-| `403` | `oidc_flow` | The provider's answer is to no sign-in in progress in this browser: it was answered already, began over ten minutes ago, or began in another browser. |
-| `403` | `oidc_denied` | The provider did not sign anybody in; the message gives its error code. |
-| `403` | `oidc_unnamed` | The provider's claims give no name an account can have. |
-| `403` | `name_taken` | An OIDC sign-in's name is another account's; the message names it. |
+| `403` | `no_passwords` | The server signs in through [OIDC alone](#oidc-alone): no password signs in or is set. |
+| `403` | `no_local_accounts` | The server signs in through [OIDC alone](#oidc-alone): an account is made by its holder's first sign-in. |
 | `404` | `no_route` | The server serves nothing at the path. |
-| `404` | `no_oidc` | The server has no OIDC provider. |
 | `404` | `no_account`, `no_sign_in`, `no_machine`, `no_client`, `no_session` | The path names none, or none that the caller may act on. |
 | `404` | `no_daemon` | The server has no daemon binary for the platform. |
 | `404` | `unhosted` | The server hosts no product of that name; the message names those it does. |
 | `404` | `no_entry` | The layer has no such entry or value to delete, or no such provider to sign in. |
 | `404` | `no_skill`, `no_skill_file`, `no_instructions` | The layer has no such skill, the skill no such file, or the layer no instruction text. |
 | `405` | `no_method` | The server serves the path, but not by the request's method; `Allow` names those it does. |
-| `409` | `name_taken`, `oneself`, `last_admin` | The account exists already, or another enrolled machine of the machine's owner has the name; it is the caller's own; it is the last admin. |
+| `409` | `name_taken`, `oneself`, `last_admin` | The account exists already, or the [machine name](#machine-names) is taken; it is the caller's own; it is the last admin. |
 | `409` | `enrolled` | The machine or client to delete is enrolled; revoke it first. |
 | `409` | `oidc_account` | A password for an OIDC account, which is signed in to through OIDC alone. |
 | `409` | `keyed_provider` | The provider's dialect takes an `api_key` and signs nothing in. |
 | `409` | `login_replaced` | Another sign-in of the entry began, or the entry changed, before this one showed its code. |
-| `400`, `413`, `415`, `422` | `request` | The path or the body cannot be read as what the request takes, is larger than the route takes, names a value as an entry or a section of entries as a value, or sets in an account's layer settings only the system layer sets; a skill's path leads outside it, or names a directory or nothing a file can be put at; a WebSocket endpoint is asked for no WebSocket. |
+| `409` | `taken` | A [skill's file](#the-skills-api) is moved or renamed to a path or a name that is there. |
+| `412` | `stale` | A [configuration row](#the-configuration-api) or a [skill's file](#the-skills-api) a save names is not as the save read it. |
+| `400`, `413`, `415`, `422` | `request` | The path or the body cannot be read as what the request takes, is larger than the route takes, names a value as an entry or a section of entries as a value, renames a value, writes a machine's row no machine holds or a product's settings by machine, or sets in an account's layer settings only the system layer sets; a skill's path leads outside it, or names a directory or nothing a file can be put at; a WebSocket endpoint is asked for no WebSocket. |
 | `413` | `too_large` | The instruction text would be larger than 1 MiB. |
 | `422` | `invalid_config` | The configuration the change would make is refused, or the provider entry to sign in is not one a session could use. |
 | `422` | `invalid_skill` | The `SKILL.md` would not be read as one, or is the skill's own to delete; the message says why. |
 | `500` | `internal` | The server failed; its log says how. |
-| `502` | `oidc_provider` | The OIDC provider could not be asked, or answered with something unusable; the message says which. |
 | `502` | `login_failed` | The provider's service refused to begin a sign-in, or could not be asked; the message says why. |
+
+A browser that `/sign-in/oidc` or its callback does not sign in is sent to the root of the
+public URL with one of these as `sign_in` in the query, and no status or message:
+
+| `sign_in` | When |
+| --- | --- |
+| `no_oidc` | The server has no OIDC provider. |
+| `oidc_flow` | The provider's answer is to no sign-in in progress in this browser: it was answered already, began over ten minutes ago, or began in another browser. |
+| `oidc_denied` | The provider did not sign anybody in. |
+| `oidc_unverified` | The provider's ID token did not verify: another issuer's or client's, expired, of another sign-in, or not signed by the provider. |
+| `oidc_unnamed` | The provider's claims give no name an account can have. |
+| `name_taken` | The name the provider's claims give is another account's. |
+| `oidc_provider` | The OIDC provider could not be asked, or answered with something unusable. |
+| `internal` | The server failed; its log says how. |

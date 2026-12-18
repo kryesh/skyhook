@@ -12,4 +12,5 @@ pub(crate) use changes::*;
 pub(crate) use queues::{Behind, QueueEntry, SpentWork, SubjectLeftover, SubjectOwned};
 pub(crate) use schedule::*;
 pub(crate) use scope::{Outside, Scope};
+pub(crate) use synthesis::Asked;
 pub(crate) use tasks::*;

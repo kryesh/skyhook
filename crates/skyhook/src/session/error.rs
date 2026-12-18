@@ -11,17 +11,23 @@ use skyhook_display::session::{RecordSeq, SessionPhase};
 /// What makes a saved session one this build does not open.
 #[derive(Debug)]
 pub enum Foreign {
-    /// The number its database carries: another product's, or another build's.
+    /// Not a session database of this lineage.
+    Application(i64),
+    /// A session format this build cannot read.
     Version(i64),
-    /// The product that made it, at the same number.
+    /// The product that made it.
     Product(HostName),
+    /// The host matches, but the journal expects a different table extension.
+    Extension,
 }
 
 impl std::fmt::Display for Foreign {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Application(id) => write!(f, "application ID {id:#x}"),
             Self::Version(version) => write!(f, "version {version}"),
             Self::Product(host) => write!(f, "of {host}"),
+            Self::Extension => f.write_str("with a different table extension"),
         }
     }
 }

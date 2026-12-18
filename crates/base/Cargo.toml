@@ -1,6 +1,6 @@
 [package]
 name = "skyhook-base"
-description = "Generic primitives shared by every Skyhook crate"
+description = "Primitives shared by every Skyhook crate"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ schemars.workspace = true
 indexmap.workspace = true
 rmp-serde.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 skyhook-macros.workspace = true

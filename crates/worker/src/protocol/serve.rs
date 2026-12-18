@@ -16,9 +16,10 @@ use super::{
 };
 use crate::{
     local::Local,
-    op::{CHUNK_BYTES, Events, Input, Resolution},
+    op::{CHUNK_BYTES, Events, Input},
     target::Settings,
 };
+use skyhook_base::path::Resolution;
 
 /// Why a served connection failed.
 #[derive(Debug, thiserror::Error)]
@@ -48,7 +49,7 @@ pub async fn serve<S: Set>(
     mut input: impl AsyncRead + Unpin + Send + 'static,
     mut output: impl AsyncWrite + Unpin + Send + 'static,
     settings: Settings,
-    machine: impl FnOnce(Local) -> S::Machine + Send,
+    machine: impl FnOnce(Local) -> S::Machine + Send + 'static,
 ) -> Result<Ended, ServeError> {
     let own = S::VERSION;
     output.write_all(PREAMBLE).await?;
@@ -63,15 +64,19 @@ pub async fn serve<S: Set>(
         Err(error) => return Err(error.into()),
     }
     let mut input = FrameReader::new(input, Calls::Peer);
-    let local = match Local::open(&settings) {
-        Ok(local) => local,
+    // Opening the workspace and reading the machine's facts can both wait on files.
+    let open = move || {
+        let machine = machine(Local::open(&settings)?);
+        let facts = machine.as_ref().facts();
+        Ok((machine, facts))
+    };
+    let (machine, facts) = match skyhook_base::blocking(open).await {
+        Ok(opened) => opened,
         Err(error) => {
             write_frame(&mut output, &WorkerFrame::<S>::Refused(error)).await?;
             return Ok(Ended::Unrequested);
         }
     };
-    let machine = machine(local);
-    let facts = machine.as_ref().facts();
     write_frame(&mut output, &WorkerFrame::<S>::Ready(facts)).await?;
     let (outbox, writer) = Outbox::new();
     let mut connection = Connection::<S> {
@@ -105,7 +110,7 @@ pub const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub async fn serve_standard_streams<S: Set>(
     root: String,
-    machine: impl FnOnce(Local) -> S::Machine + Send,
+    machine: impl FnOnce(Local) -> S::Machine + Send + 'static,
 ) -> Result<Ended, ServeError> {
     let settings = Settings {
         authorization_root: root,
@@ -255,7 +260,7 @@ impl<S: Set> Connection<S> {
                 let inside = (resolved.iter()).all(|resolved| {
                     matches!(&resolved.resolution, Ok(Resolution::Resolved(path)) if !path.outside)
                 });
-                crate::op::Resolved::place(&resolved, S::paths(&mut op));
+                skyhook_base::path::Resolved::place(&resolved, S::paths(&mut op));
                 let landed = match inside {
                     true => WorkerFrame::Performing { id, resolved },
                     false => WorkerFrame::Held { id, resolved },
@@ -342,18 +347,29 @@ fn gather<E: serde::Serialize>(
 }
 
 /// The call's input as it arrives, each chunk acknowledged as it is taken so the
-/// client may send another.
+/// client may send another. It ends only where the client says so: a call dropped first,
+/// as a cancelled or cut one is, fails its read, so nothing that takes the input, a
+/// write's commit among them, mistakes what arrived for the whole of it.
 fn input_reader<S: Set>(
     id: CallId,
     input: mpsc::Receiver<Option<Vec<u8>>>,
     outbox: Outbox<WorkerFrame<S>>,
 ) -> impl AsyncRead + Send + 'static {
-    let chunks = futures_util::stream::unfold(input, move |mut input| {
+    let chunks = futures_util::stream::unfold(Some(input), move |input| {
         let outbox = outbox.clone();
         async move {
-            let data = input.recv().await.flatten()?;
-            outbox.acknowledge(WorkerFrame::InputAck { id });
-            Some((Ok::<_, std::io::Error>(bytes::Bytes::from(data)), input))
+            let mut input = input?;
+            match input.recv().await {
+                Some(Some(data)) => {
+                    outbox.acknowledge(WorkerFrame::InputAck { id });
+                    Some((
+                        Ok::<_, std::io::Error>(bytes::Bytes::from(data)),
+                        Some(input),
+                    ))
+                }
+                Some(None) => None,
+                None => Some((Err(std::io::ErrorKind::UnexpectedEof.into()), None)),
+            }
         }
     });
     tokio_util::io::StreamReader::new(Box::pin(chunks))
@@ -363,12 +379,13 @@ fn input_reader<S: Set>(
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        op::{Exec, ExecEvent, PathKind, Program, Resolution, Resolve, TargetPath},
-        protocol::tests::call_id,
-        protocol::{EventFrame, Operations, VERSION, Wire},
+        op::{Exec, ExecEvent, PathKind, Program, Resolve},
+        protocol::{EventFrame, Operations, VERSION, Wire, tests::call_id},
         target::SettingsError,
         tests::bounded,
     };
+    use skyhook_base::path::Resolution;
+    use skyhook_base::path::TargetPath;
     use std::assert_matches;
 
     pub(crate) type Served = tokio::task::JoinHandle<Result<Ended, ServeError>>;
@@ -458,6 +475,31 @@ pub(crate) mod tests {
         assert_eq!(ended(served).await, Ended::Unrequested);
     }
 
+    /// A second connection can finish its handshake while the first is still waiting
+    /// on this machine, even on a single async worker.
+    #[tokio::test]
+    async fn a_slow_machine_open_does_not_hold_up_another_handshake() {
+        let root = tempfile::tempdir().unwrap();
+        let (opening, started) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let slow = move |local| {
+            opening.send(()).unwrap();
+            held.recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap();
+            local
+        };
+        let input = std::io::Cursor::new(VERSION.to_be_bytes());
+        let first = serve::<Operations>(input, tokio::io::sink(), settings(root.path()), slow);
+        let first = tokio::spawn(first);
+        bounded(started).await.unwrap();
+        let (mut client, second) = connect(settings(root.path())).await;
+        assert_matches!(receive(&mut client).await, Some(WorkerFrame::Ready(_)));
+        release.send(()).unwrap();
+        drop(client);
+        assert_eq!(ended(first).await, Ended::Unrequested);
+        assert_eq!(ended(second).await, Ended::Unrequested);
+    }
+
     /// A call answers with its own operation's end, and the connection ends when
     /// the client ends it, or when the client departs.
     #[tokio::test]
@@ -540,7 +582,7 @@ pub(crate) mod tests {
                 cwd: TargetPath::new(text),
                 env: Default::default(),
                 timeout: None,
-                spill: crate::op::StreamSpill::never(),
+                spill: crate::op::tests::never_spilled(),
             };
             call(&mut client, call_id(1), exec).await;
             let mut output = String::new();
@@ -645,7 +687,8 @@ pub(crate) mod tests {
     /// than it resolves fails the connection, performing nothing.
     #[tokio::test]
     async fn contained_calls_perform_inside_the_root_or_once_resumed() {
-        use crate::op::{Content, Resolved, Write, Written};
+        use crate::op::{Content, Write, Written};
+        use skyhook_base::path::Resolved;
         let base = tempfile::tempdir().unwrap();
         let base = crate::fs::canonical(base.path()).unwrap();
         let (root, outside) = (base.join("root"), base.join("outside"));
@@ -660,6 +703,7 @@ pub(crate) mod tests {
                 path: named.into(),
                 content: Content::Inline(b"written".to_vec()),
                 mode: None,
+                expected: None,
             };
             let paths = Resolve {
                 workspace: TargetPath::new(root.to_str().unwrap()),
@@ -746,6 +790,33 @@ pub(crate) mod tests {
         assert_eq!(frames, [vec!["a", "b"], vec![&large[..]], vec!["c"]]);
     }
 
+    /// A call's input ends where its client ends it; one whose call is dropped first, as
+    /// a cancelled or cut call's is, fails its read after what arrived, so what arrived is
+    /// never taken for the whole of it.
+    #[tokio::test]
+    async fn an_input_ends_only_where_its_client_ends_it() {
+        use tokio::io::AsyncReadExt as _;
+        let (outbox, _writer) = Outbox::<WorkerFrame<Operations>>::new();
+        for ended in [true, false] {
+            let (sent, received) = mpsc::channel(QUEUE);
+            sent.try_send(Some(b"partial".to_vec())).unwrap();
+            if ended {
+                sent.try_send(None).unwrap();
+            }
+            drop(sent);
+            let mut input = input_reader(call_id(1), received, outbox.clone());
+            let mut read = Vec::new();
+            let result = bounded(input.read_to_end(&mut read)).await;
+            assert_eq!(read, b"partial");
+            match ended {
+                true => assert_eq!(result.unwrap(), 7),
+                false => {
+                    assert_matches!(result, Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof)
+                }
+            }
+        }
+    }
+
     /// Cancelling a running call stops only that call: the next call on the
     /// connection is answered, and the connection ends when the client ends it.
     #[tokio::test]
@@ -760,7 +831,7 @@ pub(crate) mod tests {
             cwd: TargetPath::new(text),
             env: Default::default(),
             timeout: None,
-            spill: crate::op::StreamSpill::never(),
+            spill: crate::op::tests::never_spilled(),
         };
         let running = call_id(1);
         call(&mut client, running, exec).await;

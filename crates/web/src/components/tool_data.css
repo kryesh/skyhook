@@ -1,0 +1,41 @@
+/* Tool arguments and results */
+.tool-data {
+  min-width: 0; border: 1px solid var(--sk-hairline); border-radius: var(--sk-radius-control);
+  background: var(--sk-base); color: var(--sk-ink); font-family: var(--sk-font-mono);
+  font-size: var(--sk-text-code); line-height: var(--sk-leading-body); overflow-wrap: anywhere;
+  container: tool-data / inline-size;
+}
+.tool-data-bar {
+  display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 2px 9px;
+  border-bottom: 1px solid var(--sk-hairline); background: var(--sk-panel); font-family: var(--sk-font-body);
+}
+.tool-data-bar h4 {
+  margin: 0; font-size: var(--sk-text-small); font-weight: 600; color: var(--sk-ink-strong);
+}
+.tool-data-fields { min-width: 0; padding: 7px 9px; display: flex; flex-direction: column; gap: 6px; }
+.tool-data-fields:empty { display: none; }
+.tool-data-label, .tool-data-key { font-weight: 500; color: var(--sk-ink-2); white-space: pre-wrap; }
+.tool-data-label { font-family: var(--sk-font-body); font-size: var(--sk-text-small); }
+.tool-data-list { display: grid; grid-template-columns: fit-content(32%) minmax(0, 1fr); gap: 4px 12px; }
+.tool-data-pair { display: contents; }
+.tool-data-block, .tool-data-group { min-width: 0; grid-column: 1 / -1; }
+.tool-data-block > .tool-data-label { margin-bottom: 4px; }
+.tool-data-indent { margin: 4px 0 1px 5px; padding-left: 10px; border-left: 1px solid var(--sk-edge); }
+.tool-data-group summary { cursor: pointer; color: var(--sk-ink-muted); }
+.tool-data-group summary:hover .tool-data-key { color: var(--sk-accent); }
+.tool-data-count { margin-left: 7px; font-size: var(--sk-text-caption); }
+.tool-data-muted { color: var(--sk-ink-muted); }
+.tool-data-string, .tool-data-error, .tool-data-muted { white-space: pre-wrap; }
+.tool-data-number { color: var(--sk-info); font-variant-numeric: tabular-nums; }
+.tool-data-boolean { color: var(--sk-accent); font-weight: 600; }
+.tool-data-error { color: var(--sk-bad); }
+.tool-data-grid { min-width: 0; overflow-x: auto; }
+.tool-data-grid table { border-collapse: collapse; width: 100%; font-size: inherit; }
+.tool-data-grid :is(th, td) { text-align: left; vertical-align: top; padding: 4px 8px; min-width: 6ch; }
+.tool-data-grid th { background: var(--sk-panel); font-weight: 500; color: var(--sk-ink-2); }
+.tool-data-grid td { border-bottom: 1px solid var(--sk-hairline); }
+@container tool-data (max-width: 320px) {
+  .tool-data-fields { padding: 6px; }
+  .tool-data-list { column-gap: 7px; }
+  .tool-data-indent { margin-left: 3px; padding-left: 6px; }
+}

@@ -7,14 +7,15 @@ use std::{
 };
 
 use super::{
-    AgentCommand, HarnessError, TurnFailure,
-    queue::{Input, Row},
+    AgentCommand, Answer, HarnessError, Selection, TurnFailure,
+    queue::{Input, Row, State},
 };
 use crate::session::{CoreState, Dirty, agent_state::Last};
 use skyhook_display::agent::{RowId, Seen};
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::identity::AgentId;
-use skyhook_display::provider::model::ModelRef;
 use skyhook_display::session::{AgentActivity, ModelPurpose, ObservedActivity, RequestPhase};
+use tokio::sync::oneshot;
 
 /// The agents whose loops run, and whether they take deliveries. Every change
 /// to a running agent's facts marks it for the waits that read it.
@@ -30,11 +31,11 @@ pub(crate) struct Agents {
     ended: HashMap<AgentId, u64>,
     /// The name the next queued row takes.
     rows: u64,
+    /// The root's continuation is ordered after the rows already queued.
+    continuation: Option<(RowId, Selection)>,
     /// The revision of the first publication that showed the root's queue held,
     /// while it is: a viewer whose snapshot holds it has seen the stop.
     shown: Option<u64>,
-    /// Whether a stop held the root's queue as the waits last read it.
-    holding: bool,
     dirty: Dirty,
 }
 
@@ -79,35 +80,169 @@ pub(crate) struct AgentFacts {
     pub(super) invocation: Invocation,
     /// The token of the work it last took, which an interrupt cancels.
     pub(super) turn_token: tokio_util::sync::CancellationToken,
+    /// Newest image-bearing commit, or the frontier of a projection opened or
+    /// compacted with images. A checkpoint replaces only what precedes its frontier.
+    pub(crate) last_image: Option<skyhook_display::session::RecordSeq>,
     /// Input for its request boundaries, in the order it was queued.
     pub(super) queue: Vec<Row>,
-    /// Whether the root's own turn an interrupt or a failure stopped holds its
-    /// queue for `continue` or a new prompt. Never while its turn is busy: the turn
-    /// going on takes it.
+    /// Whether the root holds its queue for `continue` or a new prompt. An
+    /// interrupt that held a child link at any depth stops the root queue too.
     pub(super) stopped: bool,
-    /// The model chosen for the root while it was in a turn, for its work naming none.
-    /// In memory only: the work it runs journals the switch.
-    pub(super) chosen: super::selection::Chosen,
+    /// The model chosen during a turn for work naming none, ordered after the
+    /// rows already queued. The work it runs journals the switch.
+    pub(super) chosen: Option<(RowId, ModelChoice)>,
 }
 
 /// Where a turn that goes on rests again if what it took runs no turn.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct Resting {
     pub(super) turn: Turn,
     stopped: bool,
 }
 
 impl AgentFacts {
+    /// A boundary takes whole submissions up to the first edit or direct
+    /// prompt. A redirect can take one direct prompt with that prefix, plus
+    /// any later rows that will join it at the same boundary.
+    fn prefix(&self, mut direct: bool) -> &[Row] {
+        let blocked = self.queue.iter().position(|row| match row.state {
+            State::Editing(_) => true,
+            State::Prompt => !std::mem::take(&mut direct),
+            State::Claimed | State::Waiting => false,
+        });
+        let Some(index) = blocked else {
+            return &self.queue;
+        };
+        let mut end = index;
+        while end > 0 && self.queue[end - 1].batch == self.queue[index].batch {
+            end -= 1;
+        }
+        &self.queue[..end]
+    }
+
+    pub(super) fn available(&self) -> &[Row] {
+        self.prefix(false)
+    }
+
+    pub(super) fn redirect_batch(&self) -> &[Row] {
+        self.prefix(true)
+    }
+
+    fn waiting(&self) -> bool {
+        self.available()
+            .iter()
+            .any(|row| matches!(row.state, State::Waiting))
+    }
+
+    /// A boundary may have observed the original arrival before this edit
+    /// or stop ended. Wake it again for the rows it can now take.
+    pub(super) fn input_released(&mut self) {
+        if !self.stopped && self.waiting() {
+            self.window.input();
+        }
+    }
+
+    pub(super) fn release_queue(&mut self) {
+        if std::mem::take(&mut self.stopped) {
+            self.input_released();
+        }
+    }
+
+    /// A prompt after the available rows takes them with it. Until then,
+    /// only a queued redirect in the available prefix can release the stop.
+    pub(super) fn redirect(&self) -> Option<&Row> {
+        if !self.stopped {
+            return None;
+        }
+        let rows = self.available();
+        match self.queue.get(rows.len()) {
+            Some(prompt) if matches!(prompt.state, State::Prompt) => {
+                prompt.redirect.then_some(prompt)
+            }
+            _ => rows.iter().find(|row| row.redirect),
+        }
+    }
+
+    pub(super) fn command_ready(&self) -> bool {
+        match self.inbox.front() {
+            Some(AgentCommand::Prompt { id, .. }) => self
+                .queue
+                .get(self.available().len())
+                .is_some_and(|row| row.id == *id && (!self.stopped || !row.redirect)),
+            command => command.is_some(),
+        }
+    }
+
+    /// A direct message becomes ordinary claimed input only when its own
+    /// command begins a turn. An interrupt before that hands it back instead.
+    pub(super) fn take_command(&mut self) -> AgentCommand {
+        let command = self.inbox.pop_front().expect("decided on a command");
+        if matches!(command, AgentCommand::Prompt { .. }) {
+            let index = self.reserve().len();
+            self.queue[index].state = State::Claimed;
+        }
+        command
+    }
+
+    /// Only the submission checked for admission was refused. A later redirect
+    /// still waits for its own edit or the prompt ahead of it.
+    pub(super) fn clear_redirect(&mut self) {
+        let count = self.redirect_batch().len();
+        for row in &mut self.queue[..count] {
+            row.redirect = false;
+        }
+    }
+
+    /// Return the refusal to the direct caller and keep the other rows held.
+    pub(super) fn refuse_prompt(&mut self, id: RowId, error: HarnessError) {
+        self.queue.retain(|row| row.id != id);
+        let prompt = self.inbox.iter().position(|command| {
+            matches!(command, AgentCommand::Prompt { id: prompt, .. } if *prompt == id)
+        }).expect("the prompt waits for its command");
+        if let Some(AgentCommand::Prompt {
+            done: Some(done), ..
+        }) = self.inbox.remove(prompt)
+        {
+            done.settle(Err(error));
+        }
+    }
+
+    /// Reserve the submission as part of the change that commits the root to
+    /// run on it. No edit or withdrawal may then leave that turn empty.
+    pub(super) fn reserve(&mut self) -> &[Row] {
+        let count = self.available().len();
+        let rows = &mut self.queue[..count];
+        for row in rows.iter_mut() {
+            row.state = State::Claimed;
+        }
+        rows
+    }
+
+    pub(super) fn chosen(&self) -> Option<&ModelChoice> {
+        self.chosen.as_ref().map(|(_, choice)| choice)
+    }
+
+    /// A submission naming its own model supersedes a choice made before it.
+    /// An edit counts from when its row was queued, not when it was saved.
+    pub(super) fn submitted(&mut self, selection: &Selection, row: Option<RowId>) {
+        if selection.model.is_some()
+            && let Some((through, _)) = &self.chosen
+            && row.is_none_or(|id| id > *through)
+        {
+            self.chosen = None;
+        }
+    }
+
     /// Move to `turn`, returning where it rested: entering or leaving a busy turn
     /// starts its time, and a turn that goes on takes the stop that held its queue.
     pub(super) fn set_turn(&mut self, turn: Turn) -> Resting {
         if turn.between_turns() != self.turn.between_turns() {
             self.since = chrono::Utc::now().timestamp_millis();
         }
-        let stopped = match turn {
-            Turn::Busy => std::mem::take(&mut self.stopped),
-            _ => self.stopped,
-        };
+        let stopped = self.stopped;
+        if turn == Turn::Busy {
+            self.release_queue();
+        }
         let turn = std::mem::replace(&mut self.turn, turn);
         Resting { turn, stopped }
     }
@@ -122,15 +257,20 @@ impl AgentFacts {
     pub(super) fn rest_at(&mut self, resting: Resting) {
         self.set_turn(resting.turn);
         self.stopped = resting.stopped;
-        self.queue.iter_mut().for_each(|row| row.claimed = false);
+        self.queue.iter_mut().for_each(Row::unclaim);
     }
 
     /// Stop the work it took, as an interrupt does: `Stopping` until its loop
     /// unwinds that work, or interrupted at once while that work is a
     /// `continue` claim its loop has yet to take, as only a claim queues one.
     pub(super) fn stop(&mut self) {
-        let claimed =
-            (self.inbox.iter()).any(|command| matches!(command, AgentCommand::Continue { .. }));
+        // A `continue`, or the root's first turn, made it busy before its loop took it up.
+        let claimed = (self.inbox.iter()).any(|command| {
+            matches!(
+                command,
+                AgentCommand::Continue { .. } | AgentCommand::Begin(None)
+            )
+        });
         self.set_turn(if claimed { INTERRUPTED } else { Turn::Stopping });
         self.turn_token.cancel();
     }
@@ -148,8 +288,8 @@ pub(super) enum Turn {
     /// makes calls.
     Busy,
     /// An interrupted turn still waiting on the foreground child invocations it
-    /// holds. `continue` makes it busy again, as does cancelling a job it holds;
-    /// a wait that ends otherwise parks it interrupted.
+    /// holds. Only `continue` or new input can make it busy again; if the wait
+    /// ends first, the turn parks interrupted.
     Held,
     /// A turn an interrupt stopped whose loop has yet to unwind the work it
     /// took. It reads interrupted, but nothing claims it, or what it would
@@ -250,27 +390,24 @@ fn interrupted() -> AgentActivity {
     AgentActivity::Stopped(TurnFailure::Interrupted)
 }
 
-/// Whether `agent`'s parked turn leaves `continue` something to try again: the
-/// journal reads it short of an answer, a delivery waits, or a batch it held is
-/// still held. One its owner cancelled always does.
+/// Whether the root takes a continuation, in place on a held batch or
+/// between turns. A parked turn with no batch needs an answer or a delivery.
 pub(super) fn continues(state: &CoreState, agent: &AgentId) -> bool {
     let Some(facts) = state.agents.get(agent) else {
         return false;
     };
+    if facts.stopped && !facts.available().is_empty() {
+        return true;
+    }
     match facts.turn {
         Turn::Parked(TurnFailure::Cancelled) => true,
-        Turn::Parked(_) => {
-            state.agents.holds(agent)
-                || (state.stopped_turn(agent))
-                    .or_else(|| held_deliveries(state, agent))
-                    .is_some()
-        }
+        Turn::Parked(_) => state.stopped_turn(agent).is_some() || state.jobs.has_pending(agent),
         _ => false,
     }
 }
 
 /// Rest `agent`'s parked turn once nothing is left for `continue` to try again.
-/// Whether it stays parked.
+/// Return whether there is anything to continue now, apart from a batch under edit.
 pub(super) fn settle_held(state: &mut CoreState, agent: &AgentId) -> bool {
     let continues = continues(state, agent);
     let Some(facts) = state.agents.get_mut(agent) else {
@@ -282,18 +419,56 @@ pub(super) fn settle_held(state: &mut CoreState, agent: &AgentId) -> bool {
     continues
 }
 
+/// A resting root takes a command and is busy from this step. A root waiting
+/// on a held link resumes in place, taking its selection with the next claim.
+/// Returns whether a command was sent and whether the selection applies.
+pub(super) fn claim_root(
+    state: &mut CoreState,
+    root: &AgentId,
+    options: Selection,
+    taken: oneshot::Sender<Result<Answer, HarnessError>>,
+) -> (bool, bool) {
+    let ready = settle_held(state, root);
+    let applied = ready || state.agents.holds(root);
+    let agents = &mut state.agents;
+    let Some(facts) = agents.running.get_mut(root) else {
+        return (false, false);
+    };
+    if applied {
+        facts.submitted(&options, None);
+        agents.continuation = Some((RowId(agents.rows), options));
+    }
+    if !ready {
+        // A held link can stop even an idle root's queue. Release it without
+        // starting a turn; any rows under edit take the selection when ready.
+        facts.release_queue();
+        return (false, applied);
+    }
+    if !matches!(facts.turn, Turn::Idle | Turn::Parked(_)) {
+        return (false, true);
+    }
+    facts.reserve();
+    let command = AgentCommand::Continue {
+        resting: Box::new(facts.set_turn(Turn::Busy)),
+        taken,
+    };
+    (agents.send(root, command), true)
+}
+
 /// Why `agent`, with no turn to continue, rests parked on the deliveries
 /// pending for it: the failure last reported since its turn, or an interruption.
 pub(crate) fn held_deliveries(state: &CoreState, agent: &AgentId) -> Option<TurnFailure> {
+    if !state.jobs.has_pending(agent) {
+        return None;
+    }
     let last = state
         .agent_states
         .get(agent)
         .and_then(|held| held.last.as_ref());
-    let held = match last.map(|last| &last.value) {
+    Some(match last.map(|last| &last.value) {
         Some(Last::Refused(failure)) => TurnFailure::Failed(failure.clone()),
         _ => TurnFailure::Interrupted,
-    };
-    state.jobs.has_pending(agent).then_some(held)
+    })
 }
 
 /// A running agent's activity: an answered child still waits on what it runs.
@@ -318,7 +493,7 @@ fn running(state: &CoreState, agent: &AgentId, facts: &AgentFacts) -> AgentActiv
             },
             None => {
                 let work = state.jobs.live_work(agent);
-                if work.children && work.blocking.is_empty() {
+                if !work.children.is_empty() && work.blocking.is_empty() {
                     AgentActivity::WaitingChildren
                 } else if state.jobs.has_live(agent) {
                     AgentActivity::Tools
@@ -337,7 +512,7 @@ pub(super) enum ChildLoop {
     /// Let go while it had nothing to do: the job it answers through, which can
     /// still run it, runs it again, and how many of its loops have ended, which
     /// what a launch prepared for it reads.
-    Parked(skyhook_worker::job::JobId, u64),
+    Parked(skyhook_base::job::JobId, u64),
     /// The job it answers through can no longer run it.
     Stopped,
 }
@@ -379,6 +554,9 @@ pub(super) enum Invocation {
     Open,
     Resolved,
 }
+
+/// Inputs claimed together and where a continuation's selection falls among them.
+type Claimed = (Vec<Input>, Option<(usize, Selection)>);
 
 impl Agents {
     /// `agent`'s running facts, to change: the agent is marked for the waits
@@ -463,23 +641,7 @@ impl Agents {
         withdrawn
     }
 
-    /// What every change since the last take touched, the root's too where that
-    /// moved whether a stop holds its queue: what it is ready to take and what its
-    /// activity shows read every agent's turn. Rows a stop let go arrive as input,
-    /// as rows queued open do.
     pub(crate) fn take_dirty(&mut self) -> Dirty {
-        let first = self.dirty.agents().next().map(AgentId::session);
-        if let Some(root) = first.map(AgentId::root) {
-            let holding = self.holding(&root);
-            if std::mem::replace(&mut self.holding, holding) != holding {
-                let queued = self.queued(&root);
-                if let Some(facts) = self.get_mut(&root)
-                    && queued
-                {
-                    facts.window.input();
-                }
-            }
-        }
         std::mem::take(&mut self.dirty)
     }
 
@@ -500,26 +662,55 @@ impl Agents {
         (self.running.get(agent)).is_some_and(|facts| facts.turn.between_turns())
     }
 
+    pub(super) fn choose(&mut self, root: &AgentId, choice: ModelChoice) -> Option<()> {
+        let through = RowId(self.rows);
+        self.get_mut(root)?.chosen = Some((through, choice));
+        Some(())
+    }
+
     /// Queue `command` for `agent`, a model it names superseding the one chosen for
     /// it; false once its loop is gone, when the command's waiters see it stopped.
     pub(super) fn send(&mut self, agent: &AgentId, command: AgentCommand) -> bool {
+        self.submit(agent, command, false)
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        agent: &AgentId,
+        command: AgentCommand,
+        redirect: bool,
+    ) -> bool {
+        // Direct root input has the same ordering as a viewer enqueue, but only
+        // the command with its answer channel can take it from the queue.
+        if agent.parent().is_none()
+            && let AgentCommand::Input { input, done } = command
+        {
+            let Some(&id) = self.queue_batch(agent, vec![input], redirect).first() else {
+                return false;
+            };
+            let facts = self.get_mut(agent).expect("queued the prompt");
+            facts.queue.last_mut().unwrap().state = State::Prompt;
+            if facts.stopped && !redirect {
+                facts.reserve();
+            }
+            facts.inbox.push_back(AgentCommand::Prompt { id, done });
+            return true;
+        }
         let Some(facts) = self.get_mut(agent) else {
             return false;
         };
         if let Some(selection) = command.selection() {
-            facts.chosen.submitted(selection);
+            facts.submitted(selection, None);
         }
         facts.window.input();
-        facts.inbox.push_back(command);
-        true
-    }
-
-    /// The model `agent`'s next work, naming `named`, runs on: `None` for its own.
-    pub(super) fn runs_on(&self, agent: &AgentId, named: Option<ModelRef>) -> Option<ModelRef> {
-        match self.running.get(agent) {
-            Some(facts) => facts.chosen.over(named),
-            None => named,
+        // Do not strand a claimed continuation behind a prompt that cannot
+        // run until an edit ends.
+        if matches!(command, AgentCommand::Continue { .. }) && !facts.command_ready() {
+            facts.inbox.push_front(command);
+        } else {
+            facts.inbox.push_back(command);
         }
+        true
     }
 
     /// Queue `inputs` for `agent`'s next request boundary, as the rows returned, a
@@ -527,6 +718,15 @@ impl Agents {
     /// queued, they wait with it. Once its loop is gone
     /// those waiting on them see it stopped.
     pub(super) fn queue(&mut self, agent: &AgentId, inputs: Vec<Input>) -> Vec<RowId> {
+        self.queue_batch(agent, inputs, false)
+    }
+
+    pub(super) fn queue_batch(
+        &mut self,
+        agent: &AgentId,
+        inputs: Vec<Input>,
+        redirect: bool,
+    ) -> Vec<RowId> {
         let holding = self.holding(agent);
         let rows = &mut self.rows;
         let Some(facts) = self.running.get_mut(agent) else {
@@ -536,97 +736,108 @@ impl Agents {
         if !holding {
             facts.window.input();
         }
+        let batch = RowId(*rows + 1);
         let row = |input: Input| {
-            facts.chosen.submitted(&input.options);
             *rows += 1;
-            let (id, claimed) = (RowId(*rows), false);
-            facts.queue.push(Row { id, input, claimed });
+            let id = RowId(*rows);
+            facts.submitted(&input.options, Some(id));
+            facts.queue.push(Row {
+                id,
+                batch,
+                redirect,
+                input,
+                state: State::Waiting,
+            });
             id
         };
         inputs.into_iter().map(row).collect()
     }
 
-    /// Put `input`, which `agent` took and could not begin, back at the head of its
-    /// queue, for the stop of the turn that took it to hold.
-    pub(super) fn retake(&mut self, agent: &AgentId, input: Input) {
-        let Some(facts) = self.running.get_mut(agent) else {
-            return;
-        };
-        self.dirty.agent(agent);
-        self.rows += 1;
-        let (id, claimed) = (RowId(self.rows), false);
-        facts.queue.insert(0, Row { id, input, claimed });
-    }
-
-    /// Begin `agent`'s invocation, opened in this change with its prompt
-    /// committed, answering `done`.
-    pub(super) fn begin(&mut self, agent: &AgentId, done: super::ChildCompletion) {
+    /// Begin `agent`'s invocation, opened with its prompt committed, answering a
+    /// child's `done`.
+    pub(super) fn begin(&mut self, agent: &AgentId, done: Option<super::ChildCompletion>) {
         let facts = self.get_mut(agent).expect("the change runs its loop");
         facts.inbox.push_back(AgentCommand::Begin(done));
     }
 
-    /// Claim every input queued for `agent`, unless a stop holds them: what they
+    /// Claim every available submission for `agent`, unless a stop holds them: what they
     /// say, for its boundary to take. The boundary has seen the commands its
-    /// inbox holds.
-    pub(super) fn claim(&mut self, agent: &AgentId) -> Vec<Input> {
+    /// inbox holds. None if the turn cannot make another request.
+    pub(super) fn claim(&mut self, agent: &AgentId, continuing: bool) -> Option<Claimed> {
         let holding = self.holding(agent);
-        let Some(facts) = self.get_mut(agent) else {
-            return Vec::new();
-        };
+        let facts = self.get_mut(agent)?;
+        // The wait ended with its results committed. A redirect can join
+        // before this decision, but not while the turn unwinds afterwards.
+        if facts.turn == Turn::Held {
+            facts.stop();
+        }
+        if facts.turn != Turn::Busy {
+            return None;
+        }
         facts.window.observed_inputs = facts.window.inputs;
         if holding {
-            return Vec::new();
+            return Some(Default::default());
         }
-        let claim = |row: &mut Row| {
-            row.claimed = true;
-            row.input.clone()
-        };
-        facts.queue.iter_mut().map(claim).collect()
+        let rows = facts.reserve();
+        let count = rows.len();
+        let inputs = rows.iter().map(|row| row.input.clone()).collect();
+        // An unrelated boundary that finds only edited input must leave its
+        // continuation for the boundary that actually takes it.
+        if agent.depth() == 0
+            && (continuing || count > 0)
+            && let Some((through, selection)) = self.continuation.take()
+        {
+            let rows = &self.running[agent].queue[..count];
+            let at = rows.partition_point(|row| row.id <= through);
+            return Some((inputs, Some((at, selection))));
+        }
+        Some((inputs, None))
     }
 
-    /// Stop `agent` taking what is queued for it, as a stop of its turn does: the
-    /// root holds it, what a boundary claimed queued again, until its turn goes on,
-    /// seen from `at` where a record shows the stop first. A child's queue is its
-    /// owner's input to the turn that stopped, which the owner's call reports: it
-    /// goes with that turn.
+    /// Give back what a stopped boundary claimed. The root holds its queue
+    /// from `at` where a record shows the stop first. A child's own turn
+    /// determines when it can take its owner's input again.
     pub(super) fn hold(&mut self, agent: &AgentId, at: Option<u64>) {
         let Some(facts) = self.get_mut(agent) else {
             return;
         };
-        if agent.parent().is_some() {
-            return facts.queue.clear();
+        for row in &mut facts.queue {
+            row.unclaim();
+            row.redirect = false;
         }
-        facts.queue.iter_mut().for_each(|row| row.claimed = false);
-        facts.stopped = true;
-        if let Some(at) = at {
-            self.shown.get_or_insert(at);
+        if agent.parent().is_none() {
+            facts.stopped = true;
+            self.continuation = None;
+            if let Some(at) = at {
+                self.shown.get_or_insert(at);
+            }
         }
     }
 
-    /// Whether a stop holds what is queued for `agent`: only the root's queue is
-    /// held, while its own turn is stopped or an interrupt holds a link at any
-    /// depth, until a `continue` or a new prompt takes that up.
+    /// A child's corrections wait for its invocation to resume. Between
+    /// turns, they wait out a session pause as its deliveries do.
     pub(super) fn holding(&self, agent: &AgentId) -> bool {
-        let held = |facts: &AgentFacts| facts.turn == Turn::Held;
-        agent.parent().is_none()
-            && ((self.running.get(agent)).is_some_and(|facts| facts.stopped)
-                || self.running.values().any(held))
+        let Some(facts) = self.running.get(agent) else {
+            return false;
+        };
+        if agent.parent().is_none() {
+            return facts.stopped;
+        }
+        match facts.turn {
+            Turn::Busy => false,
+            Turn::Idle => self.flow == Flow::Paused && !facts.queue.is_empty(),
+            _ => true,
+        }
     }
 
-    /// Whether what a caller that had `seen` what it did queues for `agent` waits
-    /// with what a stop holds: it had not seen that stop.
-    pub(super) fn behind(&self, agent: &AgentId, seen: Seen) -> bool {
-        let unseen = match seen {
-            Seen::At(seen) => self.shown.is_none_or(|at| seen < at),
-            Seen::Held => true,
-        };
-        unseen && self.holding(agent)
+    /// Whether the submitting viewer saw the stop that holds the root's queue.
+    pub(super) fn saw_stop(&self, seen: Seen) -> bool {
+        matches!(seen, Seen::At(seen) if self.shown.is_some_and(|at| seen >= at))
     }
 
     /// Whether input no boundary claimed waits for `agent`'s next, rather than held.
     pub(super) fn queued(&self, agent: &AgentId) -> bool {
-        let unclaimed = |facts: &AgentFacts| facts.queue.iter().any(|row| !row.claimed);
-        !self.holding(agent) && self.running.get(agent).is_some_and(unclaimed)
+        !self.holding(agent) && self.running.get(agent).is_some_and(AgentFacts::waiting)
     }
 
     /// Input a request boundary can take, or a between-turn command no request
@@ -642,15 +853,7 @@ impl Agents {
     /// Whether a stop holds input for `agent`, for `continue`.
     pub(super) fn holds(&self, agent: &AgentId) -> bool {
         let queued = |facts: &AgentFacts| !facts.queue.is_empty();
-        self.holding(agent) && self.running.get(agent).is_some_and(queued)
-    }
-
-    /// What a stop holds for `agent`, once one does, but for what a boundary claimed.
-    #[cfg(test)]
-    pub(super) fn held(&self, agent: &AgentId) -> Option<Vec<String>> {
-        let facts = self.running.get(agent).filter(|_| self.holding(agent))?;
-        let held = facts.queue.iter().filter(|row| !row.claimed);
-        Some(held.map(|row| row.input.text()).collect())
+        self.running.get(agent).is_some_and(queued) && self.holding(agent)
     }
 
     /// `agent`'s activity was published as `revision`, showing its queue `held`
@@ -663,14 +866,17 @@ impl Agents {
 
     pub(super) fn committed(&mut self, agent: &AgentId) {
         if let Some(facts) = self.get_mut(agent) {
-            facts.queue.retain(|row| !row.claimed);
+            facts
+                .queue
+                .retain(|row| !matches!(row.state, State::Claimed));
         }
     }
 
     /// Take back `agent`'s queued row `id`, unless a boundary claimed it.
     pub(super) fn withdraw(&mut self, agent: &AgentId, id: RowId) -> Option<Input> {
         let facts = self.get_mut(agent)?;
-        let at = (facts.queue.iter()).position(|row| row.id == id && !row.claimed)?;
+        let at = (facts.queue.iter())
+            .position(|row| row.id == id && matches!(row.state, State::Waiting))?;
         Some(facts.queue.remove(at).input)
     }
 
@@ -721,10 +927,24 @@ impl Agents {
         let Some(facts) = self.get_mut(agent) else {
             return false;
         };
-        let begins = jobs.unbegun(agent).is_some()
-            && matches!(facts.inbox.front(), Some(AgentCommand::Begin(_)));
+        let launch = matches!(facts.inbox.front(), Some(AgentCommand::Begin(Some(_))));
+        let begins = launch && jobs.unbegun(agent).is_some();
+        if launch && !begins {
+            // A redirect settled the invocation before its first take. With
+            // no Begin left, its corrections must not start a turn alone.
+            facts.set_turn(INTERRUPTED);
+            facts.invocation = Invocation::Resolved;
+        }
         let handed: Vec<_> = facts.inbox.drain(usize::from(begins)..).collect();
         let untaken = !handed.is_empty();
+        if untaken && agent.parent().is_none() {
+            facts
+                .queue
+                .retain(|row| !matches!(row.state, State::Prompt));
+            if facts.stopped {
+                facts.queue.iter_mut().for_each(Row::unclaim);
+            }
+        }
         (handed.into_iter()).for_each(|command| command.refuse(|| HarnessError::Interrupted));
         untaken
     }
@@ -734,6 +954,17 @@ impl Agents {
     pub(super) fn rest(&mut self, agent: &AgentId, resting: Resting) -> bool {
         let busy = self.get_mut(agent).filter(|facts| facts.turn == Turn::Busy);
         busy.map(|facts| facts.rest_at(resting)).is_some()
+    }
+
+    /// An interrupted claim is held intact for resume. Otherwise the caller
+    /// gets its refused prompt back and only the earlier rows stay queued.
+    pub(super) fn refused(&mut self, agent: &AgentId, row: RowId, resting: Resting) {
+        if let Some(facts) = self.get_mut(agent)
+            && facts.turn == Turn::Busy
+        {
+            facts.queue.retain(|held| held.id != row);
+        }
+        self.unwind(agent, resting);
     }
 
     /// End `agent`'s work that ran no turn: busy, it rests as it was; stopped,
@@ -746,15 +977,6 @@ impl Agents {
             Turn::Busy => facts.rest_at(resting),
             Turn::Stopping => drop(facts.set_turn(INTERRUPTED)),
             _ => {}
-        }
-    }
-
-    /// A job `agent` held was cancelled on request: its held turn runs on.
-    pub(crate) fn run_on(&mut self, agent: &AgentId) {
-        if let Some(facts) = self.get_mut(agent)
-            && facts.turn == Turn::Held
-        {
-            facts.set_turn(Turn::Busy);
         }
     }
 
@@ -798,5 +1020,22 @@ impl Agents {
     pub(super) fn within(&self, root: &AgentId) -> Vec<AgentId> {
         let agents = self.running.keys().filter(|agent| agent.is_within(root));
         agents.cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Agents {
+        /// What a stop holds for `agent`, once one does, but for what a boundary claimed.
+        pub(in crate::agent) fn held(&self, agent: &AgentId) -> Option<Vec<String>> {
+            let facts = self.running.get(agent).filter(|_| self.holding(agent))?;
+            let held = facts
+                .queue
+                .iter()
+                .filter(|row| !matches!(row.state, State::Claimed));
+            Some(held.map(|row| row.input.text()).collect())
+        }
     }
 }

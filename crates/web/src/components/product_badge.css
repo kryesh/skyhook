@@ -1,0 +1,8 @@
+/* ProductBadge */
+.product-badge {
+  flex: none; display: inline-block; padding: 0 3px; border-radius: var(--sk-radius-tag);
+  font-family: var(--sk-font-mono); font-size: var(--sk-text-badge); font-weight: 500; line-height: 16px;
+  letter-spacing: 0.04em; white-space: nowrap;
+}
+.product-badge-pink { background: var(--sk-badge-pink-bg); color: var(--sk-badge-pink); }
+.product-badge-neutral { background: var(--sk-badge-neutral-bg); color: var(--sk-badge-neutral); }

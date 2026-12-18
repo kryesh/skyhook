@@ -74,10 +74,10 @@ So do an environment, prepared or refreshed without beginning exploitation{% if 
 
 The test queue offers each root group's most severe untested scenario first; one no more
 severe than a demonstrated scenario of its group is noted instead of tested. A scenario its
-review left unproven only on deployment premises left open is tested as a validated one is;
-once demonstrated it is reported as conditional on them. It also offers an
-unproven candidate whose code premise reading left undecided, the most severe one per premise,
-to observe it for its settle. The scheduler runs the tests. An `unavailable` test is offered
+review left unproven only on deployment premises left open is conditional on them, tested as a
+validated one is, and reported as conditional whether or not its test confirms it. It also
+offers an unproven candidate whose code premise reading left undecided, the most severe one per
+premise, to observe it for its settle. The scheduler runs the tests. An `unavailable` test is offered
 again after a new environment; a `failed` one carries contradicting evidence that sends its
 candidate back to review, and its scenario is reported by the verdict that review records, while
 the group's next most severe untested scenario is offered. Any other test is owed again once its
@@ -117,7 +117,8 @@ as incomplete, with its last child's reply (`research_task` reads an earlier try
 candidate with each undecided code premise and what would settle it, each conditional scenario
 with the premises it is conditional on,
 then findings per root flaw and their reports (`reports/<root>/`, listed in `reports/index.md`),
-naming each root without a current report as having none,
+keeping the reports whose scenarios all stand unproven apart from the findings, naming each
+root without a current report as having none,
 {%- if mode_poc %}
 unavailable or failed demonstrations,
 {%- else %}

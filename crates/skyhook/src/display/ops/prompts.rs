@@ -3,7 +3,7 @@
 use crate::display::local::Viewer;
 use crate::interaction::{Prompt, Unanswered};
 use crate::session::Posts;
-use skyhook_display::interaction::{ApprovalMode, PromptId};
+use skyhook_display::interaction::{ApprovalMode, ApprovalReply, Asked, PromptAnswer, PromptId};
 use skyhook_display::session::RuntimeEvent;
 use skyhook_display::{Answer, SetApprovals};
 use skyhook_display::{Perform, Refusal};
@@ -29,9 +29,20 @@ impl Perform<Viewer> for SetApprovals {
         let asked = on.open().asked.as_ref().ok_or(Refusal::Unswitched)?;
         let pending = &*asked.pending;
         let approvals = pending.approvals.as_ref().ok_or(Refusal::Unswitched)?;
-        let _told = pending.prompts.lock().unwrap();
-        if approvals.send_if_modified(|held| std::mem::replace(held, mode) != mode) {
-            pending.observers.post(RuntimeEvent::Approvals(mode));
+        let mut prompts = pending.prompts.lock().unwrap();
+        if !approvals.send_if_modified(|held| std::mem::replace(held, mode) != mode) {
+            return Ok(());
+        }
+        pending.observers.post(RuntimeEvent::Approvals(mode));
+        // Settle published prompts before another viewer can answer or switch
+        // back to Ask. A watch receiver alone can miss an intervening Allow.
+        if mode == ApprovalMode::Allow {
+            for (id, prompt) in
+                prompts.extract_if(.., |_, p| matches!(*p.asked, Asked::Approval(_)))
+            {
+                let _ = prompt.answer(PromptAnswer::Approval(ApprovalReply::Allow));
+                pending.observers.post(RuntimeEvent::Unasked(id));
+            }
         }
         Ok(())
     }
@@ -140,8 +151,7 @@ pub(in crate::display) mod tests {
     use crate::display::{Observation, Updates};
     use crate::tests::bounded;
     use skyhook_display::Attendance::Attended;
-    use skyhook_display::interaction::PromptAnswer;
-    use skyhook_display::interaction::{ApprovalReply, Asked, Dismissed};
+    use skyhook_display::interaction::Dismissed;
     use skyhook_display::{CancelJob, Opening, Update};
     use std::assert_matches;
 
@@ -230,7 +240,7 @@ pub(in crate::display) mod tests {
         let (prompt, asks) = asked(&mut shown).await;
         assert_matches!(&*asks, Asked::Approval(request) if request.tool == "exec");
         assert_eq!(asked(&mut also).await.0, prompt);
-        let denied = second.call(approval(prompt, ApprovalReply::Deny));
+        let denied = second.call(approval(prompt, ApprovalReply::Deny { reason: None }));
         bounded(denied).await.unwrap();
         let late = first.call(approval(prompt, ApprovalReply::Allow));
         let late = bounded(late).await.unwrap_err();
@@ -292,8 +302,8 @@ pub(in crate::display) mod tests {
     }
 
     /// A viewer that switches its session to allow does so for every viewer: the
-    /// approval pending is withdrawn and its command runs, and a later command runs
-    /// unasked; switching back asks again.
+    /// pending approvals are withdrawn and both commands run, and a later
+    /// command runs unasked; switching back asks again.
     #[tokio::test]
     async fn allowing_answers_what_is_asked_and_asks_nothing_more() {
         let root = tempfile::tempdir().unwrap();
@@ -304,6 +314,8 @@ pub(in crate::display) mod tests {
         let mut also = second.observe().await.unwrap().updates;
         let ran = command(&first);
         let (prompt, _) = asked(&mut also).await;
+        let other = command(&second);
+        let (another, _) = asked(&mut also).await;
         let allow = SetApprovals {
             mode: ApprovalMode::Allow,
         };
@@ -314,14 +326,31 @@ pub(in crate::display) mod tests {
         };
         assert_eq!(next(&mut also, switched).await, ApprovalMode::Allow);
         unasked(&mut also, prompt).await;
+        unasked(&mut also, another).await;
+        assert!(!refused(other).await);
         assert!(!refused(ran).await);
         assert!(!refused(command(&second)).await);
         let ask = SetApprovals {
             mode: ApprovalMode::Ask,
         };
         bounded(second.call(ask)).await.unwrap();
-        let _ran = command(&first);
-        asked(&mut also).await;
+        let ran = command(&first);
+        let (prompt, _) = asked(&mut also).await;
+        // Even a switch straight back cannot reopen an outstanding approval.
+        bounded(first.call(SetApprovals {
+            mode: ApprovalMode::Allow,
+        }))
+        .await
+        .unwrap();
+        bounded(second.call(SetApprovals {
+            mode: ApprovalMode::Ask,
+        }))
+        .await
+        .unwrap();
+        let late = second.call(approval(prompt, ApprovalReply::Deny { reason: None }));
+        assert_eq!(bounded(late).await.unwrap_err(), Refusal::Answered);
+        assert!(!refused(ran).await);
+        assert_eq!(approvals(&first).await, Some(ApprovalMode::Ask));
         first.session().shutdown().await.unwrap();
     }
 

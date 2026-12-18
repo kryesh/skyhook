@@ -4,7 +4,13 @@
 //! Local libsql futures complete without suspending, so every operation is
 //! driven to completion in place and callers own their threading.
 
-use std::{cell::RefCell, collections::HashMap, ops::ControlFlow, path::Path};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ops::ControlFlow,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    path::Path,
+};
 
 use futures_util::FutureExt;
 use libsql::{Builder, Connection, OpenFlags, Row, Statement, Value};
@@ -12,9 +18,9 @@ use libsql::{Builder, Connection, OpenFlags, Row, Statement, Value};
 use skyhook_base::enums::NamedEnum;
 use skyhook_media::BlobDigest;
 
-#[cfg(test)]
-mod memory;
+mod failure;
 mod reads;
+pub use failure::{failure_at, failure_cells};
 pub(crate) use reads::Own;
 pub use reads::{Opener, ReadPool, Turn};
 
@@ -26,6 +32,8 @@ pub enum DbError {
     Sql(#[from] libsql::Error),
     #[error("database operation did not complete synchronously")]
     Suspended,
+    #[error("the database did not enter write-ahead logging mode")]
+    NoWal,
     #[error("database is not a supported Skyhook database (version {0})")]
     Unsupported(i64),
     #[error("database dictionary {0} differs from this build's")]
@@ -165,6 +173,11 @@ pub fn optional_enum_column<T: NamedEnum>(row: &Row, index: i32) -> DbResult<Opt
         .transpose()
 }
 
+/// Read text as a BLOB because libsql truncates TEXT at the first NUL.
+pub fn utf8(bytes: Vec<u8>, field: &str) -> DbResult<String> {
+    String::from_utf8(bytes).map_err(|_| corrupt(format!("{field} is not text")))
+}
+
 /// A fixed-width blob column: an identifier or digest.
 pub fn bytes<const N: usize>(value: Vec<u8>) -> DbResult<[u8; N]> {
     value
@@ -187,15 +200,6 @@ pub enum OpenMode {
     Create,
     Open,
     ReadOnly,
-}
-
-/// Where [`Db::create`] puts a new database.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Place<'a> {
-    File(&'a Path),
-    /// Held in memory for its process; nothing of it survives.
-    #[cfg(test)]
-    Memory,
 }
 
 /// Whether dictionaries are being filled into a new database or checked in an
@@ -432,35 +436,85 @@ impl Db {
         })
     }
 
-    /// A new database at `place` holding `image`, a serialized database, on which
+    /// A new database at `path` holding `image`, a serialized database, on which
     /// `init` then runs in one transaction.
     pub(crate) fn create(
-        place: Place<'_>,
+        path: &Path,
         image: &'static [u8],
         init: impl FnOnce(&Self) -> DbResult<()>,
     ) -> DbResult<Self> {
-        let db = match place {
-            Place::File(path) => {
-                let held = skyhook_worker::fs::live::Held::new(path, BUSY_TIMEOUT)?;
-                // The mode SQLite creates a database with; `create_new` alone would ask 0666.
-                let mut file = std::os::unix::fs::OpenOptionsExt::mode(
-                    std::fs::OpenOptions::new().write(true).create_new(true),
-                    0o644,
-                )
-                .open(path)?;
-                std::io::Write::write_all(&mut file, image)?;
-                file.sync_all()?;
-                drop(file);
-                let db = Self::at(path, OpenFlags::SQLITE_OPEN_READ_WRITE, Some(held))?;
-                // WAL cannot change inside a transaction; it persists in the file.
-                db.query_row("PRAGMA journal_mode = WAL", Vec::new(), |_| Ok(()))?;
-                db
-            }
-            #[cfg(test)]
-            Place::Memory => memory::filled(image)?,
-        };
+        let held = skyhook_worker::fs::live::Held::new(path, BUSY_TIMEOUT)?;
+        // The mode SQLite creates a database with; `create_new` alone would ask 0666.
+        let mut file = std::os::unix::fs::OpenOptionsExt::mode(
+            std::fs::OpenOptions::new().write(true).create_new(true),
+            0o644,
+        )
+        .open(path)?;
+        std::io::Write::write_all(&mut file, image)?;
+        file.sync_all()?;
+        drop(file);
+        let db = Self::at(path, OpenFlags::SQLITE_OPEN_READ_WRITE, Some(held))?;
+        db.wal()?;
+        db.batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")?;
         db.atomic(|| init(&db))?;
         Ok(db)
+    }
+
+    /// The file's `(application_id, user_version)` as SQLite sees them, including
+    /// commits still in the write-ahead log.
+    pub fn identity(&self) -> DbResult<(i64, i64)> {
+        let application = self
+            .query_row("PRAGMA application_id", Vec::new(), |row| Ok(row.get(0)?))?
+            .ok_or_else(|| corrupt("missing application_id"))?;
+        Ok((application, self.version()?))
+    }
+
+    /// The user version in this connection's snapshot.
+    pub fn version(&self) -> DbResult<i64> {
+        self.query_row("PRAGMA user_version", Vec::new(), |row| Ok(row.get(0)?))?
+            .ok_or_else(|| corrupt("missing user_version"))
+    }
+
+    /// Require write-ahead logging. SQLite can return the old mode without an error.
+    /// Do this after admission and outside a transaction: WAL persists in the file.
+    pub fn wal(&self) -> DbResult<()> {
+        let sql = SqlText::Once("PRAGMA journal_mode = WAL");
+        let mode = self.query_row(sql, Vec::new(), |row| Ok(row.get::<String>(0)?))?;
+        match mode.as_deref() {
+            Some("wal") => Ok(()),
+            _ => Err(DbError::NoWal),
+        }
+    }
+
+    /// Upgrade in one durable transaction. Confirm the source under the write
+    /// lock inside `work`. Foreign keys are checked on the result, not during
+    /// the steps. Leaves enforcement on and synchronous set to FULL.
+    pub fn migrate<T, E: From<DbError>>(
+        &self,
+        work: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        // A rebuild drops the old table. With foreign keys enabled SQLite would
+        // cascade that drop into the very rows the new table is meant to preserve.
+        self.batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = OFF;")?;
+        let checked = || {
+            let result = work()?;
+            let check = SqlText::Once("PRAGMA foreign_key_check");
+            let broken = self.query_row(check, Vec::new(), |row| Ok(row.get::<String>(0)?))?;
+            if let Some(table) = broken {
+                return Err(corrupt(format!("foreign key violation in {table}")).into());
+            }
+            Ok(result)
+        };
+        // SQLite ignores foreign_keys inside a transaction. Let atomic roll back first.
+        let migrated = catch_unwind(AssertUnwindSafe(|| self.atomic(checked)));
+        let restored = self.batch("PRAGMA foreign_keys = ON");
+        match migrated {
+            Ok(result) => {
+                restored?;
+                result
+            }
+            Err(panic) => resume_unwind(panic),
+        }
     }
 
     /// Settings for a connection that writes: foreign keys enforced, temporary tables
@@ -505,7 +559,12 @@ impl Db {
     }
 
     pub fn execute(&self, sql: impl Into<SqlText>, params: Vec<Value>) -> DbResult<u64> {
-        self.prepare(sql)?.execute(params)
+        match sql.into() {
+            // libsql's prepared statement clones the parameters, including large blobs.
+            // Executing directly takes ownership and still prepares just once.
+            SqlText::Once(sql) => ready(self.conn.execute(sql, params)),
+            sql => self.prepare(sql)?.execute(params),
+        }
     }
 
     /// Execute an INSERT and return the new row's rowid.
@@ -542,8 +601,9 @@ impl Db {
         self.query_up_to(sql, params, usize::MAX, map)
     }
 
-    /// The first `limit` rows of `sql`. A page's size is never bound into its SQL as a
-    /// `LIMIT` or `OFFSET`: SQLite recompiles a statement whenever such a value changes.
+    /// Read at most `limit` rows of `sql`. For a streaming query this avoids binding a
+    /// `LIMIT` that can cause SQLite to recompile the statement. A query that sorts can
+    /// also use a SQL `LIMIT` to bound the rows it keeps during the sort.
     pub fn query_up_to<T, E: From<DbError>>(
         &self,
         sql: impl Into<SqlText>,
@@ -627,5 +687,34 @@ impl Db {
 
     pub fn rollback(&self) -> DbResult<()> {
         self.execute("ROLLBACK", Vec::new()).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_migration_rolls_back_and_restores_foreign_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::connect(&root.path().join("test.db"), OpenMode::Create).unwrap();
+        db.batch(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (parent_id INTEGER REFERENCES parent(id));",
+        )
+        .unwrap();
+
+        let migrate = || {
+            db.migrate(|| -> DbResult<()> {
+                db.batch("INSERT INTO parent VALUES (1)")?;
+                panic!("interrupted migration")
+            })
+        };
+        let panic = catch_unwind(AssertUnwindSafe(migrate)).unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"interrupted migration"));
+
+        assert!(db.batch("INSERT INTO child VALUES (1)").is_err());
+        db.batch("INSERT INTO parent VALUES (1); INSERT INTO child VALUES (1)")
+            .unwrap();
     }
 }

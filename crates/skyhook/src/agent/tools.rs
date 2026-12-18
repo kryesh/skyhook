@@ -7,20 +7,30 @@ use serde_json::Value;
 
 use crate::tool::catalog::{Admitted, RegistryError, ToolOptions};
 use crate::{
-    provider::ModelEntry,
     session::{ReplaceError, TodoUpdate},
     tool::{ToolError, ToolRegistryBuilder, catalog},
 };
+use skyhook_base::failure::{Effects, Operation, Subject};
 use skyhook_display::tool::policy::Capability;
 use skyhook_display::{
     agent::Question,
-    provider::model::ModelRef,
+    provider::protocol::ToolCall,
     session::{TodoItem, TodoStatus},
 };
 use skyhook_tools::{diagnostic::FailureSite, error::AdmissionError};
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
 
 use super::{SessionRuntime, child::register_child_agent};
+
+const TODO: &str = "todo";
+
+/// Scripts can compute their calls at runtime. A direct read has no update arguments.
+pub(super) fn may_edit_todos(call: &ToolCall) -> bool {
+    match call.name() {
+        skyhook_display::tool::names::SCRIPT => true,
+        TODO => call.arguments().values().any(|value| !value.is_null()),
+        _ => false,
+    }
+}
 
 impl SessionRuntime {
     /// What a server may require to be started: what the root agent can hold.
@@ -28,17 +38,21 @@ impl SessionRuntime {
         self.capabilities.for_agent(self.harness.max_child_depth)
     }
 
-    /// Start only root-eligible MCP servers, on the session's root, which must be
-    /// reached for any to start; adapters enforce per-agent gates later.
+    /// Start only root-eligible MCP servers, each where it is called from: the session's
+    /// root, which must be reached for any to start, or this process for a central one;
+    /// adapters enforce per-agent gates later.
     pub(super) async fn connect_mcp(
         &self,
         builder: &mut ToolRegistryBuilder,
+        file: skyhook_config::mcp::FileMcp,
     ) -> Result<(Arc<crate::mcp::manager::McpManager>, Vec<String>), crate::remote::RemoteError>
     {
+        let (servers, undecoded) = crate::mcp::McpServerConfig::rooted(&self.harness.mcp, file);
         let (capabilities, root) = (self.server_capabilities(), self.router.root_machine());
         let cancellation = tokio_util::sync::CancellationToken::new();
         let manager = crate::mcp::manager::McpManager::connect(
-            &self.harness.mcp,
+            &servers,
+            undecoded,
             &capabilities,
             root,
             cancellation,
@@ -57,7 +71,6 @@ impl SessionRuntime {
 pub(super) fn register(
     builder: &mut ToolRegistryBuilder,
     runtime: Weak<SessionRuntime>,
-    models: &indexmap::IndexMap<ModelRef, ModelEntry>,
     modes: &super::Modes,
 ) -> Result<(), RegistryError> {
     let (wait, ask, todo) = (runtime.clone(), runtime.clone(), runtime.clone());
@@ -89,7 +102,7 @@ pub(super) fn register(
         },
     )?;
     builder.register(
-        "todo",
+        TODO,
         "Read or edit your list. Give at most one of items and status; edits return no result",
         ToolOptions::default().result::<TodoList>(),
         move |TodoArgs { items, status }| {
@@ -118,16 +131,12 @@ pub(super) fn register(
             Ok(Admitted::host(catalog::Invocation::unit(
                 move |context| async move {
                     let runtime = runtime.upgrade().ok_or_else(runtime_unavailable)?;
-                    let issued_by = runtime.jobs.call_origin(context.job()).await;
                     let subject = Subject::Label(format!("todos for agent {}", context.agent()));
                     runtime
                         .store
-                        .replace_todos(context.agent(), update, issued_by)
+                        .replace_todos(context.agent(), update)
                         .await
                         .map_err(|error| match error {
-                            ReplaceError::Superseded => ToolError::failed(error)
-                                .operation(Operation::Save, subject)
-                                .effects(Effects::Unchanged),
                             ReplaceError::Statuses { .. } => ToolError::invalid_arguments(error)
                                 .operation(Operation::Validate, Subject::argument(["status"]))
                                 .effects(Effects::Unchanged),
@@ -139,7 +148,7 @@ pub(super) fn register(
             )))
         },
     )?;
-    register_child_agent(builder, runtime, models, modes)
+    register_child_agent(builder, runtime, modes)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -238,7 +247,7 @@ for line in sys.stdin:
             .collect();
         let tools = session.runtime.executor().registry();
         let tools =
-            crate::tool::catalog::definitions(&tools.surface_for_agent(&all, &session.root));
+            crate::tool::catalog::definitions(&tools.surface_for_agent(&all, None, &session.root));
         let names = tools.iter().map(|tool| tool.name.clone());
         names.filter(|name| name.starts_with("mcp_")).collect()
     }
@@ -313,7 +322,7 @@ for line in sys.stdin:
                 ..builder(root.path(), Requests::default())
             });
             let harness = harness.await.unwrap();
-            let session = ephemeral_session(&harness).await;
+            let session = open_session(&harness).await;
             assert!(session.store().observe().snapshot.warnings.is_empty());
             assert!(mcp_names(&session).is_empty());
             shutdown_session(session).await;
@@ -337,7 +346,7 @@ for line in sys.stdin:
             ..builder(root.path(), requests.clone())
         });
         let harness = harness.await.unwrap();
-        let session = ephemeral_session(&harness).await;
+        let session = open_session(&harness).await;
         assert!(session.store().observe().snapshot.warnings.is_empty());
         let name = mcp_name(&session);
         let executor = session.runtime.executor().clone();
@@ -381,11 +390,11 @@ for line in sys.stdin:
     /// items, and blank text is rejected at its argument path.
     #[tokio::test]
     async fn todo_replace_has_no_result_and_inspect_returns_items() {
+        use skyhook_base::failure::Subject;
         use skyhook_tools::diagnostic::Cause;
-        use skyhook_worker::diagnostic::Subject;
         let root = tempfile::tempdir().unwrap();
         let harness = Harness::new(builder(root.path(), Requests::default()));
-        let session = ephemeral_session(&harness.await.unwrap()).await;
+        let session = open_session(&harness.await.unwrap()).await;
         let executor = session.runtime.executor();
         let todo = |arguments| bounded(executor.run_model(&session.root, "todo", arguments));
         let items = json!([{"text":"done","status":"completed"}]);
@@ -414,7 +423,7 @@ for line in sys.stdin:
             ..builder(root.path(), requests.clone())
         });
         let harness = harness.await.unwrap();
-        let session = ephemeral_session(&harness).await;
+        let session = open_session(&harness).await;
         let name = mcp_name(&session);
         session.prompt("root request").await.unwrap();
         let child =
@@ -440,18 +449,64 @@ for line in sys.stdin:
         assert_eq!(launched(root.path()), "launched\n");
     }
 
+    /// A session rooted where a configuration file was given gets the MCP servers the
+    /// file defines, started on that root, beside its host's, and named as the host's
+    /// are: one the file defines stands in for the host's of its name, and one that does
+    /// not decode fails alone.
+    #[tokio::test]
+    async fn a_tethered_roots_file_servers_are_the_sessions_own() {
+        use skyhook_display::mcp::McpServerStatus;
+        let marker = tempfile::tempdir().unwrap();
+        let written = serde_json::to_value(stdio_config(marker.path(), vec![])).unwrap();
+        let mut file = root_file(&format!("mcp: {}", json!({ "files": written })));
+        let undecodable = ("broken".into(), json!({"transport": "carrier-pigeon"}));
+        file.mcp = file.mcp.into_iter().chain([undecodable]).collect();
+        let served = served_root_with([answer("done")], file, |config, _| {
+            // Each of the host's needs what the depth withholds.
+            let host = stdio_config(marker.path(), vec![Capability::Agents]);
+            let host = ["broken", "central", "files"].map(|name| (name.into(), host.clone()));
+            HarnessConfig {
+                max_child_depth: 0,
+                mcp: BTreeMap::from(host),
+                ..config
+            }
+        })
+        .await;
+        let session = bounded(served.harness.new_session(new_id())).await.unwrap();
+        assert_eq!(bounded(session.prompt("go")).await.unwrap(), "done");
+        assert!(served.connector.served().contains(&"Service".to_owned()));
+        let snapshot = session.store().observe().snapshot;
+        let mcp = snapshot.mcp;
+        assert_eq!(Vec::from_iter(mcp.keys()), ["broken", "central", "files"]);
+        assert_matches!(mcp["broken"], McpServerStatus::Failed(_));
+        assert_matches!(mcp["central"], McpServerStatus::Skipped);
+        assert_matches!(mcp["files"], McpServerStatus::Connected { tools: 1 });
+        let [warning] = &snapshot.warnings[..] else {
+            panic!("{:?}", snapshot.warnings)
+        };
+        assert!(
+            warning.starts_with("MCP server \"broken\" unavailable"),
+            "{warning}"
+        );
+        assert_eq!(mcp_names(&session), ["mcp_files_echo"]);
+        shutdown_session(session).await;
+        assert_eq!(launched(marker.path()), "launched\n");
+    }
+
     /// A session reopened on a root its host connects starts its servers there as
     /// its work begins: until then each reports unstarted, and from then on what its
     /// startup came to.
     #[tokio::test]
     async fn a_reopened_session_starts_its_servers_on_a_connected_root_as_its_work_begins() {
         use skyhook_display::mcp::McpServerStatus;
-        let served = served_root_with([answer("first"), answer("second")], "", |config, served| {
-            HarnessConfig {
+        let served = served_root_with(
+            [answer("first"), answer("second")],
+            Default::default(),
+            |config, served| HarnessConfig {
                 mcp: servers(stdio_config(served, vec![])),
                 ..config
-            }
-        })
+            },
+        )
         .await;
         let session = bounded(served.harness.new_session(new_id())).await.unwrap();
         assert_eq!(bounded(session.prompt("go")).await.unwrap(), "first");
@@ -480,7 +535,7 @@ for line in sys.stdin:
             ..builder(root.path(), Requests::default())
         });
         let harness = harness.await.unwrap();
-        let session = ephemeral_session(&harness).await;
+        let session = open_session(&harness).await;
         let warnings = session.store().observe().snapshot.warnings;
         assert!(
             warnings.len() == 1 && warnings[0].contains("failing"),
@@ -517,12 +572,12 @@ for line in sys.stdin:
             };
             // No turn is scripted for the completions: the held window keeps them.
             let harness = Harness::new(HarnessConfig {
-                coalescing: inbox::Coalescing::held().0,
+                coalescing: inbox::Coalescing::OPEN,
                 questions: enabled.then(|| Arc::new(questions) as _),
                 ..builder(root.path(), requests.clone())
             });
             let harness = harness.await.unwrap();
-            let session = ephemeral_session(&harness).await;
+            let session = open_session(&harness).await;
             let executor = session.runtime.executor().clone();
             let executor = executor.with_capabilities(capabilities);
             session.prompt("list tools").await.unwrap();
@@ -595,12 +650,12 @@ for line in sys.stdin:
         let provider = scripted_provider(&Requests::default(), []);
         let config = test_config(root.path(), &root.path().join("sessions"), provider, false);
         let harness = Harness::new(config).await.unwrap();
-        let session = ephemeral_session(&harness).await;
+        let session = open_session(&harness).await;
         let capabilities = skyhook_display::tool::policy::Capability::ALL
             .into_iter()
             .collect();
         let registry = session.runtime.executor().registry();
-        let surface = registry.surface_for_agent(&capabilities, &session.root);
+        let surface = registry.surface_for_agent(&capabilities, None, &session.root);
         let mut found = Vec::new();
         let mut checked = Vec::new();
         for (tool, spec) in surface.every() {

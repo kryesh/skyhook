@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <base href="%skyhook.base%">
+    <meta name="skyhook-build" content="%skyhook.build%">
+    <title>Skyhook</title>
+    <link rel="icon" type="image/svg+xml" href="assets/%skyhook.build%/icon.svg">
+    <link rel="stylesheet" href="assets/%skyhook.build%/style/tokens.css">
+    <link rel="stylesheet" href="assets/%skyhook.build%/style/fonts.css">
+    <link rel="stylesheet" href="assets/%skyhook.build%/style/base.css">
+    <link rel="stylesheet" href="assets/%skyhook.build%/style/components.css">
+    <script type="module" src="assets/%skyhook.build%/boot.js"></script>
+    <link data-trunk rel="rust" data-bin="skyhook-web" data-bindgen-target="web" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-simd">
+    <link data-trunk rel="copy-file" href="boot.js">
+    <link data-trunk rel="copy-file" href="icon.svg">
+    <link data-trunk rel="copy-dir" href="style">
+    <link data-trunk rel="copy-dir" href="fonts">
+  </head>
+  <body></body>
+</html>

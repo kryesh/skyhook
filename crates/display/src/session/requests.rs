@@ -7,12 +7,14 @@ use std::{
     num::NonZeroU64,
 };
 
+use crate::config::mode::ModeName;
 use crate::identity::AgentId;
 use crate::{
     provider::{ProviderError, protocol::Usage},
     session::{
         AttemptFailure, AttemptRef, CompactionFailure, EventRecord, Message, MessageSeq,
-        ModelCallOrigin, ModelPurpose, ProfileSnapshot, RecordSeq, RequestSeq, SessionEvent,
+        ModelCallOrigin, ModelPurpose, ProfileSnapshot, RecordSeq, RequestSeq, RetryDelay,
+        SessionEvent,
     },
     session::{CompactionFault, Failure},
 };
@@ -47,14 +49,16 @@ pub enum RequestPhase {
         failure: RequestFailure,
         at: i64,
     },
-    /// Cancelled, or left open when the session stopped. `attempt` is the last one
-    /// started, which may have been cut mid-stream or during its retry backoff.
+    /// Superseded, cancelled or left open when the session stopped. `attempt` is
+    /// the last one started, cut mid-stream or during its retry backoff.
     Interrupted { attempt: Option<u64>, at: i64 },
-    /// `usage` is what the completed attempt reported.
+    /// `usage` is what the completed attempt reported; `reply` the message it
+    /// committed, none for a summary, whose checkpoint is the record that completed it.
     Completed {
         attempt: u64,
         at: i64,
         usage: Option<Usage>,
+        reply: Option<MessageSeq>,
     },
 }
 
@@ -99,12 +103,13 @@ impl RequestPhase {
 }
 
 /// Consecutive attempts of a request, `first` through `last`, that failed alike and
-/// were retried.
+/// were retried, each after its delay, in order.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FailureRun {
     pub failure: ProviderError,
     pub first: u64,
     pub last: u64,
+    pub delays: Vec<RetryDelay>,
 }
 
 /// A request's place among its agent's requests, compaction included, from 1. Every
@@ -135,6 +140,8 @@ pub struct RequestRecord {
     pub context: RecordSeq,
     pub purpose: ModelPurpose,
     pub profile: ProfileSnapshot,
+    /// The mode its agent ran in when it was requested, when it had one.
+    pub mode: Option<ModeName>,
     /// The last message its history held.
     pub through: Option<MessageSeq>,
     pub requested_millis: i64,
@@ -150,19 +157,30 @@ pub struct RequestRecord {
 }
 
 impl RequestRecord {
-    /// Count `attempt`, whose failure its phase retries, into its runs.
-    fn retry(&mut self, attempt: u64) {
+    /// Count `attempt`, whose failure its phase retries after `delay`, into its runs.
+    fn retry(&mut self, attempt: u64, delay: RetryDelay) {
         let RequestPhase::Retrying { failure, .. } = &self.phase else {
             return;
         };
         match self.retried.last_mut() {
-            Some(run) if run.failure == *failure && run.last + 1 == attempt => run.last = attempt,
+            Some(run) if run.failure == *failure && run.last + 1 == attempt => {
+                run.last = attempt;
+                run.delays.push(delay);
+            }
             _ => self.retried.push(FailureRun {
                 failure: failure.clone(),
                 first: attempt,
                 last: attempt,
+                delays: vec![delay],
             }),
         }
+    }
+
+    /// How long it took from its request to when it settled; none while it may still
+    /// produce an outcome.
+    pub fn took_millis(&self) -> Option<i64> {
+        let settled = self.phase.settled_at()?;
+        Some(settled.saturating_sub(self.requested_millis).max(0))
     }
 }
 
@@ -183,6 +201,8 @@ pub struct ResidentLedger {
     /// Each agent's newest model context of each purpose: the only one its next
     /// request of that purpose may name.
     contexts: HashMap<AgentId, HashMap<ModelPurpose, (RecordSeq, ProfileSnapshot)>>,
+    /// The mode each agent runs in, of those that run in one.
+    modes: HashMap<AgentId, ModeName>,
     /// The previous record, when it failed a request for good, with that request.
     failure: Option<(RecordSeq, RequestSeq)>,
 }
@@ -217,15 +237,18 @@ impl PartialEq for ResidentLedger {
             && (self.unanswered == other.unanswered)
             && (self.awaiting == other.awaiting)
             && (self.contexts == other.contexts)
+            && (self.modes == other.modes)
     }
 }
 
 impl ResidentLedger {
     /// The ledger the rows hold: each agent's newest `requests`, its newest model
-    /// contexts, the calls no result answers yet, and the agents `awaiting` their model.
+    /// contexts and the mode it runs in, the calls no result answers yet, and the agents
+    /// `awaiting` their model.
     pub fn opened(
         requests: BTreeMap<RequestSeq, RequestRecord>,
         contexts: HashMap<AgentId, HashMap<ModelPurpose, (RecordSeq, ProfileSnapshot)>>,
+        modes: HashMap<AgentId, ModeName>,
         unanswered: indexmap::IndexMap<(AgentId, String), (MessageSeq, String)>,
         awaiting: BTreeSet<AgentId>,
     ) -> Self {
@@ -238,6 +261,7 @@ impl ResidentLedger {
             unanswered,
             awaiting,
             contexts,
+            modes,
             failure: None,
         }
     }
@@ -250,6 +274,12 @@ impl ResidentLedger {
         // The request the record names, and a pending one it interrupted.
         let (mut named, mut interrupted) = (None, None);
         match &record.event {
+            SessionEvent::AgentStarted {
+                mode: Some(mode), ..
+            }
+            | SessionEvent::ModeChanged { mode, .. } => {
+                self.modes.insert(agent.clone(), mode.name.clone());
+            }
             SessionEvent::ModelContext { context } => {
                 let newest = (record.sequence, context.profile.clone());
                 let contexts = self.contexts.entry(agent.clone()).or_default();
@@ -278,6 +308,7 @@ impl ResidentLedger {
                         context: *context,
                         purpose,
                         profile,
+                        mode: self.modes.get(agent).cloned(),
                         through: *through,
                         requested_millis: at,
                         attempts: 0,
@@ -342,9 +373,9 @@ impl ResidentLedger {
                 });
                 match failure {
                     AttemptFailure::Final(_) => self.failure = Some((by, request)),
-                    AttemptFailure::Retrying { .. } => {
+                    AttemptFailure::Retrying { delay, .. } => {
                         if let Some(record) = self.requests.get_mut(&request) {
-                            record.retry(attempt);
+                            record.retry(attempt, *delay);
                         }
                     }
                 }
@@ -356,11 +387,13 @@ impl ResidentLedger {
                 });
             }
             // The response's commit, in the same transaction, attributed its message.
-            SessionEvent::ResponseCompleted { attempt, .. } => {
-                named = self.complete(*attempt, record);
+            SessionEvent::ResponseCompleted {
+                attempt, message, ..
+            } => {
+                named = self.complete(*attempt, record, Some(*message));
             }
             SessionEvent::Compaction { checkpoint } => {
-                named = self.complete(checkpoint.attempt, record);
+                named = self.complete(checkpoint.attempt, record, None);
             }
             SessionEvent::CompactionFailed { failure, error } => {
                 let (request, attempt) = match failure {
@@ -413,6 +446,9 @@ impl ResidentLedger {
             }
             SessionEvent::AgentFailed { failure } => {
                 self.awaiting.remove(agent);
+                // A correction can displace a retry but fail admission before
+                // another request supersedes it.
+                interrupted = self.interrupt(agent, record);
                 let ended = failed.filter(|(failed, request)| {
                     failed.next() == by && self.ended_on(agent, *request, failure)
                 });
@@ -442,8 +478,14 @@ impl ResidentLedger {
         Some(request)
     }
 
-    /// Complete `attempt` with the usage it reported, as `by` does.
-    fn complete(&mut self, attempt: AttemptRef, by: &EventRecord) -> Option<RequestSeq> {
+    /// Complete `attempt` with the usage it reported and the message it committed, as
+    /// `by` does.
+    fn complete(
+        &mut self,
+        attempt: AttemptRef,
+        by: &EventRecord,
+        reply: Option<MessageSeq>,
+    ) -> Option<RequestSeq> {
         self.settle(attempt.request, by.sequence, |phase| {
             RequestPhase::Completed {
                 attempt: attempt.attempt,
@@ -452,6 +494,7 @@ impl ResidentLedger {
                     RequestPhase::Open { usage, .. } => *usage,
                     _ => None,
                 },
+                reply,
             }
         })
     }
@@ -519,6 +562,13 @@ impl ResidentLedger {
             .filter(|request| self.requests[request].phase.settled_at().is_none())
     }
 
+    /// Whether a model selection can steer the agent out of retry backoff.
+    pub fn retrying(&self, agent: &AgentId) -> bool {
+        self.latest(agent).is_some_and(|request| {
+            matches!(self.requests[&request].phase, RequestPhase::Retrying { .. })
+        })
+    }
+
     /// The agent's newest model context of `purpose`.
     pub fn context(&self, agent: &AgentId, purpose: ModelPurpose) -> Option<RecordSeq> {
         let contexts = self.contexts.get(agent)?;
@@ -557,7 +607,6 @@ mod tests {
     use super::*;
     use crate::identity::SessionId;
     use crate::provider::protocol::{AssistantItem, ToolCall, ToolResult};
-    use crate::session::ModelContext;
     use crate::session::tests::{attempt, profile, record, requested};
 
     /// One agent's records, each folded into a ledger as it is appended.
@@ -585,7 +634,7 @@ mod tests {
 
         /// An agent request whose first attempt fails for good with `failure`.
         fn failed(&mut self, failure: Failure) {
-            let context = ModelContext::test(ModelPurpose::Agent, profile());
+            let context = crate::session::event::tests::context(ModelPurpose::Agent, profile());
             let (context, _) = self.record(SessionEvent::ModelContext { context });
             let request = self.record(requested(context)).0.request();
             self.record(attempt(request, 1));

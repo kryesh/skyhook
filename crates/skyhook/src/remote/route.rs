@@ -26,8 +26,9 @@ pub(super) fn leg(
     passwords: &ConfiguredPasswords,
 ) -> Result<Leg, Unreached> {
     let destination = &route.destination;
-    let credential =
-        |target: &TargetName, password: &Password| Ok(passwords.credential(target, password)?);
+    let credential = |target: &TargetName, password: &Password| {
+        Ok(passwords.credential(target, password, &route.origin)?)
+    };
     Ok(match &remote.connection {
         Connection::Ssh(ssh) => Leg::Ssh(ssh_route(route, &remote.host, ssh, credential)?),
         Connection::Winrm(winrm) => {
@@ -146,18 +147,15 @@ mod tests {
             definition("jump", "/work", None),
             definition("inner", "/work", Some("db")),
         ];
-        let configured = |db: &TargetDefinition| {
-            ConfiguredTargets::of(others.iter().chain([db]).cloned().collect())
-        };
-        let targets = configured(&db).definitions();
+        let configured = ConfiguredTargets::of(others.into_iter().chain([db]).collect());
         let passwords = ConfiguredPasswords::default();
-        passwords.read(&configured(&db));
-        let routed = |targets: Vec<TargetDefinition>, passwords: &ConfiguredPasswords| {
-            let registry = TargetRegistry::from_definitions(targets).unwrap();
+        let targets = passwords.read(configured, None);
+        let routed = |targets: crate::target::Entries, passwords: &ConfiguredPasswords| {
+            let registry = TargetRegistry::from_definitions(targets.into_values()).unwrap();
             let route = registry.route(&"inner".parse().unwrap()).unwrap();
             leg(&route, route.destination.remote().unwrap(), passwords)
         };
-        let leg = |targets: Vec<TargetDefinition>| {
+        let leg = |targets| {
             let Ok(Leg::Ssh(route)) = routed(targets, &passwords) else {
                 panic!("an SSH destination takes an SSH leg");
             };
@@ -169,7 +167,7 @@ mod tests {
             hop,
             credential,
             after,
-        } = leg(targets.to_vec())
+        } = leg(targets.clone())
         else {
             panic!("a password hop types its secret");
         };
@@ -180,8 +178,9 @@ mod tests {
         // Passwords not read give none.
         let unconfigured = routed(targets.clone(), &ConfiguredPasswords::default()).unwrap_err();
         assert!(matches!(unconfigured, Unreached::Password(_)));
-        let mut plain = targets.to_vec();
-        ssh_mut(&mut plain[2]).auth = SshAuth::Agent;
+        let mut plain = targets;
+        let db = plain.get_mut("db").unwrap();
+        ssh_mut(db).auth = SshAuth::Agent;
         assert!(matches!(leg(plain), SshRoute::Plain(hops) if hops.len() == 3));
     }
 

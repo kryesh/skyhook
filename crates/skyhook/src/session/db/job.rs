@@ -13,17 +13,19 @@ use std::{collections::HashMap, sync::Arc};
 use serde_json::Value;
 
 use crate::job::{ChildStatus, JobStatus};
+use skyhook_base::job::JobId;
 use skyhook_display::identity::{AgentId, SessionId};
 use skyhook_display::{
-    job::{AgentProgress, Invocation, JobSpec, RunTiming},
-    session::{EntryKind, EventRecord, ModelCallOrigin, RecordSeq, SessionEvent},
+    job::{AgentProgress, Invocation, JobSpec, Outcome, RunTiming},
+    provider::protocol::visible_text,
+    session::{EntryKind, EventRecord, Message, ModelCallOrigin, RecordSeq, SessionEvent},
 };
 use skyhook_media::BlobDigest;
-use skyhook_worker::job::JobId;
 
 /// A job's status row, with the records its facts start from: its creation, its
-/// latest finish while its state is a finish's, and the commits of its answer and
-/// queued replies; and the child its launch installed.
+/// latest finish while its state is a finish's, the commits of its answer and queued
+/// replies, and what the invocation running now launched to change; and the child its
+/// launch installed.
 pub(crate) struct JobRow {
     pub(crate) id: JobId,
     pub(crate) created: Arc<EventRecord>,
@@ -31,6 +33,7 @@ pub(crate) struct JobRow {
     pub(crate) child: Option<AgentId>,
     pub(crate) status: JobStatus,
     pub(crate) messages: HashMap<MessageSeq, Arc<EventRecord>>,
+    pub(crate) changing: Option<Arc<EventRecord>>,
 }
 
 /// Write each job's status as the job fold leaves it, in the transaction of the
@@ -47,13 +50,15 @@ pub(in crate::session) fn write_status(db: &Db, jobs: &[(JobId, JobStatus)]) -> 
         let progress = child.map(|child| (child.progress.turns, child.progress.tool_calls));
         let (turns, tool_calls) = progress.unzip();
         db.execute(
-            "INSERT INTO job_status (job, state, terminal, invocation, background, \
+            "INSERT INTO job_status (job, agent, root, state, terminal, invocation, background, \
                cancel_recorded, pending, first_run_millis, ended_millis, answer, answer_kind, \
-               turns, tool_calls, resident) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+               turns, tool_calls, resident, changing) \
+             VALUES (?1, (SELECT agent FROM job WHERE id = ?1), \
+               (SELECT root FROM job WHERE id = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, \
+               ?12, ?13, ?14, ?15) \
              ON CONFLICT (job) DO UPDATE SET invocation = ?4, background = ?5, \
-               cancel_recorded = ?6, pending = ?7, first_run_millis = ?8, ended_millis = ?9, \
-               answer = ?10, answer_kind = ?11, turns = ?12, tool_calls = ?13",
+               cancel_recorded = ?6, pending = ?7, answer = ?10, answer_kind = ?11, \
+               turns = ?12, tool_calls = ?13, changing = ?15",
             params![
                 *job,
                 status.state,
@@ -69,9 +74,11 @@ pub(in crate::session) fn write_status(db: &Db, jobs: &[(JobId, JobStatus)]) -> 
                 turns,
                 tool_calls,
                 status.resident,
+                status.changing.map(RecordSeq::get),
             ],
         )?;
-        // Apart, as setting a partial index's column rewrites its entry even unchanged.
+        // Apart, and each only where it moved, as setting an indexed column rewrites its
+        // index entries even unchanged.
         db.execute(
             "UPDATE job_status SET state = ?2, terminal = ?3, resident = ?4 \
              WHERE job = ?1 AND (state <> ?2 OR resident <> ?4)",
@@ -81,6 +88,11 @@ pub(in crate::session) fn write_status(db: &Db, jobs: &[(JobId, JobStatus)]) -> 
                 status.state.is_terminal(),
                 status.resident
             ],
+        )?;
+        db.execute(
+            "UPDATE job_status SET first_run_millis = ?2, ended_millis = ?3 \
+             WHERE job = ?1 AND (first_run_millis IS NOT ?2 OR ended_millis IS NOT ?3)",
+            params![*job, first_run, ended],
         )?;
         let Some(child) = child else {
             continue;
@@ -109,6 +121,7 @@ pub(in crate::session) fn job_rows(
     db: &Db,
     session: SessionId,
     jobs: &[JobId],
+    agents: Option<&HashMap<i64, AgentId>>,
 ) -> DbResult<Vec<JobRow>> {
     let ids = json(&jobs.iter().map(|job| job.get()).collect::<Vec<_>>())?;
     let mut replies: HashMap<i64, Vec<(MessageSeq, u64)>> = HashMap::new();
@@ -128,7 +141,7 @@ pub(in crate::session) fn job_rows(
         "SELECT s.job, j.created, (SELECT max(f.entry) FROM job_finish f WHERE f.job = s.job), \
            a.child_index, s.state, s.invocation, s.background, s.cancel_recorded, s.pending, \
            s.first_run_millis, s.ended_millis, s.answer, s.answer_kind, s.turns, s.tool_calls, \
-           s.resident \
+           s.resident, s.changing \
          FROM job_status s JOIN job j ON j.id = s.job LEFT JOIN agent a ON a.owner_job = s.job \
          WHERE s.job IN (SELECT value FROM json_each(?1)) ORDER BY s.job",
         params![ids],
@@ -162,6 +175,7 @@ pub(in crate::session) fn job_rows(
                 timing,
                 resident: row.get(15)?,
                 child,
+                changing: row.get::<Option<i64>>(16)?.map(sequence),
             };
             let finish = finish.filter(|_| state.is_terminal());
             let created = sequence(row.get(1)?);
@@ -176,12 +190,12 @@ pub(in crate::session) fn job_rows(
     )?;
     let mut entries = Vec::new();
     for (_, created, finish, _, status) in &rows {
-        entries.extend([*created].into_iter().chain(*finish));
+        entries.extend([*created].into_iter().chain(*finish).chain(status.changing));
         entries.extend(messages(status).map(RecordSeq::from));
     }
     entries.sort_unstable();
     entries.dedup();
-    let records = decode_records(db, session, Entries::Only(&entries))?;
+    let records = decode_with_agents(db, session, Entries::Only(&entries), agents)?;
     let records: HashMap<_, _> = (records.into_iter())
         .map(|record| (record.sequence, record))
         .collect();
@@ -201,6 +215,7 @@ pub(in crate::session) fn job_rows(
                 created,
                 finish: finish.map(record).transpose()?,
                 child,
+                changing: status.changing.map(record).transpose()?,
                 status,
                 messages,
             })
@@ -250,10 +265,10 @@ impl Encoder {
                     .map(|schema| schema_blob(db, schema));
                 let target = self.target(db, &location.target)?;
                 db.execute(
-                    "INSERT INTO job (id, created, parent, origin_call, tool, name, role, \
+                    "INSERT INTO job (id, created, agent, parent, origin_call, tool, name, role, \
                      arguments, output_schema, accepts_input, background, location_target, \
                      location_workspace) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     VALUES (?1, ?2, ?14, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         job.get(),
                         seq,
@@ -268,6 +283,7 @@ impl Encoder {
                         *background,
                         target,
                         location.workspace.as_str(),
+                        entry.agent,
                     ],
                 )
                 .map(drop)
@@ -283,11 +299,20 @@ impl Encoder {
                 state,
                 diagnostic,
                 images,
+                outcome,
             } => {
+                use skyhook_base::process::ExitStatus::{Exited, Terminated};
                 db.execute(
                     "INSERT INTO job_finish (entry, job, state) VALUES (?1, ?2, ?3)",
                     params![seq, job.get(), *state],
                 )?;
+                if let Some(Outcome::Exit(status)) = outcome {
+                    let (Exited(value) | Terminated(value)) = *status;
+                    db.execute(
+                        "INSERT INTO job_exit (finish, kind, value) VALUES (?1, ?2, ?3)",
+                        params![seq, status.kind(), i64::from(value)],
+                    )?;
+                }
                 if let Some(diagnostic) = diagnostic {
                     self.diagnostic(db, seq, diagnostic)?;
                 }
@@ -416,6 +441,48 @@ pub(in crate::session) fn agent_job(
     Ok(Some((launch.prompt, run)))
 }
 
+/// What child job `job` told its owner, in the order it was delivered, each with when
+/// the child committed it.
+pub(in crate::session) fn replies(
+    db: &Db,
+    session: SessionId,
+    job: JobId,
+) -> DbResult<Vec<(i64, skyhook_display::job::AgentMessage)>> {
+    let rows = db.query(
+        "SELECT d.source, s.created_millis, j.name FROM job_delivery d \
+         JOIN entry s ON s.seq = d.source JOIN job j ON j.id = d.job \
+         WHERE d.job = ?1 AND d.source IS NOT NULL ORDER BY d.entry",
+        params![job],
+        |row| {
+            let name = parsed_at(row, 2)?;
+            Ok((sequence(row.get(0)?), row.get::<i64>(1)?, name))
+        },
+    )?;
+    let sources: Vec<_> = rows.iter().map(|(source, ..)| *source).collect();
+    let records = decode_records(db, session, Entries::Only(&sources))?;
+    let texts: HashMap<_, _> = (records.iter())
+        .filter_map(|record| match &record.event {
+            SessionEvent::MessageCommitted {
+                message: Message::Assistant(items),
+            } => Some((record.sequence, visible_text(items))),
+            _ => None,
+        })
+        .collect();
+    (rows.into_iter())
+        .map(|(source, at, name)| {
+            let text = texts.get(&source).cloned();
+            let text = text.ok_or_else(|| corrupt("a delivered reply is no assistant message"))?;
+            let message = skyhook_display::job::AgentMessage {
+                id: job,
+                name,
+                message: source.message(),
+                text,
+            };
+            Ok((at, message))
+        })
+        .collect()
+}
+
 /// Job creations, transitions, finishes and deliveries.
 pub(super) fn events(events: &mut Events) -> DbResult<()> {
     let db = events.db;
@@ -475,17 +542,30 @@ pub(super) fn events(events: &mut Events) -> DbResult<()> {
             "SELECT f.finish, f.blob, length(b.bytes), f.format, f.file FROM job_finish_image f \
              JOIN blob b ON b.sha256 = f.blob {scope} ORDER BY f.finish, f.position",
             "f.finish",
-        )?,
+        ),
         |row| image(row, 1),
     )?;
-    let finishes = "SELECT entry, job, state FROM job_finish {scope}";
-    events.load(finishes, "entry", |row| {
+    let finishes = "SELECT f.entry, f.job, f.state, x.kind, x.value FROM job_finish f \
+        LEFT JOIN job_exit x ON x.finish = f.entry {scope}";
+    events.load(finishes, "f.entry", |row| {
+        use skyhook_base::process::{ExitKind, ExitStatus};
         let seq = row.get::<i64>(0)?;
+        let exit = optional_enum_column::<ExitKind>(row, 3)?;
+        let outcome = exit
+            .map(|kind| {
+                let value = row.get::<i32>(4)?;
+                Ok::<_, DbError>(Outcome::Exit(match kind {
+                    ExitKind::Exited => ExitStatus::Exited(value),
+                    ExitKind::Terminated => ExitStatus::Terminated(value),
+                }))
+            })
+            .transpose()?;
         Ok(SessionEvent::JobFinished {
             job: job(row.get(1)?)?,
             state: enum_column(row, 2)?,
             diagnostic: diagnostics.get(&seq).cloned(),
             images: images.get(&seq).cloned().unwrap_or_default(),
+            outcome,
         })
     })?;
     events.load(
@@ -546,7 +626,12 @@ mod tests {
     /// saved output; another job yields none.
     #[tokio::test]
     async fn an_agent_jobs_brief_and_latest_run_are_read_from_the_journal() {
-        let TestRuntime { store, agent, .. } = TestRuntime::new().await;
+        let TestRuntime {
+            root: _root,
+            store,
+            agent,
+            ..
+        } = TestRuntime::new().await;
         let append = async |event| store.append(agent.clone(), event).await.unwrap().sequence;
         let context = crate::tests::model_context(ModelPurpose::Agent, profile());
         let context = append(SessionEvent::ModelContext { context }).await;
@@ -578,6 +663,7 @@ mod tests {
                 run: Run(called, Invocation::nth(generation)),
                 result: Some(json!({ "reply": reply }).to_string()),
                 captures_complete: true,
+                inspection: false,
                 fields: Vec::new(),
                 staged: Vec::new(),
                 files: Vec::new(),
@@ -588,6 +674,7 @@ mod tests {
                 state: JobEnd::Completed,
                 diagnostic: None,
                 images: Vec::new(),
+                outcome: None,
             };
             let entries = vec![(agent.clone(), finished)];
             let plan =

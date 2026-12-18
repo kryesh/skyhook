@@ -13,7 +13,7 @@ use std::{
 
 use super::Db;
 
-/// A durable session's log file, synced apart from the commits that write it: a sync
+/// A session's log file, synced apart from the commits that write it: a sync
 /// makes every transaction written to it so far durable, as a commit under
 /// `synchronous = FULL` would, whichever of the connection's writers committed it.
 pub(in crate::session) struct Log {
@@ -22,8 +22,6 @@ pub(in crate::session) struct Log {
     file: Mutex<Synced>,
     /// Commits through the connection, each counted once it committed.
     written: AtomicU64,
-    #[cfg(test)]
-    syncs: AtomicU64,
 }
 
 struct Synced {
@@ -53,8 +51,6 @@ impl Log {
                 through: 0,
             }),
             written: AtomicU64::new(0),
-            #[cfg(test)]
-            syncs: AtomicU64::new(0),
         }
     }
 
@@ -78,8 +74,6 @@ impl Log {
             Ok(()) => synced.through = written,
             Err(error) => synced.file = LogFile::Failed(error.kind()),
         }
-        #[cfg(test)]
-        self.syncs.fetch_add(1, Ordering::Relaxed);
         result
     }
 
@@ -97,17 +91,20 @@ fn suffixed(database: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Fail every later sync of the log, as a failed write-back does.
 #[cfg(test)]
-impl super::SharedDb {
-    pub(in crate::session) fn fail_syncs(&self) {
-        let log = self.log.as_ref().expect("a durable session's connection");
-        log.file.lock().unwrap().file = LogFile::Failed(io::ErrorKind::Other);
-    }
+mod tests {
+    use super::*;
 
-    /// How many syncs reached the log file.
-    pub(in crate::session) fn test_syncs(&self) -> u64 {
-        let log = self.log.as_ref().expect("a durable session's connection");
-        log.syncs.load(Ordering::Relaxed)
+    impl super::super::SharedDb {
+        /// Fail every later sync of the log, as a failed write-back does.
+        pub(in crate::session) fn fail_syncs(&self) {
+            self.log.file.lock().unwrap().file = LogFile::Failed(io::ErrorKind::Other);
+        }
+
+        /// How many commits no sync has made durable yet.
+        pub(in crate::session) fn unsynced(&self) -> u64 {
+            let through = self.log.file.lock().unwrap().through;
+            self.log.written.load(Ordering::Acquire) - through
+        }
     }
 }

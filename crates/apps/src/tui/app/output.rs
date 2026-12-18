@@ -23,7 +23,7 @@ mod tests {
     use crate::tui::model;
     use crate::tui::model::MAX_LOADS;
     use serde_json::json;
-    use skyhook_worker::job::JobId;
+    use skyhook_base::job::JobId;
 
     /// With every card open, a frame loads the output of at most `MAX_LOADS` of
     /// those shown, however many are.
@@ -35,12 +35,12 @@ mod tests {
         for _ in 0..2 * MAX_LOADS {
             bounded(execute(&viewer, "return 1;")).await.unwrap();
         }
-        let (_viewer, mut app) = viewing(&viewer, model::Tab::Jobs).await;
+        let mut app = viewing(&app, model::Tab::Jobs).await;
         let _work = capture_work(&mut app);
         app.command(crate::tui::commands::Command::Details);
         draw_sized(&mut app, 80, 200);
         let open = |entry: &crate::tui::model::Entry| entry.open();
-        let shown = crate::tui::render::visible(&app);
+        let shown = crate::tui::render::tests::visible(&app);
         assert!(
             app.entries()[shown]
                 .iter()
@@ -70,7 +70,7 @@ mod tests {
             let mut jobs = app.snapshot.jobs.values();
             jobs.find(|job| job.spec.tool == "exec").map(|job| job.id)
         };
-        let job: JobId = crate::tui::app::played::observe_find(&mut app, launched).await;
+        let job: JobId = crate::tui::app::tests::observe_find(&mut app, launched).await;
         app.command(crate::tui::commands::Command::Details);
         let mut work = capture_work(&mut app);
         let mut shows = async |app: &mut App, shown: &dyn Fn(&App) -> bool| {
@@ -106,7 +106,7 @@ mod tests {
         assert!(!app.snapshot.jobs[&job].state.is_terminal());
         std::fs::write(app.workspace.join("done"), "").unwrap();
         let result = |app: &App| {
-            let (output, _) = app.outputs.get(&job)?.as_ref().ok()?;
+            let output = &app.outputs.get(&job)?.as_ref().ok()?.view;
             output.result.clone()
         };
         shows(&mut app, &|app| result(app).is_some()).await;

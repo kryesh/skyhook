@@ -30,6 +30,10 @@ impl Decode for Instructions {
     ) -> Option<Self> {
         Prose::decode(node, cx).map(Self::Text)
     }
+
+    fn describe(reach: skyhook_base::decode::Reach) -> skyhook_base::decode::Shape {
+        Prose::describe(reach)
+    }
 }
 
 impl Written for Instructions {

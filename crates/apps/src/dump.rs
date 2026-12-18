@@ -1,11 +1,13 @@
 //! Read-only inspection, deliberately independent of harness/session startup.
 
 use crate::args::{ProductArgs, SourceArgs};
-use crate::tether::{self, Mode, TetherError, Tethering};
+use crate::config::Workspace;
+use crate::tether::{self, Mode};
 use skyhook::product::{Error, Opening, Product, SessionContext};
-use skyhook::tool::builtins::Shown;
+use skyhook::tool::builtins::{HostSkills, Shown};
+use skyhook_base::label::escape_controls;
+use skyhook_base::path::TargetPath;
 use skyhook_display::{Account, Accounted, Described, Refusal};
-use skyhook_tools::diagnostic::escape_controls;
 use skyhook_worker::local::Local;
 use std::{
     io::Write,
@@ -35,15 +37,23 @@ pub async fn run<P: Product>(
 ) -> Result<(), Error> {
     let profile = product.profile();
     let name = profile.name();
-    if let Mode::Tethered(tethering) = mode {
-        return tethered(product, request, tethering, output).await;
-    }
-    match request {
-        DumpRequest::Config {
-            config, options, ..
-        } => {
+    let account = async |served, workspace: &Path, request: Account| {
+        tether::through(served, &profile, workspace, async |at| {
+            Ok::<_, Error>(at.call(request).await?)
+        })
+        .await
+    };
+    match (request, mode.served()) {
+        (
+            DumpRequest::Config {
+                config, options, ..
+            },
+            None,
+        ) => {
+            let workspace = Workspace::Named(&config.workspace);
+            let explicit = config.config.as_deref();
             let (mut loaded, settings, files) =
-                crate::config::load(product, &config, &options).await?;
+                crate::config::load(product, workspace, explicit, &options).await?;
             let context = SessionContext {
                 sessions: &crate::workspace::sessions(&config.workspace),
                 opening: Opening::New(None),
@@ -52,40 +62,60 @@ pub async fn run<P: Product>(
             for warning in files.warnings(configured.await?.warnings) {
                 eprintln!("{name} config: {}", escape_controls(warning));
             }
-            for source in &files.report.sources {
+            for source in &files.sources {
                 eprintln!(
                     "{name} config: loaded {}",
                     escape_controls(source.display())
                 );
             }
-            loaded.clone().into_runtime()?;
-            let text = loaded.to_yaml()?;
-            output.write_all(text.as_bytes())?;
+            let text = loaded.into_runtime()?.config().to_yaml()?;
+            Ok(output.write_all(text.as_bytes())?)
         }
-        DumpRequest::Skills(request) => {
-            let root = workspace(&request).await?;
-            let skills = skyhook::tool::builtins::HostSkills::user().await;
-            listing(
-                name,
-                skills
-                    .with_workspace(&root)
-                    .await
-                    .describe(Shown::Paths)
-                    .await,
-                output,
-            )?;
+        (DumpRequest::Config { config, given, .. }, Some(served)) => {
+            // What would widen or redefine a session is the server's to decide.
+            if let Some(option) = given.into_iter().next() {
+                return Err(served.unavailable(option).into());
+            }
+            let resolved = crate::workspace::resolve(&config.workspace).await;
+            let workspace = resolved.map_err(tether::TetherError::from)?;
+            let request = Account::Configuration {
+                product: profile.host.clone(),
+                workspace: Some(TargetPath::new(workspace.display().to_string())),
+            };
+            let Accounted::Configuration { document, skipped } =
+                account(served, &workspace, request).await?
+            else {
+                return Err(Refusal::Unasked.into());
+            };
+            if let Some(skipped) = skipped {
+                eprintln!("{name} config: {skipped}");
+            }
+            Ok(output.write_all(document.as_bytes())?)
+        }
+        (DumpRequest::Skills(request), served) => {
+            let workspace = crate::workspace::resolve(&request).await?;
+            if !workspace.is_dir() {
+                return Err("workspace must be a directory".into());
+            }
+            // Workspace skills overlay the user's locally or the account's when served.
+            let (host, mut skills) = match served {
+                None => (HostSkills::user().await, Described::default()),
+                Some(served) => {
+                    let Accounted::Skills(skills) =
+                        account(served, &workspace, Account::Skills).await?
+                    else {
+                        return Err(Refusal::Unasked.into());
+                    };
+                    (HostSkills::default(), skills)
+                }
+            };
+            let local = host.with_workspace(&Local::new(workspace)).await;
+            let mut own = local.describe(Shown::Paths).await;
+            skills.skills.append(&mut own.skills);
+            skills.errors.extend(own.errors);
+            listing(name, skills, output)
         }
     }
-    Ok(())
-}
-
-/// The root a session in `workspace`, which must be a directory, is rooted on.
-async fn workspace(workspace: &Path) -> Result<Local, Error> {
-    let canonical = crate::workspace::resolve(workspace).await?;
-    if !canonical.is_dir() {
-        return Err("workspace must be a directory".into());
-    }
-    Ok(Local::new(canonical))
 }
 
 /// Print `described` skills of `name`'s sessions, each error on stderr, failing if there is
@@ -98,53 +128,6 @@ fn listing(name: &str, described: Described, output: &mut impl Write) -> Result<
     match described.errors.len() {
         0 => Ok(()),
         errors => Err(format!("skill inspection encountered {errors} error(s)").into()),
-    }
-}
-
-/// The dump of what the server `tethering` names launches the account's sessions of
-/// `product` with: the configuration, or the skills its own over the workspace's.
-async fn tethered<P: Product, A>(
-    product: &P,
-    request: DumpRequest<A>,
-    tethering: &Tethering,
-    output: &mut impl Write,
-) -> Result<(), Error> {
-    let (profile, schema) = (product.profile(), product.schema());
-    match request {
-        DumpRequest::Config { config, given, .. } => {
-            // What would widen or redefine a session is the server's to decide.
-            if let Some(option) = given.into_iter().next() {
-                return Err(TetherError::Unavailable(option).into());
-            }
-            let workspace = &config.workspace;
-            let composed = tether::through(tethering, &profile, schema, workspace, async |at| {
-                let product = profile.host.clone();
-                Ok::<_, Error>(at.call(Account::Configuration { product }).await?)
-            });
-            let Accounted::Configuration(composed) = composed.await? else {
-                return Err(Refusal::Unasked.into());
-            };
-            Ok(output.write_all(composed.as_bytes())?)
-        }
-        DumpRequest::Skills(request) => {
-            let root = workspace(&request).await?;
-            let held = tether::through(tethering, &profile, schema, &request, async |at| {
-                Ok::<_, Error>(at.call(Account::Skills).await?)
-            });
-            let Accounted::Skills(mut skills) = held.await? else {
-                return Err(Refusal::Unasked.into());
-            };
-            // As a session rooted in the workspace layers them: its own over the server's.
-            let empty = skyhook::tool::builtins::HostSkills::default();
-            let own = empty
-                .with_workspace(&root)
-                .await
-                .describe(Shown::Paths)
-                .await;
-            skills.skills.extend(own.skills);
-            skills.errors.extend(own.errors);
-            listing(profile.name(), skills, output)
-        }
     }
 }
 

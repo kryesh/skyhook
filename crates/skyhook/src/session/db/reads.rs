@@ -6,20 +6,20 @@ use super::{Db, DbError, SharedDb};
 use crate::db::{Own, ReadPool, Turn};
 
 /// Where a session's reads run: its read pool; a connection of their own, for a
-/// reader that must never wait behind other reads; or, for a session held in
-/// memory, which no other connection can open, its writer's connection, whose holds
-/// take turns.
+/// reader that must never wait behind other reads; or the writer's connection,
+/// whose holds take turns.
 #[derive(Clone)]
 pub(crate) enum Reads {
-    Pool(Arc<ReadPool>),
-    Own(Arc<Own>),
-    Writer(SharedDb, Arc<Turn>),
+    Pool(Arc<ReadPool>, i64),
+    Own(Arc<Own>, i64),
+    Writer(SharedDb, Arc<Turn>, i64),
 }
 
 impl Reads {
-    /// The reads of a session held in memory, on its writer's connection.
+    #[cfg(test)]
+    /// Reads on the session's writer's connection.
     pub(crate) fn writer(db: SharedDb) -> Self {
-        Self::Writer(db, Arc::default())
+        Self::Writer(db, Arc::default(), crate::session::Schema::JOURNAL.latest())
     }
 
     /// Run `read` against one snapshot of the committed session. It blocks; a pool
@@ -28,10 +28,28 @@ impl Reads {
         &self,
         read: impl FnOnce(&Db) -> Result<T, E>,
     ) -> Result<T, E> {
+        // Even a writer's handles can outlive its ownership lock. Verify inside
+        // the snapshot that will supply the data, never before BEGIN.
+        let read = |db: &Db, expected| {
+            let version = db.version()?;
+            if version != expected {
+                return Err(DbError::Unsupported(version).into());
+            }
+            read(db)
+        };
         match self {
-            Self::Pool(pool) => pool.read(read),
-            Self::Own(own) => own.read(read),
-            Self::Writer(db, _) => read(&db.lock()),
+            Self::Pool(pool, version) => pool.read(|db| read(db, *version)),
+            Self::Own(own, version) => own.read(|db| read(db, *version)),
+            Self::Writer(db, _, version) => {
+                let db = db.lock();
+                db.execute("BEGIN", Vec::new())?;
+                let result = read(&db, *version);
+                match &result {
+                    Ok(_) => db.commit()?,
+                    Err(_) => drop(db.rollback()),
+                }
+                result
+            }
         }
     }
 
@@ -44,9 +62,9 @@ impl Reads {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> T {
         match self {
-            Self::Pool(pool) => pool.hold(work).await,
-            Self::Own(own) => own.hold(work).await,
-            Self::Writer(_, turn) => turn.take(work).await,
+            Self::Pool(pool, _) => pool.hold(work).await,
+            Self::Own(own, _) => own.hold(work).await,
+            Self::Writer(_, turn, _) => turn.take(work).await,
         }
     }
 }

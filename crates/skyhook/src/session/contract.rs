@@ -1,25 +1,32 @@
-//! What the journal leaves of each agent's contract: its profile, mode, location and
-//! latest agent model context, and each mode's latest edition. The root's is held from
-//! the session's opening and a child's only while its loop runs; a parked child's is
-//! read again from the records its state names.
-use std::{collections::HashMap, sync::Arc};
+//! What the journal leaves of each agent's contract: its profile, mode, the delegation it
+//! is offered, location and latest agent model context, and each mode's and delegation's
+//! latest edition. The root's is held from the session's opening and a child's only
+//! while its loop runs; a parked child's is read again from the records its state names.
+use std::{collections::HashMap, hash::Hash, sync::Arc};
 
-use super::db::AgentRecords;
 use crate::session::{CoreState, SessionError, SessionStore};
+use skyhook_display::config::delegation::{Delegates, DelegationName, ModelChoice};
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::identity::AgentId;
 use skyhook_display::session::{
-    EventRecord, ModeSelection, ModelContext, ModelPurpose, ProfileSnapshot, RecordSeq,
-    SessionEvent, TurnFailure,
+    Edited, EventRecord, ModelContext, ModelPurpose, ProfileSnapshot, RecordSeq, SessionEvent,
+    TurnFailure,
 };
 use skyhook_display::{config::mode::Edition, tool::policy::CapabilitySet};
 use skyhook_tools::target::ExecutionLocation;
 
-/// The contracts the session holds, and each mode's latest journaled edition.
+/// The contracts the session holds, and the latest journaled editions.
 #[derive(Default)]
 pub(crate) struct Contracts {
     held: HashMap<AgentId, Journaled>,
-    editions: HashMap<ModeName, Arc<Edition>>,
+    pub(crate) editions: Editions,
+}
+
+/// Each mode's and each delegation's latest journaled edition.
+#[derive(Default)]
+pub(crate) struct Editions {
+    pub(crate) modes: Latest<ModeName, Edition>,
+    pub(crate) delegations: Latest<DelegationName, Delegates>,
 }
 
 /// What an agent's journal leaves of its contract that its loop, its owner and the
@@ -34,31 +41,91 @@ pub(crate) struct Journaled {
 
 /// The contract an agent runs under. A journaled one is its start, latest applied
 /// profile, and its latest agent model context; its grants are its state's.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Contract {
     pub(crate) profile: ProfileSnapshot,
     pub(crate) mode: Option<AppliedMode>,
+    /// What it is offered for its children: none on a model alone.
+    pub(crate) delegation: Option<AppliedDelegation>,
     pub(crate) location: ExecutionLocation,
-    /// The latest agent model context and its record, while the mode is unchanged:
-    /// a mode pins its prompt and tools with a context of its own.
-    pub(crate) context: Option<(RecordSeq, ModelContext)>,
+    /// The last context for request record deduplication, never an input to a launch.
+    pub(crate) context: Option<Arc<(RecordSeq, ModelContext)>>,
 }
 
-/// A mode as an agent runs it: the edition it was applied under, which the
+impl Contract {
+    /// What it runs on, as a person selects it: its delegation, or its model alone.
+    pub(crate) fn choice(&self) -> ModelChoice {
+        match &self.delegation {
+            Some(delegation) => ModelChoice::Delegation(delegation.name.clone()),
+            None => ModelChoice::Model(self.profile.name.clone()),
+        }
+    }
+}
+
+/// Something named as an agent runs it: the edition it was applied under, which the
 /// configuration may since have changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AppliedMode {
-    pub(crate) name: ModeName,
-    pub(crate) definition: Arc<Edition>,
+pub(crate) struct Applied<N, E> {
+    pub(crate) name: N,
+    pub(crate) definition: Arc<E>,
 }
 
-impl AppliedMode {
+/// A mode as an agent runs it.
+pub(crate) type AppliedMode = Applied<ModeName, Edition>;
+
+/// A delegation as an agent is offered it.
+pub(crate) type AppliedDelegation = Applied<DelegationName, Delegates>;
+
+impl<N: Clone, E: Clone> Applied<N, E> {
     /// The journal form of applying it, which records its definition only when
     /// that is a new edition.
-    pub(crate) fn selection(&self) -> ModeSelection {
-        ModeSelection {
+    pub(crate) fn selection(&self) -> Edited<N, E> {
+        Edited {
             name: self.name.clone(),
-            definition: Some(Edition::clone(&self.definition)),
+            definition: Some(E::clone(&self.definition)),
+        }
+    }
+}
+
+/// Each name's latest journaled edition.
+pub(crate) struct Latest<N, E>(HashMap<N, Arc<E>>);
+
+impl<N, E> Default for Latest<N, E> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<N: Clone + Eq + Hash, E: Clone + PartialEq> Latest<N, E> {
+    /// The edition `selection` applies: the one it records, or its name's latest.
+    fn apply(&mut self, selection: Option<&Edited<N, E>>) -> Option<Applied<N, E>> {
+        let selection = selection?;
+        if let Some(definition) = &selection.definition {
+            (self.0).insert(selection.name.clone(), definition.clone().into());
+        }
+        Some(Applied {
+            name: selection.name.clone(),
+            definition: self.0.get(&selection.name)?.clone(),
+        })
+    }
+
+    /// The latest journaled edition of `name`.
+    pub(crate) fn edition(&self, name: &N) -> Option<&E> {
+        self.0.get(name).map(|edition| &**edition)
+    }
+
+    /// Have `edited` name its latest edition where it defines that edition, the latest
+    /// as of the editions `pending` records before it in the same append; else it records
+    /// the next, which `pending` then holds.
+    pub(crate) fn deduplicate(&self, pending: &mut HashMap<N, E>, edited: &mut Edited<N, E>) {
+        let Some(definition) = &edited.definition else {
+            return;
+        };
+        let latest = (pending.get(&edited.name)).or_else(|| self.edition(&edited.name));
+        if latest == Some(definition) {
+            edited.definition = None;
+        } else {
+            pending.insert(edited.name.clone(), definition.clone());
         }
     }
 }
@@ -72,116 +139,81 @@ pub(crate) struct Recorded {
     pub(crate) stopped: Option<TurnFailure>,
 }
 
-/// The edition `selection` applies: the one it records, or its name's latest.
-fn applied(
-    editions: &mut HashMap<ModeName, Arc<Edition>>,
-    selection: &ModeSelection,
-) -> Option<AppliedMode> {
-    if let Some(definition) = &selection.definition {
-        editions.insert(selection.name.clone(), definition.clone().into());
-    }
-    Some(AppliedMode {
-        name: selection.name.clone(),
-        definition: editions.get(&selection.name)?.clone(),
-    })
-}
-
-/// Fold `record` into what `held` holds of its agent: its start begins that where it
-/// `begins`, and a child's start counts in its parent's children. Every record keeps
-/// the mode editions it records.
-fn fold(
-    editions: &mut HashMap<ModeName, Arc<Edition>>,
-    held: &mut HashMap<AgentId, Journaled>,
-    begins: bool,
-    record: &EventRecord,
-) {
-    let agent = &record.agent;
-    let mode = match &record.event {
-        SessionEvent::AgentStarted {
-            mode: Some(mode), ..
-        }
-        | SessionEvent::ModeChanged { mode, .. } => applied(editions, mode),
-        _ => None,
-    };
-    if let SessionEvent::AgentStarted {
-        profile, location, ..
-    } = &record.event
-    {
-        if let (Some(parent), Some(index)) = (agent.parent(), agent.path().last())
-            && let Some(parent) = held.get_mut(&parent)
-        {
-            parent.children = parent.children.max(*index);
-        }
-        let contract = Contract {
-            profile: profile.clone(),
-            mode,
-            location: location.clone(),
-            context: None,
-        };
-        if begins {
-            let started = Journaled {
-                contract,
-                children: 0,
-            };
-            held.insert(agent.clone(), started);
-        }
-        return;
-    }
-    let Some(held) = held.get_mut(agent) else {
-        return;
-    };
-    match &record.event {
-        SessionEvent::ModeChanged { .. } => {
-            held.contract.mode = mode;
-            // The mode's prompt and tools are pinned by its next model context.
-            held.contract.context = None;
-        }
-        SessionEvent::ModelChanged { profile } => held.contract.profile = profile.clone(),
-        SessionEvent::ModelContext { context } if context.purpose == ModelPurpose::Agent => {
-            held.contract.context = Some((record.sequence, context.clone()));
-        }
-        _ => {}
-    }
-}
-
-impl Journaled {
-    /// What `read` leaves of `agent`'s contract.
-    fn read(agent: &AgentId, read: &AgentRecords) -> Option<Self> {
-        let (mut editions, mut held) = (HashMap::new(), HashMap::new());
-        for record in &read.records {
-            let begins = &record.agent == agent;
-            fold(&mut editions, &mut held, begins, record);
-        }
-        let mut journaled = held.remove(agent)?;
-        journaled.children = journaled.children.max(read.children);
-        Some(journaled)
-    }
-}
-
 impl Contracts {
-    /// What `records` leave of the root's contract, its highest child index being
-    /// `children`, and of the mode editions they record, as a session opens.
-    pub(crate) fn opened(records: &[Arc<EventRecord>], children: u32) -> Self {
+    /// Read every edition but hold only the contract whose loop is opening.
+    fn read(records: &[Arc<EventRecord>], children: u32, opens: impl Fn(&AgentId) -> bool) -> Self {
         let mut contracts = Self::default();
         for record in records {
-            let begins = record.agent.parent().is_none();
-            fold(&mut contracts.editions, &mut contracts.held, begins, record);
-        }
-        for held in contracts.held.values_mut() {
-            held.children = held.children.max(children);
+            contracts.fold(record, opens(&record.agent).then_some(children));
         }
         contracts
     }
 
-    /// Fold what a committed `record` says of its agent, if its contract is held: a
-    /// start begins it, as the agent's loop starts in that commit.
-    pub(crate) fn observe(&mut self, record: &EventRecord) {
-        fold(&mut self.editions, &mut self.held, true, record);
+    /// What the session opens to: the root's contract and the latest editions.
+    pub(crate) fn opened(records: &[Arc<EventRecord>], children: u32) -> Self {
+        Self::read(records, children, |agent| agent.depth() == 0)
     }
 
-    /// The latest journaled edition of mode `name`.
-    pub(crate) fn edition(&self, name: &ModeName) -> Option<&Edition> {
-        self.editions.get(name).map(|mode| &**mode)
+    pub(crate) fn observe(&mut self, record: &EventRecord) {
+        self.fold(record, Some(0));
+    }
+
+    /// Every start counts in its parent's children. Only one whose loop starts
+    /// now needs its own contract held.
+    fn fold(&mut self, record: &EventRecord, children: Option<u32>) {
+        let agent = &record.agent;
+        match &record.event {
+            SessionEvent::AgentStarted {
+                profile,
+                location,
+                mode,
+                delegation,
+                ..
+            } => {
+                let mode = self.editions.modes.apply(mode.as_ref());
+                let delegation = self.editions.delegations.apply(delegation.as_ref());
+                if let (Some(parent), Some(index)) = (agent.parent(), agent.path().last())
+                    && let Some(parent) = self.held.get_mut(&parent)
+                {
+                    parent.children = parent.children.max(*index);
+                }
+                if let Some(children) = children {
+                    let contract = Contract {
+                        profile: profile.clone(),
+                        mode,
+                        delegation,
+                        location: location.clone(),
+                        context: None,
+                    };
+                    self.held
+                        .insert(agent.clone(), Journaled { contract, children });
+                }
+            }
+            SessionEvent::ModeChanged { mode, .. } => {
+                let mode = self.editions.modes.apply(Some(mode));
+                if let Some(held) = self.held.get_mut(agent) {
+                    held.contract.mode = mode;
+                    held.contract.context = None;
+                }
+            }
+            SessionEvent::ModelChanged {
+                profile,
+                delegation,
+            } => {
+                let delegation = self.editions.delegations.apply(delegation.as_ref());
+                if let Some(held) = self.held.get_mut(agent) {
+                    held.contract.profile.clone_from(profile);
+                    held.contract.delegation = delegation;
+                }
+            }
+            SessionEvent::ModelContext { context }
+                if context.purpose == ModelPurpose::Agent
+                    && let Some(held) = self.held.get_mut(agent) =>
+            {
+                held.contract.context = Some(Arc::new((record.sequence, context.clone())));
+            }
+            _ => {}
+        }
     }
 
     /// `agent`'s contract, while it is held.
@@ -218,22 +250,33 @@ impl Contracts {
 }
 
 impl SessionStore {
+    /// What `agent` is offered for its children while its contract is held.
+    pub(crate) fn offered(&self, agent: &AgentId) -> Option<Arc<Delegates>> {
+        self.read(|state: &CoreState| {
+            let delegation = state.contracts.get(agent)?.delegation.as_ref()?;
+            Some(delegation.definition.clone())
+        })
+    }
+
     /// What `agent`'s journal leaves of its contract and grants, and why its last turn
     /// stopped short of an answer, if it did; none for an agent it never started. A
     /// contract that is not held is read from the records the agent's state names.
     pub(crate) async fn contract(&self, agent: &AgentId) -> Result<Option<Recorded>, SessionError> {
-        let id = agent.clone();
-        let read = self.read(move |state: &CoreState| {
-            let started = state.agent_states.get(&id)?;
-            let held = state.contracts.held.get(&id).cloned().ok_or_else(|| {
-                let context = (state.requests).context(&id, ModelPurpose::Agent);
+        let read = self.read(|state| {
+            let started = state.agent_states.get(agent)?;
+            let held = state.contracts.held.get(agent).cloned().ok_or_else(|| {
+                let context = state.requests.context(agent, ModelPurpose::Agent);
                 ([started.profiled, started.granted], context)
             });
-            let stopped = started.stopped(&id, &state.requests);
-            let grants = (started.available_depth, started.capabilities.clone());
-            Some((held, grants, stopped))
+            let stopped = started.stopped(agent, &state.requests);
+            Some((
+                held,
+                started.available_depth,
+                started.capabilities.clone(),
+                stopped,
+            ))
         });
-        let Some((held, (available_depth, capabilities), stopped)) = read else {
+        let Some((held, available_depth, capabilities, stopped)) = read else {
             return Ok(None);
         };
         let journaled = match held {
@@ -241,13 +284,17 @@ impl SessionStore {
             Err((entries, context)) => {
                 let (journal, id) = (self.journal(), agent.clone());
                 let read = move || {
-                    let read = journal.agent(&id, entries, context)?;
-                    Ok::<_, SessionError>(read.and_then(|read| Journaled::read(&id, &read)))
+                    let records = journal.agent(&id, entries, context)?;
+                    Ok::<_, SessionError>(records.and_then(|read| {
+                        let mut contracts =
+                            Contracts::read(&read.records, read.children, |agent| *agent == id);
+                        contracts.held.remove(&id)
+                    }))
                 };
-                match self.reads().hold(read).await? {
-                    Some(journaled) => journaled,
-                    None => return Ok(None),
-                }
+                let Some(held) = self.reads().hold(read).await? else {
+                    return Ok(None);
+                };
+                held
             }
         };
         Ok(Some(Recorded {

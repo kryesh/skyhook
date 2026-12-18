@@ -10,10 +10,10 @@ use crate::{
     },
     tool::{ToolContext, ToolError, ToolOutput, ToolRegistryBuilder},
 };
-use skyhook_display::job::{JobListing, ViewKind, output::PageUnit};
+use skyhook_base::failure::{Effects, Operation, Subject};
+use skyhook_base::job::JobId;
+use skyhook_display::job::{JobListing, output::PageUnit};
 use skyhook_tools::{diagnostic::PartialContext, error::AdmissionError, output::FieldPointer};
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
-use skyhook_worker::job::JobId;
 
 pub(crate) fn register(
     builder: &mut ToolRegistryBuilder,
@@ -30,7 +30,7 @@ pub(crate) fn register(
                 JobsRequest::List { all, limit } => {
                     (&schemas.listing, Invocation::new(move |context| list(jobs, context, all, limit)))
                 }
-                JobsRequest::Output(args) => (&schemas.view, Invocation::job_view(move |context| async move {
+                JobsRequest::Output(args) => (&schemas.view, Invocation::job_view(args.job, move |context| async move {
                     let job = args.job;
                     let read = PartialContext::new(Operation::Read, Subject::Job(job));
                     let presented = jobs.present_output_with(
@@ -38,7 +38,6 @@ pub(crate) fn register(
                         context.cancellation_token(),
                         context.diagnostic_viewer(),
                         OutputOptions::Model {
-                            kind: ViewKind::Inspection,
                             reader: Some(context.job()),
                             fit: context.fit(),
                             reach: context.reach(),
@@ -205,6 +204,7 @@ impl TryFrom<JobsArgs> for JobsRequest {
                 context,
                 offset,
                 query,
+                byte: None,
             })),
             None if field.is_some()
                 || unit.is_some()

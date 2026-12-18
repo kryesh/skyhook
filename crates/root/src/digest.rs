@@ -1,11 +1,11 @@
-use std::{io::Read as _, path::Path};
-
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
+use skyhook_base::{
+    failure::{Failure, Operation as Step, Subject},
+    path::TargetPath,
+};
 use skyhook_worker::{
-    diagnostic::{Failure, Operation as Step, Subject},
-    fs::open_regular_blocking,
-    op::{CHUNK_BYTES, Events, FsError, Never, Operation, TargetPath},
+    fs::{open_regular_blocking, sha256},
+    op::{Events, Never, Operation},
 };
 
 use crate::Root;
@@ -39,30 +39,19 @@ impl Operation for Digest {
 /// be read or is read when `stopped`, after which none is opened.
 fn digests(files: &[TargetPath], stopped: impl Fn() -> bool) -> Result<Vec<[u8; 32]>, Failure> {
     let digest = |file: &TargetPath| {
-        digest(file.native(), &stopped)
-            .map_err(|error| Failure::at(Step::Read, Subject::path(file), error))
+        let opened = open_regular_blocking(file.native(), u64::MAX);
+        let hashed = opened.and_then(|opened| Ok(sha256(opened, &stopped)?));
+        hashed.map_err(|error| Failure::at(Step::Read, Subject::path(file), error))
     };
     files.iter().map(digest).collect()
 }
 
-/// A broken pipe once `stopped`, as a read nobody waits for is.
-fn digest(path: &Path, stopped: impl Fn() -> bool) -> Result<[u8; 32], FsError> {
-    let mut file = open_regular_blocking(path, u64::MAX)?;
-    let (mut hasher, mut chunk) = (Sha256::new(), vec![0; CHUNK_BYTES]);
-    loop {
-        if stopped() {
-            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
-        }
-        match file.read(&mut chunk)? {
-            0 => return Ok(hasher.finalize().into()),
-            read => hasher.update(&chunk[..read]),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use skyhook_worker::{diagnostic::Fault, op::IoKind};
+    use skyhook_base::failure::Fault;
+    use skyhook_base::failure::IoKind;
+    use skyhook_base::hex::Sha256;
+    use skyhook_worker::op::CHUNK_BYTES;
 
     use super::*;
     use crate::tests::{bounded, root};
@@ -91,7 +80,7 @@ mod tests {
             let Ok(answer) = bounded(root.run(Digest { files }).end()).await;
             answer
         };
-        let of = |bytes: &[u8]| -> [u8; 32] { Sha256::digest(bytes).into() };
+        let of = |bytes: &[u8]| *Sha256::of(bytes).as_bytes();
         assert_eq!(
             digest(&["large", "small"]).await,
             Ok(vec![of(&large), of(b"small")])

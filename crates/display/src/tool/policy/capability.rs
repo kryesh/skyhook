@@ -5,7 +5,10 @@ use std::{borrow::Cow, collections::BTreeSet, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-use skyhook_base::string_newtype;
+use skyhook_base::{
+    decode::{Context, Decode, Named, Node, Reach, Shape},
+    string_newtype,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("host capability must be namespace.name, each component matching [a-z][a-z0-9_]*")]
@@ -44,9 +47,7 @@ impl UnknownCapability {
     /// `name`, where a list of capabilities may name each built-in one but `interactive`,
     /// which the host supplies, and each host capability `declared`.
     pub fn named(name: impl Into<String>, declared: &[HostCapabilityDeclaration]) -> Self {
-        let builtin = Capability::ALL
-            .into_iter()
-            .filter(|c| *c != Capability::Interactive);
+        let builtin = Capability::listed();
         let host = declared
             .iter()
             .map(|known| Capability::Host(known.name.clone()));
@@ -124,6 +125,12 @@ impl Capability {
         }
     }
 
+    /// The built-in capabilities a list may name: all but `interactive`, which the host
+    /// supplies.
+    pub(super) fn listed() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().filter(|c| *c != Self::Interactive)
+    }
+
     /// What the user sees this capability as. A host capability takes its title from
     /// `declared`; one `declared` leaves out keeps its name.
     pub fn title<'a>(&'a self, declared: &'a [HostCapabilityDeclaration]) -> &'a str {
@@ -144,7 +151,34 @@ impl Capability {
     }
 }
 
-skyhook_base::decode_from_str!(Capability);
+/// Described as the built-in capabilities a list may name, each by its title, beside
+/// those its host declares.
+impl Decode for Capability {
+    fn decode(node: &Node, cx: &mut Context) -> Option<Self> {
+        skyhook_base::decode::parse(node, cx)
+    }
+
+    fn describe(_: Reach) -> Shape {
+        let named = |capability: Self| Named {
+            label: Some(capability.title(&[]).to_owned()),
+            ..Named::new(capability.as_str())
+        };
+        Shape::Open(Self::listed().map(named).collect())
+    }
+}
+
+impl HostCapabilityDeclaration {
+    /// The capability as a description offers it beside the built-in ones, by its
+    /// title, offered by `by`, the product declaring it, by its name for people
+    /// ([`Shape::declare`]).
+    pub fn offered(&self, by: &str) -> Named {
+        Named {
+            label: Some(self.title.clone().into_owned()),
+            group: Some(by.to_owned()),
+            ..Named::new(self.name.as_str())
+        }
+    }
+}
 
 impl FromStr for Capability {
     type Err = InvalidCapability;
@@ -205,7 +239,7 @@ pub fn undeclared<'a>(
 pub struct CapabilitySet(BTreeSet<Capability>);
 
 impl CapabilitySet {
-    /// Construct an exact empty set, unlike the enabled-by-default session set.
+    /// Construct an exact empty set, unlike the default set.
     #[must_use]
     pub const fn empty() -> Self {
         Self(BTreeSet::new())
@@ -240,6 +274,20 @@ impl CapabilitySet {
         self.0.iter()
     }
 
+    /// Grants a refreshed mode would add. Attendance, not the mode, grants interaction.
+    pub fn mode_additions<'a>(
+        &'a self,
+        previous: &'a Self,
+    ) -> Option<impl Iterator<Item = &'a Capability>> {
+        let mut added = self
+            .0
+            .difference(&previous.0)
+            .filter(|cap| **cap != Capability::Interactive)
+            .peekable();
+        added.peek()?;
+        Some(added)
+    }
+
     /// The target as a viewer holding these capabilities may see it: only one
     /// that can select targets learns which target anything ran on.
     pub fn visible_target<'a>(
@@ -271,6 +319,7 @@ impl FromIterator<Capability> for CapabilitySet {
     }
 }
 
+/// Every built-in capability but `targets`: a viewer holding it is shown no target.
 impl Default for CapabilitySet {
     fn default() -> Self {
         Self(BTreeSet::from([
@@ -297,8 +346,26 @@ impl std::ops::BitAnd for &CapabilitySet {
 mod tests {
     use super::*;
 
+    /// The built-in ones a list may name are offered, each by its title.
     #[test]
     fn capabilities_parse_builtin_and_valid_host_names_only() {
+        let Shape::Open(offered) = Capability::describe(Reach::Process) else {
+            panic!("capabilities are names");
+        };
+        let offered = offered
+            .iter()
+            .map(|named| (&*named.name, named.label.as_deref()));
+        let titled = [
+            ("read", "Read files"),
+            ("write", "Write files"),
+            ("exec", "Run commands"),
+            ("network", "Fetch from the network"),
+            ("targets", "Use remote targets"),
+            ("agents", "Start child agents"),
+            ("mcp", "Use MCP tools"),
+        ];
+        let titled = titled.map(|(name, title)| (name, Some(title)));
+        assert_eq!(Vec::from_iter(offered), titled);
         let host: Capability = "host.review".parse().unwrap();
         assert_eq!(host, Capability::Host("host.review".parse().unwrap()));
         for capability in Capability::ALL.into_iter().chain([host]) {

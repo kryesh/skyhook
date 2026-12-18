@@ -1,5 +1,6 @@
-//! MCP's Streamable HTTP client, each exchange performed on the session's root: on
-//! its network, with the header values it reads there.
+//! MCP's Streamable HTTP client, each exchange performed where its server is called
+//! from, the session's root or this process: on its network, with the header values it
+//! reads there.
 
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
@@ -16,17 +17,18 @@ use rmcp::{
         StreamableHttpError, StreamableHttpPostResponse,
     },
 };
+use skyhook_base::failure::Fault;
 use skyhook_root::{
     CredentialProblem, Endpoint, Exchange, ExchangeError, ExchangeEvent, HeaderLabel,
 };
-use skyhook_worker::{
-    diagnostic::Fault,
-    op::{Headers, HttpMethod, Running},
-};
+use skyhook_worker::op::{Headers, HttpMethod, Running};
 
 use super::{manager::McpError, transport::MAX_MESSAGE_BYTES};
 use crate::provider::http::credentials::{ConfiguredHeaders, ValueError, ValueField, ValueProblem};
-use crate::{remote::RemoteError, target::RootMachine};
+use crate::{
+    remote::{Caller, RemoteError},
+    target::RootMachine,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const SESSION: &str = "mcp-session-id";
@@ -40,7 +42,7 @@ fn accepted() -> HeaderValue {
 /// the SDK may log it.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum HttpFailure {
-    /// The exchange's transport failed on the root.
+    /// The exchange's transport failed where it was sent from.
     #[error("MCP HTTP exchange failed")]
     Interrupted(Fault),
     /// What else kept the response, as the server's startup or call reports it.
@@ -52,6 +54,29 @@ pub(super) type HttpError = StreamableHttpError<HttpFailure>;
 
 fn failed(error: McpError) -> HttpError {
     StreamableHttpError::Client(HttpFailure::Failed(error))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ContentType {
+    Json,
+    Sse,
+}
+
+impl ContentType {
+    fn parse(header: &HeaderValue) -> Option<Self> {
+        let essence = header
+            .as_bytes()
+            .split(|byte| *byte == b';')
+            .next()?
+            .trim_ascii();
+        if essence.eq_ignore_ascii_case(b"application/json") {
+            Some(Self::Json)
+        } else if essence.eq_ignore_ascii_case(b"text/event-stream") {
+            Some(Self::Sse)
+        } else {
+            None
+        }
+    }
 }
 
 /// A response as its exchange sent its head, with its body still arriving.
@@ -94,8 +119,9 @@ fn body(running: Running<Exchange, RemoteError>) -> BoxStream<'static, io::Resul
 
 #[derive(Clone)]
 pub(super) struct RootHttp {
+    /// Where the server is called from: the session's root, or this process.
     pub(super) root: RootMachine,
-    /// The server's configured headers, whose values the root reads.
+    /// The server's configured headers, whose values are read where it is called from.
     pub(super) headers: ConfiguredHeaders,
     /// How long a POST has, its response's body included.
     pub(super) timeout: Duration,
@@ -130,8 +156,8 @@ impl RootHttp {
         Ok(headers)
     }
 
-    /// Send `method` to `uri` from the root, with `headers` and the configured ones:
-    /// the response, once its head arrived.
+    /// Send `method` to `uri` from where the server is called, with `headers` and the
+    /// configured ones: the response, once its head arrived.
     async fn exchange(
         &self,
         method: Method,
@@ -153,7 +179,11 @@ impl RootHttp {
             timeout,
         };
         let lost = |error: RemoteError| failed(McpError::Root(error.into()));
-        let mut running = self.root.run(exchange).await.map_err(lost)?;
+        let mut running = self
+            .root
+            .run(exchange, Caller::Session)
+            .await
+            .map_err(lost)?;
         let Some(ExchangeEvent::Head(head)) = running.event().await else {
             return Err(match running.end().await {
                 Err(error) => lost(error),
@@ -303,9 +333,9 @@ async fn parse_post_response(
     }
     let status_error = response.status_error();
     let content_type = response
-        .header(header::CONTENT_TYPE)
-        .unwrap_or("")
-        .to_owned();
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(ContentType::parse);
     let session = response.header(SESSION).map(str::to_owned);
     if status.is_success()
         && response.length == Some(0)
@@ -313,7 +343,7 @@ async fn parse_post_response(
     {
         return Ok(StreamableHttpPostResponse::Accepted);
     }
-    if status.is_success() && content_type.starts_with("text/event-stream") {
+    if status.is_success() && content_type == Some(ContentType::Sse) {
         // Deliberately cap the entire POST stream, including comments and
         // progress events. This also bounds each raw event before parsing.
         let bytes = bounded_bytes(response.body, MAX_MESSAGE_BYTES);
@@ -333,7 +363,7 @@ async fn parse_post_response(
         })
         .await
         .map_err(|_| body_error())?;
-    if content_type.starts_with("application/json") {
+    if content_type == Some(ContentType::Json) {
         let parsed = serde_json::from_slice::<ServerJsonRpcMessage>(&body);
         match parsed {
             Ok(message) if status.is_success() || matches!(message, JsonRpcMessage::Error(_)) => {
@@ -441,11 +471,7 @@ impl StreamableHttpClient for RootHttp {
             return Err(error);
         }
         let content_type = response.headers.get(header::CONTENT_TYPE);
-        let streamed = content_type.is_some_and(|kind| {
-            let kind = kind.as_bytes();
-            kind.starts_with(b"text/event-stream") || kind.starts_with(b"application/json")
-        });
-        if !streamed {
+        if content_type.and_then(ContentType::parse).is_none() {
             let kind = content_type.map(|kind| String::from_utf8_lossy(kind.as_bytes()).into());
             return Err(StreamableHttpError::UnexpectedContentType(kind));
         }
@@ -474,7 +500,7 @@ impl StreamableHttpClient for RootHttp {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::mcp::config::{McpConnection, McpServerConfig};
+    use crate::mcp::config::{McpConnection, McpServerConfig, Placed};
     use crate::tests::bounded;
     use std::assert_matches;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -506,8 +532,10 @@ pub(super) mod tests {
             );
             let config: McpServerConfig = skyhook_config::yaml::parse(&text).unwrap();
             match config.connection() {
-                McpConnection::StreamableHttp { endpoint, .. } => endpoint.headers.clone(),
-                McpConnection::Stdio(_) => unreachable!("an HTTP server"),
+                Placed::Rooted(McpConnection::StreamableHttp { endpoint, .. }) => {
+                    endpoint.headers.clone()
+                }
+                _ => unreachable!("a root's HTTP server"),
             }
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -582,6 +610,24 @@ pub(super) mod tests {
             }
         });
         (uri, server)
+    }
+
+    #[test]
+    fn accepted_content_types_match_the_whole_mime_essence() {
+        for (name, kind) in [
+            ("application/json", ContentType::Json),
+            ("text/event-stream", ContentType::Sse),
+        ] {
+            for suffix in ["", "; charset=utf-8", " ;p=v"] {
+                let value = format!("{}{suffix}", name.to_ascii_uppercase());
+                assert_eq!(
+                    ContentType::parse(&HeaderValue::from_str(&value).unwrap()).as_ref(),
+                    Some(&kind)
+                );
+            }
+            let extra = HeaderValue::from_str(&format!("{name}x; charset=utf-8")).unwrap();
+            assert_eq!(ContentType::parse(&extra), None);
+        }
     }
 
     #[tokio::test]

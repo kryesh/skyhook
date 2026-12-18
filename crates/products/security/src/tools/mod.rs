@@ -160,34 +160,28 @@ pub(crate) mod tests {
         tap: Arc<Tap>,
     }
 
-    /// Lists the operations a served root is asked for, and can hold the next removal.
+    /// Can hold the next publication on a served root.
     #[derive(Default)]
     pub(crate) struct Tap {
-        asked: std::sync::Mutex<Vec<String>>,
         holding: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         held: tokio::sync::Notify,
     }
 
     impl Tap {
-        /// The operations asked for since last asked, each as its wire variant names it.
-        pub(crate) fn asked(&self) -> Vec<String> {
-            std::mem::take(&mut *self.asked.lock().unwrap())
-        }
-
-        /// Keep the next removal, and all asked after it, from the root until the sender
+        /// Keep the next publication, and all asked after it, from the root until the sender
         /// returned is sent to or dropped.
-        pub(crate) fn hold_removal(&self) -> tokio::sync::oneshot::Sender<()> {
+        pub(crate) fn hold_publication(&self) -> tokio::sync::oneshot::Sender<()> {
             let (release, released) = tokio::sync::oneshot::channel();
             *self.holding.lock().unwrap() = Some(released);
             release
         }
 
-        /// Once a removal is held.
-        pub(crate) async fn removal_held(&self) {
+        /// Once a publication is held.
+        pub(crate) async fn publication_held(&self) {
             bounded(self.held.notified()).await;
         }
 
-        /// Pass `sent`'s frames on to `forwarded`, noting each call, holding as asked.
+        /// Pass `sent`'s frames on to `forwarded`, holding as asked.
         async fn pass(
             &self,
             mut sent: impl tokio::io::AsyncRead + Unpin,
@@ -206,12 +200,10 @@ pub(crate) mod tests {
             type Frame = ClientFrame<skyhook_root::Operations>;
             while let Ok(Some(frame)) = sent.next::<Frame>().await {
                 if let ClientFrame::Call { op, .. } = &frame
-                    && let Ok(Value::Object(op)) = serde_json::to_value(op)
+                    && matches!(op.as_ref(), skyhook_root::Op::Publish(_))
                 {
-                    let removal = op.contains_key("Remove");
-                    self.asked.lock().unwrap().extend(op.keys().cloned());
-                    let holding = removal.then(|| self.holding.lock().unwrap().take());
-                    if let Some(released) = holding.flatten() {
+                    let held = self.holding.lock().unwrap().take();
+                    if let Some(released) = held {
                         self.held.notify_one();
                         let _ = released.await;
                     }
@@ -226,6 +218,7 @@ pub(crate) mod tests {
     impl skyhook::remote::RootConnector for Served {
         fn connect(
             &self,
+            _: skyhook::remote::Caller,
         ) -> futures_util::future::BoxFuture<
             '_,
             Result<skyhook::remote::Lent, skyhook::remote::ConnectorError>,
@@ -379,7 +372,7 @@ pub(crate) mod tests {
     /// sorted.
     pub(crate) fn offered(registry: &ToolRegistry, capabilities: &CapabilitySet) -> Vec<String> {
         let agent = AgentId::root(skyhook_display::identity::SessionId::from_bytes([0; 16]));
-        let surface = registry.surface_for_agent(capabilities, &agent);
+        let surface = registry.surface_for_agent(capabilities, None, &agent);
         let names = surface.specs().map(|spec| spec.name.as_str());
         let mut names: Vec<_> = (names.filter_map(|name| name.strip_prefix("research_")))
             .map(str::to_owned)
@@ -406,7 +399,7 @@ pub(crate) mod tests {
         let every = SecurityCapability::ALL.map(SecurityCapability::capability);
         let every = capabilities(every.into_iter().chain([Capability::Write]));
         let agent = AgentId::root(skyhook_display::identity::SessionId::from_bytes([0; 16]));
-        for spec in registry.surface_for_agent(&every, &agent).specs() {
+        for spec in registry.surface_for_agent(&every, None, &agent).specs() {
             let admitted = spec.admit(skyhook::tool::catalog::InvocationKind::Script, json!({}));
             let error = admitted.err().map(|error| error.to_string());
             assert!(

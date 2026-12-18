@@ -2,13 +2,14 @@
 
 use super::Entry;
 
-use crate::tui::format::{Precision, local_time};
-use crate::tui::format::{Timing, clean, number};
+use crate::tui::format::{Timing, clean};
 use chrono::{Local, NaiveDate};
 use skyhook_display::provider::protocol::Usage;
 use skyhook_display::session::{
     ModelPurpose, RequestNumber, RequestPhase, RequestRecord, RequestSeq,
 };
+use skyhook_display::words::count;
+use skyhook_display::words::{Precision, local_time};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct RequestRow {
@@ -46,7 +47,7 @@ impl RequestRow {
     }
 
     pub fn statistics(&self) -> [String; 4] {
-        let tokens = |count: Option<u64>| count.map_or_else(|| "—".into(), number);
+        let tokens = |tokens: Option<u64>| tokens.map_or_else(|| "—".into(), count);
         [
             tokens(self.usage.output_tokens),
             tokens(self.usage.input_tokens),

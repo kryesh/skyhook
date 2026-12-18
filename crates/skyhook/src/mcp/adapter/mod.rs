@@ -156,8 +156,12 @@ for line in sys.stdin:
         for missing in [Capability::Exec, Capability::Mcp] {
             let tool = registry.get(native).unwrap();
             assert!(
-                tool.spec(&without(missing), crate::tool::catalog::AgentLevel::Root)
-                    .is_err()
+                tool.spec(
+                    &without(missing),
+                    None,
+                    crate::tool::catalog::AgentLevel::Root
+                )
+                .is_err()
             );
         }
         let policy = RecordingPolicy::allowing();

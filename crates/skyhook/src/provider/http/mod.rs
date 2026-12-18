@@ -232,29 +232,31 @@ impl ProviderContext for Context {
             })?;
             headers.served();
             session.observe(&provider.transport.session, &response);
-            Ok::<_, ProviderError>(transport::flatten(events, decoder))
+            Ok::<_, ProviderError>(decoded(events, decoder))
         };
         Box::pin(stream::once(started).try_flatten())
     }
 }
 
-impl transport::Batches for codec::Decoder {
-    type Input = transport::SseEvent;
-    type Output = ResponseEvent;
-
-    fn push(&mut self, event: transport::SseEvent) -> Result<Vec<ResponseEvent>, ProviderError> {
-        self.decode(&event)
-    }
-
-    fn finish(&mut self) -> Result<Vec<ResponseEvent>, ProviderError> {
-        codec::Decoder::finish(self)
-    }
-
-    /// Terminal protocol events close HTTP immediately rather than waiting for
-    /// an upstream connection to close or idle timeout.
-    fn ends(event: &ResponseEvent) -> bool {
-        matches!(event, ResponseEvent::End(_))
-    }
+/// Terminal protocol events close HTTP immediately rather than waiting for
+/// the upstream connection to close or time out.
+fn decoded(events: transport::SseStream, decoder: codec::Decoder) -> ResponseStream {
+    let batches = stream::try_unfold(Some((events, decoder)), |state| async move {
+        let Some((mut events, mut decoder)) = state else {
+            return Ok(None);
+        };
+        let (batch, next) = match events.try_next().await? {
+            Some(frame) => {
+                let batch = decoder.decode(&frame)?;
+                let ended = matches!(batch.last(), Some(ResponseEvent::End(_)));
+                (batch, (!ended).then_some((events, decoder)))
+            }
+            None => (decoder.finish()?, None),
+        };
+        let outputs = stream::iter(batch.into_iter().map(Ok));
+        Ok::<_, ProviderError>(Some((outputs, next)))
+    });
+    Box::pin(batches.try_flatten())
 }
 
 #[cfg(test)]
@@ -455,9 +457,8 @@ pub(crate) mod tests {
     /// Reduce a response whose transport never reaches EOF.
     async fn reduce_without_eof(events: Events, decoder: codec::Decoder) -> Reduced {
         let events = Box::pin(stream::iter(events).chain(stream::pending()));
-        let decoded = transport::flatten(events, decoder);
         // A terminal response must not wait for HTTP EOF.
-        let events: Vec<_> = crate::tests::bounded(decoded.collect()).await;
+        let events: Vec<_> = crate::tests::bounded(decoded(events, decoder).collect()).await;
         reduce(events.into_iter().map(Result::unwrap))
     }
 

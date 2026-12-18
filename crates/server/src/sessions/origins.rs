@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use skyhook::remote::{ConnectorError, Lent, MachineHost, MachineRequest, Machines};
+use skyhook::remote::{Caller, ConnectorError, Lent, MachineHost, MachineRequest, Machines};
+use skyhook_display::MachineId;
 
 use crate::{
     account::AccountId,
@@ -37,16 +38,13 @@ impl Usable {
     /// rooted on, a target or not, is told apart.
     async fn read(&self) -> Result<Machines, Unreachable> {
         let usable = self.links.usable(self.account).await?;
-        let rooted = |machine: &Machine| Some(machine.peer.id) == self.root;
-        let named = link::named(usable, |machine| machine.is_target() || rooted(machine));
-        let mut machines = Machines::default();
-        for machine in named.into_values() {
-            match rooted(&machine) {
-                true => machines.root = Some(machine.target()),
-                false => machines.targets.push(machine.target()),
-            }
-        }
-        Ok(machines)
+        let named = link::named(usable, |machine| {
+            machine.is_target() || Some(machine.peer.id) == self.root
+        });
+        Ok(Machines {
+            targets: named.into_values().map(Machine::target).collect(),
+            root: self.root.map(MachineId::from),
+        })
     }
 }
 
@@ -62,7 +60,10 @@ impl MachineHost for Usable {
                 workspace: request.workspace,
                 target: request.target,
             };
-            Ok(self.links.reach(self.account, &sought).await?)
+            Ok(self
+                .links
+                .reach(self.account, &sought, Caller::Session)
+                .await?)
         })
     }
 }
@@ -87,16 +88,6 @@ pub(super) mod tests {
         },
         tests::bounded,
     };
-
-    /// A server whose sessions' `general` mode grants targets too.
-    async fn targeting() -> Hosted {
-        let hosted = Hosted::start().await;
-        let general = "capabilities: [read, write, exec, network, agents, mcp, targets]";
-        hosted
-            .put("root", Layer::System, "modes", "general", general)
-            .await;
-        hosted
-    }
 
     /// An SSH target on this machine at a port nothing listens on, with the SSH settings
     /// `ssh` and the further settings `rest`.
@@ -139,7 +130,7 @@ pub(super) mod tests {
     /// machine the account may not use is listed.
     #[tokio::test]
     async fn every_machine_an_account_may_use_is_a_target_of_its_sessions() {
-        let mut hosted = targeting().await;
+        let mut hosted = Hosted::start().await;
         account(&hosted.app.accounts, "bob", Granted::User).await;
         let rooted = system(&hosted, "peer", &["alice", "bob"]).await;
         let mut gpu = system(&hosted, "gpu", &["alice"]).await;
@@ -153,7 +144,7 @@ pub(super) mod tests {
         let calls = [("targets", json!({})), ("exec", on_target("gpu"))];
         let [targets, _] = turn.step(&mut hosted, &viewer, calls).await;
         turn.done(&hosted).await;
-        let os = skyhook_worker::target::Platform::current().os;
+        let os = skyhook_base::host::Platform::current().os;
         let daemon = |name: &str| json!({"name": name, "type": "daemon", "os": os, "source": "server", "workspace": "."});
         assert_eq!(listed(&targets), [daemon("gpu"), daemon("mine")]);
         started(&mut gpu).await;
@@ -174,7 +165,7 @@ pub(super) mod tests {
         let hosted = Hosted::start().await;
         account(&hosted.app.accounts, "bob", Granted::User).await;
         let rooted = system(&hosted, "peer", &["bob"]).await;
-        let _system = system(&hosted, "gpu", &["bob"]).await;
+        let shared = system(&hosted, "gpu", &["bob"]).await;
         let own = owned(&hosted, "bob", "gpu").await;
         let bob = crate::account::tests::caller(&hosted.app.accounts, "bob").await;
         let usable = super::Usable {
@@ -196,16 +187,28 @@ pub(super) mod tests {
             )
         };
         let targets = Vec::from_iter(machines.targets.iter().map(reached));
-        assert_eq!(targets, [daemon("gpu", &own, User)]);
-        let root = machines.root.as_ref().map(reached);
-        assert_eq!(root, Some(daemon("peer", &rooted, System)));
+        assert_eq!(
+            targets,
+            [daemon("gpu", &own, User), daemon("peer", &rooted, System)]
+        );
+        assert_eq!(machines.root, Some(rooted.id));
+        let shadowed = super::Usable {
+            root: Some(shared.id.into()),
+            ..usable
+        };
+        let machines = bounded(shadowed.read()).await.unwrap();
+        assert_eq!(machines.root, Some(shared.id));
+        assert_eq!(
+            Vec::from_iter(machines.targets.iter().map(reached)),
+            targets
+        );
     }
 
     /// A session's definition of a machine admits no connection once the account may no
     /// longer use the machine, though the session still holds the definition.
     #[tokio::test]
     async fn a_withdrawn_machines_definition_connects_no_more() {
-        let mut hosted = targeting().await;
+        let mut hosted = Hosted::start().await;
         let rooted = system(&hosted, "peer", &["alice"]).await;
         let mut gpu = system(&hosted, "gpu", &["alice"]).await;
         let directory = tempfile::tempdir().unwrap();
@@ -234,7 +237,7 @@ pub(super) mod tests {
     /// An account's own machine, once revoked, is no target of its sessions.
     #[tokio::test]
     async fn a_revoked_own_machine_is_no_target() {
-        let mut hosted = targeting().await;
+        let mut hosted = Hosted::start().await;
         let rooted = system(&hosted, "peer", &["alice"]).await;
         let mine = owned(&hosted, "alice", "mine").await;
         let root = crate::account::tests::caller(&hosted.app.accounts, "root").await;
@@ -256,7 +259,7 @@ pub(super) mod tests {
     /// a target whose origin it is, naming the machine.
     #[tokio::test]
     async fn a_call_on_an_offline_machines_target_fails_at_once() {
-        let mut hosted = targeting().await;
+        let mut hosted = Hosted::start().await;
         let rooted = system(&hosted, "peer", &["alice"]).await;
         let mut offline = system(&hosted, "win-lab", &["alice"]).await;
         let lab = ssh("user: u", "origin: win-lab");
@@ -297,7 +300,7 @@ pub(super) mod tests {
         // Each session after the machine is out of date on a server of its own, side by
         // side.
         let outdated = async |then| {
-            let mut hosted = targeting().await;
+            let mut hosted = Hosted::start().await;
             let rooted = system(&hosted, "peer", &["alice"]).await;
             let mut gpu = system(&hosted, "gpu", &["alice"]).await;
             let lab = ssh("user: u", "origin: gpu");
@@ -345,7 +348,7 @@ pub(super) mod tests {
     /// reading the layer marks each with the link of its route at fault.
     #[tokio::test]
     async fn a_target_whose_machine_goes_is_marked_unusable_and_left_out() {
-        let mut hosted = targeting().await;
+        let mut hosted = Hosted::start().await;
         let rooted = system(&hosted, "peer", &["alice"]).await;
         let gpu = system(&hosted, "gpu", &["alice"]).await;
         let lab = ssh("user: u", "origin: gpu");
@@ -403,8 +406,11 @@ pub(super) mod tests {
             leave.leave_in(Layer::System).unwrap(),
             Layer::System,
             Named::Config,
-            crate::config::tests::entry("targets", "gpu"),
-            crate::config::Change::Delete,
+            vec![(
+                crate::config::tests::entry("targets", "gpu"),
+                crate::config::Change::Delete,
+            )],
+            Vec::new(),
         );
         gone.await.unwrap();
         let root = crate::account::tests::caller(&hosted.app.accounts, "root").await;
@@ -493,7 +499,7 @@ pub(super) mod tests {
         // A session at work on the machine as it is hidden, and the sessions after, each
         // on a server of its own, side by side.
         let working = async || {
-            let mut hosted = targeting().await;
+            let mut hosted = Hosted::start().await;
             let rooted = system(&hosted, "peer", &["alice"]).await;
             let mut gpu = system(&hosted, "gpu", &["alice"]).await;
             let alice = hosted.connect("alice").await;
@@ -527,7 +533,7 @@ pub(super) mod tests {
             turn.done(&hosted).await;
         };
         let after = async || {
-            let mut hosted = targeting().await;
+            let mut hosted = Hosted::start().await;
             let rooted = system(&hosted, "peer", &["alice"]).await;
             let gpu = system(&hosted, "gpu", &["alice"]).await;
             let lab = ssh("user: u", "origin: gpu");

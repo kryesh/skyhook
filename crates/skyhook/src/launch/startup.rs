@@ -1,24 +1,23 @@
-//! What a front end does before a session opens: select the model and mode.
+//! Admit a product configuration for a new or resumed session.
 use super::{Approvals, ConfiguredHost, Launch, LaunchError};
-use crate::config::{ConfiguredModel, RuntimeConfig};
+use crate::config::mode::Instructions;
+use crate::config::workspace::Workspace;
 use crate::session::SessionStore;
 use skyhook_display::Attendance;
-use skyhook_display::config::mode::ModeName;
+use skyhook_display::config::mode::{Edition, Mode};
 use skyhook_display::identity::SessionId;
-use skyhook_display::product::RootMode;
-use skyhook_display::provider::model::ModelRef;
 use skyhook_display::tool::policy::{ModeCapabilities, UnknownCapability};
 
 /// A product configured for its host's launches, as its host started it: each opening
-/// prepares a launch of its own from it, and names the model and mode its session starts
-/// on.
+/// prepares a launch of its own from it, and names the choice and mode its session
+/// starts on.
 #[derive(Clone)]
 pub struct Startup {
     pub host: ConfiguredHost,
-    /// The front end's remembered model and mode, which a launch is offered as its new
-    /// session's where its configuration has them.
-    pub remembered: (Option<ModelRef>, Option<ModeName>),
     pub approvals: Approvals,
+    /// What its workspace's configuration file gives its sessions besides the modes laid
+    /// in its configuration, or why it gives nothing.
+    pub workspace: Workspace,
 }
 
 impl Startup {
@@ -35,57 +34,73 @@ impl Startup {
         {
             return Err(unknown.into());
         }
-        self.admitted(attendance, blocked.clone(), false)
+        self.admitted(attendance, blocked.clone())
     }
 
     /// The launch of the kept session `id`, which `attendance` says whether anyone
     /// attends, blocking what its journal says it was created blocking. A session this
-    /// product cannot open is refused here, before anything is prepared for it.
+    /// product cannot open is refused here, before anything is prepared for it. One whose
+    /// machine could not be reached for its workspace's modes keeps the mode its root runs
+    /// in as its journal records it, in place of any configured of that name.
     pub(crate) async fn reopen(
-        self,
+        mut self,
         attendance: Attendance,
         id: SessionId,
     ) -> Result<Launch, LaunchError> {
         let product = &self.host.product;
         let (host, schema) = (&product.profile.host, product.schema);
-        let blocked = SessionStore::blocked(&product.sessions, id, host, schema);
-        let blocked = blocked.await?;
-        self.admitted(attendance, blocked, true)
+        let unreached = matches!(self.workspace, Workspace::Unreached(_));
+        let reopening = SessionStore::reopening(&product.sessions, id, host, schema, unreached);
+        let (blocked, ran) = reopening.await?;
+        if let Some((
+            name,
+            Edition {
+                capabilities,
+                instructions,
+                hint,
+            },
+        )) = ran
+        {
+            let instructions = instructions.map(Instructions::Text);
+            let description = None;
+            let mode = Mode {
+                capabilities,
+                instructions,
+                hint,
+                description,
+            };
+            self.host.config.modes.insert(name, mode);
+        }
+        self.admitted(attendance, blocked)
     }
 
-    /// The launch of a kept session where it `resumes` one, or else of a new one,
-    /// blocking `blocked`: the configuration as the product left it, without them,
-    /// admitted, its sessions approved as the host says and kept where the host was
-    /// configured to keep them. One whose root would lack what its product cannot run
-    /// without, whatever withdrew it, is refused. This is the one place a launch is
-    /// prepared.
+    /// Admit the configuration as the product left it, without the blocked
+    /// capabilities. Refuse a launch whose root would lack what its product
+    /// cannot run without, whatever withdrew it.
     fn admitted(
         self,
         attendance: Attendance,
         blocked: ModeCapabilities,
-        resumes: bool,
     ) -> Result<Launch, LaunchError> {
         let Self {
             mut host,
-            remembered: (model, mode),
             approvals,
+            workspace,
         } = self;
+        host.config.offer(&host.product.profile.capabilities);
         host.config.block(&blocked);
-        let config = &host.config.into_runtime()?;
-        let model = select_model(config, model.as_ref());
-        let context = (attendance, host.product.profile.root_mode);
-        let mode = select_mode(config, mode.as_ref(), context);
+        let config = host.config.into_runtime()?;
         let mcp = config.config().mcp.keys().cloned().collect();
         let launch = Launch {
             product: host.product,
-            model,
-            mode,
+            choice: config.default_choice(),
+            mode: config.default_mode().clone(),
             approvals,
             starts: config.config().default_approvals,
             mcp,
             attendance,
             blocked,
-            resumes,
+            workspace,
         };
         let root = launch.new_root(&config.config().modes[&launch.mode]);
         let profile = &launch.product.profile;
@@ -94,66 +109,46 @@ impl Startup {
     }
 }
 
-/// The remembered model where the configuration has it, else its default.
-fn select_model(config: &RuntimeConfig, saved: Option<&ModelRef>) -> ConfiguredModel {
-    saved
-        .and_then(|name| config.select_model(name).ok())
-        .unwrap_or_else(|| config.default_model())
-}
-
-/// The root's mode: at a terminal, the `remembered` one while the root may run in it;
-/// else the configured default.
-fn select_mode(
-    config: &RuntimeConfig,
-    remembered: Option<&ModeName>,
-    (attendance, root): (Attendance, RootMode),
-) -> ModeName {
-    let remembered = match attendance {
-        Attendance::Attended => remembered,
-        Attendance::Batch => None,
-    };
-    (remembered.and_then(|mode| config.select_mode(mode, root).ok()))
-        .unwrap_or_else(|| config.default_mode())
-        .clone()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skyhook_display::config::mode::ModeName;
 
-    #[test]
-    fn selection_prefers_remembered_then_default() {
-        let second = "      second:\n        model: second-fixture\n        max_context: 128000\n        max_output: 4096\n";
-        let yaml = format!("{}{second}", super::super::tests::CONFIG);
-        let config = crate::config::Config::from_yaml(&yaml).unwrap();
-        let config = config.into_runtime().unwrap();
-        let name = |name: &str| name.parse::<ModelRef>().unwrap();
-        for (saved, expected) in [
-            (Some("test/second"), "test/second"),
-            (Some("test/removed"), "test/first"),
-            (None, "test/first"),
-        ] {
-            let saved = saved.map(name);
-            let model = select_model(&config, saved.as_ref());
-            assert_eq!(model.name(), name(expected));
+    /// A session reopened while its root cannot be reached for its workspace's file keeps
+    /// the mode its root runs in, as its journal records it, though its configuration no
+    /// longer has it; reopened otherwise, it has its configuration's alone.
+    #[tokio::test]
+    async fn a_session_reopened_out_of_reach_keeps_the_mode_its_root_runs_in() {
+        use super::super::tests::{CONFIG, hosting, startup, unprompted};
+        let root = tempfile::tempdir().unwrap();
+        let configured = |modes: &str| {
+            let config = crate::config::Config::from_yaml(&format!("{CONFIG}{modes}"));
+            config.unwrap().into_runtime().unwrap()
+        };
+        let look: ModeName = "look".parse().unwrap();
+        let with =
+            configured("modes:\n  look:\n    capabilities: [read]\n    instructions: Look\n");
+        let launch = startup(root.path(), &with)
+            .new_session(Attendance::Attended, &ModeCapabilities::empty());
+        let launch = launch.unwrap();
+        let choice = launch.choice.choice().clone();
+        let launch = launch.selecting(&choice, Some(&look), None, Default::default());
+        let id = SessionId::generate().unwrap();
+        let opened = launch
+            .unwrap()
+            .open(&hosting(root.path()), unprompted(id))
+            .await;
+        opened.unwrap().session.shutdown().await.unwrap();
+        let unreached = Workspace::Unreached("out of reach".into());
+        for (workspace, kept) in [(unreached, true), (Workspace::default(), false)] {
+            let startup = Startup {
+                workspace,
+                ..startup(root.path(), &configured(""))
+            };
+            let reopened = startup.reopen(Attendance::Attended, id).await.unwrap();
+            let held = reopened.choice.config().config().modes.get(&look).cloned();
+            let instructions = held.and_then(|mode| mode.instructions);
+            assert_eq!(instructions.is_some(), kept);
         }
-    }
-
-    /// The remembered mode applies only at a terminal whose root can switch.
-    #[test]
-    fn the_remembered_mode_applies_only_to_an_attended_switchable_root() {
-        let mut config = super::super::tests::test_config();
-        let live: ModeName = "live".parse().unwrap();
-        config
-            .modes
-            .insert(live.clone(), config.modes["general"].clone());
-        let config = config.into_runtime().unwrap();
-        let default = config.default_mode().clone();
-        let select =
-            |attendance, root_mode| select_mode(&config, Some(&live), (attendance, root_mode));
-        use {Attendance::*, RootMode::*};
-        assert_eq!(select(Attended, Switchable), live);
-        assert_eq!(select(Attended, Fixed), default);
-        assert_eq!(select(Batch, Switchable), default);
     }
 }

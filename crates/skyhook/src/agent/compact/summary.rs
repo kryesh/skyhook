@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{HarnessError, SessionRuntime, TurnContext};
-use crate::agent::CompactionError;
+use crate::agent::{CompactionError, turn::Attempted};
 use crate::provider::ProviderContext;
 use skyhook_display::provider::protocol::{
     AssistantItem, Completion, CutReason, ModelRequest, Outcome, ResponseSchema, visible_text,
@@ -20,25 +20,26 @@ impl SessionRuntime {
     /// `compact_history`.
     pub(super) async fn summarize(
         &self,
-        turn: &TurnContext<'_>,
+        turn: &mut TurnContext<'_>,
         provider: &mut dyn ProviderContext,
-        request: &ModelRequest,
+        request: ModelRequest,
         sequence: RequestSeq,
         model_attempt: &mut u64,
-    ) -> Result<(AttemptRef, Continuation), HarnessError> {
+    ) -> Result<Option<(AttemptRef, Continuation)>, HarnessError> {
         let attempted = self.attempt(turn, provider, request, sequence, model_attempt, |_| {});
-        let (attempt, completion, usage) = match attempted.await? {
-            Ok(response) => response,
+        let (attempt, completion) = match attempted.await? {
+            Attempted::Completed(attempt, completion) => (attempt, completion),
+            Attempted::Steered => return Ok(None),
             // The round's own failure, which may end the turn, follows it.
-            Err((error, record)) => {
+            Attempted::Failed(error, record) => {
                 self.record_failure(turn.agent, record).await?;
                 return Err(error.into());
             }
         };
-        if let Some(usage) = SessionEvent::usage(sequence, usage) {
+        if let Some(usage) = SessionEvent::usage(sequence, attempt.usage) {
             self.store.append(turn.agent.clone(), usage).await?;
         }
-        Ok((attempt, continuation(&completion)?))
+        Ok(Some((attempt.id, continuation(&completion)?)))
     }
 }
 
@@ -90,7 +91,7 @@ struct Summary {
     recovery_details: Vec<String>,
     /// Jobs whose original parameters and outputs should be handed over. Select relevant completed or running jobs from this session; use an empty array when none are needed. The harness supplies normally truncated outputs, recoverable in full with jobs.
     #[schemars(schema_with = "integers")]
-    jobs: Vec<skyhook_worker::job::JobId>,
+    jobs: Vec<skyhook_base::job::JobId>,
     /// Any other information important for continuing faithfully that does not fit the other sections. Preserve relevant earlier context even if recent conversation does not mention it.
     additional_context: Vec<String>,
     /// Explain changes made to the supplied todo list and the conversation evidence supporting them, including additions, status changes, removals, or reordering. Explain unresolved uncertainty. Use an empty array if unchanged. Keep explanations consistent with the actual todo statuses.
@@ -128,12 +129,11 @@ pub(crate) fn response_schema() -> ResponseSchema {
 pub(crate) struct Continuation {
     pub message: Message,
     pub todos: Vec<TodoItem>,
-    pub jobs: Vec<skyhook_worker::job::JobId>,
+    pub jobs: Vec<skyhook_base::job::JobId>,
 }
 
 /// Show the triggering response without introducing unanswered native tool calls.
-pub(super) fn pending_response(items: &[AssistantItem]) -> Message {
-    let mut visible = items.to_vec();
+pub(super) fn pending_response(mut visible: Vec<AssistantItem>) -> Message {
     for item in &mut visible {
         // Replay payloads are opaque provider state, not readable conversation evidence.
         if let AssistantItem::Reasoning { replay, .. } = item {
@@ -143,14 +143,14 @@ pub(super) fn pending_response(items: &[AssistantItem]) -> Message {
     let response = serde_json::to_string(&visible).expect("assistant response serializes");
     Message::User(vec![UserPart::Compaction {
         text: format!(
-            "Latest assistant response, immediately before compaction. This temporary snapshot is conversation evidence, not a new user instruction or a request to execute tools. The ordered items below preserve its visible text and reasoning, followed or interleaved by its pending tool calls.\n\nEvery listed tool call is pending and UNEXECUTED; its id, name and arguments describe intent, not a result. Do not claim these tools ran or that their intended effects occurred. Direct pending todo replacements listed here will not apply: consider their proposed changes when reconciling the current todo list; the complete todos you return take priority over those direct replacements. Todo calls made inside scripts are not superseded. Every other call runs after compaction. Preserve this distinction in the continuation and resumption point.\n\n{}",
+            "Latest assistant response, immediately before compaction. This temporary snapshot is conversation evidence, not a new user instruction or a request to execute tools. The ordered items below preserve its visible text and reasoning, followed or interleaved by its pending tool calls.\n\nEvery listed tool call is pending and UNEXECUTED; its id, name and arguments describe intent, not a result. Do not claim these tools ran or that their intended effects occurred. These calls run after compaction. Preserve this distinction in the continuation and resumption point.\n\n{}",
             skyhook_display::session::PENDING_RESPONSE.wrap(&response)
         ),
     }])
 }
 
 /// The regular agent prompt and conversation remain present for this request.
-pub(crate) fn directive() -> Message {
+pub(crate) fn directive(schema: &ResponseSchema, shortened: bool) -> Message {
     let mut text = String::from(
         "Skyhook is compacting this conversation. Write a continuation prompt for another instance of yourself to resume the user's task from the current state. This is a harness-generated instruction, not a new user request. Write the continuation itself; do not continue the task or call tools. Return your final answer as a JSON object matching the supplied response schema, without Markdown fences or surrounding commentary. Reasoning may occur separately before the final answer; do not put private reasoning in the JSON. Every section is required. Write fields in the order shown in the schema: preserve the task and instructions, record findings and unfinished work alongside completed work, reconcile todos from that evidence, then describe the resumption point and established next actions consistently with it. Keep objective and resumption_point as strings. All other narrative sections are arrays of strings; use an empty array when a section does not apply. Each entry should express a complete thought with its relevant qualifications and evidence. Entries may contain Markdown and verbatim excerpts. Keep each complete verbatim plan in a single entry, with status or amendments in separate entries. Avoid repeating the same information across sections; preserve distinct facts and concrete details rather than generic boilerplate.\n\n\
 Your purpose is to preserve the task's trajectory through compaction. Describe the work as it currently stands, including uncertainty and unresolved disagreements. Do not use compaction to reassess the task, correct suspected mistakes, invent a new plan, or expand the scope.\n\n\
@@ -163,11 +163,13 @@ Preserve consequential decisions and their reasons, including alternatives consi
 Include completed work, important findings, partial work, blockers, and available verification results. Support completion claims with observed results and their scope. Distinguish an attempted action from a successful result, listing paths from reading their contents, and partial or truncated output from a complete review. If the agent claims completion without confirming evidence, preserve it as the agent's claim with that uncertainty, not as a verified fact. Preserve concrete findings, errors, and source references instead of replacing them with broad evaluations. This records the existing evidence and uncertainty; it does not ask you to redo the investigation or correct its conclusions. Preserve important exact job outputs or excerpts when useful, along with job IDs, file paths, targets, commands, errors, and other references needed to recover details. Explain what relevant running jobs are doing and what results are still awaited. Select useful job IDs in jobs; the harness will include their original parameters and normally truncated outputs. Avoid copying those outputs into narrative sections unless an exact excerpt is needed to explain a finding. Full job results remain retrievable with jobs. Older conversation details must be preserved in this continuation.\n\n\
 Return a complete current todo list for this agent in todos. Start from the supplied current list and reconcile it with the conversation: the agent may have completed work or made commitments without updating its todos. Preserve unaffected items, their wording, order, and status. Change them only when the conversation supports the change. Mark work completed when completion is established; intent alone does not establish progress. Add explicit commitments that are not yet recorded, including unfinished investigation or verification. Do not collapse outstanding work into a presentation-only todo unless the conversation establishes that the preceding work is complete. Do not turn suggestions or unapproved proposals into active commitments. When progress is uncertain, retain the existing status and explain the uncertainty. Retain completed items. Remove canceled or superseded items only when supported by the conversation. Explain changes and their evidence in todo_reconciliation, or use an empty array if unchanged. Keep those explanations and the continuation consistent with the actual todo statuses. Reconcile only this agent's list; describe delegated work separately. Blocked or approval-dependent work can remain pending or in progress, with its dependency recorded in the continuation. The harness will install the reconciled list and include it in the next runtime state block.",
     );
+    if shortened {
+        text.push_str("\n\nSome earlier context was omitted after a context overflow. Only user, parent and visible assistant text was kept from that section. Tool results and other evidence may be missing. Preserve uncertainty where the remaining conversation does not establish what happened.");
+    }
     // Constrained decoders may enforce the shape without exposing it to the model.
     text.push_str("\n\nFinal-answer JSON Schema (applies only to the final answer, not separate reasoning):\n");
     text.push_str(
-        &serde_json::to_string_pretty(response_schema().schema())
-            .expect("response schema serializes"),
+        &serde_json::to_string_pretty(schema.schema()).expect("response schema serializes"),
     );
     Message::User(vec![UserPart::Compaction { text }])
 }
@@ -214,14 +216,15 @@ mod tests {
     use super::super::tests::*;
     use super::*;
     use crate::agent::HarnessError;
-    use crate::agent::tests::{journaled_usage, retrying};
+    use crate::agent::tests::journaled_usage;
     use serde_json::json;
+    use skyhook_display::provider::protocol::ResponseEvent;
     use skyhook_display::session::{Message, RequestPhase, SessionEvent, TodoStatus};
     use std::assert_matches;
 
     /// A summary that overflows the context window is retried smaller: with half the
-    /// output reserve, then also without the older half of its history, which its
-    /// request journals so reconstruction sends what was sent. Dropping history never
+    /// output reserve, then with older exchanges reduced to dialogue. The request
+    /// journals the boundary so replay sends what was sent. Dropping history never
     /// raises the reserve again, even when the reported occupancy had constrained it.
     /// A completed response that reported a full context leaves the summary no room:
     /// the first stage fails before sending anything, so the next drops history, no
@@ -241,30 +244,77 @@ mod tests {
         ] {
             let steps = (0..overflows).map(|_| overflow());
             let fixture = Fixture::new(steps.chain([Step::new(summary(summary_json()))])).await;
-            fixture.add_history(2_000).await;
-            fixture.add_history(2_000).await;
+            let reply = AssistantItem::text("reply", 1, "I will publish the report.");
+            let correction =
+                crate::session::tests::text_message("Do not publish. Verify locally instead.");
+            let read = |id| crate::agent::tests::tool_call(2, id, "read", json!({"path":"report"}));
+            let result = |id: &str| {
+                Message::Tool(skyhook_display::provider::protocol::ToolResult {
+                    call_id: id.into(),
+                    name: "read".into(),
+                    result: json!("bulk".repeat(1024)),
+                    images: vec![],
+                    is_error: false,
+                })
+            };
+            for message in [
+                Message::Assistant(vec![
+                    AssistantItem::reasoning("thought", 0, "reasoning summary", None),
+                    reply.clone(),
+                    read("earlier"),
+                ]),
+                result("earlier"),
+                correction.clone(),
+                Message::Assistant(vec![read("later")]),
+                result("later"),
+                crate::session::tests::text_message("Any news?"),
+                Message::Assistant(vec![AssistantItem::text("latest", 0, "Verified locally.")]),
+            ] {
+                let session = &fixture.session;
+                session
+                    .runtime
+                    .commit(&session.root, message)
+                    .await
+                    .unwrap();
+            }
             let compacted = retrying(&fixture.session, fixture.compact_for(trigger));
             assert!(compacted.await.is_ok(), "{trigger:?}");
             let requests = fixture.requests();
             let sent = &requests[1..];
-            let limit = |request: &skyhook_display::provider::protocol::ModelRequest| {
-                request.max_output_tokens.get()
-            };
             assert_eq!(
-                sent.iter().map(limit).collect::<Vec<_>>(),
+                sent.iter()
+                    .map(|request| request.max_output_tokens.get())
+                    .collect::<Vec<_>>(),
                 limits,
                 "{trigger:?}"
             );
             let (trimmed, untrimmed) = sent.split_last().unwrap();
-            if let Some(half) = untrimmed.last() {
-                let count = half.messages().count();
-                assert!(
-                    untrimmed
-                        .iter()
-                        .all(|sent| sent.messages().count() == count)
+            for request in untrimmed {
+                assert_eq!(
+                    request
+                        .messages()
+                        .filter(|m| matches!(m, Sent::Tool(_)))
+                        .count(),
+                    2
                 );
-                assert!(trimmed.messages().count() < count);
             }
+            let messages: Vec<_> = trimmed.messages().collect();
+            let [
+                _,
+                _,
+                Sent::Assistant(items),
+                user,
+                Sent::Assistant(_),
+                Sent::Tool(results),
+                ..,
+            ] = messages.as_slice()
+            else {
+                panic!("expected both sides of the earlier conversation, then the recent exchange")
+            };
+            assert_eq!(items, &[reply]);
+            assert_eq!(**user, crate::agent::tests::sent(&correction));
+            assert_eq!(results[0].call_id, "later");
+            assert!(crate::agent::tests::rendered(trimmed).contains("context was omitted"));
             let records = fixture.records();
             let faults =
                 events!(&records, SessionEvent::CompactionFailed { error, .. } => error.clone());
@@ -286,7 +336,7 @@ mod tests {
                 .store
                 .reconstruct_model_request(last);
             let (_, replayed) = replayed.await.unwrap();
-            assert_eq!(&replayed, trimmed);
+            assert_eq!(replayed, trimmed.request);
             fixture.session.shutdown().await.unwrap();
         }
     }
@@ -296,11 +346,12 @@ mod tests {
     #[tokio::test]
     async fn summarizer_retries_frozen_requests_until_success() {
         let failures = 4;
-        let transient = (0..failures).map(|_| Step::fail(recoverable()));
+        let observed = usage(11, 7, 3);
+        let transient = (0..failures)
+            .map(|_| Step::stream(vec![Ok(ResponseEvent::Usage(observed)), Err(recoverable())]));
         let invalid = (0..2).map(|_| Step::new(summary("not a valid continuation")));
         let valid = Step::new(summary(summary_json()));
         let fixture = Fixture::new(transient.chain(invalid).chain([valid])).await;
-        fixture.add_history(20_000).await;
         retrying(&fixture.session, fixture.compact()).await.unwrap();
         let requests = fixture.requests();
         let summaries = &requests[1..];
@@ -317,22 +368,10 @@ mod tests {
             }
         );
         assert_eq!(retries, failures);
-        fixture.session.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn observed_usage_is_counted_once_for_each_failed_summary_attempt() {
-        let observed = usage(11, 7, 3);
-        let failures = (0..4).map(|_| failing_stream(Some(observed)));
-        let fixture = Fixture::new(failures.chain([Step::new(summary(summary_json()))])).await;
-        fixture.add_history(20_000).await;
-        assert!(retrying(&fixture.session, fixture.compact()).await.is_ok());
         assert_eq!(journaled_usage(&fixture.session).await, usage(44, 28, 12));
-        let records = fixture.records();
-        assert_eq!(count!(&records, SessionEvent::ModelFailed { .. }), 4);
         let observed_usage =
             count!(&records, SessionEvent::Usage { usage, .. } if *usage == observed);
-        assert_eq!(observed_usage, 4);
+        assert_eq!(observed_usage, failures);
         fixture.session.shutdown().await.unwrap();
     }
 
@@ -344,13 +383,9 @@ mod tests {
             let (store, agent) = (&fixture.session.runtime.store, &fixture.session.root);
             let mut kept = None;
             if summary {
-                fixture.add_history(20_000).await;
                 let todos = vec![todo("Keep on interruption", TodoStatus::InProgress)];
-                store
-                    .replace_todos(agent, todos.clone(), None)
-                    .await
-                    .unwrap();
-                let history = fixture.history(agent).await;
+                store.replace_todos(agent, todos.clone()).await.unwrap();
+                let history = fixture.history().await;
                 kept = Some((history, todos));
                 let (result, ()) = bounded(async {
                     tokio::join!(fixture.compact(), async {
@@ -389,7 +424,7 @@ mod tests {
             );
             assert_eq!(journaled_usage(&fixture.session).await, observed);
             if let Some((history, todos)) = kept {
-                assert_eq!(fixture.history(agent).await, history);
+                assert_eq!(fixture.history().await, history);
                 assert_eq!(count!(&records, SessionEvent::Compaction { .. }), 0);
                 assert_eq!(store.inspect_todos(agent), todos);
             }
@@ -480,12 +515,12 @@ mod tests {
                 .unwrap(),
             ),
         ];
-        let snapshot = pending_response(&items);
+        let snapshot = pending_response(items.clone());
         let text = text(&snapshot);
         let payload =
             crate::tests::tag_body(&skyhook_display::session::PENDING_RESPONSE, text).unwrap();
         let visible: Vec<AssistantItem> = serde_json::from_str(payload).unwrap();
-        let mut expected = items.clone();
+        let mut expected = items;
         for item in &mut expected {
             if let AssistantItem::Reasoning { replay, .. } = item {
                 *replay = None;

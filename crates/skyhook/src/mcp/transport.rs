@@ -1,5 +1,5 @@
-//! Root-session owned MCP transports: each server is started, and reached, on the
-//! session's root.
+//! Session-owned MCP transports: each server is started, and reached, where it is
+//! called from: on the session's root, or, for a central server, from this process.
 
 use std::{
     io,
@@ -17,21 +17,25 @@ use rmcp::{
         streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
     },
 };
+use skyhook_base::failure::IoKind;
+use skyhook_base::failure::{Failure, Fault};
 use skyhook_root::{Service, Stdio};
 use skyhook_tools::diagnostic::opaque_io;
 use skyhook_worker::{
-    diagnostic::{Failure, Fault},
-    op::{CHUNK_BYTES, Input, IoKind, Program},
+    op::{CHUNK_BYTES, Input, Program},
     origin::transport::Transport,
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    config::{CommandSpec, McpConnection, McpServerConfig},
+    config::{CommandSpec, McpConnection, McpServerConfig, Placed},
     http::{HttpError, HttpFailure, RootHttp},
     manager::McpError,
 };
-use crate::{remote::stream, target::RootMachine};
+use crate::{
+    remote::{Caller, stream},
+    target::RootMachine,
+};
 
 pub(crate) type Client = RunningService<RoleClient, ()>;
 
@@ -84,11 +88,13 @@ impl OwnedProcess {
                 args: spec.start_command.args().to_vec(),
             },
             cwd: spec.cwd.clone().unwrap_or_else(|| ".".into()),
-            env: spec.env.clone(),
+            env: (spec.env.iter())
+                .map(|(name, value)| (name.clone(), value.as_str().to_owned()))
+                .collect(),
             stdio,
             input: Input::new(tokio_util::io::StreamReader::new(written)),
         };
-        let running = root.run(service).await;
+        let running = root.run(service, Caller::Session).await;
         let running = running.map_err(|error| McpError::Root(error.into()))?;
         let ending = Arc::<Ending>::default();
         let told = ending.clone();
@@ -268,16 +274,25 @@ where
     }
 }
 
-/// Connect to `config`'s server on `root`, starting its command there. The caller
-/// supplies an outer startup deadline and retains ownership of the command outside
-/// that future, so timeout/cancellation still explicitly stops it.
+/// This process, which a central server is called from: its network and proxy
+/// environment, and the header values it reads for the one server's connection.
+fn here() -> RootMachine {
+    // Only exchanges run on it, which read no directory of it and no repository.
+    let local = skyhook_worker::local::Local::new(std::env::temp_dir());
+    RootMachine::Here(skyhook_root::Root::scratch(local))
+}
+
+/// Connect to `config`'s server from where it is called: on `root`, the session's,
+/// starting its command there, or from this process. The caller supplies an outer
+/// startup deadline and retains ownership of the command outside that future, so
+/// timeout/cancellation still explicitly stops it.
 pub(crate) async fn connect(
     config: &McpServerConfig,
     root: &RootMachine,
     process: &mut Option<OwnedProcess>,
 ) -> Result<Client, McpError> {
-    match config.connection() {
-        McpConnection::Stdio(command) => {
+    let (endpoint, from, start_if_unreachable) = match config.connection() {
+        Placed::Rooted(McpConnection::Stdio(command)) => {
             let (started, stream) = OwnedProcess::start(root, command, Stdio::Piped).await?;
             let started = process.insert(started);
             let transport = rmcp::transport::async_rw::AsyncRwTransport::new_client(
@@ -286,54 +301,54 @@ pub(crate) async fn connect(
             )
             .with_max_line_length(MAX_MESSAGE_BYTES);
             // A command that never started ends its stream, which is all the SDK sees.
-            tokio::select! {
+            return tokio::select! {
                 biased;
                 failure = started.failed() => Err(failure),
                 served = ().serve(transport) => served.map_err(initialize_error),
-            }
+            };
         }
-        McpConnection::StreamableHttp {
+        Placed::Rooted(McpConnection::StreamableHttp {
             endpoint,
             start_if_unreachable,
-        } => {
-            let transport = http_config(endpoint.url.as_str());
-            let client = RootHttp {
-                root: root.clone(),
-                headers: endpoint.headers.clone(),
-                timeout: config.call_timeout().max(config.startup_timeout()),
-            };
-            let command = match http_connect(client.clone(), transport.clone()).await {
-                Ok(service) => return Ok(service),
-                Err(error)
-                    if unreachable(&error)
-                        && let Some(command) = start_if_unreachable =>
-                {
-                    command
-                }
-                Err(error) => return Err(initialize_error(*error)),
-            };
-            let (started, _) = OwnedProcess::start(root, command, Stdio::Null).await?;
-            let started = process.insert(started);
-            let ready = wait_for_readiness(
-                || async {
-                    http_connect(client.clone(), transport.clone())
-                        .await
-                        .map_err(|error| {
-                            if unreachable(&error) {
-                                ReadinessError::Unreachable
-                            } else {
-                                ReadinessError::Failed(initialize_error(*error))
-                            }
-                        })
-                },
-                || tokio::time::sleep(READINESS_POLL),
-            );
-            tokio::select! {
-                biased;
-                failure = started.failed() => Err(failure),
-                ready = ready => ready,
-            }
+        }) => (endpoint, root.clone(), start_if_unreachable.as_ref()),
+        Placed::Central(endpoint) => (endpoint, here(), None),
+    };
+    let transport = http_config(endpoint.url.as_str());
+    let client = RootHttp {
+        root: from,
+        headers: endpoint.headers.clone(),
+        timeout: config.call_timeout().max(config.startup_timeout()),
+    };
+    let command = match http_connect(client.clone(), transport.clone()).await {
+        Ok(service) => return Ok(service),
+        Err(error)
+            if unreachable(&error)
+                && let Some(command) = start_if_unreachable =>
+        {
+            command
         }
+        Err(error) => return Err(initialize_error(*error)),
+    };
+    let (started, _) = OwnedProcess::start(root, command, Stdio::Null).await?;
+    let started = process.insert(started);
+    let ready = wait_for_readiness(
+        || async {
+            http_connect(client.clone(), transport.clone())
+                .await
+                .map_err(|error| {
+                    if unreachable(&error) {
+                        ReadinessError::Unreachable
+                    } else {
+                        ReadinessError::Failed(initialize_error(*error))
+                    }
+                })
+        },
+        || tokio::time::sleep(READINESS_POLL),
+    );
+    tokio::select! {
+        biased;
+        failure = started.failed() => Err(failure),
+        ready = ready => ready,
     }
 }
 
@@ -385,7 +400,7 @@ mod tests {
         let root = crate::mcp::manager::tests::root(directory.path());
         let config = serde_json::json!({"transport": "stdio", "start_command": ["yes"]});
         let config: McpServerConfig = crate::tests::decode(config).unwrap();
-        let McpConnection::Stdio(spec) = config.connection() else {
+        let Placed::Rooted(McpConnection::Stdio(spec)) = config.connection() else {
             unreachable!()
         };
         let started = OwnedProcess::start(&root, spec, Stdio::Piped).await;

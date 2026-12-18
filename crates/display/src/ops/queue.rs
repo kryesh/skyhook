@@ -1,29 +1,29 @@
 //! The prompts a viewer queues for its session's root agent, and takes back.
-use crate::Operation;
 use crate::agent::{RowId, Seen};
+use crate::config::delegation::ModelChoice;
 use crate::config::mode::ModeName;
-use crate::provider::model::ModelRef;
 use serde::{Deserialize, Serialize};
 use skyhook_media::Attachment;
 
-/// One prompt for the session's queue, sent on `model` and in `mode` where named.
-#[derive(Clone, Serialize, Deserialize)]
+/// One prompt for the session's queue, sent on `choice` and in `mode` where named.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Queued {
     pub text: String,
     pub attachments: Vec<Attachment>,
-    pub model: Option<ModelRef>,
+    pub choice: Option<ModelChoice>,
     pub mode: Option<ModeName>,
 }
 
 /// Queue `prompts`, in order, for the root agent's next request boundary, from a
 /// viewer that had `seen` what it did of the session when they were written. What is
 /// queued is the session's: every viewer reads it in the root's activity, by row,
-/// until a boundary takes it. Everything queued when a boundary takes it is one
+/// until a boundary takes it. Everything available when a boundary takes it is one
 /// submission, committed whole or not at all. While a stop holds the root's queue,
 /// prompts from a viewer that had not seen the stop wait behind what it holds; from
-/// one that had, they are a new prompt, which takes what is held and then them, and
-/// is refused, queueing nothing, where the session would refuse that. A prompt naming
-/// a model or a mode the session does not have refuses the whole batch. No prompts
+/// one that had, they redirect the root with what it holds. An available redirect
+/// is checked up front. Behind an edit it queues first and redirects
+/// when available; a refusal then leaves the queue stopped. A prompt naming
+/// a model, a delegation or a mode the session does not have refuses the whole batch. No prompts
 /// queue nothing and are no new prompt.
 #[derive(Serialize, Deserialize)]
 pub struct Enqueue {
@@ -39,18 +39,24 @@ pub struct Enqueued {
     pub revision: u64,
 }
 
-impl Operation for Enqueue {
-    type Reply = Enqueued;
-}
-
 /// Take back the root's queued row `row`, which then never enters the history: the
-/// reply is what it held, or none where a boundary is taking it or it is gone. A row
-/// a stop held, or queued again, can be taken back once its viewer reads the stop.
+/// reply is what it held, or none while edited, claimed by a boundary or gone.
 #[derive(Serialize, Deserialize)]
 pub struct Withdraw {
     pub row: RowId,
 }
 
-impl Operation for Withdraw {
-    type Reply = Option<Queued>;
+/// Hold a row for this viewer and read its original message. No boundary can
+/// take its batch or a later row until the viewer finishes the edit or leaves.
+#[derive(Serialize, Deserialize)]
+pub struct EditRow {
+    pub row: RowId,
+}
+
+/// Replace the row in place, or give up the edit and leave it unchanged. Neither
+/// resumes a stopped queue. Only the viewer that began the edit can finish it.
+#[derive(Serialize, Deserialize)]
+pub struct FinishEdit {
+    pub row: RowId,
+    pub replacement: Option<Queued>,
 }

@@ -1,6 +1,6 @@
 {#- An agent's whole system prompt: its parts are separated by blank lines. -#}
 You are an agent running in Skyhook. Use scripts to structure your logic and clean up results.
-{% if role == "root" %}{% include "skyhook/root.md" %}{% else %}{% include "skyhook/child.md" %}{% endif %}
+{% if role == "root" %}{% include "skyhook/root.md" %}{% else %}{% include "skyhook/child.md" %}{% endif %}{% if child %} You cannot complete while owned work is active.{% endif %}
 {%- if persona %}
 
 {{ persona }}

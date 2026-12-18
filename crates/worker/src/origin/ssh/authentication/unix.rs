@@ -99,6 +99,9 @@ impl Agent {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
+            // A group of its own, so a Ctrl-C at the terminal of the process that runs it
+            // reaches that process alone, which ends the agent with what it serves.
+            .process_group(0)
             .spawn()
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => Unstarted::Absent(error),
@@ -125,6 +128,25 @@ impl Agent {
             _directory: directory,
             environment,
         })
+    }
+}
+
+impl SshRoute {
+    /// A file key works directly. Start an agent only for forwarding or when
+    /// another hop needs to authenticate with a key loaded by this route.
+    fn starts_agent(&self) -> bool {
+        let mut loads_key = false;
+        for (hop, auth) in self.hops() {
+            if hop.forward_agent {
+                return true;
+            }
+            match auth {
+                HopAuth::Key(_) | HopAuth::EncryptedKey(_) => loads_key = true,
+                HopAuth::Agent if loads_key => return true,
+                HopAuth::Agent | HopAuth::Password => {}
+            }
+        }
+        false
     }
 }
 
@@ -158,9 +180,8 @@ impl Authentication {
         Ok(environment)
     }
 
-    /// Environment for an SSH process started on this machine. Without an inherited
-    /// agent, the private agent starts once a hop loads a key into it or forwards it;
-    /// agent keys alone use it only once it runs.
+    /// Reuse an inherited or already running private agent even when the
+    /// route would not start one.
     pub async fn route_environment(
         &self,
         route: &SshRoute,
@@ -168,10 +189,7 @@ impl Authentication {
         if user_agent().is_some() {
             return Ok(ProcessEnvironment::new());
         }
-        let needed = (route.hops()).any(|(hop, auth)| {
-            hop.forward_agent || matches!(auth, HopAuth::Key(_) | HopAuth::EncryptedKey(_))
-        });
-        if needed {
+        if route.starts_agent() {
             return Ok(self.private_environment().await?);
         }
         Ok((self.agent.lock().await.running().cloned()).unwrap_or_default())
@@ -232,6 +250,27 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
+    #[test]
+    fn file_keys_need_no_new_agent_unless_forwarded_or_used_by_a_later_hop() {
+        use crate::origin::ssh::config::tests::hop;
+        use serde_json::json;
+
+        let key = || hop("key", json!({"key": "/key"}));
+        let agent = || hop("agent", json!({}));
+        assert!(!SshRoute::Plain(vec![key()]).starts_agent());
+        assert!(!SshRoute::Plain(vec![agent()]).starts_agent());
+        assert!(SshRoute::Plain(vec![key(), agent()]).starts_agent());
+        let forwarded = hop("key", json!({"key": "/key", "forward_agent": true}));
+        assert!(SshRoute::Plain(vec![forwarded]).starts_agent());
+        let encrypted = SshRoute::Secret {
+            before: vec![],
+            hop: key(),
+            credential: serde_json::from_value(json!({"env": "PASSPHRASE"})).unwrap(),
+            after: vec![],
+        };
+        assert!(!encrypted.starts_agent());
+    }
+
     #[tokio::test]
     async fn shut_down_authentication_refuses_its_agent() {
         let authentication = Authentication::default();
@@ -255,58 +294,42 @@ mod tests {
 
     #[test]
     fn socket_directories_ignore_umask_and_a_deep_tmpdir() {
-        const CHILD: &str = "SKYHOOK_SOCKET_DIRECTORY_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            // Only the isolated child changes umask; other test threads are unaffected.
-            let name = format!(
-                "{}::socket_directories_ignore_umask_and_a_deep_tmpdir",
-                module_path!().split_once("::").unwrap().1
-            );
-            // Sockets cannot fit under this TMPDIR, so they use the runtime directory, or
-            // `/tmp` without one.
-            let root = tempfile::tempdir().unwrap();
-            let deep = root.path().join("deep/".repeat(20));
-            std::fs::create_dir_all(&deep).unwrap();
-            let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            // Both umask extremes, and both directory choices.
-            for (mask, runtime) in [("000", Some(&runtime)), ("777", None)] {
-                let mut command = std::process::Command::new("/bin/sh");
-                command
-                    .arg("-c")
-                    .arg(format!("umask {mask}; exec \"$@\""))
-                    .arg("socket-directory-test")
-                    .arg(std::env::current_exe().unwrap())
-                    .args(["--exact", &name, "--nocapture"])
-                    .env(CHILD, "1")
-                    .env("TMPDIR", &deep);
-                match runtime {
-                    Some(runtime) => command.env("XDG_RUNTIME_DIR", runtime),
-                    None => command.env_remove("XDG_RUNTIME_DIR"),
-                };
-                let output = command.output().unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                assert!(output.status.success(), "umask {mask}: {stdout}\n{stderr}");
-                assert!(stdout.contains("1 passed"));
-            }
-            // No directory the socket did not fit is left behind, whatever the umask.
-            assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 0);
-            return;
-        }
-
         use std::os::unix::fs::PermissionsExt as _;
-        let (directory, socket) = socket_directory("skyhook-test-", "test.sock").unwrap();
-        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-            assert!(socket.starts_with("/tmp"), "{}", socket.display());
+        // Sockets cannot fit under this TMPDIR, so they use the runtime directory, or
+        // `/tmp` without one.
+        let root = tempfile::tempdir().unwrap();
+        let deep = root.path().join("deep/".repeat(20));
+        std::fs::create_dir_all(&deep).unwrap();
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        // Both umask extremes, and both directory choices.
+        for (mask, runtime) in [(0o000, Some(&runtime)), (0o777, None)] {
+            // SAFETY: nextest runs each test in a process of its own, so no other test
+            // reads or changes the environment or the umask meanwhile.
+            let restore = unsafe {
+                std::env::set_var("TMPDIR", &deep);
+                match runtime {
+                    Some(runtime) => std::env::set_var("XDG_RUNTIME_DIR", runtime),
+                    None => std::env::remove_var("XDG_RUNTIME_DIR"),
+                }
+                libc::umask(mask)
+            };
+            let (directory, socket) = socket_directory("skyhook-test-", "test.sock").unwrap();
+            if runtime.is_none() {
+                assert!(socket.starts_with("/tmp"), "{}", socket.display());
+            }
+            let mode = std::fs::metadata(directory.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o700, "umask {mask:o}");
+            std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            // SAFETY: as above.
+            unsafe { libc::umask(restore) };
         }
-        let mode = std::fs::metadata(directory.path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777;
-        assert_eq!(mode, 0o700);
-        std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // No directory the socket did not fit is left behind, whatever the umask.
+        assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 0);
     }
 }

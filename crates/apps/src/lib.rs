@@ -6,6 +6,7 @@
 // open session holds, which nest deeper than the default limit.
 #![recursion_limit = "256"]
 pub mod args;
+mod attach;
 pub mod auth;
 pub mod batch;
 pub mod config;
@@ -24,35 +25,65 @@ use skyhook::display::{Sessions, Viewer};
 use skyhook_display::identity::HostName;
 use skyhook_display::product::Profile;
 use skyhook_display::tool::policy::ModeCapabilities;
-use skyhook_display::{Attendance, Draft, DraftCatalog, Entry, PlaceKind, Refusal, Shutdown};
+use skyhook_display::{Attendance, Draft, DraftCatalog, DraftPlace, Entry, Refusal, Shutdown};
 
-/// What a new session of `product` the command line opens in its own place, as
-/// `attendance` says and blocking `blocked`, is offered now.
+/// What a new session of `product` the command line opens in `place`, as `attendance`
+/// says and blocking `blocked`, is offered now.
 pub(crate) async fn catalog(
     sessions: &Sessions,
-    product: &HostName,
+    (product, place): (&HostName, DraftPlace),
     attendance: Attendance,
     blocked: &ModeCapabilities,
 ) -> Result<DraftCatalog, Refusal> {
-    let draft = Draft {
-        product: product.clone(),
-        place: PlaceKind::Own,
-        attendance,
-        blocked: blocked.clone(),
-    };
-    sessions.catalog(draft).await
+    sessions
+        .catalog(draft((product, place), attendance, blocked))
+        .await
 }
 
-/// Leave `viewer`'s session as the command line ends: one its opening launched is rooted
-/// here and stops, unless it is closed already; one it joined runs on where it is
+/// A draft of a session of `product` in `place`, opened as `attendance` says and blocking
+/// `blocked`.
+pub(crate) fn draft(
+    (product, place): (&HostName, DraftPlace),
+    attendance: Attendance,
+    blocked: &ModeCapabilities,
+) -> Draft {
+    Draft {
+        product: product.clone(),
+        place,
+        attendance,
+        blocked: blocked.clone(),
+    }
+}
+
+/// Stop `viewer`'s session if its opening launched it; one it joined runs on where it is
 /// rooted, its other viewers told nothing.
-pub(crate) async fn leave(viewer: &Viewer) -> Result<(), Refusal> {
+pub(crate) async fn stop_launched(viewer: &Viewer) -> Result<(), Refusal> {
     match viewer.entry() {
         Entry::Joined => Ok(()),
-        Entry::Launched => match viewer.call(Shutdown).await {
-            Err(Refusal::Closed(_)) => Ok(()),
-            stopped => stopped,
-        },
+        Entry::Launched => shut_down(viewer).await,
+    }
+}
+
+/// Whether a terminal whose new sessions are rooted as `rooting` says stops `viewer`'s
+/// session as it leaves it: one its opening launched in the terminal's own place. One it
+/// launched on a machine, as one it joined, runs on.
+pub(crate) fn stops(viewer: &Viewer, rooting: &tether::Rooting) -> bool {
+    rooting.stops() && viewer.entry() == Entry::Launched
+}
+
+/// Leave `viewer`'s session as the terminal ends, stopping it where [`stops`] says.
+pub(crate) async fn leave(viewer: &Viewer, rooting: &tether::Rooting) -> Result<(), Refusal> {
+    match stops(viewer, rooting) {
+        true => shut_down(viewer).await,
+        false => Ok(()),
+    }
+}
+
+/// Shut `viewer`'s session down, unless it is closed already.
+async fn shut_down(viewer: &Viewer) -> Result<(), Refusal> {
+    match viewer.call(Shutdown).await {
+        Err(Refusal::Closed(_)) => Ok(()),
+        stopped => stopped,
     }
 }
 
@@ -67,6 +98,9 @@ pub enum OperationError {
     Attachment(#[from] skyhook::attachment::AttachmentError),
     #[error("{}", told(.0))]
     Script(Box<skyhook_display::job::Ended>),
+    /// The turn a prompt began stopped without an answer.
+    #[error(transparent)]
+    Turn(#[from] skyhook_display::session::TurnFailure),
 }
 
 /// Why a script ended as it did: its diagnostic, as a host reads it, where it left one.
@@ -104,14 +138,12 @@ pub fn exit_on<T>(label: &str, result: Result<T, impl std::fmt::Display>) -> T {
 /// reports such as a configuration's diagnostics use as structure.
 fn escape_lines(text: impl std::fmt::Display) -> String {
     let text = text.to_string();
-    let lines = text
-        .split('\n')
-        .map(skyhook_tools::diagnostic::escape_controls);
+    let lines = text.split('\n').map(skyhook_base::label::escape_controls);
     lines.collect::<Vec<_>>().join("\n")
 }
 
-/// Load the invocation's `.env` unless the command line is tethered, whose sessions
-/// read nothing of it, then start the async runtime; either failing exits under
+/// Load the invocation's `.env` unless the command line is tethered or attached, whose
+/// sessions read nothing of it, then start the async runtime; either failing exits under
 /// `profile`'s name.
 ///
 /// # Safety
@@ -155,6 +187,7 @@ mod tests {
     ) -> skyhook::display::Sessions {
         use futures_util::{sink, stream};
         use skyhook::display::Sessions;
+        use skyhook_display::wire::{Roots, TerminalHello, TerminalTold};
         use tokio::sync::mpsc;
         use tokio_util::bytes::Bytes;
         let Sessions::Local(local) = sessions else {
@@ -171,13 +204,18 @@ mod tests {
             (Box::pin(sink), Box::pin(stream))
         };
         let ((to_server, server), (to_client, client)) = (pipe(), pipe());
-        let unchanged = tokio::sync::broadcast::channel(1).1;
-        let serving =
-            skyhook::display::serve(local.clone(), server, to_client, departure, unchanged);
+        let serving = skyhook::display::serve::<TerminalHello, _, _>(
+            local.clone(),
+            TerminalTold { roots: Roots::Own },
+            server,
+            to_client,
+            (departure, tokio_util::sync::CancellationToken::new()),
+        );
         tokio::spawn(serving);
-        let versions = local.versions(&local.offered()[0].profile.host).unwrap();
-        let connected = skyhook_display::remote::Sessions::connect(client, to_server, versions);
-        let (remote, work) = bounded(connected).await.unwrap();
+        let hello = TerminalHello::new(local.offered().remove(0).profile.host);
+        let connected = skyhook_display::remote::Sessions::connect(client, to_server, hello);
+        let connected: (_, TerminalTold, _) = bounded(connected).await.unwrap();
+        let (remote, _, work) = connected;
         tokio::spawn(work);
         Sessions::Remote(remote)
     }
@@ -189,19 +227,21 @@ mod tests {
     ) -> skyhook_display::Opening {
         let product = &sessions.offered()[0].profile.host;
         let unblocked = &ModeCapabilities::empty();
-        let drafted = crate::catalog(sessions, product, Attended, unblocked)
+        let own = (product, skyhook_display::DraftPlace::Own);
+        let drafted = crate::catalog(sessions, own, Attended, unblocked)
             .await
             .unwrap();
         skyhook_display::Opening::New {
             product: drafted.catalog.profile.host.clone(),
             place: skyhook_display::Place::Own,
             scope: None,
-            model: drafted.model.clone(),
+            choice: drafted.choice.clone(),
             mode: None,
             approvals: None,
             mcp: drafted.catalog.default_mcp(),
             attendance: Attended,
             blocked: ModeCapabilities::empty(),
+            message: None,
         }
     }
 
@@ -220,9 +260,6 @@ mod tests {
         let settings = Default::default();
         let host = skyhook::launch::configure(product, settings, (), config, sessions, &request);
         let host = host.await.unwrap();
-        let (prefs, _) = crate::state::Prefs::load(&workspace, "state.json");
-        let saved = prefs.saved.into_inner();
-        let remembered = (saved.model, saved.mode);
         let hosting = Hosting {
             root: skyhook::agent::Root::Local(workspace),
             skills: Default::default(),
@@ -233,17 +270,19 @@ mod tests {
         };
         let startup = skyhook::launch::startup::Startup {
             host,
-            remembered,
             approvals: Approvals::Mode,
+            workspace: Default::default(),
         };
         let product = Arc::new(product.clone());
         skyhook::display::Sessions::own(product, startup, hosting)
     }
 
-    /// A command line leaving a session as it ends stops one it launched, and leaves one
-    /// it joined running on.
+    /// A command line leaving a session as it ends stops one it launched in its own
+    /// place, and leaves one it joined running on, as it leaves one it launched on the
+    /// machine it is attached to.
     #[tokio::test]
-    async fn leaving_stops_what_was_launched_and_leaves_what_was_joined() {
+    async fn leaving_stops_what_was_launched_in_the_own_place_alone() {
+        use crate::tether::Rooting;
         use skyhook_display::{Attendance::Attended, Closure, Opening, Refusal, Title};
         let root = tempfile::tempdir().unwrap();
         let sessions = sessions_of(&skyhook::product::Skyhook, root.path(), CONFIG).await;
@@ -253,9 +292,16 @@ mod tests {
         let session = launched.facts().id;
         let opening = Opening::resume(session, Attended);
         let joined = bounded(sessions.open(opening)).await.unwrap();
-        bounded(super::leave(&joined)).await.unwrap();
+        let attached = Rooting::Machine {
+            machine: skyhook_display::MachineId(1),
+            name: "bench".parse().unwrap(),
+        };
+        bounded(super::leave(&joined, &Rooting::Own)).await.unwrap();
+        bounded(super::leave(&launched, &attached)).await.unwrap();
         bounded(launched.call(Title)).await.unwrap();
-        bounded(super::leave(&launched)).await.unwrap();
+        bounded(super::leave(&launched, &Rooting::Own))
+            .await
+            .unwrap();
         let closed = bounded(joined.call(Title)).await;
         assert_eq!(closed.err(), Some(Refusal::Closed(Closure::Stopped)));
     }

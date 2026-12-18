@@ -1,6 +1,8 @@
-# The interface remembers the most recently selected model.
-# With no saved selection, default_model (as "provider/model") is used, else the
-# first model of the first provider declared below.
+# The interface remembers the most recently selected delegation or model.
+# With no saved selection, default_delegation (one declared below) is used, else
+# default_model (as "provider/model"), else the first model of the first provider
+# declared below.
+# default_delegation: "deep"
 # default_model: "openai/openai"
 # The approval mode a session starts in: "ask" before each tool call that needs approval,
 # or "allow" every call unasked. Ctrl+X V switches it while the session runs.
@@ -12,22 +14,37 @@
 # none); add "targets" for remote-target tools, arguments, JavaScript APIs, and guidance.
 # Interaction is supplied by the terminal and absent from batch jobs, never listed here.
 # Optional instructions are added to the system prompt of an agent running in the mode.
-# A hint, on a mode or a model, offers it to agents starting a child; others cannot be chosen.
+# A mode's hint offers it to agents starting a child; others cannot be chosen.
+# A mode's description is shown to people choosing it, never to a model; without one, its hint.
 # The terminal switches modes with Tab/Shift+Tab in the composer; --mode picks the starting one.
 # This built-in mode always exists; declare it to change what it grants:
 # modes:
 #   general:
-#     capabilities: ["read", "write", "exec", "network", "agents", "mcp"]
+#     capabilities: ["read", "write", "exec", "network", "targets", "agents", "mcp"]
 #
 #   readonly:
 #     capabilities: ["read", "network"]
 #     instructions: "Investigate and report. Do not change anything."
 #     hint: "Look things up without changing anything"
+#     description: "Reads and searches; changes nothing"
+
+# Delegations are selected in place of a model: each names the model a session that selects
+# it runs on, and the models its agents may choose for their children, each with the hint it
+# is offered with. A session on a model alone offers its agents no model to choose.
+# A delegation whose model is not configured is left out, as is each child that is not, and
+# loading the configuration says so. --delegation picks the one a session starts in.
+# delegations:
+#   deep:
+#     model: "openai/openai"
+#     children:
+#       openai/openai: "Hard reasoning across many files; slow"
+#       local/local: "Local model, good at exploration and logic but not writing"
 
 # The CLI loads .env from its invocation directory (not --workspace or the config directory).
 # Existing process environment variables take precedence; no parent-directory search.
 # Host environment and .env values are not forwarded to remote targets.
-# Each provider names a dialect (the vendor's conventions) and each model a codec (the API family).
+# Each provider names a dialect (the vendor's conventions) and each model a codec (the API family);
+# a dialect that speaks one codec alone, such as anthropic or codex, supplies it.
 # A model is selected as provider/model, e.g. openai/openai.
 # Request settings (codec, placements, dialect fields such as tags) written beside `models`
 # are defaults; written beside `model`, they replace the default for that model.
@@ -63,7 +80,6 @@ providers:
         supports_images: true
 
   anthropic:
-    codec: "messages"
     dialect: "anthropic"
     # base_url: "https://api.anthropic.com/v1"
     # Any value that may hold a secret (api_key or a header) takes one of four forms:
@@ -96,7 +112,6 @@ providers:
   # Run `skyhook auth login codex` (or `skyhook auth login codex --headless`) first.
   # Credentials belong to Skyhook; official Codex client credentials are never accessed.
   codex:
-    codec: "responses"
     dialect: "codex"
     # The service and its OAuth issuer default to OpenAI's; name them only for a mirror:
     # base_url: "https://chatgpt.com/backend-api"
@@ -193,8 +208,6 @@ providers:
         max_output: 131072
         # The text-only server above has no multimodal projector configured.
         supports_images: false
-        # Adding a hint makes the model available to be used for delegation by other agents
-        hint: "Local model, good at exploration and logic but not writing"
 
 # Targets are defined only here or by target_add; SSH configuration files are never read.
 

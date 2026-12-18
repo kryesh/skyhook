@@ -41,7 +41,7 @@ pub(crate) enum Unusable {
 
 /// Skyhook's directory inside a workspace.
 pub(crate) fn directory(workspace: &Path) -> PathBuf {
-    workspace.join(".skyhook")
+    workspace.join(skyhook_config::paths::WORKSPACE_DIRECTORY)
 }
 
 /// A workspace's session history.

@@ -2,21 +2,23 @@
 use crate::OperationError;
 use crate::args::{ProductArgs, SourceArgs};
 use crate::tether::{Mode, OpenError, Opened};
-use skyhook::display::Viewer;
+use skyhook::display::{Observation, Viewer};
 use skyhook::launch::{
     LaunchError,
     request::{ExecutionRequest, InitialInput},
 };
 use skyhook::product::Product;
+use skyhook_display::config::delegation::ModelChoice;
 use skyhook_display::config::mode::ModeName;
 use skyhook_display::identity::HostName;
 use skyhook_display::job::JobEnd;
 use skyhook_display::product::form::ScopeForm;
-use skyhook_display::provider::model::ModelRef;
 use skyhook_display::session::SessionPhase;
+use skyhook_display::session::{AgentActivity, TurnFailure};
 use skyhook_display::tool::policy::ModeCapabilities;
 use skyhook_display::{
-    Attendance, Begin, Note, Noted, Opening, Outcome, Place, Prompt, Refusal, Scripted, StartScript,
+    Attendance, Begin, FirstMessage, Missed, Note, Noted, Opening, Outcome, Picked, Prompt,
+    Refusal, Scripted, StartScript, Update,
 };
 use skyhook_link::stop::{Asked, StopRequests};
 use std::io::Write;
@@ -26,8 +28,8 @@ use std::io::Write;
 pub struct BatchRequest<A> {
     pub(crate) config: SourceArgs,
     pub(crate) execution: ExecutionRequest,
-    /// The model a new session starts on, and a resumed one is switched to.
-    pub(crate) model: Option<ModelRef>,
+    /// What a new session starts on, and a resumed one is switched to.
+    pub(crate) choice: Option<ModelChoice>,
     pub(crate) mode: Option<ModeName>,
     /// Removed from every mode of the configuration, for the root and every child.
     pub(crate) blocked: ModeCapabilities,
@@ -49,7 +51,7 @@ pub enum BatchError {
     Lost(String),
     #[error("could not watch for termination signals: {0}")]
     Signals(#[source] std::io::Error),
-    /// The job itself failed; its session journals why.
+    /// The job itself failed: its session journals why, where its input opened one.
     #[error(transparent)]
     Failed(#[from] Failure),
     #[error("could not record the final status: {0}")]
@@ -72,13 +74,14 @@ pub enum Failure {
     Shutdown(Box<Self>, Refusal),
 }
 
-/// Run the batch job as `product`'s, by itself or tethered as `mode` says, its UI state in
-/// `state_file`, announcing its session id on `announce` before any input is read. What
-/// startup warns about the configuration goes to `warn`, before any refusal.
+/// Run the batch job as `product`'s, by itself, tethered or attached as `mode` says,
+/// announcing its session id on `announce` once the session is
+/// open: after a new session's prompt and its images opened it, before a script is read.
+/// What startup warns about the configuration, and where an attached job runs, goes
+/// to `warn`, before any refusal. The session it launched is shut down once it is done.
 pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
     product: &P,
     request: BatchRequest<impl ProductArgs<P::Launch>>,
-    state_file: &str,
     mode: &Mode,
     announce: &mut impl Write,
     warn: &mut impl Write,
@@ -86,17 +89,21 @@ pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
     let BatchRequest {
         config,
         execution: request,
-        model: explicit,
+        choice: explicit,
         mode: named,
         blocked,
         input,
         options,
     } = request;
-    let opened = mode.open(product, options, (&config, &request), state_file);
+    let opened = mode.open(product, options, (&config, &request));
     let opened = opened.await?;
-    let product = &product.profile().host;
+    let profile = product.profile();
+    if let Some(attached) = opened.rooting.attached(&profile) {
+        let _ = writeln!(warn, "{attached}");
+    }
+    let product = &profile.host;
     for warning in &opened.warnings {
-        let warning = skyhook_tools::diagnostic::escape_controls(warning);
+        let warning = skyhook_base::label::escape_controls(warning);
         let _ = writeln!(warn, "{product} config: {warning}");
     }
     job(
@@ -113,11 +120,12 @@ pub async fn run<P: Product<Launch: Default + Sync> + Clone>(
 
 /// Open the session of `product`'s job from what `opened` holds, nobody attending it,
 /// and run the job's input in it: a new session, unless the request resumes one, in the
-/// mode named, if one is, blocking `blocked`. A job that loses its server ends with the
-/// server's reason alone.
+/// mode named, if one is, blocking `blocked`; a new session opens with the job's prompt,
+/// its images read first. A job that loses its server ends with the server's reason
+/// alone.
 async fn job(
     opened: Opened,
-    (request, explicit): (ExecutionRequest, Option<ModelRef>),
+    (request, explicit): (ExecutionRequest, Option<ModelChoice>),
     mode: Option<ModeName>,
     blocked: ModeCapabilities,
     input: InitialInput,
@@ -127,50 +135,53 @@ async fn job(
     let Opened {
         sessions,
         workspace,
-        prefs,
-        unreadable,
+        rooting,
         mut lost,
         unopened,
         ..
     } = opened;
     let sessions = sessions?;
     let mut signals = StopRequests::watch(Asked::TERMINAL).map_err(BatchError::Signals)?;
-    let saved = prefs.saved.borrow().clone();
     let attendance = Attendance::Batch;
     let opened = async {
-        let (opening, model) = match request.resume {
-            Some(session) => (Opening::resume(session, attendance), None),
+        let (opening, choice, input) = match request.resume {
+            Some(session) => (Opening::resume(session, attendance), explicit, Some(input)),
             None => {
-                let catalog = crate::catalog(&sessions, product, attendance, &blocked).await;
+                let drafted = (product, rooting.draft(&workspace));
+                let catalog = crate::catalog(&sessions, drafted, attendance, &blocked).await;
                 let catalog = catalog.map_err(|refusal| unopened(product, refusal))?;
                 let offered = &catalog.catalog;
                 let named = crate::tui::StartOn::offered(offered, explicit.clone(), mode.as_ref());
                 named.map_err(LaunchError::from)?;
-                // A new session runs on the model the command line names, else on the one
-                // remembered as a terminal starts on it.
-                let remembered = || catalog.model_of(saved.model.as_ref()).clone();
-                let model = explicit.clone().unwrap_or_else(remembered);
-                let opening = Opening::New {
-                    product: product.clone(),
-                    place: Place::Own,
-                    scope: catalog.form.as_ref().map(ScopeForm::reply),
-                    model: model.clone(),
-                    mode: mode.clone(),
+                let picked = Picked {
+                    choice: explicit.unwrap_or_else(|| catalog.choice.clone()),
+                    mode: mode.clone().unwrap_or_else(|| catalog.default_mode.clone()),
                     approvals: None,
                     mcp: offered.default_mcp(),
-                    attendance,
-                    blocked,
+                    scope: catalog.form.as_ref().map(ScopeForm::reply),
                 };
-                (opening, Some(model))
+                let place = rooting.place(&workspace);
+                let (message, input) = match input {
+                    InitialInput::Prompt { text, images } => {
+                        let attachments = skyhook::attachment::read_images(&workspace, &images);
+                        let attachments = attachments.await.map_err(OperationError::from);
+                        let attachments = attachments.map_err(Failure::from)?;
+                        let message = FirstMessage { text, attachments };
+                        (Some(message), None)
+                    }
+                    input => (None, Some(input)),
+                };
+                let opening = catalog.opening(attendance, place, blocked, picked, message);
+                (opening, None, input)
             }
         };
-        Ok::<_, BatchError>((sessions.open(opening).await?, model))
+        Ok::<_, BatchError>((sessions.open(opening).await?, choice, input))
     };
     let opened = tokio::select! {
         opened = signals.unless(opened) => opened,
         said = &mut lost => return Err(BatchError::Lost(said)),
     };
-    let (viewer, model) = match opened {
+    let (viewer, choice, pending) = match opened {
         Ok(opened) => opened?,
         Err(signal) => {
             signals.then_exit(format!("{product}: asked again to stop; exiting at once"));
@@ -184,31 +195,43 @@ async fn job(
         viewer.call(Note { agent, message })
     };
 
-    // This must be the first action after open, before reading a workflow/image or
-    // contacting a provider. Flush explicitly so pipe consumers can follow events.
+    // The first action after open, before a workflow is read or anything waits on the
+    // session. Flush explicitly so pipe consumers can follow events.
     let announced = writeln!(announce, "{}", facts.id).and_then(|()| announce.flush());
     let outcome = if let Err(error) = announced {
         Err(OperationError::from(error).into())
     } else {
         let operation = async {
-            // A resumed session switches to a named model before anything else runs.
-            let switched = request.resume.and(explicit.clone());
-            viewer.call(Begin { model: switched }).await?;
-            let state_warning = unreadable.as_ref().map(ToString::to_string);
-            let warnings = viewer.observe().await?.snapshot.warnings;
-            for warning in warnings.iter().chain(state_warning.iter()) {
+            // A first prompt already began the session. Read any remaining input
+            // before Begin can switch a resumed session to another model.
+            let pending = match pending {
+                Some(InitialInput::Script(path)) => {
+                    let source = tokio::fs::read_to_string(path).await?;
+                    Some(Pending::Script(StartScript { source }))
+                }
+                Some(InitialInput::Prompt { text, images }) => {
+                    let attachments = skyhook::attachment::read_images(&workspace, &images).await?;
+                    Some(Pending::Prompt(Prompt {
+                        text,
+                        attachments,
+                        choice: None,
+                        mode,
+                    }))
+                }
+                None => None,
+            };
+            if pending.is_some() {
+                viewer.call(Begin { choice }).await?;
+            }
+            let observed = viewer.observe().await?;
+            for warning in &observed.snapshot.warnings {
                 note(format!("Startup warning: {warning}")).await?;
             }
-            if let Some(model) = model.filter(|model| saved.model.as_ref() != Some(model)) {
-                prefs.saved.borrow_mut().model = Some(model);
-                let (tx, written) = tokio::sync::oneshot::channel();
-                prefs.save(move |saved| drop(tx.send(saved.map_err(ToString::to_string))));
-                if let Ok(Err(error)) = written.await {
-                    note(format!("Could not save model selection: {error}")).await?;
-                }
-            }
-            // A named mode also applies to a resumed session, from this prompt on.
-            run_input(&viewer, &workspace, input, mode).await
+            let Some(input) = pending else {
+                return turn_ended(&viewer, observed).await;
+            };
+            drop(observed);
+            input.run(&viewer).await
         };
         tokio::select! {
             // What the operation came to is told before the connection's loss, which then
@@ -244,7 +267,7 @@ async fn job(
     // Root completion is not session quiescence: cancel/drain background tools
     // and child agents, including after interruption or input preparation errors. A
     // session the job joined where it was open runs on.
-    let left = crate::leave(&viewer).await;
+    let left = crate::stop_launched(&viewer).await;
     // What the job could not do once its connection went is the connection's loss.
     if !viewer.connected() {
         return Err(BatchError::Lost(lost.await));
@@ -265,33 +288,55 @@ async fn job(
     Ok(outcome?)
 }
 
-async fn run_input(
-    viewer: &Viewer,
-    workspace: &std::path::Path,
-    input: InitialInput,
-    mode: Option<ModeName>,
-) -> Result<(), OperationError> {
-    match input {
-        InitialInput::Script(path) => {
-            let source = tokio::fs::read_to_string(path).await?;
-            let Scripted { job } = viewer.call(StartScript { source }).await?;
-            let ended = viewer.call(Outcome { job }).await?;
-            if ended.end != JobEnd::Completed {
-                return Err(OperationError::Script(Box::new(ended)));
+/// An operation ready to submit once the session has begun.
+enum Pending {
+    Script(StartScript),
+    Prompt(Prompt),
+}
+
+impl Pending {
+    async fn run(self, viewer: &Viewer) -> Result<(), OperationError> {
+        match self {
+            Self::Script(script) => {
+                let Scripted { job } = viewer.call(script).await?;
+                let ended = viewer.call(Outcome { job }).await?;
+                if ended.end != JobEnd::Completed {
+                    return Err(OperationError::Script(Box::new(ended)));
+                }
+            }
+            Self::Prompt(prompt) => {
+                viewer.call(prompt).await?;
             }
         }
-        InitialInput::Prompt { text, images } => {
-            let attachments = skyhook::attachment::read_images(workspace, &images).await?;
-            let prompt = Prompt {
-                text,
-                attachments,
-                model: None,
-                mode,
-            };
-            viewer.call(prompt).await?;
+        Ok(())
+    }
+}
+
+/// Wait for the root's turn to end, as the session's observation tells any viewer: none
+/// where it answered, else how it stopped.
+async fn turn_ended(viewer: &Viewer, observation: Observation) -> Result<(), OperationError> {
+    let root = viewer.facts().root.clone();
+    let Observation {
+        mut snapshot,
+        mut updates,
+    } = observation;
+    loop {
+        match snapshot.activity.get(&root).map(|activity| &activity.state) {
+            Some(state) if state.is_busy() => {}
+            Some(AgentActivity::Stopped(failure)) => return Err(failure.clone().into()),
+            Some(_) => return Ok(()),
+            None => return Err(TurnFailure::Interrupted.into()),
+        }
+        match updates.recv().await {
+            Ok(Update::Event(event)) => drop(snapshot.apply(event)),
+            Ok(Update::Response(_)) => {}
+            Err(Missed::Lagged) => {
+                Observation { snapshot, updates } = viewer.observe().await?;
+            }
+            Err(Missed::Closed(closure)) => return Err(Refusal::Closed(closure).into()),
+            Err(Missed::Disconnected) => return Err(Refusal::Disconnected.into()),
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -330,6 +375,16 @@ mod tests {
             path.to_str().unwrap().to_owned()
         }
 
+        fn remember(&self, choice: ModelChoice) -> String {
+            let saved = state::SavedState {
+                choice: Some(choice),
+                ..Default::default()
+            };
+            let saved = serde_json::to_string(&saved).unwrap();
+            self.write(".skyhook/state.json", &saved);
+            saved
+        }
+
         /// Run `batch` with `args`: its outcome and the session it announced.
         async fn batch(&self, args: &[&str]) -> (Result<(), BatchError>, Option<SessionId>) {
             let (result, id, _) = self.batch_as(&skyhook::product::Skyhook, args).await;
@@ -352,14 +407,7 @@ mod tests {
             };
             let (mut announced, mut warned) = (Vec::new(), Vec::new());
             let local = &crate::tether::Mode::Local;
-            let result = run(
-                product,
-                request,
-                "state.json",
-                local,
-                &mut announced,
-                &mut warned,
-            );
+            let result = run(product, request, local, &mut announced, &mut warned);
             let result = result.await;
             let announced = String::from_utf8(announced).unwrap();
             let id = (!announced.is_empty()).then(|| {
@@ -379,35 +427,36 @@ mod tests {
         }
     }
 
-    /// A job journals its startup warnings, its model, its tools' work, which nobody is asked
-    /// to approve whatever the configuration's approval mode, and its status; an explicit
-    /// model is remembered for the workspace, and a resume appends to the same session.
+    /// A job journals its own selection, its tools' work, which nobody is asked to approve
+    /// whatever the configuration's approval mode, and its status. A resume appends to the
+    /// same session. Neither explicit choices nor defaults share the terminal's selection.
     #[tokio::test]
     async fn a_batch_job_journals_its_run_and_a_resume_appends() {
-        let config = format!("default_approvals: ask\n{}", models(&["second"]));
+        let delegations = "delegations:\n  deep:\n    model: test/second\n    children: \
+                           {test/first: Quick}\n";
+        let config = format!(
+            "default_approvals: ask\n{delegations}{}",
+            models(&["second"])
+        );
         let workspace = Workspace::new(&config);
-        workspace.write(".skyhook/state.json", "invalid JSON");
+        let state = workspace.path(".skyhook/state.json");
+        let saved = workspace.remember(ModelChoice::Delegation("deep".parse().unwrap()));
         let script = workspace.write(
             "run.js",
             "return (await tool.exec({command:['sh','-c','echo approved-output']})).unwrap();",
         );
-        let args = ["-m", "test/second"];
-        let (result, id) = workspace
-            .batch(&[&args[..], &["-s", &script]].concat())
-            .await;
+        let (result, id) = workspace.batch(&["-s", &script]).await;
         result.unwrap();
         let id = id.unwrap();
         let journal = workspace.journal(id).await;
         for expected in [
-            "Startup warning: Could not read UI state",
-            r#""profile":{"name":"test/second""#,
+            r#""profile":{"name":"test/first""#,
             "approved-output",
             "Completed",
         ] {
             assert!(journal.contains(expected), "{expected}: {journal}");
         }
-        let (saved, _) = state::load(&workspace.path(".skyhook/state.json"));
-        assert_eq!(saved.model, Some("test/second".parse().unwrap()));
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), saved);
 
         let resumed = workspace.write("resumed.js", "return 'resumed-result';");
         let (result, again) = workspace
@@ -418,14 +467,45 @@ mod tests {
         let appended = workspace.journal(id).await;
         let before = journal.strip_suffix(']').unwrap();
         assert!(appended.starts_with(before) && appended.contains("resumed-result"));
+
+        let (result, explicit) = workspace
+            .batch(&["-m", "test/second", "-s", &resumed])
+            .await;
+        result.unwrap();
+        let journal = workspace.journal(explicit.unwrap()).await;
+        assert!(
+            journal.contains(r#""profile":{"name":"test/second""#),
+            "{journal}"
+        );
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), saved);
+
+        let saved = workspace.remember(ModelChoice::Model("test/first".parse().unwrap()));
+        let (result, delegated) = workspace
+            .batch(&["--delegation", "deep", "-s", &resumed])
+            .await;
+        result.unwrap();
+        let journal = workspace.journal(delegated.unwrap()).await;
+        let started = r#""delegation":{"name":"deep","definition":{"test/first":"Quick"}}"#;
+        assert!(journal.contains(started), "{journal}");
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), saved);
+
+        workspace.configure(&format!("default_delegation: deep\n{config}"));
+        let (result, defaulted) = workspace.batch(&["-s", &resumed]).await;
+        result.unwrap();
+        let journal = workspace.journal(defaulted.unwrap()).await;
+        assert!(journal.contains(started), "{journal}");
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), saved);
     }
 
-    /// A job that cannot open announces nothing; one that fails, its input included, is
-    /// journaled as failed, a script with why; a resumed session that never ran journals nothing; and a resumed
-    /// session whose model the configuration dropped points to `--model`.
+    /// A failed opening, including an unreadable image on a new prompt, announces
+    /// nothing. A script that runs and fails journals why without changing the
+    /// terminal's remembered model. Unreadable input on resume
+    /// announces the session but journals nothing, not even a requested model switch.
+    /// A resumed session whose model the configuration dropped points to `--model`.
     #[tokio::test]
     async fn failures_are_journaled_once_a_job_runs() {
         let workspace = Workspace::new(&models(&["second"]));
+        let saved = workspace.remember(ModelChoice::Model("test/first".parse().unwrap()));
         let missing = "00000000000000000000000000000001";
         for args in [
             &["-p", "x", "--mode", "missing"][..],
@@ -448,27 +528,74 @@ mod tests {
         let id = id.unwrap();
         let journal = workspace.journal(id).await;
         assert!(journal.contains("Failed:") && journal.contains("deliberate-failure"));
-        let (result, image) = workspace
-            .batch(&["-p", "x", "--image", "missing.png"])
-            .await;
-        assert_matches!(result, Err(BatchError::Failed(_)));
-        assert!(workspace.journal(image.unwrap()).await.contains("Failed:"));
+        assert_eq!(
+            std::fs::read_to_string(workspace.path(".skyhook/state.json")).unwrap(),
+            saved
+        );
+        let kept = || {
+            std::fs::read_dir(workspace.path(".skyhook/sessions"))
+                .unwrap()
+                .count()
+        };
+        let before = kept();
+        let resume = id.to_string();
+        let switch = ["--resume", &resume, "-m", "test/first"];
+        let prompt = ["-p", "x", "--image", "missing.png"];
+        for (args, announced) in [(&[][..], None), (&switch[..], Some(id))] {
+            let (result, image) = workspace.batch(&[args, &prompt].concat()).await;
+            assert_matches!(
+                result,
+                Err(BatchError::Failed(Failure::Operation(
+                    OperationError::Attachment(_)
+                )))
+            );
+            assert_eq!((image, kept()), (announced, before));
+        }
 
-        let (absent, id) = (workspace.path("absent.js"), id.to_string());
-        let (result, again) = workspace
-            .batch(&["--resume", &id, "-s", absent.to_str().unwrap()])
-            .await;
-        assert_eq!(again.map(|again| again.to_string()), Some(id.clone()));
+        let absent = workspace.path("absent.js");
+        let script = ["-s", absent.to_str().unwrap()];
+        let (result, again) = workspace.batch(&[&switch[..], &script].concat()).await;
+        assert_eq!(again, Some(id));
         assert_matches!(
             result,
             Err(BatchError::Failed(Failure::Operation(OperationError::Io(error))))
                 if error.kind() == std::io::ErrorKind::NotFound
         );
-        assert_eq!(workspace.journal(id.parse().unwrap()).await, journal);
+        assert_eq!(workspace.journal(id).await, journal);
 
         workspace.configure(CONFIG);
-        let (result, _) = workspace.batch(&["--resume", &id, "-s", &thrown]).await;
+        let (result, _) = workspace.batch(&["--resume", &resume, "-s", &thrown]).await;
         assert_matches!(result, Err(BatchError::Failed(Failure::ModelGone(_))));
+        // Naming a replacement switches the resumed session before the script runs.
+        let script = workspace.write("retry.js", "return 1;");
+        let (result, again) = workspace
+            .batch(&[&switch[..], &["-s", &script]].concat())
+            .await;
+        result.unwrap();
+        assert_eq!(again, Some(id));
+    }
+
+    /// A new job's session opens with its prompt, committed once and before the startup
+    /// warnings, and the job ends as the turn that prompt began does: here with the
+    /// model's refusal, journaled as the job's failure.
+    #[tokio::test]
+    async fn a_prompt_opens_its_session_and_its_turn_ends_the_job() {
+        use skyhook_display::session::TurnFailure;
+        let config = CONFIG.replace("http://127.0.0.1:1", &refusing_model().await);
+        let workspace = Workspace::new(&format!("{config}default_delegation: missing\n"));
+        let (result, id) = workspace.batch(&["-p", "find the walrus"]).await;
+        assert_matches!(
+            result,
+            Err(BatchError::Failed(Failure::Operation(
+                OperationError::Turn(TurnFailure::Failed(_))
+            )))
+        );
+        let journal = workspace.journal(id.unwrap()).await;
+        let said = journal.find("find the walrus").unwrap();
+        assert_eq!(journal.matches("find the walrus").count(), 1);
+        let warned = journal.find("Startup warning:").unwrap();
+        let failed = journal.find("Failed:").unwrap();
+        assert!(said < warned && warned < failed, "{journal}");
     }
 
     /// The security product's own settings for a launch: none.
@@ -480,6 +607,34 @@ mod tests {
         }
     }
 
+    /// The address of a model server that refuses each request once it has read it, which
+    /// fails the turn that sent it without a retry.
+    async fn refusing_model() -> String {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut socket = tokio::io::BufReader::new(socket);
+                    let (mut line, mut length) = (String::new(), 0);
+                    while socket.read_line(&mut line).await.unwrap_or(0) > 2 {
+                        let header = line.to_ascii_lowercase();
+                        if let Some(value) = header.strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap();
+                        }
+                        line.clear();
+                    }
+                    let mut body = vec![0; length];
+                    socket.read_exact(&mut body).await.unwrap();
+                    let refusal = "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    let _ = socket.write_all(refusal.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
     /// Blocking reaches the modes a product defines for itself: the security root, in its
     /// fixed mode, and a child it starts in another of its modes hold what those modes
     /// grant less what is blocked.
@@ -488,8 +643,11 @@ mod tests {
         use skyhook::product::Product as _;
         use skyhook_display::session::SessionEvent;
         use skyhook_display::tool::policy::Capability::{self, *};
-        let workspace = Workspace::new(CONFIG);
-        let source = "return await tool.agent({prompt: 'map', mode: 'entries', bg: true});";
+        // A foreground child ends once its first request is refused, so the job's end,
+        // which cancels unfinished work, finds it started.
+        let workspace =
+            Workspace::new(&CONFIG.replace("http://127.0.0.1:1", &refusing_model().await));
+        let source = "return await tool.agent({prompt: 'map', mode: 'entries'});";
         let script = workspace.write("run.js", source);
         let request = BatchRequest {
             config: SourceArgs {
@@ -497,7 +655,7 @@ mod tests {
                 config: Some(workspace.path("config.yaml")),
             },
             execution: ExecutionRequest { resume: None },
-            model: None,
+            choice: None,
             mode: None,
             blocked: skyhook_display::tool::policy::CapabilitySet::from_iter([Exec, Network])
                 .try_into()
@@ -510,7 +668,6 @@ mod tests {
         let ran = run(
             &security,
             request,
-            "state.json",
             &crate::tether::Mode::Local,
             &mut announced,
             &mut warned,
@@ -522,7 +679,7 @@ mod tests {
             .parse()
             .unwrap();
         let sessions = workspace.path(".skyhook/sessions");
-        let (host, schema) = (security.profile().host, security.schema());
+        let (host, schema) = (security.profile().host, skyhook::product::schema(&security));
         let records = SessionStore::read_records(&sessions, id, &host, schema).await;
         let records = records.unwrap();
         let granted = records.iter().filter_map(|record| match &record.event {
@@ -560,7 +717,7 @@ mod tests {
     #[tokio::test]
     async fn a_job_that_loses_its_connection_ends_with_the_servers_reason() {
         use futures_util::FutureExt as _;
-        use skyhook_display::{Attendance::Attended, Closure, List, Shutdown, Title};
+        use skyhook_display::{Attendance::Attended, Closure, List, Shutdown};
         let workspace = Workspace::new(CONFIG);
         let script = workspace.write("run.js", "await sleep(600000);");
         let (root, config) = (workspace.path(""), workspace.path("config.yaml"));
@@ -572,7 +729,7 @@ mod tests {
         let BatchRequest {
             config,
             execution,
-            model,
+            choice,
             mode,
             blocked,
             input,
@@ -580,7 +737,7 @@ mod tests {
         } = request;
         let start = (&config, &execution);
         let product = skyhook::product::Skyhook;
-        let opened = Mode::Local.open(&product, options, start, "state.json");
+        let opened = Mode::Local.open(&product, options, start);
         let opened = opened.await.unwrap();
         let here = opened.sessions.as_ref().unwrap().clone();
         let (depart, departure) = tokio::sync::oneshot::channel::<Refusal>();
@@ -595,7 +752,7 @@ mod tests {
         let (host, mut announced) = (product.profile().host, Vec::new());
         let ran = job(
             opened,
-            (execution, model),
+            (execution, choice),
             mode,
             blocked,
             input,
@@ -603,35 +760,27 @@ mod tests {
             &mut announced,
         );
         let losing = async {
-            // The script runs where the session is hosted.
-            let session = crate::tests::bounded(async {
-                loop {
-                    if let Some(row) = here.call(List).await.unwrap().first() {
-                        break row.id;
-                    }
-                    tokio::task::yield_now().await;
+            let session = loop {
+                if let Some(row) = here.call(List::newest()).await.unwrap().rows.first() {
+                    break row.id;
                 }
-            })
-            .await;
-            let held = here.open(Opening::resume(session, Attended)).await.unwrap();
-            crate::tests::bounded(async {
-                while held.observe().await.unwrap().snapshot.jobs.is_empty() {
-                    tokio::task::yield_now().await;
+            };
+            let opening = Opening::resume(session, Attended);
+            let held = here.open(opening.clone()).await.unwrap();
+            let across = sessions.open(opening).await.unwrap();
+            let Observation {
+                mut snapshot,
+                mut updates,
+            } = across.observe().await.unwrap();
+            // Depart only once the script is running; the stream ends when the
+            // connection goes, before the job is told why.
+            while snapshot.jobs.is_empty() {
+                if let Update::Event(event) = updates.recv().await.unwrap() {
+                    drop(snapshot.apply(event));
                 }
-            })
-            .await;
-            let across = sessions
-                .open(Opening::resume(session, Attended))
-                .await
-                .unwrap();
+            }
             depart.send(Refusal::Closed(Closure::Stopping)).unwrap();
-            // Gone once a call across it is refused for it.
-            crate::tests::bounded(async {
-                while across.call(Title).await.is_ok() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await;
+            while updates.recv().await.is_ok() {}
             lose.send("the server is stopping".to_owned()).unwrap();
             held
         };

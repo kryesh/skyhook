@@ -1,0 +1,5 @@
+/* MainHeader */
+.main-header { padding: 12px 16px 11px; }
+.main-header-ruled { border-bottom: 1px solid var(--sk-hairline); }
+/* Narrow, the page header's own form keeps its own gutters. */
+@container sk-screen (max-width: 600px) { .main-header { padding: 0; } }

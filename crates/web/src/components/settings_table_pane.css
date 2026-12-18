@@ -1,0 +1,3 @@
+/* SettingsTablePane */
+.settings-table-pane { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+.settings-table-pane-tables { padding: 10px 10px 0; }

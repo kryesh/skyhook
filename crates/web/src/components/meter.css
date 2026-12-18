@@ -1,0 +1,12 @@
+/* Meter: the track is the fill's dim step. */
+.meter {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; align-items: center; gap: 5px;
+  font-family: var(--sk-font-mono); font-size: var(--sk-text-caption); line-height: 1.2; color: var(--sk-ink-2);
+}
+.meter-thin { --meter-h: 4px; }
+.meter-regular { --meter-h: 6px; }
+.meter-thick { --meter-h: 8px; }
+.meter-track { flex: 1 1 auto; display: flex; justify-content: flex-start; min-width: 24px; height: var(--meter-h); border-radius: var(--sk-radius-pill); background: var(--sk-meter-track); }
+.meter-end .meter-track { justify-content: flex-end; }
+.meter-fill { height: var(--meter-h); border-radius: var(--sk-radius-pill); background: var(--sk-meter); }
+.meter-readout { flex: none; min-width: 36px; text-align: right; }

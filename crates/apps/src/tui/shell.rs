@@ -1,10 +1,11 @@
 //! Every open session: one `App` each, one of them on screen.
 use super::app::{App, HostRequest, PreparedObservation, SlotKey, Stage, Work};
-use skyhook::display::Sessions;
+use skyhook::display::{DraftSubscription, Sessions, Viewer};
 use skyhook_display::identity::SessionId;
-use skyhook_display::wire::Changed;
-use skyhook_display::{Attendance, Missed, Opening, Refusal, Update};
-use tokio::sync::{broadcast, mpsc};
+use skyhook_display::{Attendance, DraftCatalog, Missed, Opening, Refusal, Update};
+
+use crate::tether::Rooting;
+use tokio::sync::mpsc;
 
 /// Observation events reduced together before one projection rebuild.
 const OBSERVATION_BURST: usize = 255;
@@ -37,8 +38,8 @@ pub struct Opened {
 pub enum HostEvent {
     Slot(usize, SlotEvent),
     Opened(Box<Opened>),
-    /// The terminal's server says this changed of what its account holds.
-    Changed(Changed),
+    /// The drafts' catalog is this now, as what new sessions launch from changed.
+    Drafted(Box<Result<DraftCatalog, Refusal>>),
 }
 
 pub struct Host {
@@ -58,37 +59,38 @@ pub struct Host {
     closing: Vec<(SessionId, (SlotKey, u64))>,
     opened_tx: mpsc::UnboundedSender<Opened>,
     opened: mpsc::UnboundedReceiver<Opened>,
-    /// What the terminal's server says changed, where it has one.
-    changes: Option<broadcast::Receiver<Changed>>,
+    /// What keeps the drafts' catalog as what new sessions launch from changes, until it
+    /// ends.
+    drafting: Option<DraftSubscription>,
+    /// Where the sessions the terminal opens are rooted.
+    rooting: Rooting,
 }
 
-/// The next change `changes` tells, never where there are none to follow. Those missed
-/// may have changed the configuration.
-async fn changed(changes: &mut Option<broadcast::Receiver<Changed>>) -> Changed {
-    let Some(following) = changes else {
+/// The drafts' catalog `drafting` next yields, never once it has ended.
+async fn redrafted(drafting: &mut Option<DraftSubscription>) -> Result<DraftCatalog, Refusal> {
+    let Some(subscription) = drafting else {
         return std::future::pending().await;
     };
-    match following.recv().await {
-        Ok(changed) => changed,
-        Err(broadcast::error::RecvError::Lagged(_)) => Changed::Configuration,
-        Err(broadcast::error::RecvError::Closed) => {
-            *changes = None;
+    match subscription.recv().await {
+        Ok(drafted) => drafted,
+        Err(_) => {
+            *drafting = None;
             std::future::pending().await
         }
     }
 }
 
 /// Run `open` off the event loop and hand what it opened to `deliver`; a session
-/// `deliver` hands back, as nobody received it, is left as the terminal quits it.
-pub fn open_in_background(
-    open: impl Future<Output = Result<PreparedObservation, Refusal>> + Send + 'static,
-    deliver: impl FnOnce(Result<PreparedObservation, Refusal>) -> Option<PreparedObservation>
-    + Send
-    + 'static,
+/// `deliver` hands back, as nobody received it, is left as the terminal quits it, its
+/// sessions rooted as `rooting` says.
+pub fn open_in_background<T: Send + 'static>(
+    open: impl Future<Output = Result<T, Refusal>> + Send + 'static,
+    rooting: Rooting,
+    deliver: impl FnOnce(Result<T, Refusal>) -> Option<Viewer> + Send + 'static,
 ) {
     tokio::spawn(async move {
         if let Some(unreceived) = deliver(open.await) {
-            let _ = crate::leave(unreceived.viewer()).await;
+            let _ = crate::leave(&unreceived, &rooting).await;
         }
     });
 }
@@ -96,12 +98,9 @@ pub fn open_in_background(
 impl Host {
     pub fn new(app: App, work: mpsc::UnboundedReceiver<Work>) -> Self {
         let (opened_tx, opened) = mpsc::unbounded_channel();
-        let changes = match &app.sessions {
-            Sessions::Remote(remote) => Some(remote.changes()),
-            Sessions::Local(_) => None,
-        };
         let mut host = Self {
-            changes,
+            drafting: app.drafts_following(),
+            rooting: app.rooting().clone(),
             process: app.sessions.clone(),
             slots: Vec::new(),
             active: 0,
@@ -189,7 +188,7 @@ impl Host {
             slots,
             opened,
             turn,
-            changes,
+            drafting,
             ..
         } = self;
         *turn = turn.wrapping_add(1);
@@ -205,7 +204,7 @@ impl Host {
                 HostEvent::Slot(index, event)
             }
             Some(opened) = opened.recv() => HostEvent::Opened(Box::new(opened)),
-            changed = changed(changes) => HostEvent::Changed(changed),
+            drafted = redrafted(drafting) => HostEvent::Drafted(Box::new(drafted)),
         }
     }
     pub async fn handle(&mut self, event: HostEvent) {
@@ -238,12 +237,10 @@ impl Host {
                 }
             }
             HostEvent::Opened(opened) => self.opened(*opened).await,
-            HostEvent::Changed(Changed::Configuration) => {
-                let asked = self.app().ask_drafts().await;
-                self.app().drafted(asked);
+            HostEvent::Drafted(drafted) => {
+                self.app().drafted(*drafted);
                 self.redrafted();
             }
-            HostEvent::Changed(Changed::Sessions | Changed::Machines) => {}
         }
     }
     /// The drafts' catalog was asked again: every draft here reads it.
@@ -261,7 +258,7 @@ impl Host {
         self.opening.retain(|opening| *opening != id);
         match result {
             Ok(observation) if self.quitting => {
-                let _ = crate::leave(observation.viewer()).await;
+                let _ = crate::leave(observation.viewer(), self.app().rooting()).await;
             }
             Ok(observation) => {
                 let (tx, work) = mpsc::unbounded_channel();
@@ -371,13 +368,14 @@ impl Host {
                 let opening = Opening::resume(id, Attendance::Attended);
                 PreparedObservation::open(&sessions, opening, None).await
             },
+            self.rooting.clone(),
             move |result| {
                 let opened = opened.send(Opened { id, from, result });
                 match opened {
                     Err(mpsc::error::SendError(Opened {
                         result: Ok(observation),
                         ..
-                    })) => Some(observation),
+                    })) => Some(observation.viewer().clone()),
                     _ => None,
                 }
             },
@@ -394,16 +392,13 @@ impl Host {
         for mut slot in std::mem::take(&mut self.slots) {
             slot.work.close();
             while let Ok(work) = slot.work.try_recv() {
-                if let Work::Started {
-                    result: Ok(prepared),
-                } = work
-                {
-                    let _ = crate::leave(prepared.viewer()).await;
+                if let Work::Started { result: Ok(viewer) } = work {
+                    let _ = crate::leave(&viewer, slot.app.rooting()).await;
                 }
             }
             slot.app.flushed().await;
             if let Some(viewer) = slot.app.viewer()
-                && let Err(error) = crate::leave(viewer).await
+                && let Err(error) = crate::leave(viewer, slot.app.rooting()).await
             {
                 result = Err(error);
             }
@@ -413,7 +408,7 @@ impl Host {
         {
             self.opening.retain(|opening| *opening != opened.id);
             if let Ok(observation) = opened.result {
-                let _ = crate::leave(observation.viewer()).await;
+                let _ = crate::leave(observation.viewer(), &self.rooting).await;
             }
         }
         self.process.close().await;
@@ -509,14 +504,17 @@ mod tests {
         let session = created.viewer().facts().id;
         shutdown(created.viewer()).await;
         drop(created);
-        let second: skyhook_display::provider::model::ModelRef = "test/second".parse().unwrap();
+        let second: skyhook_display::config::delegation::ModelChoice = "test/second"
+            .parse::<skyhook_display::provider::model::ModelRef>()
+            .unwrap()
+            .into();
         let resume = Opening::resume(session, Attended);
         let prepared = PreparedObservation::open(&sessions, resume, Some(second.clone()));
         let prepared = prepared.await.unwrap();
         let (tx, _) = mpsc::unbounded_channel();
         let app = host.slots[0].app.sibling(Some(prepared), sessions, tx);
         assert!(app.snapshot.phase.runs());
-        assert_eq!(app.model, second);
+        assert_eq!(app.choice, second);
         shut_down(&app).await;
     }
 
@@ -739,7 +737,7 @@ mod tests {
     /// nothing.
     #[tokio::test]
     async fn quitting_leaves_a_session_the_terminal_joined_running() {
-        use crate::tui::app::played::{answered, ask, observe_record, played_fixture};
+        use crate::tui::app::tests::{answered, ask, observe_record, played_fixture};
         for quits in [true, false] {
             let (_root, mut running, mut model, session) = played_fixture().await;
             let asked = ask(running.viewer().unwrap(), "question");
@@ -842,24 +840,51 @@ mod tests {
         host.close().await.unwrap();
     }
 
-    /// Told its configuration changed, the terminal asks its drafts' catalog again, and
-    /// every draft it holds takes what the catalog now offers.
+    /// Defaults follow the catalog in every draft. Explicitly picking even the
+    /// original defaults pins them until they return or the person replaces them.
     #[tokio::test]
-    async fn a_configuration_notice_redrafts_every_draft() {
+    async fn a_pushed_draft_catalog_redrafts_every_draft() {
         let (_root, mut host) = host().await;
         let (tx, work) = mpsc::unbounded_channel();
         let process = host.process.clone();
-        let second = host.app().sibling(None, process, tx);
+        let second = host.app().sibling(None, process.clone(), tx);
         host.push(second, work);
-        let other = crate::tests::CONFIG.replace("first:", "other:");
+        let first = host.app().choice.clone();
+        let general = host.app().mode.clone();
+        let original = crate::tui::app::tests::drafts(&process).await.catalog();
+        let picked = crate::tui::app::StartOn::offered(
+            &original.catalog,
+            Some(first.clone()),
+            Some(&general),
+        )
+        .unwrap();
+        host.app().start_on(picked);
+        let other = crate::tests::CONFIG.replace("first:", "other:")
+            + "default_mode: look\nmodes:\n  look:\n    capabilities: [read]\n";
         let skyhook = skyhook::product::Skyhook;
         let workspace = host.app().workspace.clone();
-        host.app().sessions = crate::tests::sessions_of(&skyhook, &workspace, &other).await;
-        host.handle(HostEvent::Changed(Changed::Configuration))
+        let sessions = crate::tests::sessions_of(&skyhook, &workspace, &other).await;
+        let product = &sessions.offered()[0].profile.host;
+        let blocked = &skyhook_display::tool::policy::ModeCapabilities::empty();
+        let product = (product, skyhook_display::DraftPlace::Own);
+        let drafted = crate::catalog(&sessions, product, Attendance::Attended, blocked).await;
+        let drafted = drafted.unwrap();
+        let other = drafted.choice.clone();
+        let look = drafted.default_mode.clone();
+        host.handle(HostEvent::Drafted(Box::new(Ok(drafted)))).await;
+        let selections = |host: &Host| {
+            host.slots
+                .iter()
+                .map(|slot| (slot.app.choice.clone(), slot.app.mode.clone()))
+                .collect::<Vec<_>>()
+        };
+        let picked = (first, general);
+        assert_eq!(selections(&host), [picked.clone(), (other, look)]);
+        assert!(!host.app().catalog().offers(&picked.0));
+        host.handle(HostEvent::Drafted(Box::new(Ok((*original).clone()))))
             .await;
-        let other: skyhook_display::provider::model::ModelRef = "test/other".parse().unwrap();
-        let models: Vec<_> = host.slots.iter().map(|slot| &slot.app.model).collect();
-        assert_eq!(models, [&other, &other]);
+        assert!(host.app().catalog().offers(&picked.0));
+        assert_eq!(selections(&host), [picked.clone(), picked]);
         host.close().await.unwrap();
     }
 }

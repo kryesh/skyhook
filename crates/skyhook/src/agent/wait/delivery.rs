@@ -1,7 +1,7 @@
 //! Snapshot and present durable child messages, job notifications and host events.
 use super::SessionRuntime;
-use crate::job::{CancellationToken, JobError, Notification};
-use skyhook_display::session::{HostCursor, HostEvent, JobEvent, Message, MessageSeq, UserPart};
+use crate::job::{CancellationToken, JobError};
+use skyhook_display::session::{HostCursor, HostEvent, MessageSeq};
 use skyhook_tools::diagnostic::DiagnosticViewer;
 
 /// Where a delivery is made, which decides whether it presents the host's events.
@@ -28,7 +28,7 @@ impl SessionRuntime {
         boundary: Boundary<'_>,
     ) -> Result<Option<MessageSeq>, crate::agent::HarnessError> {
         loop {
-            let mut pending = self.jobs.pending_delivery(agent).await?;
+            let mut pending = self.jobs.notification(agent, viewer.into()).await;
             if let Boundary::Request(cancellation) = boundary {
                 let since = self
                     .store
@@ -36,14 +36,15 @@ impl SessionRuntime {
                 if let Some(event) = self.host_events(agent, since, cancellation).await? {
                     pending.with_host(since, event);
                 }
+                // Only the root is told of what a person saved.
+                let untold = self.store.read(|state| state.agent_states.untold());
+                if let Some(untold) = untold.filter(|_| agent.parent().is_none()) {
+                    pending.with_edited(untold, self.store.saved(untold).await?);
+                }
             }
-            let Some(content) = self.job_event_content(&pending, viewer.into()).await else {
-                return Ok(None);
-            };
-            let message = Message::User(vec![content]);
-            match pending.commit(preceding.to_vec(), message).await {
+            match pending.commit(preceding).await {
                 Err(JobError::Stale) => {}
-                committed => return Ok(Some(committed?)),
+                committed => return committed.map_err(Into::into),
             }
         }
     }
@@ -58,7 +59,7 @@ impl SessionRuntime {
         let Some(tables) = self.store.extension() else {
             return Ok(None);
         };
-        let root = &self.router.root_files();
+        let root = &self.router.root_files(agent);
         let session = crate::agent::HostSession { tables, root };
         tokio::select! {
             biased;
@@ -68,50 +69,21 @@ impl SessionRuntime {
             }
         }
     }
-
-    async fn job_event_content(
-        &self,
-        pending: &Notification,
-        viewer: DiagnosticViewer<'_>,
-    ) -> Option<UserPart> {
-        let mut events: Vec<_> = pending
-            .messages()
-            .iter()
-            .cloned()
-            .map(JobEvent::Message)
-            .collect();
-        for (job, projected) in pending.envelopes().iter().zip(pending.projections()) {
-            let view = self
-                .jobs
-                .present_output_with(
-                    crate::job::output::OutputArgs::new(job.id),
-                    crate::job::CancellationToken::new(),
-                    viewer,
-                    crate::job::output::OutputOptions::Delivered(projected),
-                )
-                .await
-                .map(crate::job::PresentedOutput::into_job_view);
-            let view =
-                view.unwrap_or_else(|error| crate::job::unpresentable_view(job, viewer, &error));
-            events.push(JobEvent::Job(Box::new(view)));
-        }
-        events.extend(pending.host().cloned().map(JobEvent::Host));
-        (!events.is_empty()).then_some(UserPart::JobEvents { events })
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::*;
     use crate::agent::tests::{
-        Requests, count, pending, scripted_provider, shutdown_session, until_pending,
+        MessageSeq, ModelRequest, Requests, continue_turn, count, events, json, pending,
+        scripted_provider, shutdown_session, until_pending,
     };
     use crate::agent::*;
     use crate::tests::new_id;
     use serde_json::Value;
     use skyhook_display::job::{JobSpec, JobState};
-    use skyhook_display::session::UserPart;
     use skyhook_display::session::{HostCursor, HostEvent};
+    use skyhook_display::session::{Message, UserPart};
     use std::path::Path;
 
     /// Every runtime job-event envelope of the request, as its parsed entries.
@@ -144,11 +116,7 @@ mod tests {
                 "root",
                 vec![
                     call("delegate", "agent", launch),
-                    AssistantItem::tool_call(
-                        "hold",
-                        1,
-                        ToolCall::new("hold", "wait", json!({"timeout":1})).unwrap(),
-                    ),
+                    call_at(1, "hold", "wait", json!({"timeout":1})),
                 ],
             ),
             // Never released: the root is parked in `invoke` when shutdown lands.
@@ -157,11 +125,7 @@ mod tests {
                 "child",
                 vec![
                     AssistantItem::text("child-reply", 0, REPLY),
-                    AssistantItem::tool_call(
-                        "child-hold",
-                        1,
-                        ToolCall::new("child-hold", "wait", json!({})).unwrap(),
-                    ),
+                    call_at(1, "child-hold", "wait", json!({})),
                 ],
             ),
             // Spare, so the bug fails an assertion rather than panicking the provider.
@@ -174,24 +138,23 @@ mod tests {
         tracking.request(1).await;
         tracking.pass(2).await;
         until_pending(&session, &session.root).await;
+        let child = only_child(&session);
         bounded(session.shutdown()).await.unwrap();
         assert!(
             !tracking.requested_from(3),
             "stop must not start another turn for a pending reply"
         );
         let records = session.runtime.store.records();
-        let root_said = records.iter().any(|record| {
-            record.agent == session.root
-                && matches!(&record.event, SessionEvent::MessageCommitted { message }
-                    if serde_json::to_string(message).unwrap_or_default().contains(REPLY))
+        let authors = records.iter().filter_map(|record| {
+            let SessionEvent::MessageCommitted { message } = &record.event else {
+                return None;
+            };
+            serde_json::to_string(message)
+                .unwrap()
+                .contains(REPLY)
+                .then_some(&record.agent)
         });
-        assert!(!root_said, "the reply must stay pending, not be presented");
-        let child_said = records.iter().any(|record| {
-            record.agent != session.root
-                && matches!(&record.event, SessionEvent::MessageCommitted { message }
-                    if serde_json::to_string(message).unwrap_or_default().contains(REPLY))
-        });
-        assert!(child_said, "the child's own commit must survive for resume");
+        assert_eq!(authors.collect::<Vec<_>>(), [&child]);
         assert!(bounded(turn).await.unwrap().is_err());
     }
 
@@ -204,38 +167,23 @@ mod tests {
             const first = (await tool.wait({timeout:1})).result.reason; \
             const second = (await tool.wait({timeout:1})).result.reason; \
             return [first, second];";
-        let tracking = tracking_all(vec![
-            (
-                "root",
-                vec![call("run", "script", json!({"source": source}))],
-            ),
-            ("child", vec![AssistantItem::text("final", 0, FINAL)]),
-            ("root", vec![answer()]),
+        let tracking = tracking(vec![
+            ("root", call("run", "script", json!({"source": source}))),
+            ("child", AssistantItem::text("final", 0, FINAL)),
+            ("root", answer()),
         ]);
         let (_root, session) = start(&tracking).await;
         let turn = spawn_prompt(&session, "start");
         tracking.pass(0).await;
-        let script = running_job(&session, &session.root, "script").await;
         tracking.pass(1).await;
-        time_out(&session, &session.root, 1, 1).await;
-        time_out(&session, &session.root, 2, 1).await;
-        let request = tracking.request(2).await;
-        let output = session
-            .runtime
-            .jobs
-            .wait(script, false)
-            .await
-            .unwrap()
-            .output;
-        let expected = json!(["timeout", "timeout"]);
-        assert_eq!(
-            output.as_ref().map(|output| &output["value"]),
-            Some(&expected),
-            "{output:?}"
-        );
-        let history = rendered(&request);
-        assert!(!history.contains(FINAL), "{history}");
-        tracking.release(2);
+        for wait in 1..=2 {
+            time_out(&session, &session.root, wait, 1).await;
+        }
+        let request = tracking.pass(2).await;
+        let (failed, view) = call_view(&request, "run");
+        assert!(!failed, "{view}");
+        assert_eq!(view["result"]["value"], json!(["timeout", "timeout"]));
+        assert!(!rendered(&request).contains(FINAL));
         bounded(turn).await.unwrap().unwrap();
         session.shutdown().await.unwrap();
     }
@@ -247,21 +195,19 @@ mod tests {
         const PROGRESS: &str = "foreground-progress";
         const FINAL: &str = "foreground-final";
         let delegate = json!({"prompt":"work", "model":"wait-test/child", "name":"kid"});
-        let waiting = ToolCall::new("waiting", "wait", json!({"timeout":30})).unwrap();
-        let hold = ToolCall::new("child-hold", "wait", json!({"timeout":1})).unwrap();
         let tracking = tracking_all(vec![
             (
                 "root",
                 vec![
                     call("kid", "agent", delegate),
-                    AssistantItem::tool_call("waiting", 1, waiting),
+                    call_at(1, "waiting", "wait", json!({"timeout":30})),
                 ],
             ),
             (
                 "child",
                 vec![
                     AssistantItem::text("progress", 0, PROGRESS),
-                    AssistantItem::tool_call("child-hold", 1, hold),
+                    call_at(1, "child-hold", "wait", json!({"timeout":1})),
                 ],
             ),
             ("child", vec![AssistantItem::text("final", 0, FINAL)]),
@@ -481,6 +427,17 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
+    /// A background script leaves the model waiting for its first delivery;
+    /// a foreground script initially holds the model call itself.
+    fn script(source: &str, background: bool) -> Vec<AssistantItem> {
+        let run = json!({"source": source, "bg": background});
+        let mut calls = vec![call("work", "script", run)];
+        if background {
+            calls.push(call_at(1, "waiting", "wait", json!({"timeout": 300})));
+        }
+        calls
+    }
+
     /// A foreground script whose `tool.agent(...)` child asks moves to the
     /// background, so the model's script call returns and its next request
     /// delivers the child's replies, then its question; a background script's
@@ -496,25 +453,10 @@ mod tests {
 
     async fn script_asking_child(background: bool) {
         let source = "return await tool.agent({prompt:'work', model:'wait-test/child'});";
-        let timeout = json!({"timeout": 300});
-        let (work, wait) = match background {
-            true => {
-                let work = json!({"source": source, "bg": true});
-                let work = vec![
-                    call("work", "script", work),
-                    call_at(1, "waiting", "wait", timeout),
-                ];
-                (work, call("again", "wait", json!({})))
-            }
-            false => {
-                let work = vec![call("work", "script", json!({"source": source}))];
-                (work, call("waiting", "wait", timeout))
-            }
-        };
         let tracking = tracking_all(vec![
-            ("root", work),
+            ("root", script(source, background)),
             asking_child(),
-            ("root", vec![wait]),
+            ("root", vec![call("again", "wait", json!({"timeout": 300}))]),
             (
                 "child",
                 vec![AssistantItem::text("final", 0, "child-final")],
@@ -546,8 +488,7 @@ mod tests {
         jobs.send(job, json!("this one")).await.unwrap();
         tracking.pass(3).await;
         let finished = tracking.request(4).await;
-        let woke = if background { "again" } else { "waiting" };
-        assert_reason(&finished, woke, "event");
+        assert_reason(&finished, "again", "event");
         assert_eq!(delivered(&finished, job), before);
         let returned = events(&finished)
             .into_iter()
@@ -563,152 +504,130 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
-    /// A child that answers while its own work is still running has not resolved its
-    /// invocation, so the driver wakes the owner for that answer immediately.
-    #[tokio::test]
-    async fn answering_child_with_live_work_wakes_its_owner_before_completing() {
-        const PROGRESS: &str = "child-answer-with-live-work";
-        const FINAL: &str = "child-answer-after-live-work";
-        let launch =
+    fn delegate() -> AssistantItem {
+        let worker =
             json!({"prompt":"report", "model":"wait-test/child", "name":"worker", "bg":true});
-        let work = json!({"source":"return await receive();", "bg":true});
-        let tracking = tracking_all(vec![
-            ("root", vec![call("launch", "agent", launch)]),
-            ("child", vec![call("work", "script", work)]),
-            ("child", vec![AssistantItem::text("progress", 0, PROGRESS)]),
-            ("root", vec![call("waiting", "wait", json!({}))]),
-            ("root", vec![call("again", "wait", json!({}))]),
-            ("child", vec![AssistantItem::text("final", 0, FINAL)]),
-            ("root", vec![answer()]),
-        ]);
-        let (_root, session) = start(&tracking).await;
-        let jobs = &session.runtime.jobs;
-        let turn = spawn_prompt(&session, "start");
-        tracking.pass(0).await;
-        let job = running_job(&session, &session.root, "agent").await;
-        // The child agent exists once it has requested a response.
-        tracking.request(1).await;
-        let child = only_child(&session);
-        tracking.release(1);
-        let work = running_job(&session, &child, "script").await;
-        tracking.pass(3).await;
-        running_job(&session, &session.root, "wait").await;
-        // A text-only response, but the child's own background job keeps the
-        // invocation open: the answer must not wait for that job to be delivered.
-        tracking.release(2);
-        let woken = tracking.request(4).await;
-        assert_reason(&woken, "waiting", "event");
-        let replies = agent_messages(&woken);
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0]["text"], PROGRESS);
-        assert!(events(&woken).is_empty(), "the child has not completed");
-        assert_eq!(jobs.snapshot(job).await.unwrap().state, JobState::Running);
-
-        // Releasing its work lets the child answer again and complete; that answer
-        // is the completion's result.
-        tracking.release(4);
-        running_job(&session, &session.root, "wait").await;
-        jobs.send(work, json!("released")).await.unwrap();
-        tracking.pass(5).await;
-        child_completed(&session, job).await;
-        let completed = tracking.request(6).await;
-        // The second answer completes the invocation, so its completion carries it.
-        assert_reason(&completed, "again", "event");
-        let batch = envelopes(&completed).pop().unwrap();
-        assert_eq!(batch.len(), 1);
-        assert_child_completion(&batch[0], job, FINAL);
-        tracking.release(6);
-        bounded(turn).await.unwrap().unwrap();
-        session.shutdown().await.unwrap();
+        call("launch", "agent", worker)
     }
 
-    #[tokio::test]
-    async fn no_tool_child_reports_survive_queued_input_and_pending_runtime_events() {
-        // Whether the input is a pending runtime event rather than a send.
-        for runtime_event in [false, true] {
-            no_tool_child_reports(runtime_event).await;
-        }
+    async fn send(session: &SessionHandle, job: JobId, input: &str) {
+        let send = format!("return (await tool.control({{job:{job}, send:{input:?}}})).unwrap();");
+        let sent = bounded(session.run_script(send)).await.unwrap();
+        assert_eq!(sent.value["value"], Value::Null);
     }
 
-    async fn no_tool_child_reports(pending_runtime_event: bool) {
-        const A: &str = "child-report-A";
-        const B: &str = "child-addendum-B";
-        let launch =
-            json!({"prompt":"report", "model":"wait-test/child", "name":"reporter", "bg":true});
-        let tracking = tracking(vec![
-            ("root", call("launch", "agent", launch)),
-            ("child", AssistantItem::text("report", 0, A)),
-            ("root", call("first-report", "wait", json!({}))),
-            ("child", AssistantItem::text("addendum", 0, B)),
-            ("root", call("no-repeat", "wait", json!({"timeout":1}))),
-            ("root", call("last-report", "wait", json!({}))),
-            ("root", answer()),
-        ]);
-        let (_root, session) = start(&tracking).await;
-        let runtime = &session.runtime;
-        let turn = spawn_prompt(&session, "start");
-        tracking.pass(0).await;
-        tracking.request(1).await;
-        tracking.request(2).await;
-        let job = running_job(&session, &session.root, "agent").await;
-        let child = only_child(&session);
-        if pending_runtime_event {
-            complete_background(&session, &child, "please add an addendum").await;
-            assert!(pending(&session, &child));
+    /// Each request carries the child's progress in source order, once. Only the
+    /// final answer belongs in a completion, never in a message as well.
+    fn reports(request: &ModelRequest, job: JobId, progress: &[&str], result: Option<&str>) {
+        let expected = progress
+            .iter()
+            .map(|text| json!({"kind":"message", "id":job.get(), "name":"worker", "text":text}));
+        assert_eq!(agent_messages(request), expected.collect::<Vec<_>>());
+        once(request, progress);
+        let completions = events(request);
+        if let Some(answer) = result {
+            assert_eq!(completions.len(), 1);
+            assert_child_completion(&completions[0], job, answer);
+            once(request, &[answer]);
         } else {
-            let send = format!(
-                "return (await tool.control({{job:{job}, send:'please add an addendum'}})).unwrap();"
-            );
-            let sent = bounded(session.run_script(send)).await.unwrap();
-            assert_eq!(sent.value["value"], serde_json::Value::Null);
-            // The input is queued for the child while A's invoke is gated.
-            let queued = || runtime.agents(|agents| agents.get(&child).unwrap().queue.len());
-            assert_eq!(queued(), 1);
+            assert!(completions.is_empty(), "{completions:?}");
         }
-        tracking.release(1);
-        let addendum = tracking.request(3).await;
-        let messages = rendered(&addendum);
-        assert_eq!(messages.matches("please add an addendum").count(), 1);
-        assert!(addendum.messages().any(|message| matches!(message,
-            Sent::Assistant(content) if content == &[AssistantItem::text("report", 0, A)])));
-        tracking.release(2);
-        let first = tracking.request(4).await;
-        assert_reason(&first, "first-report", "event");
-        let messages = agent_messages(&first);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0]["text"], A);
-        // A must not complete the still-working child
-        assert!(events(&first).is_empty());
-        let state = runtime.jobs.snapshot(job).await.unwrap().state;
-        assert_eq!(state, JobState::Running);
-        // parent must not finish before addendum work
-        assert!(!turn.is_finished());
-        tracking.release(4);
-        time_out(&session, &session.root, 2, 1).await;
-        let waiting = tracking.request(5).await;
-        assert_reason(&waiting, "no-repeat", "timeout");
-        assert_eq!(agent_messages(&waiting), messages);
-        assert!(events(&waiting).is_empty());
+    }
 
-        // Hold the parent until B and completion are durable; they may share one request.
-        tracking.release(3);
-        child_completed(&session, job).await;
-        tracking.release(5);
-        let completed = tracking.pass(6).await;
-        assert_reason(&completed, "last-report", "event");
-        assert_eq!(agent_messages(&completed), messages);
-        let lifecycle = events(&completed);
-        assert_eq!(lifecycle.len(), 1);
-        assert_child_completion(&lifecycle[0], job, B);
-        let history = rendered(&completed);
-        // A must not be overwritten or repeated
-        assert_eq!(history.matches(A).count(), 1);
-        // B is the result alone
-        assert_eq!(history.matches(B).count(), 1);
-        let output = runtime.jobs.test_snapshot(job).await.unwrap().output;
-        assert_eq!(output, Some(json!({"reply": B})));
-        bounded(turn).await.unwrap().unwrap();
-        session.shutdown().await.unwrap();
+    /// A text-only answer is progress while there is work left, whether the
+    /// addendum is queued, pending as an event, or still running when it answers.
+    #[tokio::test]
+    async fn only_the_last_answer_of_a_working_child_is_its_result() {
+        const INPUT: &str = "please add an addendum";
+        const FIRST: &str = "child-progress";
+        const LAST: &str = "child-addendum";
+        enum Work {
+            Input,
+            Pending,
+            Running,
+        }
+        for work in [Work::Input, Work::Pending, Work::Running] {
+            let mut steps = vec![
+                ("root", delegate()),
+                ("root", call("progress", "wait", json!({}))),
+                ("root", call("again", "wait", json!({"timeout":1}))),
+                ("root", call("finish", "wait", json!({}))),
+                ("root", answer()),
+            ];
+            if matches!(work, Work::Running) {
+                let hold = json!({"source":"return await receive();", "bg":true});
+                steps.push(("child", call("work", "script", hold)));
+            }
+            let first = steps.len();
+            let report = AssistantItem::text("report", 0, FIRST);
+            steps.push(("child", report.clone()));
+            steps.push(("child", AssistantItem::text("final", 0, LAST)));
+            let tracking = tracking(steps);
+            let (_root, session) = start(&tracking).await;
+            let jobs = &session.runtime.jobs;
+            let turn = spawn_prompt(&session, "start");
+            tracking.pass(0).await;
+            tracking.request(1).await;
+            let job = running_job(&session, &session.root, "agent").await;
+            if matches!(work, Work::Running) {
+                tracking.pass(5).await;
+            }
+            tracking.request(first).await;
+            let child = only_child(&session);
+            let running = match work {
+                Work::Input => {
+                    send(&session, job, INPUT).await;
+                    None
+                }
+                Work::Pending => {
+                    complete_background(&session, &child, INPUT).await;
+                    assert!(pending(&session, &child));
+                    None
+                }
+                Work::Running => {
+                    tracking.release(1);
+                    running_job(&session, &session.root, "wait").await;
+                    Some(running_job(&session, &child, "script").await)
+                }
+            };
+            tracking.release(first);
+            if running.is_none() {
+                tracking.request(first + 1).await;
+                tracking.release(1);
+            }
+            let progress = tracking.pass(2).await;
+            assert_reason(&progress, "progress", "event");
+            reports(&progress, job, &[FIRST], None);
+            assert_eq!(jobs.snapshot(job).await.unwrap().state, JobState::Running);
+            assert!(!turn.is_finished());
+            time_out(&session, &session.root, 2, 1).await;
+            let again = tracking.request(3).await;
+            assert_reason(&again, "again", "timeout");
+            reports(&again, job, &[FIRST], None);
+
+            // With live work the owner is waiting for completion before we release
+            // the work; otherwise the completion precedes the wait.
+            if let Some(script) = running {
+                tracking.release(3);
+                running_job(&session, &session.root, "wait").await;
+                jobs.send(script, json!(INPUT)).await.unwrap();
+            }
+            let addendum = tracking.pass(first + 1).await;
+            once(&addendum, &[INPUT]);
+            assert!(addendum.messages().any(|message| matches!(message,
+                Sent::Assistant(content) if content == std::slice::from_ref(&report))));
+            child_completed(&session, job).await;
+            if running.is_none() {
+                tracking.release(3);
+            }
+            let completed = tracking.pass(4).await;
+            assert_reason(&completed, "finish", "event");
+            reports(&completed, job, &[FIRST], Some(LAST));
+            let output = jobs.test_snapshot(job).await.unwrap().output;
+            assert_eq!(output, Some(json!({"reply": LAST})));
+            bounded(turn).await.unwrap().unwrap();
+            session.shutdown().await.unwrap();
+        }
     }
 
     /// Input that reaches a child as its final answer completes the job, before
@@ -721,10 +640,8 @@ mod tests {
         // Both longer than a text field shows, and than a saved string keeps inline.
         let first = "child-first-answer line\n".repeat(2048);
         let second = "child-answer-to-input line\n".repeat(2048);
-        let launch =
-            json!({"prompt":"report", "model":"wait-test/child", "name":"racer", "bg":true});
         let tracking = tracking(vec![
-            ("root", call("launch", "agent", launch)),
+            ("root", delegate()),
             ("child", AssistantItem::text("first", 0, first.clone())),
             ("root", call("waiting", "wait", json!({}))),
             ("child", AssistantItem::text("second", 0, second.clone())),
@@ -739,8 +656,7 @@ mod tests {
         tracking.request(2).await;
         tracking.pass(1).await;
         child_completed(&session, job).await;
-        let send = format!("return (await tool.control({{job:{job}, send:{INPUT:?}}})).unwrap();");
-        bounded(session.run_script(send)).await.unwrap();
+        send(&session, job, INPUT).await;
         let resumed = tracking.pass(3).await;
         assert_eq!(rendered(&resumed).matches(INPUT).count(), 1);
         let resumed_run = skyhook_display::job::Invocation::nth(1);
@@ -762,282 +678,163 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
-    /// A script that read a child's answer and then sent the child input returns
-    /// the answer as its result: the restart supersedes the answer the script
-    /// already read, which its owner then sees once, never again as a reply.
+    /// A script reads a result and supersedes it by sending input. Whether it
+    /// returns before or after the resumed child, only the script reports that
+    /// first answer. The child reports the second, never the first as a reply.
     #[tokio::test]
-    async fn a_scripts_read_answer_superseded_by_its_input_reaches_the_owner_once() {
+    async fn a_superseded_answer_stays_with_the_script_that_read_it() {
         const FIRST: &str = "child-first-answer";
         const SECOND: &str = "child-answer-to-input";
-        let source = "const child = await tool.agent({prompt:'report', model:'wait-test/child', name:'racer'}); \
-            (await tool.control({job:child.id, send:'more'})).unwrap(); \
-            return child.result.reply;";
-        let tracking = tracking(vec![
-            ("root", call("run", "script", json!({"source": source}))),
-            ("child", AssistantItem::text("first", 0, FIRST.to_owned())),
-            ("child", AssistantItem::text("second", 0, SECOND.to_owned())),
-            ("root", call("waiting", "wait", json!({}))),
-            ("root", answer()),
-        ]);
-        let (_root, session) = start(&tracking).await;
-        let turn = spawn_prompt(&session, "start");
-        tracking.pass(0).await;
-        let job = running_job(&session, &session.root, "agent").await;
-        tracking.pass(1).await;
-        tracking.request(3).await;
-        tracking.pass(2).await;
-        let resumed = skyhook_display::job::Invocation::nth(1);
-        until(&session, job, move |job| {
-            job.invocation == resumed && job.state == JobState::Completed
-        })
-        .await;
-        tracking.release(3);
-        let woken = tracking.pass(4).await;
-        assert_eq!(
-            rendered(&woken).matches(FIRST).count(),
-            1,
-            "{}",
-            rendered(&woken)
-        );
-        assert!(
-            agent_messages(&woken).is_empty(),
-            "{:?}",
-            agent_messages(&woken)
-        );
-        let completions = events(&woken);
-        assert_eq!(completions.len(), 1);
-        assert_child_completion(&completions[0], job, SECOND);
-        bounded(turn).await.unwrap().unwrap();
-        session.shutdown().await.unwrap();
+        for background in [false, true] {
+            let hold = if background { "await receive();" } else { "" };
+            let source = format!(
+                "const child = await tool.agent({{prompt:'report', model:'wait-test/child', name:'racer'}}); \
+                (await tool.control({{job:child.id, send:'more'}})).unwrap(); \
+                {hold} return child.result.reply;"
+            );
+            let tracking = tracking_all(vec![
+                ("root", script(&source, background)),
+                ("child", vec![AssistantItem::text("first", 0, FIRST)]),
+                ("child", vec![AssistantItem::text("second", 0, SECOND)]),
+                ("root", vec![call("again", "wait", json!({"timeout": 300}))]),
+                ("root", vec![answer()]),
+            ]);
+            let (_root, session) = start(&tracking).await;
+            let jobs = &session.runtime.jobs;
+            let turn = spawn_prompt(&session, "start");
+            tracking.pass(0).await;
+            let script = running_job(&session, &session.root, "script").await;
+            let job = running_job(&session, &session.root, "agent").await;
+            tracking.pass(1).await;
+            if background {
+                tracking.pass(2).await;
+                let woken = tracking.pass(3).await;
+                assert_reason(&woken, "waiting", "event");
+                assert_eq!(delivered(&woken, job), ["completed"]);
+                assert!(!rendered(&woken).contains(FIRST));
+                jobs.send(script, json!("go")).await.unwrap();
+            } else {
+                let returned = tracking.request(3).await;
+                assert_eq!(call_view(&returned, "work").1["result"]["value"], FIRST);
+                tracking.pass(2).await;
+                child_completed(&session, job).await;
+                tracking.release(3);
+            }
+            let finished = tracking.pass(4).await;
+            assert_reason(&finished, "again", "event");
+            assert!(agent_messages(&finished).is_empty());
+            let completed = events(&finished);
+            assert_eq!(completed.len(), if background { 2 } else { 1 });
+            assert_child_completion(&completed[0], job, SECOND);
+            if background {
+                assert_eq!(completed[1]["id"], script.get());
+                assert_eq!(completed[1]["result"]["value"], FIRST);
+            }
+            once(&finished, &[FIRST, SECOND]);
+            bounded(turn).await.unwrap().unwrap();
+            assert!(!jobs.has_pending(&session.root));
+            session.shutdown().await.unwrap();
+        }
     }
 
-    /// A background script still running after it read a child's answer and sent
-    /// the child input holds that superseded answer: its owner, notified meanwhile,
-    /// sees the resumed invocation's result alone, and the answer once, as the
-    /// script's result.
+    /// An intermediate reply can wake a wait, precede the wait or outlive the
+    /// parent's answer. Gate the child's final request until after the next wait
+    /// times out: neither progress nor completion may wake the owner twice.
     #[tokio::test]
-    async fn a_running_scripts_superseded_answer_is_not_notified() {
-        const FIRST: &str = "child-first-answer";
-        const SECOND: &str = "child-answer-to-input";
-        let source = "const child = await tool.agent({prompt:'report', model:'wait-test/child', name:'racer'}); \
-            (await tool.control({job:child.id, send:'more'})).unwrap(); \
-            await receive(); \
-            return child.result.reply;";
-        let run = json!({"source": source, "bg": true});
-        let tracking = tracking_all(vec![
-            (
-                "root",
-                vec![
-                    call("run", "script", run),
-                    call_at(1, "waiting", "wait", json!({"timeout": 300})),
-                ],
-            ),
-            ("child", vec![AssistantItem::text("first", 0, FIRST)]),
-            ("child", vec![AssistantItem::text("second", 0, SECOND)]),
-            ("root", vec![call("again", "wait", json!({"timeout": 300}))]),
-            ("root", vec![answer()]),
-        ]);
-        let (_root, session) = start(&tracking).await;
-        let jobs = &session.runtime.jobs;
-        let turn = spawn_prompt(&session, "start");
-        tracking.pass(0).await;
-        let script = running_job(&session, &session.root, "script").await;
-        tracking.pass(1).await;
-        let job = job_found(&session, &session.root, |job| job.spec.tool == "agent").await;
-        tracking.pass(2).await;
-        let woken = tracking.pass(3).await;
-        assert_reason(&woken, "waiting", "event");
-        assert_eq!(delivered(&woken, job), ["completed"]);
-        assert_eq!(rendered(&woken).matches(FIRST).count(), 0);
-        jobs.send(script, json!("go")).await.unwrap();
-        let finished = tracking.pass(4).await;
-        let returned = events(&finished)
-            .into_iter()
-            .find(|event| event["id"] == script.get())
-            .unwrap();
-        assert_eq!(returned["result"]["value"], FIRST, "{returned}");
-        assert_eq!(delivered(&finished, job), ["completed"]);
-        once(&finished, &[FIRST, SECOND]);
-        bounded(turn).await.unwrap().unwrap();
-        assert!(!jobs.has_pending(&session.root));
-        session.shutdown().await.unwrap();
-    }
+    async fn intermediate_replies_reach_the_next_parent_request_once() {
+        const INPUT: &str = "parent-reply-request";
+        const FINAL: &str = "final-child-output";
+        enum Parent {
+            Waiting,
+            AboutToWait,
+            Answering,
+        }
+        for parent in [Parent::Waiting, Parent::AboutToWait, Parent::Answering] {
+            let waiting = matches!(parent, Parent::Waiting);
+            let answering = matches!(parent, Parent::Answering);
+            let first = if answering {
+                answer()
+            } else {
+                call("first", "wait", json!({}))
+            };
+            let mut steps = vec![
+                ("root", vec![delegate()]),
+                ("root", vec![first]),
+                ("root", vec![call("again", "wait", json!({"timeout":1}))]),
+                ("root", vec![call("finish", "wait", json!({}))]),
+                ("root", vec![call("last", "wait", json!({"timeout":1}))]),
+                ("root", vec![answer()]),
+            ];
+            // A busy owner can accumulate several replies before its next request.
+            let progress = ["progress-a", "progress-b", "progress-c"];
+            let progress = if answering {
+                &progress[..]
+            } else {
+                &progress[..1]
+            };
+            let mut replies = vec![vec![call("ask", "wait", json!({}))]];
+            for &text in progress {
+                let tool = call_at(1, &format!("tool-{text}"), "todo", json!({}));
+                replies.push(vec![AssistantItem::text(text, 0, text), tool]);
+            }
+            steps.extend(replies.iter().cloned().map(|items| ("child", items)));
+            let last = steps.len();
+            steps.push(("child", vec![AssistantItem::text("final", 0, FINAL)]));
+            let tracking = tracking_all(steps);
+            let (_root, session) = start(&tracking).await;
+            let turn = spawn_prompt(&session, "start");
+            tracking.pass(0).await;
+            tracking.request(1).await;
+            let job = running_job(&session, &session.root, "agent").await;
+            tracking.pass(6).await;
+            let child = only_child(&session);
+            running_job(&session, &child, "wait").await;
+            if waiting {
+                tracking.release(1);
+                running_job(&session, &session.root, "wait").await;
+            }
+            send(&session, job, INPUT).await;
+            let request = tracking.pass(7).await;
+            assert_reason(&request, "ask", "event");
+            once(&request, &[INPUT]);
+            for step in 8..last {
+                tracking.release(step);
+            }
+            tracking.request(last).await;
+            if !waiting {
+                tracking.release(1);
+            }
+            let next = tracking.pass(2).await;
+            if !answering {
+                assert_reason(&next, "first", "event");
+            }
+            reports(&next, job, progress, None);
+            let state = session.runtime.jobs.snapshot(job).await.unwrap().state;
+            assert_eq!(state, JobState::Running);
+            let records = session.runtime.store.records();
+            let child_records = records.iter().filter(|r| r.agent == child);
+            let committed = events!(child_records,
+                SessionEvent::MessageCommitted { message: Message::Assistant(items) } => items.clone());
+            assert_eq!(committed, replies);
 
-    #[tokio::test]
-    async fn intermediate_child_replies_wake_parent_or_reach_request_boundary_once() {
-        for parent_already_waiting in [true, false] {
-            intermediate_child_reply(parent_already_waiting).await;
+            let probe = if answering { 1 } else { 2 };
+            time_out(&session, &session.root, probe, 1).await;
+            let again = tracking.request(3).await;
+            assert_reason(&again, "again", "timeout");
+            reports(&again, job, progress, None);
+            tracking.release(last);
+            child_completed(&session, job).await;
+            tracking.release(3);
+            let finished = tracking.pass(4).await;
+            assert_reason(&finished, "finish", "event");
+            reports(&finished, job, progress, Some(FINAL));
+            time_out(&session, &session.root, probe + 2, 1).await;
+            let after = tracking.pass(5).await;
+            assert_reason(&after, "last", "timeout");
+            reports(&after, job, progress, Some(FINAL));
+            bounded(turn).await.unwrap().unwrap();
+            bounded(session.shutdown()).await.unwrap();
         }
-    }
-
-    async fn intermediate_child_reply(parent_already_waiting: bool) {
-        const REPLY: &str = "intermediate-child-reply-marker";
-        const FINAL: &str = "final-child-output-marker";
-        let child_tool = call_at(
-            1,
-            "continue-child",
-            "script",
-            json!({"source":"return 42;"}),
-        );
-        let reply = vec![AssistantItem::text("child-reply", 0, REPLY), child_tool];
-        let launch = json!({"prompt":"child task", "model":"wait-test/child", "name":"child-replier", "bg":true});
-        let final_reply = vec![AssistantItem::text("child-final", 0, FINAL)];
-        let after_final = vec![call("after-final", "wait", json!({"timeout":1}))];
-        let tracking = tracking_all(vec![
-            ("root", vec![call("child", "agent", launch)]),
-            ("child", vec![call("child-wait", "wait", json!({}))]),
-            ("root", vec![call("waiting", "wait", json!({}))]),
-            ("child", reply.clone()),
-            ("child", final_reply),
-            ("root", vec![call("again", "wait", json!({"timeout":1}))]),
-            ("root", vec![call("finish-wait", "wait", json!({}))]),
-            ("root", after_final),
-            ("root", vec![answer()]),
-        ]);
-        let (_root, session) = start(&tracking).await;
-        let runtime = &session.runtime;
-        let turn = spawn_prompt(&session, "start");
-        tracking.pass(0).await;
-        tracking.request(1).await;
-        tracking.request(2).await;
-        let child_job = running_job(&session, &session.root, "agent").await;
-        let child = only_child(&session);
-        tracking.release(1);
-        running_job(&session, &child, "wait").await;
-        if parent_already_waiting {
-            tracking.release(2);
-            running_job(&session, &session.root, "wait").await;
-        }
-
-        // Send through the public job API; the child's next request proves delivery.
-        let value = "parent-reply-request-marker";
-        let send =
-            format!("return (await tool.control({{job:{child_job}, send:{value:?}}})).unwrap();");
-        let sent = bounded(session.run_script(send)).await.unwrap();
-        assert_eq!(sent.value["value"], serde_json::Value::Null);
-        let child_request = tracking.pass(3).await;
-        assert_reason(&child_request, "child-wait", "event");
-        let messages = rendered(&child_request);
-        assert_eq!(messages.matches("parent-reply-request-marker").count(), 1);
-        // The child committed text WITH a tool call and reached another, gated invoke.
-        tracking.request(4).await;
-        let state = runtime.jobs.snapshot(child_job).await.unwrap().state;
-        assert_eq!(state, JobState::Running);
-        if !parent_already_waiting {
-            tracking.release(2);
-        }
-        let next = tracking.request(5).await;
-        assert_reason(&next, "waiting", "event");
-        let state = runtime.jobs.snapshot(child_job).await.unwrap().state;
-        // the reply must not depend on child completion
-        assert_eq!(state, JobState::Running);
-        assert!(events(&next).is_empty(), "a reply is not a job completion");
-        let records = runtime.store.records();
-        let child_records = records.iter().filter(|record| record.agent == child);
-        let committed = child_records
-            .filter(|record| {
-                matches!(&record.event, SessionEvent::MessageCommitted { message: Message::Assistant(content) } if content == &reply)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(committed.len(), 1);
-        let replies = agent_messages(&next);
-        let expected = json!({
-            "kind":"message",
-            "id":child_job.get(),
-            "name":"child-replier",
-            "text":REPLY,
-        });
-        assert_eq!(replies, vec![expected]);
-        let messages = rendered(&next);
-        let copies = messages.matches(REPLY).count();
-        // only the runtime envelope should contain the reply
-        assert_eq!(copies, 1);
-
-        tracking.release(5);
-        time_out(&session, &session.root, 2, 1).await;
-        let again = tracking.request(6).await;
-        assert_reason(&again, "again", "timeout");
-        // do not inject another copy
-        assert_eq!(agent_messages(&again), replies);
-        assert!(events(&again).is_empty());
-        tracking.release(4);
-        child_completed(&session, child_job).await;
-        tracking.release(6);
-        let completed = tracking.pass(7).await;
-        assert_reason(&completed, "finish-wait", "event");
-        assert_eq!(agent_messages(&completed), replies);
-        let notifications = events(&completed);
-        assert_eq!(notifications.len(), 1);
-        assert_child_completion(&notifications[0], child_job, FINAL);
-        time_out(&session, &session.root, 4, 1).await;
-        let last = tracking.pass(8).await;
-        assert_reason(&last, "after-final", "timeout");
-        assert_eq!(agent_messages(&last), replies);
-        assert_eq!(events(&last), notifications);
-        bounded(turn).await.unwrap().unwrap();
-        session.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn intermediate_child_replies_outlive_a_busy_parent_turn() {
-        let reply_count = 3;
-        let launch = json!({"prompt":"child task", "model":"wait-test/child", "bg":true});
-        let mut steps = vec![
-            ("root", vec![call("child", "agent", launch)]),
-            // Unlike wait, this response has no tool call and can end the parent turn.
-            ("root", vec![answer()]),
-        ];
-        for index in 0..reply_count {
-            let text = format!("mailbox-child-reply-{index}");
-            let reply = AssistantItem::text(format!("child-reply-{index}"), 0, text);
-            // Any cheap tool keeps the child working after its reply.
-            let tool = call_at(1, &format!("child-tool-{index}"), "todo", json!({}));
-            steps.push(("child", vec![reply, tool]));
-        }
-        let child_final = steps.len();
-        let final_text = AssistantItem::text("child-final", 0, "mailbox-child-final");
-        steps.push(("child", vec![final_text]));
-        let parent_reply = steps.len();
-        steps.push(("root", vec![call("finish-wait", "wait", json!({}))]));
-        let parent_completed = steps.len();
-        steps.push(("root", vec![answer()]));
-        let tracking = tracking_all(steps);
-        let (_root, session) = start(&tracking).await;
-        let runtime = &session.runtime;
-        let turn = spawn_prompt(&session, "start");
-        tracking.pass(0).await;
-        tracking.request(1).await;
-        let child_job = running_job(&session, &session.root, "agent").await;
-        for step in 2..child_final {
-            tracking.release(step);
-        }
-        // Replies published while the parent's turn is busy stay pending for it.
-        tracking.request(child_final).await;
-        let state = runtime.jobs.snapshot(child_job).await.unwrap().state;
-        assert_eq!(state, JobState::Running);
-        tracking.release(1);
-        let next = tracking.request(parent_reply).await;
-        let state = runtime.jobs.snapshot(child_job).await.unwrap().state;
-        // a no-tool parent response must not strand replies until child completion
-        assert_eq!(state, JobState::Running);
-        assert!(events(&next).is_empty());
-        let replies = agent_messages(&next);
-        assert_eq!(replies.len(), reply_count);
-        for (index, reply) in replies.iter().enumerate() {
-            assert_eq!(reply["text"], format!("mailbox-child-reply-{index}"));
-        }
-        tracking.release(child_final);
-        child_completed(&session, child_job).await;
-        tracking.release(parent_reply);
-        let completed = tracking.pass(parent_completed).await;
-        assert_reason(&completed, "finish-wait", "event");
-        // retained replies are exactly once
-        assert_eq!(agent_messages(&completed), replies);
-        let notifications = events(&completed);
-        assert_eq!(notifications.len(), 1);
-        assert_child_completion(&notifications[0], child_job, "mailbox-child-final");
-        bounded(turn).await.unwrap().unwrap();
-        bounded(session.shutdown()).await.unwrap();
     }
 
     #[tokio::test]
@@ -1106,15 +903,6 @@ mod tests {
         committed.await.unwrap()
     }
 
-    /// The owner's pending events and the notification that delivers them.
-    async fn pending_content(session: &SessionHandle) -> (UserPart, crate::job::Notification) {
-        let runtime = &session.runtime;
-        let pending = runtime.jobs.pending_delivery(session.root_agent()).await;
-        let pending = pending.unwrap();
-        let content = runtime.job_event_content(&pending, (&runtime.capabilities).into());
-        (content.await.expect("events are pending"), pending)
-    }
-
     /// A notification that loses to a competing commit is presented again from
     /// what is pending then: a reply another notification delivered drops out.
     #[tokio::test]
@@ -1126,9 +914,12 @@ mod tests {
         tracking.request(0).await;
         let (job, child) = fixture_child(&session, root.path()).await;
         fixture_message(&session, job, &child, "first-reply").await;
-        let (content, read) = pending_content(&session).await;
+        let read = runtime
+            .jobs
+            .notification(owner, (&runtime.capabilities).into())
+            .await;
         fixture_message(&session, job, &child, "second-reply").await;
-        let competing = read.commit(Vec::new(), Message::User(vec![content]));
+        let competing = read.commit(&[]);
         // The held connection keeps the competing commit from applying, so the
         // notification reads before it, and its own commit queues behind it.
         let held = crate::session::tests::hold_connection(&runtime.store);
@@ -1142,7 +933,7 @@ mod tests {
             .await
             .unwrap()
             .expect("events stay pending");
-        bounded(competing).await.unwrap();
+        bounded(competing).await.unwrap().unwrap();
         assert_eq!(presented(&session, sequence), ["second-reply"]);
         assert!(!pending(&session, owner));
         tracking.release(0);
@@ -1171,6 +962,7 @@ mod tests {
                 JobEvent::Message(reply) => reply.text.clone(),
                 JobEvent::Job(view) => format!("{:?}", (view.id, view.state)),
                 JobEvent::Host(host) => format!("{:?}", host.through),
+                JobEvent::Edited { paths } => format!("{paths:?}"),
             })
             .collect()
     }
@@ -1267,7 +1059,7 @@ mod tests {
         let log = Log::new(&[1], true);
         let root = tempfile::tempdir().unwrap();
         let harness = hosted(root.path(), tracking.clone(), &log);
-        let session = ephemeral_session(&Harness::new(harness).await.unwrap()).await;
+        let session = open_session(&Harness::new(harness).await.unwrap()).await;
         let turn = spawn_prompt(&session, "start");
         assert_eq!(host_entries(&tracking.request(0).await), [json!([1])]);
         log.push(2);
@@ -1310,7 +1102,7 @@ mod tests {
         let session = harness.new_session(new_id()).await.unwrap();
         let id = session.id();
         bounded(session.prompt("fails")).await.unwrap_err();
-        assert_eq!(bounded(session.continue_turn()).await.unwrap(), "recovered");
+        assert_eq!(bounded(continue_turn(&session)).await.unwrap(), "recovered");
         shutdown_session(session).await;
         log.push(i64::MAX);
         let resumed = harness.resume_session(id).await.unwrap();
@@ -1332,6 +1124,141 @@ mod tests {
         );
     }
 
+    /// The files a person saved, each listed once in path order however often it was
+    /// saved, ride the root's next request and no later one: what it was told of commits
+    /// with that request, so a reopened session tells only what was saved since. What the
+    /// host wrote is no person's save, and is never told, live or once reopened.
+    #[tokio::test]
+    async fn saved_files_ride_the_next_request_once() {
+        use crate::agent::tests::{answer, test_config};
+        let requests: Requests = Default::default();
+        let steps = ["one", "two", "three", "four", "five"].map(answer);
+        let root = tempfile::tempdir().unwrap();
+        let script = scripted_provider(&requests, steps);
+        let config = test_config(root.path(), &root.path().join("sessions"), script, false);
+        let harness = Harness::new(config).await.unwrap();
+        let session = harness.new_session(new_id()).await.unwrap();
+        let path = |name: &str| crate::tests::text(root.path().join(name));
+        let save = async |session: &SessionHandle, name: &str| {
+            let save = session.save(
+                path(name),
+                std::io::Cursor::new(name.as_bytes().to_vec()),
+                None,
+            );
+            bounded(save).await.unwrap().unwrap().unwrap()
+        };
+        save(&session, "b").await;
+        save(&session, "a").await;
+        save(&session, "b").await;
+        assert_eq!(bounded(session.prompt("first")).await.unwrap(), "one");
+        let files = session.root_files();
+        bounded(files.write(path("host"), b"host".to_vec()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bounded(session.prompt("second")).await.unwrap(), "two");
+        save(&session, "c").await;
+        let id = session.id();
+        shutdown_session(session).await;
+        let resumed = harness.resume_session(id).await.unwrap();
+        assert_eq!(bounded(resumed.prompt("third")).await.unwrap(), "three");
+        assert_eq!(bounded(resumed.prompt("fourth")).await.unwrap(), "four");
+        let files = resumed.root_files();
+        bounded(files.write(path("later"), b"later".to_vec()))
+            .await
+            .unwrap()
+            .unwrap();
+        shutdown_session(resumed).await;
+        let reopened = harness.resume_session(id).await.unwrap();
+        assert_eq!(bounded(reopened.prompt("fifth")).await.unwrap(), "five");
+        shutdown_session(reopened).await;
+        let told: Vec<Vec<Value>> = (requests.lock().unwrap().iter())
+            .map(|request| {
+                let events = envelopes(request).into_iter().flatten();
+                let edited = events.filter(|event| event["kind"] == "edited");
+                edited.map(|event| event["paths"].clone()).collect()
+            })
+            .collect();
+        // Each request holds the history before it, the events told earlier among it.
+        let paths = |names: &[&str]| json!(names.iter().map(|name| path(name)).collect::<Vec<_>>());
+        let (first, second) = (paths(&["a", "b"]), paths(&["c"]));
+        let once = vec![first.clone()];
+        let since = vec![first, second];
+        assert_eq!(
+            told,
+            [once.clone(), once, since.clone(), since.clone(), since]
+        );
+    }
+
+    /// A save the root was not told of neither rides nor holds back a delivery that wakes
+    /// it: a child's reply wakes the idle root, whose request then tells it the save. A
+    /// child is told nothing of it.
+    #[tokio::test]
+    async fn an_untold_save_rides_the_request_a_woken_root_makes() {
+        let tracking = tracking(vec![("root", answer()), ("root", answer())]);
+        let (root, session) = start(&tracking).await;
+        let turn = spawn_prompt(&session, "start");
+        tracking.request(0).await;
+        let (job, child) = fixture_child(&session, root.path()).await;
+        tracking.release(0);
+        bounded(turn).await.unwrap().unwrap();
+        let path = crate::tests::text(root.path().join("saved"));
+        let saved = session.save(path.clone(), std::io::Cursor::new(b"saved"), None);
+        bounded(saved).await.unwrap().unwrap().unwrap();
+        let runtime = &session.runtime;
+        let cancellation = crate::job::CancellationToken::new();
+        let boundary = super::Boundary::Request(&cancellation);
+        let delivered = runtime.deliver_events(&child, &runtime.capabilities, &[], boundary);
+        assert!(
+            matches!(bounded(delivered).await, Ok(None)),
+            "a child was told"
+        );
+        fixture_message(&session, job, &child, "woken-reply").await;
+        let woken = tracking.request(1).await;
+        let edited = (envelopes(&woken).into_iter().flatten())
+            .filter(|event| event["kind"] == "edited")
+            .map(|event| event["paths"].clone());
+        assert_eq!(edited.collect::<Vec<_>>(), [json!([path])]);
+        tracking.release(1);
+        session.shutdown().await.unwrap();
+    }
+
+    /// A delivery that tells of saves commits only while no save came after those it read:
+    /// one read before a later save is stale, and the one read after it tells of both and
+    /// leaves nothing untold.
+    #[tokio::test]
+    async fn a_save_after_the_saves_a_delivery_read_makes_it_stale() {
+        use crate::job::JobError;
+        let tracking = tracking(vec![("root", answer())]);
+        let (root, session) = start(&tracking).await;
+        let (runtime, owner) = (&session.runtime, session.root_agent());
+        let turn = spawn_prompt(&session, "start");
+        tracking.request(0).await;
+        let path = |name: &str| crate::tests::text(root.path().join(name));
+        let save = async |name: &str| {
+            let saved = session.save(
+                path(name),
+                std::io::Cursor::new(name.as_bytes().to_vec()),
+                None,
+            );
+            bounded(saved).await.unwrap().unwrap().unwrap()
+        };
+        let untold = || runtime.store.read(|state| state.agent_states.untold());
+        save("a").await;
+        let mut read = runtime.jobs.pending_delivery(owner).await;
+        read.with_edited(untold().unwrap(), vec![path("a")]);
+        save("b").await;
+        let stale = read.commit(&[]).await;
+        assert!(matches!(stale, Err(JobError::Stale)), "{stale:?}");
+        let mut read = runtime.jobs.pending_delivery(owner).await;
+        read.with_edited(untold().unwrap(), vec![path("a"), path("b")]);
+        read.commit(&[]).await.unwrap().unwrap();
+        assert_eq!(untold(), None);
+        tracking.release(0);
+        bounded(turn).await.unwrap().unwrap();
+        session.shutdown().await.unwrap();
+    }
+
     /// An interrupt while the host is read drops the read: nothing commits, and the next
     /// request is given the event from the same cursor.
     #[tokio::test]
@@ -1344,7 +1271,7 @@ mod tests {
         let harness = Harness::new(hosted(root.path(), script, &log))
             .await
             .unwrap();
-        let session = ephemeral_session(&harness).await;
+        let session = open_session(&harness).await;
         let interrupt = async {
             let mut reads = log.reads.subscribe();
             bounded(reads.wait_for(|reads| !reads.is_empty()))

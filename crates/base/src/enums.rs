@@ -61,6 +61,12 @@ pub fn decode<T: NamedEnum>(
     })
 }
 
+/// A [`NamedEnum`] as a document may write it: one of its spellings.
+pub fn describe<T: NamedEnum>() -> crate::decode::Shape {
+    let names = T::NAMES.iter().map(|name| crate::decode::Named::new(name));
+    crate::decode::Shape::Enum(names.collect())
+}
+
 /// A name outside an enum's spellings.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("unknown {kind} {value:?}; expected one of {expected}")]

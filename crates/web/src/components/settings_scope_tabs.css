@@ -1,0 +1,9 @@
+/* SettingsScopeTabs */
+.settings-scope-tabs {
+  box-sizing: border-box; width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 7px 11px; padding: 9px 16px;
+  border-bottom: 1px solid var(--sk-hairline); font-family: var(--sk-font-body); font-size: var(--sk-text-small);
+  line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.settings-scope-tabs-pick { display: flex; align-items: center; gap: 5px; }
+.settings-scope-tabs-gap { flex: 1 1 0; }
+.settings-scope-tabs-link { color: var(--sk-link); text-decoration: underline; }

@@ -103,12 +103,13 @@ pub enum Denied {
     Revoked,
 }
 
-/// Who asks: a signed-in caller, by its leave, or an enrolled client, as the account it
-/// acts as.
+/// Who asks: a signed-in caller, by its leave, or an enrolled peer, as the account it
+/// stands for: a client its account, and an account's own machine that account, for a
+/// command line attached through its key.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Asker {
     Signed(Leave),
-    Client(PeerId),
+    Peer(PeerId),
 }
 
 impl From<Leave> for Asker {
@@ -119,11 +120,11 @@ impl From<Leave> for Asker {
 
 impl Asker {
     /// The account it asks as, as the store holds it now, unless it no longer may: a
-    /// leave as [`Leave::stands`] finds it, a client while it is enrolled.
+    /// leave as [`Leave::stands`] finds it, a peer while it is enrolled.
     pub(crate) fn stands(self, db: &Db) -> DbResult<Result<Account, Denied>> {
         match self {
             Self::Signed(leave) => leave.stands(db),
-            Self::Client(client) => Ok(Account::of_client(db, client)?.ok_or(Denied::Revoked)),
+            Self::Peer(peer) => Ok(Account::of_peer(db, peer)?.ok_or(Denied::Revoked)),
         }
     }
 }
@@ -205,6 +206,7 @@ impl Accounts {
         name: &str,
         password: Password,
     ) -> Result<(Account, Proven), Error> {
+        let hasher = self.hasher()?;
         let sought = name.to_owned();
         let read = move |db: &Db| {
             let sql = concat!(
@@ -219,7 +221,7 @@ impl Accounts {
             })
         };
         let (account, hash) = self.db.read(read).await?.unzip();
-        let proven = self.hasher.proves(password, hash.flatten()).await;
+        let proven = hasher.proves(password, hash.flatten()).await;
         match (account, proven) {
             (Some(account), Some(proven)) => Ok((account, proven)),
             (Some(account), None) => {
@@ -414,7 +416,9 @@ mod tests {
         let path = format!("/api/v1/sign-ins/{id}");
         let ending = crate::http::tests::answered(&hosted.app, Method::DELETE, &path, &bob, None);
         assert_eq!(ending.await.status, StatusCode::NOT_FOUND);
-        bounded(alice.call(skyhook_display::List)).await.unwrap();
+        bounded(alice.call(skyhook_display::List::newest()))
+            .await
+            .unwrap();
     }
 
     /// A sign-in let go of as idle, as the next sign-in does, ends its display
@@ -447,7 +451,7 @@ mod tests {
             .unwrap();
         bounded(async { while updates.recv().await.is_ok() {} }).await;
         assert_eq!(
-            bounded(ending.call(List)).await.err(),
+            bounded(ending.call(List::newest())).await.err(),
             Some(Refusal::SignedOut)
         );
     }

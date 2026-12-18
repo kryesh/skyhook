@@ -3,6 +3,7 @@ use super::args::{Page, Query};
 use super::*;
 use super::{json::saved_json, stream::TextField};
 use grep_matcher::Matcher as _;
+use skyhook_base::files::ReadFrom;
 use skyhook_worker::fs::spill::SpillError;
 use std::{
     collections::VecDeque,
@@ -22,9 +23,9 @@ pub(super) enum Source {
 /// The readable extent observed when a page starts; later appends are left for
 /// the next page.
 #[derive(Clone, Copy)]
-struct LineIndex {
-    bytes: u64,
-    total_lines: usize,
+pub(super) struct LineIndex {
+    pub(super) bytes: u64,
+    pub(super) total_lines: usize,
 }
 
 impl Read for Source {
@@ -103,30 +104,31 @@ impl CaptureReader {
             Some(window) => Some(window.extent),
             None => None,
         };
-        let (found, stored) = self
+        let (extent, stored) = self
             .reads
-            .capture_window(self.capture, self.position, READ_AHEAD)
+            .capture_window(self.capture, self.position, READ_AHEAD, observed)
             .map_err(std::io::Error::other)?;
-        let chunks = match stored {
-            crate::session::Stored::Rows(chunks) => chunks,
+        let (start, data) = match stored {
+            crate::session::Stored::Rows(chunks) => {
+                let mut chunks = chunks.into_iter();
+                let (start, mut data) = chunks.next().unwrap_or((self.position, Vec::new()));
+                for (offset, chunk) in chunks {
+                    if offset != start + data.len() as u64 {
+                        return Err(changed());
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+                (start, data)
+            }
             // The file's failures are its spill's, never the session's: its job's
             // to fail with when it is read to be saved.
             crate::session::Stored::File(path) => {
-                let data = self.file_window(&path, found.bytes);
-                let data = data.map_err(SpillError::At)?;
-                vec![(self.position, data)]
+                let data = self.file_window(&path, extent.bytes);
+                (self.position, data.map_err(SpillError::At)?)
             }
         };
-        let start = chunks.first().map_or(self.position, |(offset, _)| *offset);
-        let mut data = Vec::new();
-        for (offset, chunk) in chunks {
-            if offset != start + data.len() as u64 {
-                return Err(changed());
-            }
-            data.extend_from_slice(&chunk);
-        }
         Ok(Window {
-            extent: observed.unwrap_or(found),
+            extent,
             start,
             data,
         })
@@ -145,13 +147,10 @@ impl CaptureReader {
                 })?)
             }
         };
-        let mut data = Vec::new();
         let wanted = (READ_AHEAD as u64).min(bytes.saturating_sub(self.position));
+        let mut data = vec![0; wanted as usize];
         std::io::Seek::seek(file, std::io::SeekFrom::Start(self.position))?;
-        file.take(wanted).read_to_end(&mut data)?;
-        if (data.len() as u64) < wanted {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
+        file.read_exact(&mut data)?;
         Ok(data)
     }
 
@@ -171,7 +170,7 @@ impl CaptureReader {
 
     /// What the capture holds: its rows or file, or with a stream its target is
     /// keeping, all the target has counted of it.
-    fn index(&self) -> Result<LineIndex, ToolError> {
+    pub(super) fn index(&self) -> Result<LineIndex, ToolError> {
         let extent = match &self.latest {
             Some(latest) => latest.extent,
             None => (self.reads.capture_extent(self.capture)).map_err(std::io::Error::other)?,
@@ -278,6 +277,13 @@ struct Text<R> {
     line_start: bool,
     /// The field's line count, when its extent was counted up front.
     total: Option<usize>,
+    /// The bytes read of it so far.
+    consumed: u64,
+    /// Whether it is the part of a finished field the session holds, which goes on past
+    /// it: a page whose offset runs past it starts past it.
+    part: bool,
+    /// Whether its bytes start where the page does, at its line and offset.
+    placed: bool,
 }
 
 impl<R: BufRead> Text<R> {
@@ -287,21 +293,38 @@ impl<R: BufRead> Text<R> {
             line,
             line_start: true,
             total,
+            consumed: 0,
+            part: false,
+            placed: false,
         }
     }
 
-    /// Append the next piece of at most `maximum` bytes to `out`: up to and
-    /// including a newline, or as far as the text goes.
-    fn piece(&mut self, maximum: usize, out: &mut Vec<u8>) -> std::io::Result<usize> {
-        let start = out.len();
+    /// The text whose bytes start `offset` bytes into `line`, where a page starts.
+    fn at(reader: R, line: usize, offset: usize, total: Option<usize>) -> Self {
+        Self {
+            line_start: offset == 0,
+            placed: true,
+            ..Self::new(reader, line, total)
+        }
+    }
+
+    fn part(self) -> Self {
+        Self { part: true, ..self }
+    }
+
+    /// The next piece of at most `maximum` bytes: up to and including a newline,
+    /// or as far as the text goes.
+    fn read_piece(&mut self, maximum: usize) -> std::io::Result<Vec<u8>> {
+        let mut raw = Vec::new();
         (&mut self.reader)
             .take(maximum as u64)
-            .read_until(b'\n', out)?;
-        if let Some(&last) = out[start..].last() {
+            .read_until(b'\n', &mut raw)?;
+        if let Some(&last) = raw.last() {
             self.line_start = last == b'\n';
             self.line += usize::from(self.line_start);
         }
-        Ok(out.len() - start)
+        self.consumed += raw.len() as u64;
+        Ok(raw)
     }
 
     fn at_end(&mut self) -> std::io::Result<bool> {
@@ -313,13 +336,30 @@ impl<R: BufRead> Text<R> {
         line: usize,
         cancellation: &super::super::CancellationToken,
     ) -> Result<(), ToolError> {
-        let mut skipped = Vec::new();
+        // A spill can start far before the page. Count whole buffers without
+        // copying lines; only locate individual line ends in the last buffer.
         while self.line < line {
             check_cancelled(cancellation)?;
-            skipped.clear();
-            if self.piece(IO_BUFFER_BYTES, &mut skipped)? == 0 {
+            let buffer = match self.reader.fill_buf() {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if buffer.is_empty() {
                 break;
             }
+            let buffer = &buffer[..buffer.len().min(IO_BUFFER_BYTES)];
+            let mut ends = memchr::memchr_iter(b'\n', buffer);
+            let needed = line - self.line;
+            let available = ends.clone().count();
+            let bytes = if available < needed {
+                buffer.len()
+            } else {
+                ends.nth(needed - 1).expect("counted line end") + 1
+            };
+            self.line_start = buffer[bytes - 1] == b'\n';
+            self.line += available.min(needed);
+            self.consumed += bytes as u64;
+            self.reader.consume(bytes);
         }
         Ok(())
     }
@@ -337,42 +377,36 @@ impl<R: BufRead> Text<R> {
         if let Some(total) = self.total {
             return Ok(total);
         }
-        let mut skipped = Vec::new();
-        loop {
-            check_cancelled(cancellation)?;
-            skipped.clear();
-            if self.piece(IO_BUFFER_BYTES, &mut skipped)? == 0 {
-                return Ok(self.line - usize::from(self.line_start));
-            }
-        }
+        self.skip_to(usize::MAX, cancellation)?;
+        Ok(self.line - usize::from(self.line_start))
     }
 
-    fn read_piece(&mut self, maximum: usize) -> std::io::Result<Vec<u8>> {
-        let mut raw = Vec::new();
-        self.piece(maximum, &mut raw)?;
-        Ok(raw)
-    }
-
+    /// Move `offset` bytes into the line, as far as the text goes: whether it got there.
     fn seek_offset(
         &mut self,
         offset: usize,
         cancellation: &super::super::CancellationToken,
-    ) -> Result<(), ToolError> {
+    ) -> Result<bool, ToolError> {
         let mut remaining = offset;
         let mut previous = None;
         while remaining > 0 {
             check_cancelled(cancellation)?;
             let buffer = self.reader.fill_buf()?;
             let count = remaining.min(buffer.len());
-            if count == 0 || buffer[..count].contains(&b'\n') {
+            if count == 0 {
+                return Ok(false);
+            }
+            if buffer[..count].contains(&b'\n') {
                 return Err(invalid_offset());
             }
             previous = Some(buffer[count - 1]);
             self.reader.consume(count);
+            self.consumed += count as u64;
             self.line_start = false;
             remaining -= count;
         }
-        check_offset_end(previous, self.reader.fill_buf()?.first().copied())
+        check_offset_end(previous, self.reader.fill_buf()?.first().copied())?;
+        Ok(true)
     }
 }
 
@@ -457,7 +491,11 @@ pub(super) fn page(
         )),
         Some(TextField::Bytes(Source::Capture(capture))) => {
             let index = capture.index()?;
-            observed(capture, index, query, terminal, cancellation)
+            let ending = match terminal {
+                true => Ending::Finished,
+                false => Ending::Live,
+            };
+            Ok(observed(capture, index, query, ending, cancellation)?.0)
         }
         // Finished text is read from its start, and counted by reading to its end.
         Some(TextField::Bytes(Source::Memory(text))) => {
@@ -471,30 +509,83 @@ pub(super) fn page(
     }
 }
 
-/// A page of a file on the job's target, whose `bytes` start at the first line the
-/// page reads, as its target found it, and whose `lines` its target counted.
+/// A page of a file on the job's target, whose `bytes` start where the page does, read
+/// from its byte, or else at the first line the page reads, as its target found it, and
+/// whose `lines` its target counted; with how many of the bytes come before where the
+/// page's next page starts, for a page of lines, which a search does not count.
 pub(super) fn file_page(
     bytes: impl Read,
-    lines: usize,
+    (lines, from): (usize, ReadFrom),
     query: &Query,
     terminal: bool,
     cancellation: &super::super::CancellationToken,
-) -> Result<LinePage, ToolError> {
+) -> Result<(LinePage, Option<u64>), ToolError> {
     let reader = BufReader::with_capacity(IO_BUFFER_BYTES, bytes);
-    let text = Text::new(reader, first_line(query.page()), Some(lines));
-    read(text, query, terminal, cancellation)
+    let page = query.page();
+    let text = match from {
+        ReadFrom::Byte(_) => Text::at(reader, page.start, page.offset, Some(lines)),
+        ReadFrom::Start | ReadFrom::Line(_) => Text::new(reader, first_line(page), Some(lines)),
+    };
+    paged(text, query, terminal, 0, cancellation)
+}
+
+/// A page of what the session holds of a finished field, `source`, as one that goes on
+/// past it, read from the byte the page before said it starts at, or else by its line:
+/// with where in its bytes the next page starts, for a page of lines.
+pub(super) fn part(
+    source: Source,
+    query: &Query,
+    cancellation: &super::super::CancellationToken,
+) -> Result<(LinePage, Option<u64>), ToolError> {
+    let page = query.page();
+    match (source, query.byte.filter(|_| page.matcher.is_none())) {
+        (Source::Capture(capture), None) => {
+            let index = capture.index()?;
+            observed(capture, index, query, Ending::Held, cancellation)
+        }
+        (Source::Capture(mut capture), Some(byte)) => {
+            let index = capture.index()?;
+            capture.position = byte;
+            let bytes = capture.take(index.bytes.saturating_sub(byte));
+            let reader = BufReader::with_capacity(IO_BUFFER_BYTES, bytes);
+            let text = Text::at(reader, page.start, page.offset, Some(index.total_lines));
+            paged(text.part(), query, false, byte, cancellation)
+        }
+        (Source::Memory(text), None) => {
+            let text = Text::new(text, 1, None).part();
+            paged(text, query, false, 0, cancellation)
+        }
+        (Source::Memory(mut text), Some(byte)) => {
+            text.set_position(byte);
+            let text = Text::at(text, page.start, page.offset, None).part();
+            paged(text, query, false, byte, cancellation)
+        }
+    }
+}
+
+/// Where the bytes a page of saved output reads end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// Where the field does, which is finished.
+    Finished,
+    /// Where it has got to: it may go on.
+    Live,
+    /// Where the part of a finished field the session holds does: it goes on past it.
+    Held,
 }
 
 /// A page of saved bytes, read no further than the extent `index` observed as the
-/// page started.
+/// page started; with where in them the line the next page starts on begins, for a page
+/// of lines read from the rows.
 fn observed(
     mut capture: CaptureReader,
     mut index: LineIndex,
     query: &Query,
-    terminal: bool,
+    ending: Ending,
     cancellation: &super::super::CancellationToken,
-) -> Result<LinePage, ToolError> {
+) -> Result<(LinePage, Option<u64>), ToolError> {
     let page = query.page();
+    let terminal = ending == Ending::Finished;
     // Of a stream its target is keeping, the last whole lines are read from what the
     // target last told, and those before from the rows as far as they hold: what lies
     // between is on the target until the command ends.
@@ -506,7 +597,7 @@ fn observed(
         if lines > 0 && first_line(page) >= first {
             let total = Some(index.total_lines);
             let text = Text::new(Cursor::new(tail.to_vec()), first, total);
-            return read(text, query, terminal, cancellation);
+            return Ok((read(text, query, terminal, cancellation)?, None));
         }
         let held = capture.reads.capture_extent(capture.capture);
         index.bytes = held.map_err(std::io::Error::other)?.bytes;
@@ -514,30 +605,79 @@ fn observed(
     // Checked against the observed extent before checkpointing: chunks a producer
     // appends later are chosen only for lines past that extent.
     if page.start > index.total_lines {
-        return beyond(query, index.total_lines, terminal);
+        let page = match ending {
+            Ending::Held => empty(query, None, false),
+            Ending::Finished | Ending::Live => beyond(query, index.total_lines, terminal)?,
+        };
+        return Ok((page, None));
     }
     let (offset, line) = capture.checkpoint(first_line(page))?;
     let observed = index.bytes.saturating_sub(offset);
     let reader = BufReader::with_capacity(IO_BUFFER_BYTES, capture.take(observed));
     let input = Text::new(reader, line, Some(index.total_lines));
-    read(input, query, terminal, cancellation)
+    let input = match ending {
+        Ending::Held => input.part(),
+        Ending::Finished | Ending::Live => input,
+    };
+    paged(input, query, terminal, offset, cancellation)
+}
+
+/// A page of `input`, whose bytes start at byte `at` of their field; with where in them
+/// the next page starts, for a page of lines.
+fn paged<R: BufRead>(
+    input: Text<R>,
+    query: &Query,
+    terminal: bool,
+    at: u64,
+    cancellation: &super::super::CancellationToken,
+) -> Result<(LinePage, Option<u64>), ToolError> {
+    match query.page().matcher {
+        Some(_) => Ok((search(input, query, terminal, cancellation)?, None)),
+        None => {
+            let (page, next) = counted(input, query, terminal, cancellation)?;
+            Ok((page, Some(at + next)))
+        }
+    }
 }
 
 fn read<R: BufRead>(
-    mut input: Text<R>,
+    input: Text<R>,
     query: &Query,
     terminal: bool,
     cancellation: &super::super::CancellationToken,
 ) -> Result<LinePage, ToolError> {
+    match query.page().matcher {
+        Some(_) => search(input, query, terminal, cancellation),
+        None => Ok(counted(input, query, terminal, cancellation)?.0),
+    }
+}
+
+/// A page of lines, with how many bytes of `input` come before where its next page
+/// starts.
+fn counted<R: BufRead>(
+    mut input: Text<R>,
+    query: &Query,
+    terminal: bool,
+    cancellation: &super::super::CancellationToken,
+) -> Result<(LinePage, u64), ToolError> {
     let page = query.page();
-    if page.matcher.is_some() {
-        return search(input, query, terminal, cancellation);
-    }
     input.skip_to(page.start, cancellation)?;
+    // A page that starts past the part of a field the text is starts past it.
+    let past = |input: &Text<R>| Ok((empty(query, None, false), input.consumed));
     if input.beyond(page.start)? {
-        return beyond(query, input.total(cancellation)?, terminal);
+        if input.part {
+            return past(&input);
+        }
+        let next = input.consumed;
+        return Ok((beyond(query, input.total(cancellation)?, terminal)?, next));
     }
-    input.seek_offset(page.offset, cancellation)?;
+    if !input.placed && !input.seek_offset(page.offset, cancellation)? {
+        return match input.part {
+            true => past(&input),
+            false => Err(invalid_offset()),
+        };
+    }
+    let mut next = input.consumed;
     let mut line = page.start;
     let mut offset = page.offset;
     let mut lines = Vec::new();
@@ -550,6 +690,7 @@ fn read<R: BufRead>(
             break false;
         }
         check_cancelled(cancellation)?;
+        let before = input.consumed;
         let mut raw = input.read_piece(CONTENT_BYTES + 4)?;
         let newline = raw.ends_with(b"\n");
         let full = newline || input.at_end()?;
@@ -581,16 +722,18 @@ fn read<R: BufRead>(
         used += size;
         lines.push(value);
         offset += count;
+        next = before + count as u64;
         if count < piece.len() || !full || deferred {
             break false;
         }
         if newline {
             line += 1;
             offset = 0;
+            next = input.consumed;
         }
     };
     let total = input.total(cancellation)?;
-    Ok(response(
+    let page = response(
         query,
         Some(total),
         PageLines::Text(lines),
@@ -599,7 +742,8 @@ fn read<R: BufRead>(
         } else {
             Some((line, offset))
         },
-    ))
+    );
+    Ok((page, next))
 }
 
 /// The empty page of a starting line past the end, where only offset 0 is valid.
@@ -754,6 +898,7 @@ mod tests {
             limit: super::args::count(DEFAULT_LIMIT),
             position: super::args::Position::Page(page),
             unit: None,
+            byte: None,
         }
     }
 
@@ -885,6 +1030,25 @@ mod tests {
         }
     }
 
+    /// Skipping whole buffers and part of a split line still positions the
+    /// continuation at the exact byte past the page, including both CRLF bytes.
+    #[test]
+    fn a_page_after_a_long_prefix_counts_the_bytes_it_skipped() {
+        let prefix = "a\nb\r\n".repeat(IO_BUFFER_BYTES / 4);
+        let start = prefix.lines().count() + 1;
+        let text = format!("{prefix}éone\r\ntwo");
+        let source = Source::Memory(Cursor::new(text.as_bytes().to_vec()));
+        let query = Query {
+            limit: 1,
+            ..selection(start, 2)
+        };
+        let (page, next) = part(source, &query, &Default::default()).unwrap();
+        assert_eq!(page.lines(), ["one"]);
+        assert_eq!(page.next_start, Some(start + 1));
+        assert_eq!(page.total_lines, Some(start + 1));
+        assert_eq!(next, Some(text.find("two").unwrap() as u64));
+    }
+
     /// A pattern sees a whole line far longer than any argument a model supplies.
     #[test]
     fn patterns_match_lines_longer_than_a_read_ahead() {
@@ -911,7 +1075,7 @@ mod tests {
         i64,
     ) {
         let (root, manager, id) = super::super::tests::fixture(None).await;
-        let output = manager.output(id).await;
+        let output = manager.test_output(id).await;
         let field = FieldPointer::result().property("stdout");
         let capture = (output.db).create_capture(output.run(), &field, CaptureKind::Text);
         let capture = capture.unwrap().unwrap();
@@ -928,6 +1092,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn readers_leave_appended_rows_for_the_next_reader() {
+        let (_root, _manager, output, capture) = captured(&[]).await;
+        let reader = || CaptureReader::new(output.reads.clone(), capture);
+        let mut empty = reader();
+        assert_eq!(empty.read(&mut [0; 1]).unwrap(), 0);
+
+        append(&output, capture, &["one\n"]);
+        let mut first = reader();
+        let extent = first.extent().unwrap();
+        assert_eq!(reader().end(extent.bytes, 2).unwrap(), b"e\n");
+
+        let middle = "x".repeat(READ_AHEAD);
+        append(&output, capture, &[&middle, "two"]);
+        let mut growing = reader();
+        assert_eq!(growing.extent().unwrap().lines(), 2);
+        append(&output, capture, &[" more\n"]);
+
+        let text = |mut reader: CaptureReader| {
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            text
+        };
+        assert_eq!(text(empty), "");
+        assert_eq!(text(first), "one\n");
+        assert_eq!(text(growing), format!("one\n{middle}two"));
+        assert_eq!(text(reader()), format!("one\n{middle}two more\n"));
+    }
+
+    #[tokio::test]
+    async fn a_reader_of_a_discarded_capture_does_not_read_its_replacement() {
+        let (_root, _manager, output, _) = captured(&["original"]).await;
+        let field = FieldPointer::result().property("stdout");
+        let mut reader = output.test_saved().held(&field).unwrap();
+        output.test_capture(field.as_str(), CaptureKind::Text, b"replacement");
+        assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
+        assert_eq!(output.test_bytes(field.as_str()).unwrap(), b"replacement");
+    }
+
     /// A capture that passes the saved-field limit moves from its rows to a file of
     /// its user's alone, where it goes on growing. A reader that began on the rows
     /// goes on in the file, as far as it first observed; later readers read the file.
@@ -935,12 +1138,13 @@ mod tests {
     #[tokio::test]
     async fn a_capture_past_the_limit_moves_to_a_file_under_its_readers() {
         let (root, manager, id) = super::super::tests::fixture(None).await;
-        let mut output = manager.output(id).await;
+        let mut output = manager.test_output(id).await;
         let line = format!("{}\n", "x".repeat(1023));
         output.spill.bytes = 400 * 1024;
         let field = FieldPointer::result().property("stdout");
         let create = |output: &super::super::Output, field: &FieldPointer| {
-            super::super::StoredCapture::reserve(output, field, CaptureKind::Text).unwrap()
+            crate::job::output::tests::StoredCapture::reserve(output, field, CaptureKind::Text)
+                .unwrap()
         };
         let mut writer = create(&output, &field);
         writer.append(line.repeat(300).as_bytes()).unwrap();
@@ -951,7 +1155,7 @@ mod tests {
         reading.read_exact(&mut [0; 10]).unwrap();
 
         writer.append(line.repeat(200).as_bytes()).unwrap();
-        let (extent, stored) = output.reads.capture_window(capture, 0, 1).unwrap();
+        let (extent, stored) = output.reads.capture_window(capture, 0, 1, None).unwrap();
         let crate::session::Stored::File(file) = stored else {
             panic!("the capture is a file")
         };
@@ -965,7 +1169,14 @@ mod tests {
         reading.read_to_end(&mut rest).unwrap();
         assert_eq!(rest.len(), 300 * 1024 - 10);
         let cancellation = Default::default();
-        let observed = observed(paging, index, &selection(300, 0), false, &cancellation).unwrap();
+        let (observed, _) = observed(
+            paging,
+            index,
+            &selection(300, 0),
+            Ending::Live,
+            &cancellation,
+        )
+        .unwrap();
         assert_eq!(
             (observed.lines().len(), observed.total_lines),
             (1, Some(300))
@@ -1109,9 +1320,10 @@ mod tests {
                 source(),
                 index,
                 &selection(start, offset),
-                false,
+                Ending::Live,
                 &cancellation,
             )
+            .map(|(page, _)| page)
         };
         let error = read(before, 4, 1).unwrap_err();
         assert_eq!(error.to_string(), invalid_offset().to_string());

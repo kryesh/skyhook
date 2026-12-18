@@ -1,0 +1,78 @@
+/* Settings: the screen's heading over the strip of its sections, and the kinds of configuration. */
+.settings-nav { display: grid; grid-template-columns: minmax(0, 1fr); }
+.settings-nav-head { display: grid; padding: 12px 16px 8px; }
+.settings-kinds { display: grid; padding: 8px 0; border-bottom: 1px solid var(--sk-hairline); }
+
+/* Defaults: the form of what new sessions start with, two fields to a line where they fit. */
+.settings-defaults { display: flex; flex-direction: column; gap: 8px; padding: 4px 16px 16px; }
+.settings-defaults-head { display: flex; align-items: center; gap: 8px; }
+.settings-defaults-save { display: flex; gap: 6px; margin-left: auto; }
+.settings-defaults-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+@container sk-screen (max-width: 600px) { .settings-defaults-form { grid-template-columns: minmax(0, 1fr); } }
+
+/* Machines: a host's pane, its general settings and its tables; how a new machine connects. */
+/* The machines' list and pane stand below the sections, with no strip between. */
+.settings-machines { display: contents; }
+.settings-machines .list-beside-list, .settings-machines .list-beside-pane { padding-top: 8px; }
+.settings-machines-host { box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; }
+.settings-machines-general, .settings-machines-file, .settings-machines-connect {
+  min-width: 0; display: flex; flex-direction: column; gap: 10px; padding: 10px 10px 16px;
+}
+.settings-machines-file-table { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.settings-machines-file-entry { display: grid; margin: 0 -10px; border-top: 1px solid var(--sk-hairline); }
+.settings-machines-file-entry > .setting-rows { padding: 0 10px; }
+.settings-machines-unconnected { display: flex; align-items: center; min-height: var(--sk-h-table); color: var(--sk-ink-muted); }
+.settings-machines-connect { gap: 14px; }
+.settings-machines-connect-part { max-width: 640px; display: flex; flex-direction: column; gap: 5px; }
+.settings-machines-connect-daemon { max-width: 760px; }
+
+/* The account section: the signed-in account's parts side by side where they fit, every account under them. */
+.settings-account { display: flex; flex-direction: column; gap: 19px; padding: 13px 16px 16px; }
+.settings-account-yours { display: flex; flex-direction: column; gap: 8px; }
+.settings-account-parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 12px 24px; }
+.settings-account-column { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 12px; }
+.settings-account-part {
+  box-sizing: border-box; min-width: 0; display: flex; flex-direction: column; padding: 8px 0 0;
+  border-top: 1px solid var(--sk-hairline); font-size: var(--sk-text-small); line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.settings-account-heading { margin: 0 0 2px; font-size: var(--sk-text-small); font-weight: 600; }
+.settings-profile { gap: 7px; }
+.settings-profile-words { display: flex; flex-direction: column; gap: 2px; }
+.settings-profile-name { font-size: var(--sk-text-lead); font-weight: 600; }
+.settings-profile-detail { color: var(--sk-ink-muted); }
+.settings-profile-out { display: flex; }
+.settings-notifications { gap: 2px; }
+.settings-notifications-moments { display: flex; flex-direction: column; padding-left: 12px; }
+.settings-sign-ins { gap: 4px; }
+.settings-themes { gap: 4px; }
+.settings-themes-rows { display: flex; flex-direction: column; }
+
+/* All accounts: the table under its heading; a row's role and its actions. */
+.all-accounts { box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.all-accounts-role { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.all-accounts-role-note { font-size: var(--sk-text-caption); color: var(--sk-ink-muted); }
+.all-accounts-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+
+/* Instructions: the text every mode gives, edited or read. */
+.settings-instructions { box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; }
+.settings-instructions-text { display: grid; padding: 10px 10px 16px; }
+
+/* Skills: the tree beside the file open, or the reason a directory was skipped and its fix. */
+.settings-skills-tree { min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 6px 5px 10px; }
+.settings-skills-find { display: grid; }
+.settings-skills-groups { display: flex; flex-direction: column; }
+.settings-skills-plus { display: flex; padding-bottom: 4px; }
+.settings-skills-pane { box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; }
+.settings-skills-body { min-width: 0; display: flex; flex-direction: column; gap: 10px; padding: 10px 10px 16px; }
+.settings-skills-fixes { display: flex; flex-wrap: wrap; gap: 6px; }
+.settings-skills-binary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; min-height: var(--sk-h-form); }
+.settings-skills-binary-path { font-family: var(--sk-font-mono); font-size: var(--sk-text-code); color: var(--sk-ink-strong); }
+.settings-skills-binary-size { color: var(--sk-ink-muted); }
+.settings-skills-unread { color: var(--sk-bad); }
+
+/* A provider's sign-in: its login in a line. */
+.settings-sign-in { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 12px; min-height: var(--sk-h-toolbar); }
+
+/* On a phone: the page header's own gutters; the connection, which the rail holds wide. */
+@container sk-screen (max-width: 600px) { .settings-nav-head { padding: 0; } }
+.settings-profile-connected { display: flex; }

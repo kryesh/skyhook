@@ -1,0 +1,13 @@
+/* Field: its label above its control, and the line under it. */
+.field {
+  box-sizing: border-box; min-width: 0; display: flex; flex-direction: column; gap: 4px;
+  font-family: var(--sk-font-body); font-size: var(--sk-text-small); line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.field-disabled > .field-label, .field-disabled > .field-note { opacity: 0.5; }
+.field-label { font-size: var(--sk-text-small); font-weight: 500; }
+.field-check { display: inline-flex; align-items: center; }
+.field-touch .field-check { min-height: var(--sk-h-touch); }
+.field-secret { min-width: 0; display: flex; gap: 4px; }
+.field-source { flex: none; display: flex; }
+.field-secret-value { flex: 1 1 0; min-width: 0; display: flex; }
+.field-source > .select { width: auto; }

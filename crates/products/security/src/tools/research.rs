@@ -115,7 +115,7 @@ pub(super) fn register(builder: &mut ToolRegistryBuilder) -> Result<(), Registry
     .writes(builder, |store, actor, BeginArgs(work)| store.begin(actor, &work))?;
     write(
         "research_upsert",
-        "Create a node, `{record: {kind: \"path\", title, body}}`, or edit node `id` of its `kind`, the fields given: `{record: {kind: \"path\", id, title}}`. The result is the node's id",
+        "Create a node, `{record: {kind: \"path\", title, body}}`, or edit node `id` of its `kind`, the fields given: `{record: {kind: \"path\", id, title}}`. Omitted fields stay unchanged; null clears a premise's `location` or a flaw's `cwe`. Naming a file or interface moves it to that component. Creates and edits return the node's id. Creating an input state at an existing location leaves it unchanged and returns its id, whether it is `reused` or `inactive` (retracted), and whether title, body or trust differs",
     )
     .writes(builder, |store, actor, args: UpsertArgs| store.upsert(actor, &args.record))?;
     write("research_link", "Remove and add edges")
@@ -136,7 +136,7 @@ pub(super) fn register(builder: &mut ToolRegistryBuilder) -> Result<(), Registry
     .writes(builder, |store, actor, merge: Merge| store.merge(actor, &merge))?;
     write(
         "research_set_status",
-        "Decide a premise, judge a flaw, mark a path swept or unswept, mark a state `checked` across calls, mark a component `inventoried`, or retract a state, path or component recorded in error: it then stands in no work or count until marked `recorded` (a path `unswept`) again. `{record: {kind: \"path\", id, status: \"swept\"}, note}`. A `checked` state names in `rests_on` the premises its clearing relies on: `{record: {kind: \"state\", id, status: \"checked\", rests_on: [premise ids]}, note}`; each owes a settle while undecided, and one failing or contradicted owes the check again",
+        "Decide a premise, judge a flaw, mark a path swept or unswept, mark a state `checked` across calls, mark a component `inventoried`, or retract a state, path or component recorded in error: it then stands in no work or count until marked `recorded` (a path `unswept`) again. `{record: {kind: \"path\", id, status: \"swept\"}, note}`. A `checked` state names in `rests_on` the complete set of premises its clearing relies on, replacing the previous set: `{record: {kind: \"state\", id, status: \"checked\", rests_on: [premise ids]}, note}`; each owes a settle while undecided, and one failing or contradicted owes the check again",
     )
     .writes(builder, |store, actor, args: SetStatusArgs| store.set_status(actor, args.record, &args.note))?;
     write(

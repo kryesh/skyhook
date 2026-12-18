@@ -24,7 +24,7 @@ configured to; that machine needs glibc 2.38 or newer and no other library. See
 For a local-only build without a container tool, run
 `cargo build --locked --release -p skyhook-apps` with Rust 1.100 or newer
 instead and use `target/release/skyhook` or `target/release/skyhook-security`.
-`just build` builds both applications in `target/debug`. Connecting to a remote target without an
+`just build-cli` builds both applications in `target/debug`. Connecting to a remote target without an
 included shim returns an explicit missing-shim error.
 
 Both applications use the ordinary Skyhook provider configuration and credentials. The companion

@@ -8,7 +8,7 @@ use crate::config::mode::Instructions;
 use crate::product::{Error, Opening, Product, SessionContext, SessionExtension, SessionFactory};
 use crate::{
     agent::{Harness, HarnessConfig, HarnessError, HostInstructions, Root, SessionHandle},
-    config::{Config, ConfigError, ConfiguredModel},
+    config::{Config, ConfigError, ConfiguredChoice},
     interaction::{Prompt, UiInteraction, policy::HostApprovalPolicy},
     remote::EmbeddedShimCatalog,
     session::{Schema, SessionError},
@@ -19,7 +19,7 @@ use crate::{
 };
 use request::ExecutionRequest;
 use skyhook_base::decode::Expected;
-use skyhook_display::Attendance;
+use skyhook_display::config::delegation::{DelegationName, ModelChoice};
 use skyhook_display::config::mode::{Mode, ModeName};
 use skyhook_display::identity::SessionId;
 use skyhook_display::interaction::ApprovalMode;
@@ -29,6 +29,7 @@ use skyhook_display::product::form::Mismatch;
 use skyhook_display::product::form::ScopeReply;
 use skyhook_display::provider::model::{ModelRef, ProviderName};
 use skyhook_display::tool::policy::{CapabilitySet, ModeCapabilities};
+use skyhook_display::{Attendance, FirstMessage};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, watch};
 
@@ -76,6 +77,9 @@ pub enum LaunchError {
     /// An opening named a model its launch's configuration does not have.
     #[error("{}", skyhook_display::Refusal::UnknownModel(.0.clone()))]
     UnknownModel(ModelRef),
+    /// An opening named a delegation its launch's configuration does not offer.
+    #[error("{}", skyhook_display::Refusal::UnknownDelegation(.0.clone()))]
+    UnknownDelegation(DelegationName),
 }
 
 /// What a host supplies the sessions a launch opens, beside the directory it keeps them
@@ -117,36 +121,48 @@ pub enum Approvals {
 #[derive(Clone)]
 pub struct Launch {
     pub(crate) product: ConfiguredProduct,
-    pub(crate) model: ConfiguredModel,
+    /// What a new session's root starts on.
+    pub(crate) choice: ConfiguredChoice,
     /// The mode a new session's root starts in. A front end names one of the launch's
     /// modes and never capabilities.
     pub(crate) mode: ModeName,
     pub(crate) approvals: Approvals,
     /// The approval mode a new session starts in where its approvals are a choice.
     starts: ApprovalMode,
-    mcp: BTreeSet<String>,
+    pub(crate) mcp: BTreeSet<String>,
     /// Whether anyone attends the session it opens.
     pub(crate) attendance: Attendance,
     /// What no agent of the session is granted: its configuration was admitted without
     /// it.
     pub(crate) blocked: ModeCapabilities,
-    /// Whether it opens a kept session again, rather than creating one.
-    resumes: bool,
+    /// What its workspace's configuration file gives its sessions besides its modes.
+    pub(crate) workspace: crate::config::workspace::Workspace,
 }
+
+/// What a launch opens. Only a new session can take a scope and a first message.
+pub(crate) enum Start<'a> {
+    New {
+        id: SessionId,
+        scope: Option<&'a ScopeReply>,
+        message: Option<FirstMessage>,
+    },
+    Resume(SessionId),
+}
+
 impl Launch {
-    /// This launch running `model` of its own configuration, its root in `mode` of that
+    /// This launch running `choice` of its own configuration, its root in `mode` of that
     /// configuration where one is named, and otherwise as the launch was prepared, its
     /// sessions starting in `approvals` where one is named and getting the servers of
     /// that configuration `mcp` names. A named approval mode is refused where whoever
     /// attends a new session has no choice of one.
     pub(crate) fn selecting(
-        &self,
-        model: &ModelRef,
+        self,
+        choice: &ModelChoice,
         mode: Option<&ModeName>,
         approvals: Option<ApprovalMode>,
-        mcp: &BTreeSet<String>,
+        mcp: BTreeSet<String>,
     ) -> Result<Self, LaunchError> {
-        let config = self.model.config();
+        let config = self.choice.config();
         let root = self.product.profile.root_mode;
         let mode = match mode {
             Some(mode) => config.select_mode(mode, root)?.clone(),
@@ -162,46 +178,56 @@ impl Launch {
             let name = name.clone();
             return Err(ConfigError::Mcp { name, configured }.into());
         }
+        let unknown = |_| match choice {
+            ModelChoice::Model(model) => LaunchError::UnknownModel(model.clone()),
+            ModelChoice::Delegation(name) => LaunchError::UnknownDelegation(name.clone()),
+        };
         Ok(Self {
-            model: (config.select_model(model))
-                .map_err(|_| LaunchError::UnknownModel(model.clone()))?,
+            choice: config.select(choice).map_err(unknown)?,
             mode,
             starts,
-            mcp: mcp.clone(),
-            ..self.clone()
+            mcp,
+            ..self
         })
     }
 
-    /// Create the session `id` in a directory of its own under the launch's sessions, with
-    /// the scope answers `scope` gives, or resume it where the launch was prepared to,
-    /// with the product's factory, running on what `hosting` supplies. A new session's
-    /// scope answers are refused unless its factory's form offers them.
-    pub(crate) async fn create(
+    /// Open the session on what `hosting` supplies. A new session's scope answers
+    /// are refused unless its factory's form offers them.
+    pub(crate) async fn open(
         &self,
         hosting: &Hosting,
-        id: SessionId,
-        scope: Option<&ScopeReply>,
+        start: Start<'_>,
     ) -> Result<OpenedSession, LaunchError> {
-        let opening = self.opening(id, scope);
-        let resume = self.resumes.then_some(id);
-        if let Some(reply) = scope.filter(|_| resume.is_none()) {
-            let form = self.product.factory.form(self.context(opening));
+        let opening = match &start {
+            Start::New { scope, .. } => Opening::New(*scope),
+            Start::Resume(id) => Opening::Resume(*id),
+        };
+        let context = self.context(opening);
+        if let Opening::New(Some(reply)) = opening {
+            let form = self.product.factory.form(context);
             form.ok_or(Mismatch::Unasked)?.admit(reply)?;
         }
         let product = &self.product;
         let (root, host) = (hosting.root.clone(), product.profile.host.clone());
-        let mut config = HarnessConfig::configured(&self.model, root, &product.sessions, host)?;
+        let mut config = HarnessConfig::configured(&self.choice, root, &product.sessions, host);
         config.mcp.retain(|name, _| self.mcp.contains(name));
         config.host_capabilities = product.profile.capabilities.clone();
         config.schema = product.schema;
         config.skills = hosting.skills.clone();
         config.instructions = hosting.instructions.clone();
-        config.warnings = product.warnings.clone();
-        config.modes.root = self.root_mode();
+        let said = self.workspace.said().map(ToOwned::to_owned);
+        let warnings = product.warnings.iter().cloned().chain(said);
+        config.warnings.splice(0..0, warnings);
+        config.workspace = self.workspace.given();
+        let mut root_mode = product.profile.root_mode;
         // A resumed session continues in its own mode, which may not be configured.
-        if resume.is_none() {
+        if let Opening::New(_) = opening {
             config.modes.default = self.mode.clone();
+            if self.attendance == Attendance::Batch {
+                root_mode = RootMode::Fixed;
+            }
         }
+        config.modes.root = root_mode;
         config.shims = hosting.catalog.clone();
         config.machines = hosting.machines.clone();
         config.spill = hosting.spill.clone();
@@ -221,19 +247,29 @@ impl Launch {
             (Approvals::Mode, None) => Arc::new(AllowAll),
         };
         config.questions = ui.map(|ui| ui as _);
-        let context = self.context(opening);
         (product.factory).prepare(&mut config, context).await?;
         let extension = config.extension.clone();
         let harness = Harness::new(config).await?;
-        let session = match resume {
-            Some(id) => harness.resume_session(id).await?,
-            None => harness.new_session(id).await?,
+        let (session, first) = match start {
+            Start::Resume(id) => (harness.resume_session(id).await?, None),
+            Start::New {
+                id,
+                message: Some(message),
+                ..
+            } => {
+                let (session, first) = harness.new_session_holding(id, message).await?;
+                (session, Some(first))
+            }
+            Start::New {
+                id, message: None, ..
+            } => (harness.new_session(id).await?, None),
         };
         Ok(OpenedSession {
             session,
             extension,
             approvals,
             asked,
+            first,
         })
     }
 }
@@ -245,36 +281,23 @@ pub(crate) struct OpenedSession {
     pub(crate) approvals: Option<watch::Sender<ApprovalMode>>,
     /// What the session asks whoever attends it: none where nobody does.
     pub(crate) asked: Option<mpsc::UnboundedReceiver<Prompt>>,
+    /// The first turn of a new session opened holding its first message.
+    pub(crate) first: Option<crate::agent::FirstTurn>,
 }
 
 impl Launch {
-    /// How the root of the session it opens takes its mode: a new batch job's runs in the
-    /// one its opening selected alone; any other as its product's rule says.
-    pub(crate) fn root_mode(&self) -> RootMode {
-        match (self.resumes, self.attendance) {
-            (false, Attendance::Batch) => RootMode::Fixed,
-            _ => self.product.profile.root_mode,
-        }
-    }
-
-    /// The modes the root of the session it opens runs in, in order.
-    pub(crate) fn root_modes(&self) -> impl Iterator<Item = (&ModeName, &Mode<Instructions>)> {
-        let modes = &self.model.config().config().modes;
-        self.root_mode().modes(&self.mode, modes)
-    }
-
     /// What a new root of the session it opens holds in `mode`: all the mode grants, and
     /// no `agents` where nothing may be delegated.
     pub(crate) fn new_root(&self, mode: &Mode<Instructions>) -> CapabilitySet {
         let asked = self.attendance == Attendance::Attended;
-        let depth = self.model.config().config().max_child_depth;
+        let depth = self.choice.config().config().max_child_depth;
         Mode::ceiling([mode], asked).for_agent(depth)
     }
 
     /// The modes a new session of it may be opened in, in order: those its product's rule
     /// lets a root start in, whoever attends it.
     pub(crate) fn start_modes(&self) -> impl Iterator<Item = (&ModeName, &Mode<Instructions>)> {
-        let runtime = self.model.config();
+        let runtime = self.choice.config();
         let root = self.product.profile.root_mode;
         root.modes(runtime.default_mode(), &runtime.config().modes)
     }
@@ -292,15 +315,6 @@ impl Launch {
         SessionContext {
             sessions: &self.product.sessions,
             opening,
-        }
-    }
-
-    /// What it opens as `id`, as its product is told: the kept session it was prepared
-    /// to open again, or a new one with `scope`'s answers.
-    pub(crate) fn opening<'a>(&self, id: SessionId, scope: Option<&'a ScopeReply>) -> Opening<'a> {
-        match self.resumes {
-            true => Opening::Resume(id),
-            false => Opening::New(scope),
         }
     }
 }
@@ -329,6 +343,9 @@ pub struct ConfiguredProduct {
     /// says otherwise.
     pub backends: Backends,
     pub(crate) sessions: PathBuf,
+    /// The delegations the product's configuration adds or replaces of the shared ones:
+    /// the product's own, which its catalogs mark as such.
+    pub(crate) own_delegations: BTreeSet<DelegationName>,
 }
 
 /// Configure `product` over `config`, the configuration its host read or built, with the
@@ -347,16 +364,22 @@ pub async fn configure<P: Product>(
         sessions: &sessions,
         opening: request.resume.map_or(Opening::New(None), Opening::Resume),
     };
+    let shared = config.delegations.clone();
     let configured = product
         .configure(&mut config, settings, launch, context)
         .await?;
+    let own_delegations = (config.delegations.iter())
+        .filter(|(name, delegation)| shared.get(*name) != Some(*delegation))
+        .map(|(name, _)| name.clone())
+        .collect();
     let product = ConfiguredProduct {
         profile: product.profile(),
-        schema: product.schema(),
+        schema: crate::product::schema(product),
         factory: configured.factory,
         warnings: configured.warnings,
         backends: Backends::All,
         sessions,
+        own_delegations,
     };
     Ok(ConfiguredHost { config, product })
 }
@@ -372,8 +395,9 @@ pub(crate) mod tests {
     use std::assert_matches;
     use std::path::Path;
 
-    /// A product whose configuration edit selects a mode of its own, `inspect`, and reports
-    /// a warning carrying a control sequence.
+    /// A product whose configuration edit selects a mode of its own, `inspect`, offers a
+    /// delegation of its own, `own`, in place of the shared `replaced`, and reports a warning
+    /// carrying a control sequence.
     pub(super) struct Configuring;
     impl Product for Configuring {
         type Settings = NoSettings;
@@ -392,10 +416,27 @@ pub(crate) mod tests {
             config
                 .modes
                 .insert(config.default_mode.clone(), config.modes["general"].clone());
+            let mut own = delegation();
+            own.children = [("test/first".parse().unwrap(), "Its own".parse().unwrap())]
+                .into_iter()
+                .collect();
+            for name in ["own", "replaced"] {
+                config
+                    .delegations
+                    .insert(name.parse().unwrap(), own.clone());
+            }
             Ok(Configured {
                 warnings: vec!["fixture warning\u{1b}[31m".into()],
                 ..Configured::default()
             })
+        }
+    }
+
+    /// A delegation of [`CONFIG`]'s model offering its agents nothing.
+    fn delegation() -> skyhook_display::config::delegation::Delegation {
+        skyhook_display::config::delegation::Delegation {
+            model: "test/first".parse().unwrap(),
+            children: Default::default(),
         }
     }
 
@@ -439,6 +480,7 @@ pub(crate) mod tests {
             warnings: Vec::new(),
             backends: Backends::All,
             sessions: root.join("kept"),
+            own_delegations: BTreeSet::new(),
         };
         ConfiguredHost { config, product }
     }
@@ -448,8 +490,8 @@ pub(crate) mod tests {
     pub(crate) fn startup(root: &Path, config: &RuntimeConfig) -> startup::Startup {
         startup::Startup {
             host: host(root, config.config().clone()),
-            remembered: (None, None),
             approvals: Approvals::Mode,
+            workspace: Default::default(),
         }
     }
 
@@ -466,7 +508,11 @@ pub(crate) mod tests {
         let mut config = test_config();
         let other: ModeName = "other".parse().unwrap();
         let general = config.modes["general"].clone();
-        config.modes.insert(other.clone(), general);
+        let described = skyhook_display::config::mode::Mode {
+            description: Some("Another".parse().unwrap()),
+            ..general
+        };
+        config.modes.insert(other.clone(), described);
         let mut startup = startup(root, &config.into_runtime().unwrap());
         startup.host.product.profile.root_mode = root_mode;
         (startup, other)
@@ -481,6 +527,14 @@ pub(crate) mod tests {
         startup
     }
 
+    pub(super) fn unprompted(id: SessionId) -> Start<'static> {
+        Start::New {
+            id,
+            scope: None,
+            message: None,
+        }
+    }
+
     /// A launch keeps each session in a directory of its own where its host says.
     #[tokio::test]
     async fn sessions_are_kept_where_the_host_says() {
@@ -489,7 +543,7 @@ pub(crate) mod tests {
         let launch = launch(root.path(), &configured);
         let id = SessionId::generate().unwrap();
         let hosting = hosting(root.path());
-        let session = launch.create(&hosting, id, None);
+        let session = launch.open(&hosting, unprompted(id));
         let session = session.await.unwrap().session;
         let kept = root.path().join("kept").join(id.to_string());
         assert!(kept.join("session.db").is_file());
@@ -506,11 +560,11 @@ pub(crate) mod tests {
         config.mcp = Config::from_yaml(&servers).unwrap().mcp;
         let configured = config.into_runtime().unwrap();
         let named = BTreeSet::from(["second".to_owned()]);
-        let model = "test/first".parse().unwrap();
-        let launch = launch(root.path(), &configured).selecting(&model, None, None, &named);
+        let model = ModelChoice::Model("test/first".parse().unwrap());
+        let launch = launch(root.path(), &configured).selecting(&model, None, None, named);
         let (launch, hosting) = (launch.unwrap(), hosting(root.path()));
         let id = SessionId::generate().unwrap();
-        let session = launch.create(&hosting, id, None).await.unwrap().session;
+        let session = launch.open(&hosting, unprompted(id)).await.unwrap().session;
         let mcp = session.store().observe().snapshot.mcp;
         assert_eq!(Vec::from_iter(mcp.keys()), ["second"]);
         session.shutdown().await.unwrap();
@@ -530,29 +584,31 @@ pub(crate) mod tests {
         let config = config.into_runtime().unwrap();
         let mut launch = launch(root.path(), &config);
         let hosting = hosting(root.path());
-        let wide: ModeName = "wide".parse().unwrap();
-        let mut last = None;
-        for (mode, attendance, resumes, expected) in [
+        let batch = SessionId::generate().unwrap();
+        let new = || unprompted(SessionId::generate().unwrap());
+        for (mode, attendance, start, expected) in [
             (
                 "none",
                 Attendance::Attended,
-                false,
+                new(),
                 &[Read, Exec, Interactive][..],
             ),
-            ("narrow", Attendance::Batch, false, &[Read]),
-            ("none", Attendance::Batch, false, &[]),
+            ("narrow", Attendance::Batch, new(), &[Read]),
+            ("none", Attendance::Batch, unprompted(batch), &[]),
             // The batch job before, resumed, may be sent into any mode.
-            ("none", Attendance::Batch, true, &[Read, Exec]),
+            (
+                "none",
+                Attendance::Batch,
+                Start::Resume(batch),
+                &[Read, Exec],
+            ),
         ] {
             launch.mode = mode.parse().unwrap();
-            (launch.attendance, launch.resumes) = (attendance, resumes);
-            let id = match resumes {
-                true => last.unwrap(),
-                false => SessionId::generate().unwrap(),
-            };
-            last = Some(id);
-            let session = launch.create(&hosting, id, None).await.unwrap().session;
-            let held = session.root_grants(&wide).unwrap();
+            launch.attendance = attendance;
+            let session = launch.open(&hosting, start).await.unwrap().session;
+            let modes: Vec<_> = session.modes().collect();
+            let grants = modes.iter().flat_map(|(_, _, grants)| grants.iter());
+            let held = CapabilitySet::from_iter(grants.cloned());
             assert!(held.iter().eq(expected), "{mode} {attendance:?}: {held:?}");
             session.shutdown().await.unwrap();
         }
@@ -585,7 +641,12 @@ pub(crate) mod tests {
         let create = async |answer| {
             let reply = vec![FieldValue::Choice(answer)];
             let id = SessionId::generate().unwrap();
-            launch.create(&hosting(root.path()), id, Some(&reply)).await
+            let start = Start::New {
+                id,
+                scope: Some(&reply),
+                message: None,
+            };
+            launch.open(&hosting(root.path()), start).await
         };
         let refused = create(2).await.err();
         assert_matches!(refused, Some(LaunchError::Scope(Mismatch::Field(field))) if field == "level");
@@ -593,22 +654,30 @@ pub(crate) mod tests {
         session.shutdown().await.unwrap();
     }
 
-    /// A product edits the resolved configuration before it is admitted.
+    /// A product edits the resolved configuration before it is admitted; the delegations
+    /// it adds or replaces are its own, and those it keeps are shared.
     #[tokio::test]
     async fn product_configuration_precedes_admission() {
         let root = tempfile::tempdir().unwrap();
         let mut config = test_config();
         config.default_mode = "unknown".parse().unwrap();
+        for name in ["shared", "replaced"] {
+            config
+                .delegations
+                .insert(name.parse().unwrap(), delegation());
+        }
         assert!(config.clone().into_runtime().is_err());
         let sessions = root.path().join("kept");
         let (product, settings) = (Configuring, NoSettings {});
         let host = configure(&product, settings, (), config, sessions, &NEW);
         let host = host.await.unwrap();
         assert_eq!(host.product.warnings, ["fixture warning\u{1b}[31m"]);
+        let own = Vec::from_iter(host.product.own_delegations.iter().map(ToString::to_string));
+        assert_eq!(own, ["own", "replaced"]);
         let startup = startup::Startup {
             host,
-            remembered: (None, None),
             approvals: Approvals::Mode,
+            workspace: Default::default(),
         };
         let launch = startup.new_session(Attendance::Attended, &ModeCapabilities::empty());
         assert_eq!(launch.unwrap().mode.as_str(), "inspect");

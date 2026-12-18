@@ -103,7 +103,7 @@ export function define(utf8Length, encodeInto, decode, clone, uncloneable, ...ur
 
 // Callbacks the runtime schedules itself: their result is never adopted, and what one
 // throws, or an async one rejects with, is reported rather than ending the script.
-export function scheduling(delay, hostSleep, hostWake, report) {
+export function scheduling(hostSleep, hostWake, report) {
   const invoke = (callback, args) => {
     try {
       const result = callback(...args);
@@ -122,17 +122,22 @@ export function scheduling(delay, hostSleep, hostWake, report) {
   let last = 0;
   const schedule = (repeat, callback, ms, args) => {
     if (typeof callback !== "function") throw new TypeError("timer callbacks must be functions");
-    const wait = delay(ms), id = ++last, timer = {};
+    // Missing, negative and NaN delays become zero, as in browsers.
+    const value = Number(ms), wait = value > 0 ? value : 0;
+    // Take the first deadline synchronously so an invalid delay throws at the call.
+    const [first, number] = hostSleep(wait);
+    const id = ++last, timer = {sleep: number};
     active.set(id, timer);
     (async () => {
       try {
-        do {
+        await first;
+        while (active.has(id)) {
+          invoke(callback, args);
+          if (!repeat || !active.has(id)) return;
           let sleep;
           [sleep, timer.sleep] = hostSleep(wait);
           await sleep;
-          if (!active.has(id)) return;
-          invoke(callback, args);
-        } while (repeat && active.has(id));
+        }
       } finally {
         active.delete(id);
       }

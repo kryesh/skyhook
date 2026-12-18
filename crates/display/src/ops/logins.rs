@@ -79,4 +79,6 @@ pub enum Attempt {
     Failed(String),
     /// Ended as another sign-in of the same entry began.
     Replaced,
+    /// Ended as it was cancelled.
+    Cancelled,
 }

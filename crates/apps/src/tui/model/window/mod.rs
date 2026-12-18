@@ -9,13 +9,13 @@ use super::entries::Dep;
 use super::transcript::Transcript;
 use super::{Gap, Tab};
 pub use list::List;
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::job::JobEnvelope;
 use skyhook_display::job::JobRole;
 use skyhook_display::session::{EventRecord, Fact, Page, RequestRecord, RequestSeq, SessionEvent};
 use skyhook_display::{ChildPage, Loaded, Read, Want};
-use skyhook_worker::job::JobId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
@@ -40,16 +40,6 @@ impl Budget {
     };
 }
 
-#[cfg(test)]
-impl Budget {
-    /// A budget small enough that tests reach past what it keeps with short histories.
-    pub const SMALL: Self = Self {
-        page: 16,
-        list_page: 64,
-        kept: 128,
-    };
-}
-
 /// Which side of the view a load fills. Each side has at most one load in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -66,7 +56,7 @@ pub struct Near {
 
 pub enum Content {
     Conversation(Box<Transcript>),
-    Requests(List<RequestSeq>),
+    Requests(List<RequestSeq>, BTreeMap<RequestSeq, RequestRecord>),
     Jobs(List<JobId>),
 }
 
@@ -74,7 +64,7 @@ impl Content {
     fn of(tab: Tab) -> Self {
         match tab {
             Tab::Conversation => Self::Conversation(Box::default()),
-            Tab::Requests => Self::Requests(List::default()),
+            Tab::Requests => Self::Requests(List::default(), BTreeMap::new()),
             Tab::Jobs => Self::Jobs(List::default()),
         }
     }
@@ -83,7 +73,7 @@ impl Content {
     fn len(&self) -> usize {
         match self {
             Self::Conversation(transcript) => transcript.run.kept().len(),
-            Self::Requests(list) => list.kept().len(),
+            Self::Requests(list, _) => list.kept().len(),
             Self::Jobs(list) => list.kept().len(),
         }
     }
@@ -92,7 +82,7 @@ impl Content {
     pub fn ends(&self) -> (bool, bool) {
         match self {
             Self::Conversation(transcript) => (transcript.run.earlier, transcript.run.later),
-            Self::Requests(list) => (list.earlier, list.later),
+            Self::Requests(list, _) => (list.earlier, list.later),
             Self::Jobs(list) => (list.earlier, list.later),
         }
     }
@@ -146,9 +136,6 @@ pub struct Window {
     pub id: u64,
     pub content: Content,
     pub budget: Budget,
-    /// The requests it shows, as their pages read them or as a newer request of the
-    /// agent left them.
-    requests: HashMap<RequestSeq, RequestRecord>,
     /// Each loaded parent's children.
     pub children: HashMap<JobId, List<JobId>>,
     phase: Phase,
@@ -173,7 +160,6 @@ impl Window {
             id,
             content: Content::of(tab),
             budget,
-            requests: HashMap::new(),
             children: HashMap::new(),
             phase: Phase::Opening(Vec::new()),
             loading: [false; 2],
@@ -190,7 +176,7 @@ impl Window {
         window.phase = Phase::Open;
         match &mut window.content {
             Content::Conversation(transcript) => transcript.run = List::complete(),
-            Content::Requests(list) => *list = List::complete(),
+            Content::Requests(list, _) => *list = List::complete(),
             Content::Jobs(list) => *list = List::complete(),
         }
         window
@@ -206,7 +192,11 @@ impl Window {
 
     /// A request as its page read it, or as a newer one left it.
     pub fn request(&self, request: RequestSeq) -> Option<&RequestRecord> {
-        self.requests.get(&request)
+        match &self.content {
+            Content::Conversation(transcript) => transcript.facts.requests.get(&request),
+            Content::Requests(_, rows) => rows.get(&request),
+            Content::Jobs(_) => None,
+        }
     }
 
     /// What changed of what it shows since the last call.
@@ -236,16 +226,18 @@ impl Window {
         self.unpruned = false;
         let shown = self.shown();
         self.children.retain(|parent, _| shown.contains(parent));
-        let requests: HashSet<_> = match &mut self.content {
+        match &mut self.content {
             Content::Conversation(transcript) => {
                 transcript.retain_facts();
-                transcript.shown_requests()
+                let requests = transcript.shown_requests();
+                transcript
+                    .facts
+                    .requests
+                    .retain(|id, _| requests.contains(id));
             }
-            Content::Requests(list) => list.kept().iter().copied().collect(),
-            Content::Jobs(_) => HashSet::new(),
-        };
-        self.requests
-            .retain(|request, _| requests.contains(request));
+            Content::Requests(list, rows) => rows.retain(|id, _| list.holds(*id)),
+            Content::Jobs(_) => {}
+        }
         Some(shown)
     }
 
@@ -265,17 +257,17 @@ impl Window {
                         Want::Transcript(following(ordinal.checked_sub(1)))
                     }
                     (Tab::Requests, Edge::At(Focus::Request(request))) => {
-                        Want::Requests(following(request.preceding()))
+                        Want::Requests(following(request.preceding()).into())
                     }
                     (Tab::Jobs, Edge::At(Focus::Job(job))) => {
-                        Want::Roots(following(JobId::new(job.get() - 1).ok()))
+                        Want::Roots(following(JobId::new(job.get() - 1).ok()).into())
                     }
                     (Tab::Conversation, Edge::Start) => Want::Transcript(Page::First),
-                    (Tab::Requests, Edge::Start) => Want::Requests(Page::First),
-                    (Tab::Jobs, Edge::Start) => Want::Roots(Page::First),
+                    (Tab::Requests, Edge::Start) => Want::Requests(Page::First.into()),
+                    (Tab::Jobs, Edge::Start) => Want::Roots(Page::First.into()),
                     (Tab::Conversation, _) => Want::Transcript(Page::Last),
-                    (Tab::Requests, _) => Want::Requests(Page::Last),
-                    (Tab::Jobs, _) => Want::Roots(Page::Last),
+                    (Tab::Requests, _) => Want::Requests(Page::Last.into()),
+                    (Tab::Jobs, _) => Want::Roots(Page::Last.into()),
                 };
                 self.loading[Direction::Down as usize] = true;
                 return vec![(Direction::Down, want)];
@@ -326,8 +318,10 @@ impl Window {
             (gap, Content::Conversation(transcript)) => {
                 Want::Transcript(transcript.run.want(gap, at, page, kept)?)
             }
-            (gap, Content::Requests(list)) => Want::Requests(list.want(gap, at, list_page, kept)?),
-            (gap, Content::Jobs(list)) => Want::Roots(list.want(gap, at, list_page, kept)?),
+            (gap, Content::Requests(list, _)) => {
+                Want::Requests(list.want(gap, at, list_page, kept)?.into())
+            }
+            (gap, Content::Jobs(list)) => Want::Roots(list.want(gap, at, list_page, kept)?.into()),
         })
     }
 
@@ -347,7 +341,7 @@ impl Window {
             (Content::Conversation(transcript), Edge::At(Focus::Ordinal(ordinal))) => {
                 transcript.run.at(ordinal)
             }
-            (Content::Requests(list), Edge::At(Focus::Request(request))) => list.at(request),
+            (Content::Requests(list, _), Edge::At(Focus::Request(request))) => list.at(request),
             (Content::Jobs(list), Edge::At(Focus::Job(job))) => list.at(job),
             (_, Edge::Start) => 0,
             (content, _) => content.len(),
@@ -360,7 +354,7 @@ impl Window {
             (Content::Conversation(transcript), Focus::Ordinal(ordinal)) => {
                 transcript.run.holds(ordinal)
             }
-            (Content::Requests(list), Focus::Request(request)) => list.holds(request),
+            (Content::Requests(list, _), Focus::Request(request)) => list.holds(request),
             (Content::Jobs(list), Focus::Job(job)) => list.holds(job),
             _ => false,
         }
@@ -379,7 +373,9 @@ impl Window {
             (Content::Conversation(transcript), Edge::At(Focus::Ordinal(ordinal))) => {
                 !transcript.run.reaches(ordinal)
             }
-            (Content::Requests(list), Edge::At(Focus::Request(request))) => !list.reaches(request),
+            (Content::Requests(list, _), Edge::At(Focus::Request(request))) => {
+                !list.reaches(request)
+            }
             (Content::Jobs(list), Edge::At(Focus::Job(job))) => !list.reaches(job),
             _ => false,
         }
@@ -410,7 +406,7 @@ impl Window {
         if let Phase::Opening(early) = &mut self.phase {
             let empty = match &self.content {
                 Content::Conversation(transcript) => transcript.run.extent().is_none(),
-                Content::Requests(list) => list.extent().is_none(),
+                Content::Requests(list, _) => list.extent().is_none(),
                 Content::Jobs(list) => list.extent().is_none(),
             };
             if *self.shown.start() != Edge::End && empty {
@@ -439,20 +435,20 @@ impl Window {
         } = loaded;
         match (&mut self.content, read) {
             (Content::Conversation(transcript), Read::Transcript(page, read)) => {
-                for (request, record) in transcript.place(page, *read, self.budget.page) {
-                    self.requests.entry(request).or_insert(record);
-                }
+                transcript.place(page, *read, self.budget.page);
             }
-            (Content::Requests(list), Read::Requests(page, read)) => {
-                let full = read.len() == self.budget.list_page;
-                list.insert(page, read.iter().map(|(request, _)| (*request, true)), full);
+            (Content::Requests(list, rows), Read::Requests(page, read, next)) => {
+                list.insert(
+                    page,
+                    read.iter().map(|(request, _)| (*request, true)),
+                    next.is_some(),
+                );
                 for (request, record) in read {
-                    self.requests.entry(request).or_insert(record);
+                    rows.entry(request).or_insert(record);
                 }
             }
-            (Content::Jobs(list), Read::Roots(page)) => {
-                let full = jobs.len() == self.budget.list_page;
-                list.insert(page, jobs.iter().map(|job| (job.id, true)), full);
+            (Content::Jobs(list), Read::Roots(page, next)) => {
+                list.insert(page, jobs.iter().map(|job| (job.id, true)), next.is_some());
             }
             _ => {}
         }
@@ -479,7 +475,7 @@ impl Window {
         let (at, kept) = (self.in_view(), self.budget.kept);
         let trimmed = match &mut self.content {
             Content::Conversation(transcript) => transcript.trim(at, kept),
-            Content::Requests(list) => list.trim(at, kept),
+            Content::Requests(list, _) => list.trim(at, kept),
             Content::Jobs(list) => list.trim(at, kept),
         };
         self.unpruned |= trimmed;
@@ -490,7 +486,7 @@ impl Window {
         let mut shown = match &self.content {
             Content::Conversation(transcript) => transcript.shown_jobs(),
             Content::Jobs(list) => list.kept().iter().copied().collect(),
-            Content::Requests(_) => HashSet::new(),
+            Content::Requests(..) => HashSet::new(),
         };
         let mut parents: Vec<_> = shown.iter().copied().collect();
         while let Some(parent) = parents.pop() {
@@ -529,7 +525,7 @@ impl Window {
                 self.changes.extend(call);
                 placed
             }
-            (Content::Requests(list), SessionEvent::ModelRequested { .. }) => {
+            (Content::Requests(list, _), SessionEvent::ModelRequested { .. }) => {
                 list.push(record.sequence.request(), true)
             }
             (Content::Jobs(list), SessionEvent::JobCreated { job, spec }) if !spec.nests() => {
@@ -570,7 +566,12 @@ impl Window {
     /// Keep the request a newer one of the agent replaced as it left it, while it
     /// shows it.
     pub fn superseded(&mut self, request: RequestSeq, record: &RequestRecord) {
-        self.requests.insert(request, record.clone());
+        let rows = match &mut self.content {
+            Content::Conversation(transcript) => &mut transcript.facts.requests,
+            Content::Requests(_, rows) => rows,
+            Content::Jobs(_) => return,
+        };
+        rows.insert(request, record.clone());
         self.changes.insert(Dep::Request(request));
         self.unpruned = true;
     }
@@ -585,6 +586,15 @@ fn following<K>(before: Option<K>) -> Page<K> {
 mod tests {
     use super::*;
     use crate::tests::bounded;
+
+    impl Budget {
+        /// A budget small enough that tests reach past what it keeps with short histories.
+        pub(crate) const SMALL: Self = Self {
+            page: 16,
+            list_page: 64,
+            kept: 128,
+        };
+    }
     use crate::tui::app::tests::{fixture, record_status, shutdown};
     use skyhook::display::Viewer;
     use skyhook_display::Load;

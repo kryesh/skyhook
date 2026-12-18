@@ -1,7 +1,10 @@
 //! Lifecycle delivery, claims, and wait semantics.
 
 use super::*;
-use skyhook_display::session::{HostCursor, HostEvent, Message};
+use crate::session::agent_state::Untold;
+use skyhook_base::path::TargetPath;
+use skyhook_display::session::{HostCursor, HostEvent, JobEvent, Message, UserPart};
+use skyhook_tools::diagnostic::DiagnosticViewer;
 
 /// Aggregate child-reply bytes one notification batches; a single oversized
 /// reply is still admitted.
@@ -11,12 +14,9 @@ pub(super) const MESSAGE_BATCH_BYTES: usize = 4 * output::PAGE_BYTES;
 /// separately so reply content cannot starve completion metadata.
 pub(super) const LIFECYCLE_BATCH_BYTES: usize = 4 * output::PAGE_BYTES;
 
-/// What a notification adds around each envelope it presents.
-const ENVELOPE_OVERHEAD: usize = 128;
-
 /// The pending question or outcome one read presented, which only that read
 /// may acknowledge: a later delivery of the same job is not its to acknowledge.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Delivery {
     pub(super) job: JobId,
     pub(super) stamp: u64,
@@ -31,7 +31,7 @@ impl Delivery {
         // A pending delivery keeps its job resident: one no longer held was claimed.
         let entry = state.jobs.get(job)?;
         let event = match entry.delivery(job) {
-            Some(delivery) if delivery.stamp == stamp => SessionEvent::JobClaimed { job },
+            Some(delivery) if delivery == self => SessionEvent::JobClaimed { job },
             _ => SessionEvent::JobMessageDelivered {
                 job,
                 source: entry.child()?.superseded(stamp)?,
@@ -47,8 +47,8 @@ impl Delivery {
         mut reads: Vec<Self>,
         state: &CoreState,
     ) -> impl Iterator<Item = (AgentId, SessionEvent)> {
-        reads.sort_by_key(|read| (read.job, read.stamp));
-        reads.dedup_by_key(|read| (read.job, read.stamp));
+        reads.sort_unstable();
+        reads.dedup();
         (reads.into_iter()).filter_map(|read| read.claim(state))
     }
 }
@@ -91,65 +91,54 @@ impl Jobs {
 pub(crate) struct Notification {
     manager: JobManager,
     pub(super) owner: AgentId,
-    envelopes: Vec<JobEnvelope>,
-    /// What each envelope presents.
-    deliveries: Vec<Delivery>,
-    /// The projection of each envelope's output its batch was sized with.
-    projections: Vec<Option<Option<output::Preview>>>,
+    /// The exact views this batch was sized with and the claims they carry.
+    lifecycle: Vec<(Delivery, JobEvent)>,
     messages: Vec<AgentMessage>,
     /// The host's event, read after how far the owner's last one went then.
     host: Option<(Option<HostCursor>, HostEvent)>,
+    /// The files a person saved that the root was not told of, in the saves `Untold` then
+    /// spanned.
+    edited: Option<(Untold, Vec<TargetPath>)>,
 }
 
 impl Notification {
-    pub(crate) fn messages(&self) -> &[AgentMessage] {
-        &self.messages
-    }
-
-    pub(crate) fn envelopes(&self) -> &[JobEnvelope] {
-        &self.envelopes
-    }
-
-    pub(crate) fn projections(&self) -> &[Option<Option<output::Preview>>] {
-        &self.projections
-    }
-
-    pub(crate) fn host(&self) -> Option<&HostEvent> {
-        self.host.as_ref().map(|(_, event)| event)
-    }
-
     /// Present the host's `event` too, which it read after `since`.
     pub(crate) fn with_host(&mut self, since: Option<HostCursor>, event: HostEvent) {
         self.host = Some((since, event));
     }
 
-    /// Commit the owner's `message` presenting this batch, after the owner's
-    /// `preceding` entries that apply to it, with an acknowledgement row for each
-    /// job outcome and child reply it delivers, in one transaction; a host event
-    /// moves the owner's cursor as it commits. Refused [`JobError::Interrupted`]
-    /// once the owner's turn is not busy, and [`JobError::Stale`] when any of them is
-    /// no longer pending as it was read, or the owner was given a host event since,
-    /// so the owner presents what is pending now instead.
+    /// Present `paths` too, which a person saved in `untold`, the saves the root was not
+    /// told of.
+    pub(crate) fn with_edited(&mut self, untold: Untold, paths: Vec<TargetPath>) {
+        self.edited = Some((untold, paths));
+    }
+
+    /// Journal the batch and its acknowledgements after `preceding`, advancing
+    /// the host cursor and the root's told saves, or nothing for an empty batch.
+    /// An interrupted owner cannot commit. A competing claim, hold, cursor move
+    /// or save makes the read stale, so its owner prepares a fresh batch.
     pub(crate) async fn commit(
         self,
-        preceding: Vec<SessionEvent>,
-        message: Message,
-    ) -> Result<MessageSeq, JobError> {
+        preceding: &[SessionEvent],
+    ) -> Result<Option<MessageSeq>, JobError> {
         let Self {
             manager,
             owner,
-            deliveries,
+            lifecycle,
             messages,
             host,
-            ..
+            edited,
         } = self;
-        let store = manager.inner.store.clone();
+        if messages.is_empty() && lifecycle.is_empty() && host.is_none() && edited.is_none() {
+            return Ok(None);
+        }
+        let preceding = preceding.to_vec();
         let notify = move |state: &CoreState| {
             if !state.agents.busy(&owner) {
                 return Err(JobError::Interrupted);
             }
             let jobs = &state.jobs;
-            let current = deliveries.iter().all(|Delivery { job, stamp }| {
+            let current = lifecycle.iter().all(|(Delivery { job, stamp }, _)| {
                 jobs.get(*job).is_some_and(|entry| {
                     entry.agent == owner && entry.lifecycle_pending() == Some(*stamp)
                 })
@@ -164,31 +153,49 @@ impl Notification {
             let unmoved = host
                 .as_ref()
                 .is_none_or(|(since, _)| state.agent_states.host_cursor(&owner) == *since);
-            if !(current && queued && unmoved) {
+            // A delivery that tells of no saves leaves them to the next that does.
+            let unsaved = (edited.as_ref())
+                .is_none_or(|(untold, _)| state.agent_states.untold() == Some(*untold));
+            if !(current && queued && unmoved && unsaved) {
                 return Err(JobError::Stale);
             }
             let at = preceding.len();
+            let mut entries = Vec::with_capacity(at + 1 + lifecycle.len() + messages.len());
             let next = state.next_sequence();
             let notification = preceding.iter().fold(next, |seq, _| seq.next()).message();
-            let injected = (deliveries.into_iter())
-                .map(|Delivery { job, .. }| SessionEvent::JobInjected { job });
-            let replies = messages
-                .into_iter()
-                .map(|reply| SessionEvent::JobMessageDelivered {
+            entries.extend(preceding.into_iter().map(|event| (owner.clone(), event)));
+            for (delivery, _) in &lifecycle {
+                entries.push((
+                    owner.clone(),
+                    SessionEvent::JobInjected { job: delivery.job },
+                ));
+            }
+            for reply in &messages {
+                let event = SessionEvent::JobMessageDelivered {
                     job: reply.id,
                     source: reply.message,
                     notification: Some(notification),
-                });
-            let events = (preceding.into_iter())
-                .chain([SessionEvent::MessageCommitted { message }])
-                .chain(injected)
-                .chain(replies);
-            let entries = events.map(|event| (owner.clone(), event)).collect();
+                };
+                entries.push((owner.clone(), event));
+            }
+            let events = messages
+                .into_iter()
+                .map(JobEvent::Message)
+                .chain(lifecycle.into_iter().map(|(_, event)| event))
+                .chain(host.map(|(_, event)| JobEvent::Host(event)))
+                .chain(edited.map(|(_, paths)| JobEvent::Edited { paths }))
+                .collect();
+            let message = Message::User(vec![UserPart::JobEvents { events }]);
+            entries.insert(at, (owner, SessionEvent::MessageCommitted { message }));
             Ok(Plan::new(entries, move |_, records| {
                 records[at].sequence.message()
             }))
         };
-        store.commit(Command::Journal, notify).await
+        manager
+            .store()
+            .commit(Command::Journal, notify)
+            .await
+            .map(Some)
     }
 }
 
@@ -342,99 +349,105 @@ impl JobManager {
         self.inner.store.live(record).await;
     }
 
-    /// Read a bounded pending batch without acknowledging it.
-    pub(crate) async fn pending_delivery(&self, owner: &AgentId) -> Result<Notification, JobError> {
-        let (messages, candidates) = self.facts(|jobs| {
+    /// Prepare a bounded batch for `viewer` without acknowledging it.
+    pub(crate) async fn notification(
+        &self,
+        owner: &AgentId,
+        viewer: DiagnosticViewer<'_>,
+    ) -> Notification {
+        let (messages, mut candidates) = self.facts(|jobs| {
             let messages = messages::pending_messages(jobs, owner);
-            let candidates = self.lifecycle_candidates(jobs, owner, &messages);
+            let through = messages
+                .last()
+                .map_or(MessageSeq::default(), |message| message.message);
+            // A completion must not overtake replies of its own job, or consume
+            // the budget of another job while it waits for those replies.
+            let candidates = jobs
+                .pending(owner)
+                .filter_map(|(job, entry)| {
+                    let stamp = entry.lifecycle_pending()?;
+                    if entry.child().is_some_and(|child| {
+                        child
+                            .deliverable()
+                            .any(|queued| queued.reply.message > through)
+                    }) {
+                        return None;
+                    }
+                    Some((Delivery { job, stamp }, entry.for_output(job)))
+                })
+                .collect::<Vec<_>>();
             (messages, candidates)
         });
-        let envelopes = if candidates.is_empty() {
+        let lifecycle = if candidates.is_empty() {
             Vec::new()
         } else {
-            // Sized off the core.
+            let jobs = self.clone();
+            let (targets, location) = (viewer.targets(), viewer.location().cloned());
             self.store()
                 .reads()
                 .hold(move || {
+                    let viewer = match &location {
+                        Some(location) => DiagnosticViewer::new(targets, location),
+                        None => DiagnosticViewer::Host(targets),
+                    };
+                    candidates.sort_by_key(|(delivery, _)| delivery.job);
                     let mut remaining = LIFECYCLE_BATCH_BYTES;
                     let mut pending = Vec::new();
-                    for (envelope, delivery, output) in candidates {
+                    for (delivery, (envelope, asked)) in candidates {
+                        let output = jobs.run_output(delivery.job, envelope.invocation);
+                        let view = output.notification(envelope, asked, viewer);
+                        let event = JobEvent::Job(Box::new(view));
+                        let available = remaining - usize::from(!pending.is_empty());
+                        match output::serialized_bytes(&event, available) {
+                            Ok(bytes) => remaining = available - bytes,
+                            // A later view may still fit; always admit the first one.
+                            Err(_) if !pending.is_empty() => continue,
+                            Err(_) => remaining = 0,
+                        }
+                        pending.push((delivery, event));
                         if remaining == 0 {
                             break;
                         }
-                        let metadata = envelope.metadata_view(&CapabilitySet::default());
-                        let metadata = serde_json::to_vec(&metadata)
-                            .map_or(output::PAGE_BYTES, |bytes| bytes.len());
-                        let (projection, bytes) = output::presented(&output);
-                        let cost = bytes
-                            .saturating_add(metadata)
-                            .saturating_add(ENVELOPE_OVERHEAD);
-                        if cost > remaining && !pending.is_empty() {
-                            // A later completion may still fit; an oversized first one is admitted.
-                            continue;
-                        }
-                        pending.push((envelope, (delivery, projection)));
-                        remaining = remaining.saturating_sub(cost);
                     }
-                    Ok(pending)
+                    pending
                 })
                 .await
-                .map_err(|error| JobError::Output(Box::new(error)))?
         };
-        let (envelopes, (deliveries, projections)) = envelopes.into_iter().unzip();
-        Ok(Notification {
+        Notification {
             manager: self.clone(),
             owner: owner.clone(),
-            envelopes,
-            deliveries,
-            projections,
+            lifecycle,
             messages,
             host: None,
-        })
-    }
-
-    /// Lifecycle envelopes to present alongside `messages`, in job order, each
-    /// with the output that presents it. A completion never overtakes the replies
-    /// of its own job.
-    fn lifecycle_candidates(
-        &self,
-        jobs: &Jobs,
-        owner: &AgentId,
-        messages: &[AgentMessage],
-    ) -> Vec<(JobEnvelope, Delivery, output::Output)> {
-        let messages_through = messages
-            .last()
-            .map_or(MessageSeq::default(), |message| message.message);
-        let mut candidates = jobs
-            .pending(owner)
-            // Filter before budgeting: a blocked low-ID child must not consume
-            // the lifecycle budget of an unrelated completion.
-            .filter(|(_, entry)| {
-                entry.child().is_none_or(|child| {
-                    (child.deliverable()).all(|queued| queued.reply.message <= messages_through)
-                })
-            })
-            .filter_map(|(id, entry)| {
-                let stamp = entry.lifecycle_pending()?;
-                Some((
-                    entry.envelope(id),
-                    Delivery { job: id, stamp },
-                    self.run_output(id, entry.invocation),
-                ))
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|(envelope, ..)| envelope.id);
-        candidates
+            edited: None,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skyhook_display::job::ViewKind;
     use std::assert_matches;
 
+    impl Notification {
+        pub(crate) fn views(&self) -> impl ExactSizeIterator<Item = &JobView> {
+            self.lifecycle.iter().map(|(_, event)| match event {
+                JobEvent::Job(view) => view.as_ref(),
+                _ => unreachable!(),
+            })
+        }
+
+        pub(crate) fn messages(&self) -> &[AgentMessage] {
+            &self.messages
+        }
+    }
+
     impl JobManager {
+        pub(crate) async fn pending_delivery(&self, owner: &AgentId) -> Notification {
+            self.notification(owner, (&CapabilitySet::default()).into())
+                .await
+        }
+
         /// Block until `id` is no longer live, without claiming or hydrating output.
         pub(crate) async fn wait_settled(&self, id: JobId) -> Result<(), JobError> {
             self.until_job(id, |entry| !entry.live(), None)
@@ -450,7 +463,7 @@ mod tests {
         use crate::session::{Schema, SessionStore, tests::host};
         let crate::tests::TestRuntime {
             root, jobs, agent, ..
-        } = crate::tests::TestRuntime::on_disk().await;
+        } = crate::tests::TestRuntime::new().await;
         let lease = jobs
             .test_running(&agent, crate::tests::job_spec("exec"))
             .await;
@@ -477,28 +490,6 @@ mod tests {
         (root, manager, owner, job)
     }
 
-    /// A background agent job asking a question, and the ask whose end answers it.
-    async fn question_job() -> (tempfile::TempDir, JobManager, AgentId, JobId, JobId) {
-        let (root, manager, owner) = crate::job::tests::runtime().await;
-        let spec = JobSpec {
-            background: true,
-            role: JobRole::Agent,
-            ..crate::tests::job_spec("agent")
-        };
-        let job = manager.test_running(&owner, spec).await.into_test_id();
-        let ask = crate::job::tests::ask(&manager, job, "choose").await;
-        (root, manager, owner, job, ask)
-    }
-
-    fn notification(job: JobId, state: JobState) -> Message {
-        crate::job::tests::job_events(vec![crate::job::tests::job_view(job, state)])
-    }
-
-    async fn commit_pending(manager: &JobManager, owner: &AgentId, message: Message) -> MessageSeq {
-        let receipt = manager.pending_delivery(owner).await.unwrap();
-        receipt.commit(Vec::new(), message).await.unwrap()
-    }
-
     /// Asserts the owner has (or has no) pending delivery both live and after replay.
     fn assert_pending(manager: &JobManager, owner: &AgentId, pending: bool, case: &str) {
         assert_eq!(manager.has_pending(owner), pending, "live {case}");
@@ -517,21 +508,20 @@ mod tests {
     async fn a_claim_landing_first_makes_the_notification_stale() {
         for claim_first in [true, false] {
             let (_root, manager, owner, job) = completed_job().await;
-            let read = manager.pending_delivery(&owner).await.unwrap();
-            assert_eq!(read.envelopes()[0].id, job);
+            let read = manager.pending_delivery(&owner).await;
+            assert_eq!(read.views().next().unwrap().id, Some(job));
             let spec = JobSpec {
                 background: true,
                 ..crate::tests::job_spec("other")
             };
             let other = manager.test_create(&owner, spec).await;
             manager.test_finish(other, serde_json::json!("other")).await;
-            let message = notification(job, JobState::Completed);
             if claim_first {
                 manager.test_claim(job).await.unwrap();
-                let stale = read.commit(Vec::new(), message).await;
+                let stale = read.commit(&[]).await;
                 assert_matches!(stale, Err(JobError::Stale));
             } else {
-                read.commit(Vec::new(), message).await.unwrap();
+                read.commit(&[]).await.unwrap().unwrap();
                 manager.test_claim(job).await.unwrap();
             }
             let records = manager.store().records();
@@ -557,29 +547,54 @@ mod tests {
         }
     }
 
+    /// Both an explicit claim and a notification acknowledge only the
+    /// question presented. A later question and the outcome each arrive once.
     #[tokio::test]
-    async fn delivery_question_ack_does_not_suppress_later_terminal_result() {
+    async fn question_claims_and_notifications_leave_the_next_delivery_pending() {
+        use crate::job::tests::{ask, asked, runtime};
         for cancelled in [false, true] {
-            let (_root, manager, owner, job, ask) = question_job().await;
-            commit_pending(&manager, &owner, notification(job, JobState::WaitingInput)).await;
-            if cancelled {
+            let (_root, manager, owner) = runtime().await;
+            let spec = JobSpec {
+                accepts_input: true,
+                role: JobRole::Agent,
+                ..crate::tests::job_spec("agent")
+            };
+            let lease = manager.test_running(&owner, spec).await;
+            let job = lease.id();
+            let questions = || manager.store().read(|state| asked(state, job));
+            let first = ask(&manager, job, "first").await;
+            let view = crate::tests::bounded(manager.wait(job, true))
+                .await
+                .unwrap();
+            assert_eq!(view.state, JobState::WaitingInput);
+            assert_eq!(questions(), Some(vec!["first".to_owned()]));
+            assert!(!manager.has_pending(&owner));
+            manager
+                .test_finish(first, serde_json::json!("chosen"))
+                .await;
+
+            let second = ask(&manager, job, "second").await;
+            let receipt = manager.pending_delivery(&owner).await;
+            assert_eq!(receipt.views().len(), 1);
+            assert_eq!(questions(), Some(vec!["second".to_owned()]));
+            receipt.commit(&[]).await.unwrap().unwrap();
+            assert!(!manager.has_pending(&owner));
+            let expected = if cancelled {
                 manager
                     .finish(job, ToolError::cancelled().into())
                     .await
                     .unwrap();
-            } else {
-                manager.test_finish(ask, serde_json::json!("chosen")).await;
-                manager.test_finish(job, serde_json::json!("done")).await;
-            }
-            assert_pending(&manager, &owner, true, "terminal");
-            let restored = manager.test_replay();
-            let state = restored.pending_delivery(&owner).await.unwrap().envelopes()[0].state;
-            let expected = if cancelled {
                 JobState::Cancelled
             } else {
+                manager
+                    .test_finish(second, serde_json::json!("chosen"))
+                    .await;
+                manager.test_finish(job, serde_json::json!("done")).await;
                 JobState::Completed
             };
-            assert_eq!(state, expected);
+            assert!(manager.has_pending(&owner));
+            let pending = manager.test_replay().pending_delivery(&owner).await;
+            assert_eq!(pending.views().next().unwrap().state, Some(expected));
         }
     }
 
@@ -605,15 +620,11 @@ mod tests {
     /// completion replacing the completion it read.
     #[tokio::test]
     async fn stale_acknowledgement_leaves_the_later_delivery_pending() {
-        let presented = async |manager: &JobManager, job| {
-            manager
-                .entry(job, |entry| entry.delivery(job))
-                .await
-                .unwrap()
-        };
         for asks_again in [false, true] {
-            let (_root, manager, owner, job, ask) = question_job().await;
-            let first = presented(&manager, job).await;
+            let (_root, manager, owner) = crate::job::tests::runtime().await;
+            let (job, _) = running_child(&manager, &owner).await;
+            let ask = crate::job::tests::ask(&manager, job, "choose").await;
+            let (_, first) = manager.presenting(job, None, |_| ()).await.unwrap();
             manager.test_finish(ask, serde_json::json!("chosen")).await;
             if asks_again {
                 crate::job::tests::ask(&manager, job, "again").await;
@@ -627,11 +638,8 @@ mod tests {
         let again = serde_json::json!("again");
         let job = manager.test_resumable(owner.clone(), "agent", again).await;
         manager.test_finish(job, serde_json::json!("done")).await;
-        let first = presented(&manager, job).await;
-        manager.send(job, serde_json::json!("again")).await.unwrap();
-        crate::tests::bounded(manager.wait(job, false))
-            .await
-            .unwrap();
+        let (_, first) = manager.presenting(job, None, |_| ()).await.unwrap();
+        restart(&manager, job).await;
         manager.acknowledge(first).await.unwrap();
         assert_pending(&manager, &owner, true, "after a stale completion");
     }
@@ -673,7 +681,6 @@ mod tests {
             let (job, reader) = answered_child(&manager, &owner).await;
             let read = if present {
                 let options = output::OutputOptions::Model {
-                    kind: ViewKind::Inspection,
                     reader: Some(reader),
                     fit: output::Fit::Preview,
                     reach: None,
@@ -691,12 +698,12 @@ mod tests {
                 manager.wait_foreground(job, Some(reader)).await.unwrap().1
             };
             restart(&manager, job).await;
-            let pending = manager.pending_delivery(&owner).await.unwrap();
+            let pending = manager.pending_delivery(&owner).await;
             assert!(pending.messages().is_empty(), "{:?}", pending.messages());
             manager.read(reader, read).await;
             manager.test_finish(reader, serde_json::Value::Null).await;
             for jobs in [manager.clone(), manager.test_replay()] {
-                let pending = jobs.pending_delivery(&owner).await.unwrap();
+                let pending = jobs.pending_delivery(&owner).await;
                 assert!(pending.messages().is_empty(), "{:?}", pending.messages());
             }
         }
@@ -704,7 +711,7 @@ mod tests {
         manager.test_finish(reader, serde_json::Value::Null).await;
         manager.presenting(job, Some(reader), |_| ()).await.unwrap();
         restart(&manager, job).await;
-        let pending = manager.pending_delivery(&owner).await.unwrap();
+        let pending = manager.pending_delivery(&owner).await;
         assert_eq!(pending.messages().len(), 1);
     }
 
@@ -716,47 +723,15 @@ mod tests {
         let (job, reader) = answered_child(&manager, &owner).await;
         let (_, first) = manager.presenting(job, None, |_| ()).await.unwrap();
         restart(&manager, job).await;
-        let read = manager.pending_delivery(&owner).await.unwrap();
+        let read = manager.pending_delivery(&owner).await;
         assert_eq!(read.messages().len(), 1);
         let first = first.unwrap();
         manager
             .store()
             .live(move |state| state.jobs.reserve(reader, first))
             .await;
-        let stale = read
-            .commit(Vec::new(), notification(job, JobState::Completed))
-            .await;
+        let stale = read.commit(&[]).await;
         assert_matches!(stale, Err(JobError::Stale));
-    }
-
-    #[tokio::test]
-    async fn waiting_input_is_claimed_or_injected_exactly_once() {
-        let (_root, manager, agent) = crate::job::tests::runtime().await;
-        let spec = JobSpec {
-            accepts_input: true,
-            role: JobRole::Agent,
-            ..crate::tests::job_spec("agent")
-        };
-        let lease = manager.test_running(&agent, spec).await;
-        let job = lease.id();
-        let asked = || {
-            manager
-                .store()
-                .read(move |state| crate::job::tests::asked(state, job))
-        };
-        let ask = crate::job::tests::ask(&manager, job, "q-2").await;
-        let question_view = manager.wait(job, true).await.unwrap();
-        assert_eq!(question_view.state, JobState::WaitingInput);
-        assert_eq!(asked(), Some(vec!["q-2".to_owned()]));
-        assert!(!manager.has_pending(&agent));
-        manager.test_finish(ask, serde_json::json!("answer")).await;
-        crate::job::tests::ask(&manager, job, "q-3").await;
-        let receipt = manager.pending_delivery(&agent).await.unwrap();
-        assert_eq!(receipt.envelopes().len(), 1);
-        assert_eq!(asked(), Some(vec!["q-3".to_owned()]));
-        let message = notification(lease.id(), JobState::WaitingInput);
-        receipt.commit(Vec::new(), message).await.unwrap();
-        assert!(!manager.has_pending(&agent));
     }
 
     /// A read of a released answer that its job's completion withdraws before
@@ -772,17 +747,16 @@ mod tests {
         let commit = manager.commit_child_message(&child, job, answer, |_| Vec::new());
         commit.await.unwrap();
         manager.notify_owner(job).await.unwrap();
-        let read = manager.pending_delivery(&owner).await.unwrap();
+        let read = manager.pending_delivery(&owner).await;
         assert_eq!(read.messages().len(), 1);
         manager.test_finish(job, serde_json::json!("result")).await;
-        let stale = read
-            .commit(Vec::new(), notification(job, JobState::Running))
-            .await;
+        let stale = read.commit(&[]).await;
         assert_matches!(stale, Err(JobError::Stale));
-        let pending = manager.pending_delivery(&owner).await.unwrap();
+        let pending = manager.pending_delivery(&owner).await;
         assert!(pending.messages().is_empty(), "{:?}", pending.messages());
-        let delivered: Vec<_> = (pending.envelopes().iter())
-            .map(|envelope| (envelope.id, envelope.state))
+        let delivered: Vec<_> = pending
+            .views()
+            .map(|view| (view.id.unwrap(), view.state.unwrap()))
             .collect();
         assert_eq!(delivered, [(job, JobState::Completed)]);
     }
@@ -817,13 +791,21 @@ mod tests {
             }
             let (job, child) = running_child(&manager, &owner).await;
             crate::job::tests::commit(&manager, &child, job, "progress").await;
-            drop(manager.pending_delivery(&owner).await.unwrap());
+            drop(manager.pending_delivery(&owner).await);
             assert!(manager.has_pending(&owner));
-            let batch = manager.pending_delivery(&owner).await.unwrap();
-            let competing = manager.pending_delivery(&owner).await.unwrap();
-            let message = notification(job, JobState::Running);
+            let batch = manager.pending_delivery(&owner).await;
+            let competing = manager.pending_delivery(&owner).await;
+            let message = Message::User(vec![UserPart::JobEvents {
+                events: batch
+                    .messages()
+                    .iter()
+                    .cloned()
+                    .map(JobEvent::Message)
+                    .chain(batch.lifecycle.iter().map(|(_, event)| event.clone()))
+                    .collect(),
+            }]);
             {
-                let commit = batch.commit(Vec::new(), message.clone());
+                let commit = batch.commit(&[]);
                 tokio::pin!(commit);
                 // Dropping the caller once its commit is queued models an interrupt just
                 // after this transaction's ownership boundary.
@@ -831,7 +813,7 @@ mod tests {
             }
             // A read of the same events, even without any terminal job, delivers
             // nothing the interrupted caller's transaction delivered.
-            let stale = competing.commit(Vec::new(), message.clone()).await;
+            let stale = competing.commit(&[]).await;
             assert_matches!(stale, Err(JobError::Stale));
             let records = manager.store().records();
             let saved = records.iter().filter(|record| {
@@ -842,9 +824,9 @@ mod tests {
             assert!(!manager.has_pending(&owner));
             // Equal text is a new independent event when its source sequence differs.
             crate::job::tests::commit(&manager, &child, job, "progress").await;
-            let pending = manager.pending_delivery(&owner).await.unwrap();
+            let pending = manager.pending_delivery(&owner).await;
             assert_eq!(pending.messages().len(), 1);
-            assert!(pending.envelopes().is_empty());
+            assert!(pending.lifecycle.is_empty());
         }
     }
 }

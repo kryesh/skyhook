@@ -47,8 +47,7 @@ const SAMPLES: usize = 10;
 /// Sample cuts listed individually before the rest are summarized.
 const LISTED_CUTS: usize = 32;
 
-#[derive(Clone)]
-pub(crate) struct Preview {
+pub(super) struct Preview {
     pub(super) value: Value,
     /// Present when any array or collection was cut.
     pub(super) shape: Option<Value>,

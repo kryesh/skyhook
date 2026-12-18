@@ -7,7 +7,8 @@ use std::{
 use thiserror::Error;
 
 use crate::remote::error::DeploymentError;
-use skyhook_worker::target::{Os, Platform, ShimName};
+use skyhook_base::host::{Os, Platform};
+use skyhook_worker::target::ShimName;
 
 /// A shim as the catalog read it: its bytes, and the file they install as.
 #[derive(Clone, Debug)]

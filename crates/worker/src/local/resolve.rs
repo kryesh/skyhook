@@ -6,10 +6,11 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::diagnostic::{Effects, Failure, Fault, Operation, Subject};
-use crate::op::{
-    Events, Never, PathKind, Protected, Resolution, Resolve, Resolved, ResolvedPath, TargetPath,
-};
+use crate::op::{Events, Never, PathKind, Resolve};
+use skyhook_base::failure::{Effects, Operation, Subject};
+use skyhook_base::failure::{Failure, Fault};
+use skyhook_base::path::{Protected, ResolvedPath, TargetPath};
+use skyhook_base::path::{Resolution, Resolved};
 
 impl crate::op::Operation for Resolve {
     type On = crate::local::Local;
@@ -387,7 +388,7 @@ fn trace(root: &Path, path: &Path, follow_last: bool) -> Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::op::{IoKind, OsError};
+    use skyhook_base::failure::{IoKind, OsError};
 
     /// The OS error a failed lookup found.
     fn lookup(result: &Result<Resolution, Failure>) -> Option<&OsError> {

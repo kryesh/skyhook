@@ -211,64 +211,69 @@ impl Records {
 #[cfg(test)]
 mod tests {
     use super::super::super::app::{
-        played::{ask, observe_until, played_fixture, streamed},
-        tests::{Screen, capture_work, draw, recv, viewing, viewing_within},
+        tests::{Screen, capture_work, draw, recv, settle_at, viewing},
+        tests::{ask, observe_until, played_fixture, streamed},
     };
-    use super::super::cache::tests::{mixed_history, settle, statuses, top};
+    use super::super::cache::tests::{mixed_history, statuses, top};
     use super::*;
     use crate::tests::bounded;
     use crate::tui::model::Tab;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-    use skyhook::display::Viewer;
+    use skyhook_display::session::SessionEvent;
 
-    /// Stepping through the history `viewer` shows on a screen `height` rows tall moves the
+    /// Stepping through the history `source` shows on a screen `height` rows tall moves the
     /// thumb only the way it steps, and pages landing not at all but to the start once
     /// found, from flush with the top to flush with the bottom, where the view follows
     /// the newest entries.
     async fn step_through(
-        viewer: &Viewer,
-        budget: model::Budget,
+        source: &App,
         height: u16,
         step: fn(bool, ratatui::layout::Rect) -> Event,
     ) {
-        let (_viewer, mut app) = viewing_within(viewer, Tab::Conversation, budget).await;
+        let mut app = viewing(source, Tab::Conversation).await;
         let mut work = capture_work(&mut app);
         let mut screen = Screen::new(80, height);
         screen.draw(&mut app);
         // Step until the view stops with nothing left to load, landing a page only
-        // once it stops, which leaves the thumb where it is; the thumb's top along
-        // the way.
+        // once it stops, which leaves the thumb where it is.
         let mut scroll = async |app: &mut App, up| {
-            let mut thumb = vec![Track::of(app).shown.start];
+            let mut previous = Track::of(app).shown.start;
             loop {
                 app.event(step(up, app.render.content_rect));
                 screen.draw(app);
-                let at = Track::of(app).shown.start;
-                if at == *thumb.last().unwrap() {
+                let mut at = Track::of(app).shown.start;
+                if at == previous {
                     if !app.window.as_ref().is_some_and(model::Window::loading) {
-                        break thumb;
+                        break;
                     }
                     let pinned = app.render.top != Top::Latest;
                     let landed = recv(&mut work).await;
                     app.work(landed);
                     screen.draw(app);
+                    // The run of renames is longer than the window's budget. Only
+                    // the statuses it passes on either side are held.
+                    let transcript = app.window.as_ref().unwrap().transcript().unwrap();
+                    assert!(
+                        transcript
+                            .records()
+                            .all(|(_, record)| matches!(record.event, SessionEvent::Status { .. }))
+                    );
                     // Only the page that finds the start moves a pinned top, there.
-                    let landed = Track::of(app).shown.start;
-                    let kept = landed == at || up && landed == 0.0;
-                    assert!(!pinned || kept, "{at} {landed}");
+                    at = Track::of(app).shown.start;
+                    assert!(
+                        !pinned || at == previous || up && at == 0.0,
+                        "{previous} {at}"
+                    );
                 }
-                thumb.push(Track::of(app).shown.start);
+                let forward = if up { at <= previous } else { at >= previous };
+                assert!(forward, "up={up}: {at} after {previous}");
+                previous = at;
             }
         };
-        // The first step that moved the thumb against the scroll.
-        let against = |thumb: Vec<f64>, up: bool| {
-            (thumb.array_windows()).position(|&[a, b]| if up { b > a } else { b < a })
-        };
-        let up = scroll(&mut app, true).await;
-        assert_eq!(against(up, true), None);
+        scroll(&mut app, true).await;
         assert_eq!(Track::of(&app).shown.start, 0.0);
-        let down = scroll(&mut app, false).await;
-        assert_eq!(against(down, false), None);
+        assert!(top(&app).contains("status 0"));
+        scroll(&mut app, false).await;
         let track = Track::of(&app);
         assert_eq!(track.shown.end, track.total);
         assert_eq!(app.render.top, Top::Latest);
@@ -289,8 +294,8 @@ mod tests {
             kept: 64,
             ..model::Budget::SMALL
         };
-        let (_root, _app, viewer) = mixed_history(budget).await;
-        step_through(&viewer, budget, 40, |up, rect| {
+        let (_root, source) = mixed_history(budget).await;
+        step_through(&source, 40, |up, rect| {
             Event::Mouse(MouseEvent {
                 kind: match up {
                     true => MouseEventKind::ScrollUp,
@@ -302,17 +307,19 @@ mod tests {
             })
         })
         .await;
-        step_through(&viewer, budget, 700, |up, _| {
-            let code = if up {
-                KeyCode::PageUp
-            } else {
-                KeyCode::PageDown
-            };
-            Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
-        })
-        .await;
+        for height in [24, 700] {
+            step_through(&source, height, |up, _| {
+                let code = if up {
+                    KeyCode::PageUp
+                } else {
+                    KeyCode::PageDown
+                };
+                Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+            })
+            .await;
+        }
 
-        let (_viewer, mut app) = viewing_within(&viewer, Tab::Conversation, budget).await;
+        let mut app = viewing(&source, Tab::Conversation).await;
         let mut work = capture_work(&mut app);
         draw(&mut app);
         let track = app.render.content_rect;
@@ -324,7 +331,7 @@ mod tests {
                 row,
                 modifiers,
             }));
-            settle(app, &mut work).await;
+            settle_at(app, &mut work, 60).await;
             Track::of(app).shown.start
         };
         let mut last = mouse(&mut app, MouseEventKind::Down(MouseButton::Left), track.y).await;
@@ -346,21 +353,20 @@ mod tests {
     #[tokio::test]
     async fn a_view_on_a_notice_before_every_entry_stays_at_the_start() {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-        let (_root, _app, viewer) = statuses(2 * model::Budget::DEFAULT.page).await;
-        let (_viewer, mut app) = viewing(&viewer, Tab::Conversation).await;
+        let (_root, mut app) = statuses(2 * model::Budget::DEFAULT.page).await;
         crate::tui::app::tests::unsaved_at(&mut app, None, "drafted");
         let mut work = capture_work(&mut app);
         app.focus = crate::tui::app::Pane::Content;
         app.event(Event::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)));
-        settle(&mut app, &mut work).await;
+        settle_at(&mut app, &mut work, 60).await;
         assert!(top(&app).contains("drafted"), "{}", top(&app));
         for _ in 0..3 {
-            settle(&mut app, &mut work).await;
+            settle_at(&mut app, &mut work, 60).await;
             assert!(top(&app).contains("drafted"), "{}", top(&app));
         }
         app.release();
-        settle(&mut app, &mut work).await;
-        settle(&mut app, &mut work).await;
+        settle_at(&mut app, &mut work, 60).await;
+        settle_at(&mut app, &mut work, 60).await;
         assert!(top(&app).contains("drafted"), "{}", top(&app));
     }
 
@@ -372,8 +378,7 @@ mod tests {
         use crossterm::event::{
             Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
         };
-        let (_root, _app, viewer) = statuses(400).await;
-        let (_viewer, mut app) = viewing(&viewer, Tab::Conversation).await;
+        let (_root, mut app) = statuses(400).await;
         let mut work = capture_work(&mut app);
         // The jump comes while the window reads the page above its start.
         app.scroll_to(Some(0));
@@ -397,9 +402,18 @@ mod tests {
             model::Edge::At(model::Focus::Ordinal(ordinal)) => ordinal as usize,
             focus => panic!("{focus:?}"),
         };
-        draw(&mut app);
         let jumped = ordinal(&app);
         assert!((150..250).contains(&jumped), "{jumped}");
+        // A press on the old status text can arrive before the jump is drawn.
+        app.event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: track.x + 4,
+            row: track.y + 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.selection.is_some());
+        draw(&mut app);
+        assert_eq!(ordinal(&app), jumped);
         app.event(Event::Key(KeyEvent::new(
             KeyCode::PageDown,
             KeyModifiers::NONE,
@@ -417,15 +431,7 @@ mod tests {
                 .map(|(_, row)| row.text());
             rows.find_map(|text| text.strip_prefix("Status · status ")?.parse::<usize>().ok())
         };
-        bounded(async {
-            draw(&mut app);
-            while app.window.as_ref().is_some_and(model::Window::loading) {
-                let landed = recv(&mut work).await;
-                app.work(landed);
-                draw(&mut app);
-            }
-        })
-        .await;
+        settle_at(&mut app, &mut work, 60).await;
         assert_eq!(ordinal(&app), paged);
         assert!(status(&app).is_some(), "{}", top(&app));
     }

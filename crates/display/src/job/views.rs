@@ -15,6 +15,8 @@ pub struct JobEnvelope {
     pub state: JobState,
     /// The images its finished run returned.
     pub images: Vec<ImageRef>,
+    /// What its finished run's result says of how it went.
+    pub outcome: Option<Outcome>,
     /// Failure facts; every viewer renders them under its own capabilities.
     pub diagnostic: Option<Diagnostic>,
     /// Input or, failed or interrupted, a continue would restart it after it ends,
@@ -220,8 +222,7 @@ impl JobEnvelope {
         Some(self.diagnostic.as_ref()?.render(targets))
     }
 
-    /// Failed or interrupted, and something can restart it: what continuing the
-    /// session restarts.
+    /// Failed or interrupted, and something can restart it.
     pub fn retryable(&self) -> bool {
         matches!(self.state, JobState::Failed | JobState::Interrupted) && self.resumable
     }
@@ -380,7 +381,7 @@ mod tests {
             spec: Arc::new(JobSpec {
                 arguments: Value::Null,
                 location: ExecutionLocation::root("/work".into()),
-                ..JobSpec::test("fixture")
+                ..crate::job::tests::spec("fixture")
             }),
             invocation: Invocation::default(),
             timing: RunTiming::Unstarted,
@@ -389,6 +390,7 @@ mod tests {
             diagnostic: None,
             resumable: false,
             moved: None,
+            outcome: None,
         }
     }
 
@@ -572,7 +574,7 @@ mod tests {
             job.state = JobState::WaitingInput;
             let presentation = Presentation {
                 question: Some(QuestionOutput {
-                    questions: vec![crate::agent::Question::test("choice")],
+                    questions: vec![crate::agent::tests::question("choice")],
                 }),
                 ..Presentation::default()
             };

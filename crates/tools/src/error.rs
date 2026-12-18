@@ -6,7 +6,7 @@ use crate::diagnostic::{
     Cause, ConnectionFault, Diagnostic, FailureSite, PartialContext, PartialDiagnostic,
     RequestEffects, safe_text,
 };
-use skyhook_worker::diagnostic::{Effects, Operation, Subject};
+use skyhook_base::failure::{Effects, Operation, Subject};
 
 /// A failure normalized at an annotation, transport, or persistence boundary.
 /// Boxed so every handler `Result` stays pointer-sized.
@@ -35,18 +35,17 @@ impl<O> From<std::convert::Infallible> for OperationError<O> {
 /// A regular file that could not be opened, read or removed.
 impl<O> From<skyhook_worker::op::FsError> for OperationError<O> {
     fn from(error: skyhook_worker::op::FsError) -> Self {
-        skyhook_worker::diagnostic::Failure::from(skyhook_worker::diagnostic::Fault::from(error))
-            .into()
+        skyhook_base::failure::Failure::from(skyhook_base::failure::Fault::from(error)).into()
     }
 }
 /// A target's failure: its fault rendered, what failed filled where only the tool names it.
-impl<O> From<skyhook_worker::diagnostic::Failure> for OperationError<O> {
-    fn from(failure: skyhook_worker::diagnostic::Failure) -> Self {
+impl<O> From<skyhook_base::failure::Failure> for OperationError<O> {
+    fn from(failure: skyhook_base::failure::Failure) -> Self {
         Self::from_facts(failure.into(), None)
     }
 }
-impl<O> From<skyhook_worker::op::OsError> for OperationError<O> {
-    fn from(error: skyhook_worker::op::OsError) -> Self {
+impl<O> From<skyhook_base::failure::OsError> for OperationError<O> {
+    fn from(error: skyhook_base::failure::OsError) -> Self {
         Self::cause(Cause::os(error))
     }
 }
@@ -137,7 +136,7 @@ impl<O> OperationError<O> {
     /// An I/O failure; one of a spill as the fault it failed with.
     pub fn io(error: io::Error) -> Self {
         match skyhook_worker::fs::spill::SpillError::of(&error) {
-            Some(spill) => skyhook_worker::diagnostic::Failure::from(spill.fault()).into(),
+            Some(spill) => skyhook_base::failure::Failure::from(spill.fault()).into(),
             None => Self::cause(Cause::io(&error)),
         }
     }
@@ -218,16 +217,6 @@ impl<O> OperationError<O> {
     pub fn from_facts(diagnostic: PartialDiagnostic, output: Option<O>) -> Self {
         Self(Box::new(Facts { diagnostic, output }))
     }
-    pub fn try_map_output<P, E>(
-        self,
-        convert: impl FnOnce(O) -> Result<P, E>,
-    ) -> Result<OperationError<P>, E> {
-        let Facts { diagnostic, output } = *self.0;
-        Ok(OperationError(Box::new(Facts {
-            diagnostic,
-            output: output.map(convert).transpose()?,
-        })))
-    }
 }
 
 pub type CallError = OperationError<crate::output::ProducedOutput>;
@@ -237,7 +226,7 @@ mod tests {
     use std::io;
 
     use super::*;
-    use skyhook_worker::op::IoKind;
+    use skyhook_base::failure::IoKind;
 
     #[test]
     fn normalization_retains_facts_and_output() {
@@ -247,7 +236,7 @@ mod tests {
                 .effects(Effects::OutputIncomplete);
         let wire = Diagnostic::new(
             PartialContext::default().resolve(),
-            Cause::Io(skyhook_worker::op::OsError {
+            Cause::Io(skyhook_base::failure::OsError {
                 kind: IoKind::PermissionDenied,
                 code: Some(2),
                 detail: Some("remote reason".into()),
@@ -268,13 +257,11 @@ mod tests {
             let error = error
                 .with_result(1_u8)
                 .context(context.clone())
-                .with_result(7)
-                .try_map_output(|value| Ok::<_, ()>(u16::from(value)))
-                .unwrap();
+                .with_result(7);
             let (diagnostic, output) = error.into_parts();
             assert_eq!(diagnostic.cause, cause);
             assert_eq!(diagnostic.context, context.clone().resolve());
-            assert_eq!(output, Some(7_u16));
+            assert_eq!(output, Some(7_u8));
             // Every fact of a restored diagnostic counts as chosen.
             let decoded =
                 serde_json::from_value(serde_json::to_value(&diagnostic).unwrap()).unwrap();

@@ -1,8 +1,12 @@
 //! The display interface as a host performs it: what a front end opens sessions from,
 //! reads them through and sends them its commands with. [`Sessions`] offers a catalog of
-//! each product in each kind of place it opens sessions, the machines it may root one on,
-//! the sessions kept, a product's pages of them and the opening of one; a [`Viewer`] is
-//! one viewer of one open session. Each request either answers is an
+//! each product in each kind of place it opens sessions, a [`HostsSubscription`] to the
+//! machines it may root one on, the sessions kept, a [`ListSubscription`] that keeps a list
+//! of them current, a product's
+//! pages of them and the opening of one; a [`Viewer`] is
+//! one viewer of one open session, which follows a product's page of it with a
+//! [`PageSubscription`] and how its workspace differs from `HEAD` with a
+//! [`FilesSubscription`]. Each request either answers is an
 //! [`Operation`](skyhook_display::Operation) naming its reply, which `call` performs; a
 //! viewer follows its session through [`Viewer::observe`], a snapshot and the stream of
 //! [`Updates`] after it, which hold what the session asks whoever attends it until one of
@@ -16,11 +20,16 @@ mod catalog;
 pub mod local;
 mod ops;
 mod serve;
+mod subscription;
 mod updates;
 
 pub(crate) use catalog::{catalog, draft};
 pub use ops::logins::checked;
-pub use serve::{ServeError, serve};
+pub use serve::{Hello, ServeError, refuse, serve};
+pub use subscription::{
+    DraftSubscription, FilesSubscription, HostsSubscription, ListSubscription, OutputSubscription,
+    PageSubscription,
+};
 pub use updates::{Observation, Updates};
 
 use crate::agent::HarnessError;
@@ -29,7 +38,8 @@ use crate::product::Hosted;
 use crate::session::SessionError;
 use skyhook_display::wire::{SessionsRequest, ViewerRequest};
 use skyhook_display::{
-    Closure, Draft, DraftCatalog, Entry, Offered, Opening, Perform, Refusal, ViewerFacts, remote,
+    Closure, Draft, DraftCatalog, Entry, ListPage, ListQuery, Offered, Opening, Perform, Refusal,
+    ViewerFacts, remote,
 };
 use std::sync::Arc;
 
@@ -72,6 +82,24 @@ impl Sessions {
             Self::Local(sessions) => op.perform(sessions).await,
             Self::Remote(sessions) => sessions.call(op).await,
         }
+    }
+
+    /// Subscribe to the list `query` asks for: its first page, and what keeps the rows it
+    /// holds as they are.
+    pub async fn subscribe_list(
+        &self,
+        query: ListQuery,
+    ) -> Result<(ListPage, ListSubscription), Refusal> {
+        Ok(match self {
+            Self::Local(sessions) => {
+                let (page, subscription) = sessions.subscribe_list(query).await?;
+                (page, ListSubscription::Local(Box::new(subscription)))
+            }
+            Self::Remote(sessions) => {
+                let (page, subscription) = sessions.subscribe_list(query).await?;
+                (page, ListSubscription::Remote(Box::new(subscription)))
+            }
+        })
     }
 
     /// Create or resume a session. Resuming one already open where the sessions are
@@ -158,6 +186,7 @@ impl From<LaunchError> for Refusal {
             LaunchError::Unswitched => Self::Unswitched,
             LaunchError::Required(required) => Self::Required(required),
             LaunchError::UnknownModel(model) => Self::UnknownModel(model),
+            LaunchError::UnknownDelegation(name) => Self::UnknownDelegation(name),
             LaunchError::Config(crate::config::ConfigError::Mode { name, .. }) => {
                 Self::UnknownMode(name)
             }
@@ -177,6 +206,7 @@ impl From<HarnessError> for Refusal {
             HarnessError::Session(error) => error.into(),
             HarnessError::UnknownModel(model) => Self::UnknownModel(model),
             HarnessError::UnknownMode(mode) => Self::UnknownMode(mode),
+            HarnessError::UnknownDelegation(name) => Self::UnknownDelegation(name),
             HarnessError::Interrupted => Self::Interrupted,
             error => Self::Said(error.to_string()),
         }

@@ -11,8 +11,8 @@ use reqwest::{
     header::{HeaderName, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
+use skyhook_base::failure::Fault;
 use skyhook_worker::{
-    diagnostic::Fault,
     local::{Clients, transport_error},
     op::{CHUNK_BYTES, Events, Headers, HttpMethod, Operation},
     secret::{Credential, ResolveError},
@@ -269,9 +269,8 @@ mod tests {
     }
 
     /// A response's head and the body sent so far arrive while its server still holds
-    /// it open. A header read from a file reaches the server, in a request that names
-    /// no client, and its file is read once for the root: a later exchange sends the
-    /// value though the file is gone.
+    /// it open. A header read from a file reaches the server, and its file is read once
+    /// for the root: a later exchange sends the value though the file is gone.
     #[tokio::test]
     async fn a_response_arrives_as_it_is_sent_and_a_header_is_read_here_once() {
         let (root, directory) = root();
@@ -299,7 +298,7 @@ mod tests {
         });
         let exchange = || {
             let header = HeaderLabel(HeaderName::from_static("x-secret"));
-            let file = skyhook_worker::op::TargetPath::new(secret.to_str().unwrap());
+            let file = skyhook_base::path::TargetPath::new(secret.to_str().unwrap());
             Exchange {
                 method: HttpMethod(reqwest::Method::GET),
                 url: Endpoint::parse(&url).unwrap(),
@@ -338,7 +337,14 @@ mod tests {
         assert!(matches!(bounded(again.end()).await, Ok(Ok(()))));
         for (head, names) in bounded(server).await.unwrap() {
             assert!(head.contains("\r\nx-secret: from-file\r\n"), "{head}");
-            assert_eq!(names, ["accept", "accept-encoding", "host", "x-secret"]);
+            let sent = [
+                "accept",
+                "accept-encoding",
+                "host",
+                "user-agent",
+                "x-secret",
+            ];
+            assert_eq!(names, sent);
         }
     }
 }

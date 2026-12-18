@@ -1,6 +1,7 @@
 //! Signing in by OIDC, for browsers: one path sends a browser to the provider, and the
 //! provider sends it back to the other, which signs it in and sends it on to the root
-//! of the public URL. Neither goes anywhere a request names.
+//! of the public URL. Either sends a browser it does not sign in to that root as well,
+//! with why. Neither goes anywhere a request names.
 
 use axum::{
     Router,
@@ -32,12 +33,18 @@ fn refused(reason: &dyn std::fmt::Display) {
     tracing::warn!(%reason, "refused an OIDC sign-in");
 }
 
-async fn start(State(app): State<App>) -> Result<Response, Error> {
-    let provider = app.oidc.as_ref().ok_or(Error::NoOidc)?;
-    let started = provider.start().await;
-    let started =
-        started.inspect_err(|error| tracing::warn!(reason = %error, "began no OIDC sign-in"))?;
-    let (flow, url) = (&started.flow, &app.public_url);
+async fn start(State(app): State<App>) -> Response {
+    let started = async {
+        let provider = app.oidc.as_ref().ok_or(Error::NoOidc)?;
+        let started = provider.start().await;
+        started.inspect_err(|error| tracing::warn!(reason = %error, "began no OIDC sign-in"))
+    };
+    let url = &app.public_url;
+    let started = match started.await {
+        Ok(started) => started,
+        Err(error) => return error.to_page(url),
+    };
+    let flow = &started.flow;
     let headers = [
         (LOCATION, started.location.to_string()),
         (
@@ -45,19 +52,27 @@ async fn start(State(app): State<App>) -> Result<Response, Error> {
             Cookie::Flow(&flow.state()).set(url, Some(flow.secret())),
         ),
     ];
-    Ok((StatusCode::SEE_OTHER, headers).into_response())
+    (StatusCode::SEE_OTHER, headers).into_response()
 }
 
 async fn callback(
     State(app): State<App>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
-) -> Result<Response, Error> {
-    let provider = app.oidc.as_ref().ok_or(Error::NoOidc)?;
-    let answer = Answer::of(query.as_deref().unwrap_or_default());
-    let (state, url) = (answer.state(), &app.public_url);
-    let flow = Flow::answered(state, Cookie::Flow(state).of(&headers, url));
-    let flow = flow.inspect_err(|error| refused(error))?;
+) -> Response {
+    let url = &app.public_url;
+    let answered = async {
+        let provider = app.oidc.as_ref().ok_or(Error::NoOidc)?;
+        let answer = Answer::of(query.as_deref().unwrap_or_default());
+        let state = answer.state();
+        let flow = Flow::answered(state, Cookie::Flow(state).of(&headers, url));
+        let flow = flow.inspect_err(|error| refused(error))?;
+        Ok::<_, Error>((provider, answer, flow))
+    };
+    let (provider, answer, flow) = match answered.await {
+        Ok(answered) => answered,
+        Err(error) => return error.to_page(url),
+    };
     // Whatever the answer, the flow is over, and its browser keeps nothing of it.
     let ended = (SET_COOKIE, Cookie::Flow(&flow.state()).set(url, None));
     let signed_in = async {
@@ -71,7 +86,7 @@ async fn callback(
     };
     let (token, account) = match signed_in.await {
         Ok(signed_in) => signed_in,
-        Err(error) => return Ok((AppendHeaders([ended]), error).into_response()),
+        Err(error) => return (AppendHeaders([ended]), error.to_page(url)).into_response(),
     };
     tracing::Span::current().record("account", account.name.as_str());
     let headers = AppendHeaders([
@@ -79,7 +94,7 @@ async fn callback(
         (SET_COOKIE, Cookie::SignIn.set(url, Some(&token))),
         ended,
     ]);
-    Ok((StatusCode::SEE_OTHER, headers).into_response())
+    (StatusCode::SEE_OTHER, headers).into_response()
 }
 
 #[cfg(test)]
@@ -115,6 +130,16 @@ mod tests {
     struct Begun {
         location: String,
         cookie: Header,
+    }
+
+    /// The kind of refusal that `answer` sent a browser it did not sign in back to the
+    /// page with, which is told nothing else: no refusal's status, and no body.
+    fn sent_back(answer: &Answer) -> &str {
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+        assert_eq!(answer.body, "");
+        let location = answer.headers[LOCATION].to_str().unwrap();
+        let kind = location.strip_prefix("https://skyhook.example/?sign_in=");
+        kind.unwrap_or_else(|| panic!("{location}"))
     }
 
     /// `claims` with `more` in place of any of theirs.
@@ -384,36 +409,27 @@ mod tests {
         assert_eq!(dave["name"], "dave@corp.example");
 
         let before = accounts.list().await.unwrap();
-        for (claims, refusal, named) in [
+        for (claims, refusal) in [
             (
                 json!({"preferred_username": "Carol@corp.example"}),
                 "name_taken",
-                "carol@corp.example",
             ),
             (
                 json!({"preferred_username": "dave@corp.example"}),
                 "name_taken",
-                "dave@corp.example",
             ),
             (
                 json!({"email": "erin@corp.example", "email_verified": false}),
                 "oidc_unnamed",
-                "",
             ),
-            (
-                json!({"preferred_username": "erin smith"}),
-                "oidc_unnamed",
-                "",
-            ),
+            (json!({"preferred_username": "erin smith"}), "oidc_unnamed"),
             (
                 json!({"preferred_username": "\u{212a}arol@corp.example"}),
                 "oidc_unnamed",
-                "",
             ),
         ] {
             let refused = signing.sign_in(&with(&json!({"sub": "2"}), claims)).await;
-            assert_eq!(refused.refusal(), (StatusCode::FORBIDDEN, refusal));
-            assert!(refused.body["message"].as_str().unwrap().contains(named));
+            assert_eq!(sent_back(&refused), refusal);
             let mut cookies = refused.headers.get_all(SET_COOKIE).iter();
             assert!(
                 cookies.all(|cookie| cookie.as_bytes().starts_with(b"__Host-skyhook_oidc_flow_"))
@@ -434,19 +450,19 @@ mod tests {
         let alice = json!({"sub": "1", "preferred_username": "alice@corp.example"});
         let (began, other) = (signing.begin().await, signing.begin().await);
         let query = signing.provider.authorize(&began.location, alice);
-        let flow = (StatusCode::FORBIDDEN, "oidc_flow");
-        assert_eq!(signing.answer(&query, &other).await.refusal(), flow);
+        let flow = "oidc_flow";
+        assert_eq!(sent_back(&signing.answer(&query, &other).await), flow);
         let path = format!("/sign-in/oidc/callback?{query}");
         let cookieless = signing.served.send(Method::GET, &path, &[], None).await;
-        assert_eq!(cookieless.refusal(), flow);
+        assert_eq!(sent_back(&cookieless), flow);
         let (_, alice) = signing
             .signed_in(signing.answer(&query, &began).await)
             .await;
         assert_eq!(alice["name"], "alice@corp.example");
-        let replayed = (StatusCode::BAD_GATEWAY, "oidc_provider");
-        assert_eq!(signing.answer(&query, &began).await.refusal(), replayed);
+        let replayed = signing.answer(&query, &began).await;
+        assert_eq!(sent_back(&replayed), "oidc_provider");
         let unknown = format!("code=code-0&state={}", "0".repeat(64));
-        assert_eq!(signing.answer(&unknown, &other).await.refusal(), flow);
+        assert_eq!(sent_back(&signing.answer(&unknown, &other).await), flow);
 
         let began = signing.begin().await;
         let location = Url::parse(&began.location).unwrap();
@@ -456,7 +472,7 @@ mod tests {
             .unwrap();
         let declined = format!("error=access_denied&state={state}");
         let declined = signing.answer(&declined, &began).await;
-        assert_eq!(declined.refusal(), (StatusCode::FORBIDDEN, "oidc_denied"));
+        assert_eq!(sent_back(&declined), "oidc_denied");
         let (cookie, _) = began.cookie.1.split_once('=').unwrap();
         let ended = declined.headers[SET_COOKIE].to_str().unwrap();
         assert!(
@@ -474,8 +490,7 @@ mod tests {
             json!({"exp": now - 3600, "iat": now - 7200}),
         ] {
             let refused = signing.sign_in(&with(&bob, claims.clone())).await;
-            let unverified = (StatusCode::UNAUTHORIZED, "oidc_unverified");
-            assert_eq!(refused.refusal(), unverified, "{claims}");
+            assert_eq!(sent_back(&refused), "oidc_unverified", "{claims}");
         }
         let accounts = signing.served.accounts().list().await.unwrap();
         assert_eq!(accounts.len(), 1);

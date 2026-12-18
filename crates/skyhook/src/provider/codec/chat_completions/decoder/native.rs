@@ -197,19 +197,27 @@ mod tests {
             assert_eq!(outcome, Outcome::Answer);
             assert_eq!(contents(&items), [text("answer")]);
         }
-        let (items, _, _) = decode(vec![event(
-            json!({"choices":[{"finish_reason":"tool_calls",
-            "message":{"tool_calls":[{"id":"c","type":"function","function":{"name":"one","arguments":"{}"}}]}}]}),
-        )]);
-        assert_eq!(items.len(), 1);
-        // Two calls without IDs in one message stay two calls.
-        let (items, _, _) = decode(vec![event(
-            json!({"choices":[{"finish_reason":"tool_calls",
-            "message":{"tool_calls":[
-                {"type":"function","function":{"name":"a","arguments":"{}"}},
-                {"type":"function","function":{"name":"b","arguments":"{}"}}]}}]}),
-        )]);
-        assert_eq!(items.len(), 2);
+        // A whole message lists calls, not fragments. Even identical anonymous
+        // calls with no input have distinct positions and IDs.
+        for function in [json!({"name":"run"}), json!({"name":"run","arguments":""})] {
+            let packet = event(json!({"choices":[{"finish_reason":"tool_calls",
+                "message":{"tool_calls":[{"function":function}, {"function":function}]}}]}));
+            for frames in [
+                vec![packet.clone()],
+                vec![delta(json!({"content":"answer"})), packet],
+            ] {
+                let (items, _, outcome) = decode(frames);
+                let calls: Vec<_> = items.iter().filter_map(|item| item.call()).collect();
+                assert_eq!(outcome, Outcome::ToolUse);
+                assert_eq!(calls.len(), 2);
+                assert_ne!(calls[0].id(), calls[1].id());
+                assert!(
+                    calls
+                        .iter()
+                        .all(|call| call.name() == "run" && call.arguments().is_empty())
+                );
+            }
+        }
     }
 
     #[test]
@@ -271,8 +279,7 @@ mod tests {
             full(json!({"content":"hello"}), "stop"),
         ]);
         assert_eq!(contents(&items), [text("hello")]);
-        // A message that differs from the stream (trimmed, reformatted, or
-        // with different calls) leaves the streamed content as it is.
+        // Trimmed or reformatted text leaves the streamed content as it is.
         for (streamed, message, expected) in [
             (
                 json!({"content":"\n\nHello"}),
@@ -288,10 +295,108 @@ mod tests {
             let (items, _, _) = decode(vec![delta(streamed), full(message, "stop")]);
             assert_eq!(contents(&items), [expected]);
         }
-        let streamed_call = json!({"tool_calls":[{"index":0,"id":"c","function":{"name":"run","arguments":"{\"a\":1}"}}]});
-        let message = json!({"tool_calls":[{"id":"c","type":"function","function":{"name":"run","arguments":"{\"a\":2}"}}]});
-        let (items, _, _) = decode(vec![delta(streamed_call), full(message, "tool_calls")]);
-        let call = items[0].call().expect("a tool call");
-        assert_eq!(Value::Object(call.arguments().clone()), json!({"a":1}));
+        for id in [Some("c"), None] {
+            for (name, input) in [("run", json!({"a":2})), ("runner", json!({"a":1}))] {
+                let mut decoder = decoder();
+                decoder.decode(&tool_delta(streamed.clone())).unwrap();
+                let message =
+                    json!({"tool_calls":[{"id":id,"function":{"name":name,"arguments":input}}]});
+                let error = decoder.decode(&full(message, "tool_calls")).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    skyhook_display::provider::ProviderErrorKind::Protocol
+                );
+                assert!(error.message.contains("conflict"));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_whole_messages_match_anonymous_calls_by_explicit_index() {
+        let message = |n| {
+            event(json!({"choices":[{"message":{"tool_calls":[
+                {"index":7,"function":{"name":"run","arguments":{"n":n}}}
+            ]}}]}))
+        };
+        let mut decoder = decoder();
+        decoder.decode(&message(1)).unwrap();
+        let error = decoder.decode(&message(2)).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            skyhook_display::provider::ProviderErrorKind::Protocol
+        );
+        assert!(error.message.contains("conflict"));
+    }
+
+    #[test]
+    fn whole_calls_match_streamed_ids_then_positions_without_replaying_fragments() {
+        let call =
+            |id: &str, args: &str| json!({"id":id,"function":{"name":"run","arguments":args}});
+        let first = call("first", r#"{"x":1}"#);
+        let second = call("second", "{}");
+        let third = call("third", "{}");
+        let (items, _, _) = decode(vec![
+            tool_delta(json!([first, second])),
+            event(json!({"choices":[{"delta":{"content":"hel"},"message":{
+                "content":"hello", "tool_calls":[second,third,call("first", r#"{ "x": 1 }"#)]},
+                "finish_reason":"tool_calls"}]})),
+        ]);
+        assert_eq!(
+            contents(&items),
+            [
+                tool("first", "run", json!({"x":1})),
+                tool("second", "run", json!({})),
+                text("hello"),
+                tool("third", "run", json!({})),
+            ]
+        );
+        for calls in [json!([third, second]), json!([second, third])] {
+            let (items, _, _) = decode(vec![
+                tool_delta(json!([first, second])),
+                event(
+                    json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]}),
+                ),
+            ]);
+            assert_eq!(
+                contents(&items),
+                [
+                    tool("second", "run", json!({})),
+                    tool("third", "run", json!({}))
+                ]
+            );
+        }
+        // A late ID or a name suffix can finish a partial call in its slot.
+        for id in [None, Some("fir"), Some("first")] {
+            let (items, _, _) = decode(vec![
+                tool_delta(json!([{"index":0,"id":id,"function":{"name":"ru","arguments":"{"}}])),
+                event(
+                    json!({"choices":[{"message":{"tool_calls":[first]},"finish_reason":"tool_calls"}]}),
+                ),
+            ]);
+            assert_eq!(contents(&items), [tool("first", "run", json!({"x":1}))]);
+        }
+        // An explicit list authorizes only its members. Repeating a named call
+        // does not authorize it twice, unlike separate anonymous positions.
+        for (message, expected) in [
+            (
+                json!({"tool_calls":[second,second]}),
+                vec![tool("second", "run", json!({}))],
+            ),
+            (
+                json!({"tool_calls":[third,third]}),
+                vec![tool("third", "run", json!({}))],
+            ),
+            (
+                json!({"content":"answer","tool_calls":[]}),
+                vec![text("answer")],
+            ),
+        ] {
+            let (items, _, _) = decode(vec![
+                tool_delta(json!([first, second])),
+                event(json!({"choices":[{"message":message}]})),
+                event(json!({"choices":[{"message":message,"finish_reason":"stop"}]})),
+            ]);
+            assert_eq!(contents(&items), expected);
+        }
     }
 }

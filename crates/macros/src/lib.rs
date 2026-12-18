@@ -46,6 +46,17 @@ pub fn named_enum(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// `#[decode(bound = "...")]` bounds the impls. An enum is read by its `tag`, as serde or
 /// `#[decode(tag = "key")]` names it, whose value names the variant: one flattened value or
 /// its own fields. A `transparent` struct decodes as its one field.
+///
+/// The same fields describe the type. `#[decode(label = "…", group = "…")]` names a field
+/// for people and the group it is shown in; a flattened field's `group` holds each of its
+/// fields that names none. `#[decode(key_label = "…")]` names a mapping's keys and
+/// `#[decode(called = "…")]` one of its entries, as people add one,
+/// `#[decode(applies = expr)]` gives where the field applies, as any value an `Applies`
+/// is made from, and `#[decode(left_out = expr)]` what leaving it out does, where its type
+/// cannot say, and `#[decode(writing = Words)]` how a text it holds is written (a `Writing`).
+/// On a tagged enum, `label` names the tag and each variant, and a variant's
+/// `#[decode(short = "…")]` its label in a word, where a table or a title names it. A container's
+/// `#[decode(describe = "path")]` runs `fn(&mut Record)` on the fields it describes.
 #[proc_macro_derive(Decode, attributes(decode, serde))]
 pub fn decode(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = syn::parse_macro_input!(input as DeriveInput);
@@ -268,6 +279,10 @@ fn named(input: &DeriveInput) -> syn::Result<TokenStream> {
                 cx: &mut ::skyhook_base::decode::Context,
             ) -> ::std::option::Option<Self> {
                 #base::decode(node, cx)
+            }
+
+            fn describe(_: ::skyhook_base::decode::Reach) -> ::skyhook_base::decode::Shape {
+                #base::describe::<Self>()
             }
         }
 

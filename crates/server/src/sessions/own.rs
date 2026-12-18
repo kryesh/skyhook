@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use skyhook::agent::Root;
+use skyhook::remote::RootConnector;
 use skyhook_display::{Closure, identity::HostName};
 use skyhook_link::Terminal;
 
@@ -29,7 +29,7 @@ impl Tethered {
     /// The root of a session `self` opens: the directory the terminal offered, on a
     /// stream that terminal's control connection opens once the server holds it, for as
     /// long as the client is enrolled; none once the terminal is gone.
-    pub(super) fn root(&self, links: &Arc<Links>) -> Result<Root, Closure> {
+    pub(super) fn root(&self, links: &Arc<Links>) -> Result<Arc<dyn RootConnector>, Closure> {
         if let Some(gone) = self.gone.get() {
             return Err(*gone);
         }
@@ -61,12 +61,11 @@ pub(super) mod tests {
     use serde_json::json;
     use skyhook::display::{Sessions, Updates, Viewer};
     use skyhook_display::{
-        Account, Accounted, Answer, Begin, ClientId, Closure, Entry, List, Missed, Opening, Place,
-        PlaceKind, Refusal as Refused, SetApprovals, Shutdown, Site, Stats, StatsList, Survey,
-        Update,
+        Account, Accounted, Answer, Begin, Closure, Entry, List, Missed, Opening, Place, PlaceKind,
+        Refusal as Refused, SetApprovals, Shutdown, Site, Stats, StatsList, Survey, Update,
         identity::SessionId,
         interaction::{ApprovalMode, ApprovalReply, PromptAnswer},
-        product::page::{Block, Disclosed},
+        product::page::{Block, Cell, Disclosed, Fact},
         remote,
         session::RuntimeEvent,
     };
@@ -78,7 +77,7 @@ pub(super) mod tests {
 
     use crate::{
         account::tests::caller,
-        config::{Change, Named, tests::entry},
+        config::{Named, tests::entry},
         layer::Layer,
         link::{Enrols, Whose},
         sessions::{
@@ -118,6 +117,18 @@ pub(super) mod tests {
         root: &Path,
         speaks: (u32, u32),
     ) -> Result<Terminal, Untethered> {
+        tether_showing(product, hosted, identity, root, speaks, Default::default()).await
+    }
+
+    /// [`tether_of`], its offer showing `file` as its configuration file.
+    pub(crate) async fn tether_showing(
+        product: &str,
+        hosted: &Hosted,
+        identity: &Identity,
+        root: &Path,
+        speaks: (u32, u32),
+        file: skyhook_config::shown::Shown,
+    ) -> Result<Terminal, Untethered> {
         let (protocol, display) = speaks;
         let cache = root.with_file_name("cache");
         let tether = Tether {
@@ -126,6 +137,7 @@ pub(super) mod tests {
             name: "laptop".to_owned(),
             root: root.display().to_string(),
             product: product.to_owned(),
+            file,
             protocol,
             display,
             dial: WebSocket::default(),
@@ -141,7 +153,7 @@ pub(super) mod tests {
         let display = tethered.display;
         let (incoming, outgoing) = (display.incoming, display.outgoing);
         let connected = remote::Sessions::connect(incoming, outgoing, plain());
-        let (remote, work) = bounded(connected).await.unwrap();
+        let (remote, (), work) = bounded(connected).await.unwrap();
         tokio::spawn(work);
         Ok(Terminal {
             sessions: Sessions::Remote(remote),
@@ -179,7 +191,7 @@ pub(super) mod tests {
         };
         let dial = WebSocket::default();
         let admitted = admit(&dial, &endpoint, identity, "laptop", Some(token));
-        Ok(bounded(admitted).await?.name)
+        Ok(bounded(admitted).await?.name.to_string())
     }
 
     /// A directory for a terminal to serve, as it names it, alone in a scratch directory.
@@ -207,10 +219,10 @@ pub(super) mod tests {
         }
 
         /// A new session of `product`, rooted in this terminal's directory, begun.
-        async fn open(&self, product: &str) -> Viewer {
+        pub(crate) async fn open(&self, product: &str) -> Viewer {
             let opening = self.opening(product).await;
             let viewer = bounded(self.sessions.open(opening)).await.unwrap();
-            bounded(viewer.call(Begin { model: None })).await.unwrap();
+            bounded(viewer.call(Begin { choice: None })).await.unwrap();
             viewer
         }
 
@@ -234,8 +246,7 @@ pub(super) mod tests {
     }
 
     /// Registering enrols a client of the token's account, listed by the name it asked
-    /// for, and its key, kept, admits it by itself from then on; a wrong token enrols
-    /// nothing.
+    /// for, and its key admits it by itself from then on; a wrong token enrols nothing.
     #[tokio::test]
     async fn registering_enrols_a_client_whose_kept_key_then_admits_it() {
         let hosted = Hosted::start().await;
@@ -245,20 +256,14 @@ pub(super) mod tests {
             "{refused:?}"
         );
         let identity = registered(&hosted, "alice").await;
-        let kept = tempfile::tempdir().unwrap();
-        let file = kept.path().join("credentials/client.key");
-        let kept = identity.keep(&file, skyhook_worker::fs::CommitMode::NoClobber);
-        kept.await.unwrap();
-        let identity = Identity::kept(&file).await.unwrap();
         let (_root, root) = directory();
         let terminal = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
-        bounded(terminal.sessions.call(List)).await.unwrap();
+        bounded(terminal.sessions.call(List::newest()))
+            .await
+            .unwrap();
         let alice = caller(&hosted.app.accounts, "alice").await.account;
         let clients = hosted.app.links.clients(&alice).await.unwrap();
-        let listed: Vec<_> = clients
-            .iter()
-            .map(|client| client.peer.name.as_str())
-            .collect();
+        let listed: Vec<_> = clients.iter().map(|client| client.name.as_str()).collect();
         assert_eq!(listed, ["laptop"]);
     }
 
@@ -287,6 +292,35 @@ pub(super) mod tests {
         assert_eq!(bounded(answered).await.unwrap().unwrap(), "here");
     }
 
+    /// A tethered terminal's draft is offered the modes its directory's file sets, its
+    /// default among them, read through the terminal as the draft is asked; and a session
+    /// it opens there gets them, and that file's targets and MCP servers, from one read.
+    #[tokio::test]
+    async fn a_terminals_draft_and_session_get_its_directorys_file() {
+        let mut hosted = Hosted::start().await;
+        let identity = registered(&hosted, "alice").await;
+        let (_root, root) = directory();
+        std::fs::create_dir(root.join(".skyhook")).unwrap();
+        let written = "default_mode: look\nmodes:\n  look: {capabilities: [read, targets]}\n\
+                       targets:\n  web:\n    host: web.internal\n    transport: {ssh: {}}\n\
+                       mcp:\n  docs: {transport: stdio, start_command: [skyhook-workspace-docs]}\n";
+        std::fs::write(root.join(".skyhook/config.yaml"), written).unwrap();
+        let terminal = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
+        let drafted = terminal.catalog("skyhook").await;
+        assert!(drafted.catalog.modes.contains_key("look"));
+        assert_eq!(drafted.default_mode.as_str(), "look");
+        let viewer = terminal.open("skyhook").await;
+        assert_eq!(
+            super::super::tests::root_runs(&viewer).await.1.as_str(),
+            "look"
+        );
+        let called = crate::sessions::machine::tests::called;
+        let listed = called(&mut hosted, &viewer, "targets", json!({})).await;
+        assert!(listed.contains("web.internal"), "{listed}");
+        let servers = bounded(viewer.observe()).await.unwrap().snapshot.mcp;
+        assert!(servers.contains_key("docs"), "{servers:?}");
+    }
+
     /// A tethered terminal's sessions start in the approval mode the server's layers
     /// configure, the account's over the system's, which its catalog offers.
     #[tokio::test]
@@ -295,11 +329,17 @@ pub(super) mod tests {
         let set = async |account: &str, layer, key: &str, value: &str| {
             let leave = caller(&hosted.app.accounts, account).await.leave_in(layer);
             let row = crate::config::Row::Value {
+                machine: None,
                 key: key.parse().unwrap(),
             };
-            let change = Change::Put(value.to_owned());
-            let changed =
-                (hosted.app.configs).change(leave.unwrap(), layer, Named::Config, row, change);
+            let change = crate::config::tests::put(value);
+            let changed = (hosted.app.configs).change(
+                leave.unwrap(),
+                layer,
+                Named::Config,
+                vec![(row, change)],
+                Vec::new(),
+            );
             changed.await
         };
         let allow = set("root", Layer::System, "default_approvals", "allow");
@@ -341,12 +381,12 @@ pub(super) mod tests {
         let viewer = terminal.open("skyhook").await;
         let session = viewer.facts().id;
         let web = hosted.connect("alice").await;
-        let listed = bounded(web.call(List)).await.unwrap();
+        let listed = bounded(web.call(List::newest())).await.unwrap().rows;
         assert_eq!(Vec::from_iter(listed.iter().map(|row| row.id)), [session]);
         let client = caller(&hosted.app.accounts, "alice").await.account;
-        let client = hosted.app.links.clients(&client).await.unwrap()[0].peer.id;
+        let client = hosted.app.links.clients(&client).await.unwrap()[0].id;
         let site = Site::Client {
-            client: ClientId(client.0),
+            client,
             name: "laptop".to_owned(),
             workspace: root.display().to_string(),
         };
@@ -364,13 +404,19 @@ pub(super) mod tests {
             assert_eq!(opened.err(), Some(Refused::Closed(Closure::Left)));
         }
         drop((viewer, terminal));
-        bounded(web.call(List)).await.unwrap();
+        bounded(web.call(List::newest())).await.unwrap();
 
         let (_elsewhere, elsewhere) = directory();
         let other = tether(&hosted, &identity, &elsewhere, SPEAKS)
             .await
             .unwrap();
-        assert!(bounded(other.sessions.call(List)).await.unwrap().is_empty());
+        assert!(
+            bounded(other.sessions.call(List::newest()))
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
         let refused = other.resume(session).await.err().unwrap();
         assert!(
             refused
@@ -379,11 +425,63 @@ pub(super) mod tests {
             "{refused}"
         );
         let again = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
-        let listed = bounded(again.sessions.call(List)).await.unwrap();
+        let listed = bounded(again.sessions.call(List::newest()))
+            .await
+            .unwrap()
+            .rows;
         assert_eq!(Vec::from_iter(listed.iter().map(|row| row.id)), [session]);
         let resumed = again.resume(session).await.unwrap();
-        bounded(resumed.call(Begin { model: None })).await.unwrap();
+        bounded(resumed.call(Begin { choice: None })).await.unwrap();
         drop(guest);
+    }
+
+    /// The account can read a closed session without running it, even with the
+    /// original terminal still connected. Only the terminal can reopen it to run.
+    #[tokio::test]
+    async fn a_closed_tethered_session_opens_for_its_account_to_read() {
+        use skyhook_display::{Load, Read, Want, session::Page};
+        let mut hosted = Hosted::start().await;
+        let identity = registered(&hosted, "alice").await;
+        let (_root, root) = directory();
+        let terminal = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
+        let viewer = terminal.open("skyhook").await;
+        let session = viewer.facts().id;
+        let web = hosted.connect("alice").await;
+        let resume = || Opening::resume(session, Attended);
+        let guest = bounded(web.open(resume())).await.unwrap();
+        assert!(guest.facts().read_only.is_none());
+        let answered = prompt(&guest, "hello", Vec::new());
+        hosted.model.asked().await;
+        hosted.model.says("hello again");
+        bounded(answered).await.unwrap().unwrap();
+        drop((guest, viewer));
+        closed(&hosted, "alice", session).await;
+
+        let admin = hosted.connect("root").await;
+        let refused = bounded(admin.open(resume())).await.err();
+        assert_eq!(refused, Some(Refused::NotYours(session)));
+        let reader = bounded(web.open(resume())).await.unwrap();
+        let why = reader.facts().read_only.as_deref().unwrap();
+        bounded(reader.call(Begin { choice: None })).await.unwrap();
+        let load = Load {
+            agent: reader.facts().root.clone(),
+            want: Want::Transcript(Page::Last),
+            page: 10,
+            list: 10,
+        };
+        let Read::Transcript(_, page) = bounded(reader.call(load)).await.unwrap().read else {
+            panic!("expected a transcript");
+        };
+        assert_eq!(page.facts.answers.len(), 1);
+        let refused = bounded(prompt(&reader, "again", Vec::new())).await.unwrap();
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+        let joined = terminal.resume(session).await.unwrap();
+        assert_eq!(joined.facts().read_only, reader.facts().read_only);
+        drop((joined, reader));
+        closed(&hosted, "alice", session).await;
+        let resumed = terminal.resume(session).await.unwrap();
+        assert!(resumed.facts().read_only.is_none());
     }
 
     /// A terminal whose control connection never arrives is gone once its display
@@ -434,16 +532,17 @@ pub(super) mod tests {
         let dial = WebSocket::default();
         let admitted = admit(&dial, &endpoint, identity, "laptop", None);
         let mut socket = bounded(admitted).await.unwrap().socket;
-        let offer = Offer {
+        let offer = Offer::Terminal {
             terminal,
             root: root.display().to_string(),
             product: "skyhook".to_owned(),
+            file: skyhook_config::shown::Shown::default(),
         };
         let offer = skyhook_display::codec::encode(&offer).unwrap();
         socket.send(Sent::Binary(offer.into())).await.unwrap();
         let display = messages(socket);
         let connected = remote::Sessions::connect(display.incoming, display.outgoing, plain());
-        let (remote, work) = bounded(connected).await.unwrap();
+        let (remote, (), work) = bounded(connected).await.unwrap();
         tokio::spawn(work);
         Sessions::Remote(remote)
     }
@@ -467,10 +566,11 @@ pub(super) mod tests {
         let mut updates = bounded(guest.observe()).await.unwrap().updates;
         let alice = caller(&hosted.app.accounts, "alice").await;
         let clients = hosted.app.links.clients(&alice.account).await.unwrap();
-        let revoking = hosted
-            .app
-            .links
-            .revoke(alice.leave(), Role::Client, clients[0].peer.id);
+        let revoking = hosted.app.links.revoke(
+            alice.leave(),
+            Role::Client,
+            crate::link::PeerId(clients[0].id.0),
+        );
         revoking.await.unwrap().await;
         let told = bounded(terminal.control).await.unwrap();
         assert!(
@@ -478,7 +578,7 @@ pub(super) mod tests {
             "{told:?}"
         );
         let lost = until(async || {
-            let listed = terminal.sessions.call(List).await;
+            let listed = terminal.sessions.call(List::newest()).await;
             listed
                 .err()
                 .filter(|refusal| *refusal == Refused::KeyRevoked)
@@ -520,7 +620,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_product_the_configuration_cannot_launch_is_refused_with_why() {
         use crate::{
-            config::{Change, Named, Row, tests::entry},
+            config::{Named, Row, tests::entry},
             layer::Layer,
         };
         let hosted = Hosted::start().await;
@@ -529,15 +629,28 @@ pub(super) mod tests {
         });
         let alice = caller(&hosted.app.accounts, "alice").await.leave();
         for name in ["a", "b"] {
-            let put = Change::Put(format!("path: /bin/{name}"));
-            let own = configs.change(alice, Layer::User, tools(), entry("tools", name), put);
+            let put = crate::config::tests::put(&format!("path: /bin/{name}"));
+            let own = configs.change(
+                alice,
+                Layer::User,
+                tools(),
+                vec![(entry("tools", name), put)],
+                Vec::new(),
+            );
             own.await.unwrap();
         }
         let root = caller(&hosted.app.accounts, "root").await.admin().unwrap();
         let limit = Row::Value {
+            machine: None,
             key: "limit".parse().unwrap(),
         };
-        let limited = configs.change(root, Layer::System, tools(), limit, Change::Put("1".into()));
+        let limited = configs.change(
+            root,
+            Layer::System,
+            tools(),
+            vec![(limit, crate::config::tests::put("1"))],
+            Vec::new(),
+        );
         limited.await.unwrap();
 
         let identity = registered(&hosted, "alice").await;
@@ -560,12 +673,16 @@ pub(super) mod tests {
             product: "tools".parse().unwrap(),
             place: Place::Own,
             scope: None,
-            model: "local/m".parse().unwrap(),
+            choice: "local/m"
+                .parse::<skyhook_display::provider::model::ModelRef>()
+                .unwrap()
+                .into(),
             mode: None,
             approvals: None,
             mcp: Default::default(),
             attendance: Attended,
             blocked: ModeCapabilities::empty(),
+            message: None,
         };
         let refused = bounded(terminal.sessions.open(opening))
             .await
@@ -628,8 +745,11 @@ pub(super) mod tests {
         let [Block::Facts(named)] = &page.blocks[..] else {
             panic!("the page names its sessions: {page:?}");
         };
-        let named = Vec::from_iter(named.iter().map(|fact| fact.value.text.clone()));
-        assert_eq!(named, [own.facts().id.to_string()]);
+        let own = Fact {
+            label: "session".to_owned(),
+            value: Cell::from(own.facts().id.to_string()).into(),
+        };
+        assert_eq!(*named, [own]);
     }
 
     /// What a product warns of the settings it is configured with is shown to its
@@ -665,7 +785,7 @@ pub(super) mod tests {
         let own = plain.open("skyhook").await.facts().id;
         let theirs = tools.open("tools").await.facts().id;
         let listed = async |sessions: &Sessions| {
-            let listed = bounded(sessions.call(List)).await.unwrap();
+            let listed = bounded(sessions.call(List::newest())).await.unwrap().rows;
             BTreeSet::from_iter(listed.iter().map(|row| row.id))
         };
         assert_eq!(listed(&plain.sessions).await, BTreeSet::from([own]));
@@ -729,12 +849,14 @@ pub(super) mod tests {
         let tools = || Named::Product("tools".parse().unwrap());
         let alice = caller(&hosted.app.accounts, "alice").await.leave();
         for name in ["a", "b"] {
-            let put = Change::Put(format!("path: /bin/{name}"));
-            let own =
-                hosted
-                    .app
-                    .configs
-                    .change(alice, Layer::User, tools(), entry("tools", name), put);
+            let put = crate::config::tests::put(&format!("path: /bin/{name}"));
+            let own = hosted.app.configs.change(
+                alice,
+                Layer::User,
+                tools(),
+                vec![(entry("tools", name), put)],
+                Vec::new(),
+            );
             own.await.unwrap();
         }
         let identity = registered(&hosted, "alice").await;
@@ -752,14 +874,15 @@ pub(super) mod tests {
         let asking = asked(&mut updates).await;
         let admin = caller(&hosted.app.accounts, "root").await.admin().unwrap();
         let limit = crate::config::Row::Value {
+            machine: None,
             key: "limit".parse().unwrap(),
         };
         let limited = hosted.app.configs.change(
             admin,
             Layer::System,
             tools(),
-            limit,
-            Change::Put("1".into()),
+            vec![(limit, crate::config::tests::put("1"))],
+            Vec::new(),
         );
         limited.await.unwrap();
 
@@ -770,7 +893,7 @@ pub(super) mod tests {
         let guest = twin.resume(session).await.unwrap();
         let observed = bounded(guest.observe()).await.unwrap();
         assert!(observed.snapshot.views.prompts.contains_key(&asking));
-        let answer = PromptAnswer::Approval(ApprovalReply::Deny);
+        let answer = PromptAnswer::Approval(ApprovalReply::Deny { reason: None });
         let answering = guest.call(Answer {
             prompt: asking,
             answer,
@@ -805,11 +928,13 @@ pub(super) mod tests {
     }
 
     /// A terminal is shown the configuration a new session launches with, defaults
-    /// included: each of its account's own entries whole, its credential too, and each
-    /// entry and value of the system's by its name alone, so nothing of a system entry's
-    /// body reaches it.
+    /// included: each of its account's own entries whole, a credential written as its
+    /// value read as set, each entry of the system's as an account reads it and each value
+    /// of the system's by its name alone, so no address or credential of the system's
+    /// reaches it; and the modes and targets its directory's file gives, whole in place of
+    /// the system's of their names, a credential there read as set too.
     #[tokio::test]
-    async fn a_terminals_configuration_shows_its_own_entries_and_names_the_systems() {
+    async fn a_terminals_configuration_shows_its_own_entries_and_what_its_sessions_run_with() {
         let hosted = Hosted::start().await;
         let marker = "system-credential-7f3a";
         let shared = provider("compatible", "http://127.0.0.1:1/shared");
@@ -819,38 +944,87 @@ pub(super) mod tests {
             .await;
         let admin = caller(&hosted.app.accounts, "root").await.admin().unwrap();
         let depth = crate::config::Row::Value {
+            machine: None,
             key: "max_child_depth".parse().unwrap(),
         };
-        let deep = Change::Put("2".to_owned());
-        let changed = (hosted.app.configs).change(admin, Layer::System, Named::Config, depth, deep);
+        let deep = crate::config::tests::put("2");
+        let default = crate::config::Row::Value {
+            machine: None,
+            key: "default_mode".parse().unwrap(),
+        };
+        let general = crate::config::tests::put("general");
+        let changed = (hosted.app.configs).change(
+            admin,
+            Layer::System,
+            Named::Config,
+            vec![(depth, deep), (default, general)],
+            Vec::new(),
+        );
         changed.await.unwrap();
+        let look = "{capabilities: [read]}";
+        hosted
+            .put("root", Layer::System, "modes", "look", look)
+            .await;
         let own = provider("compatible", "http://127.0.0.1:1/own") + "api_key: own-key\n";
         hosted
             .put("alice", Layer::User, "providers", "mine", &own)
             .await;
+        let target = "{host: box, transport: {ssh: {user: me, password: own-pass}}}";
+        hosted
+            .put("alice", Layer::User, "targets", "box", target)
+            .await;
+        let server = "{transport: streamable_http, url: 'http://127.0.0.1:1/mcp', \
+                      headers: {authorization: own-header}}";
+        hosted
+            .put("alice", Layer::User, "mcp", "search", server)
+            .await;
         let identity = registered(&hosted, "alice").await;
         let (_root, root) = directory();
+        std::fs::create_dir(root.join(".skyhook")).unwrap();
+        let written = "default_mode: look\nmodes:\n  look: {capabilities: [read], instructions: \
+                       Look closely.}\ntargets:\n  web:\n    host: web.internal\n    \
+                       transport: {ssh: {user: me, password: ws-pass}}\n";
+        std::fs::write(root.join(".skyhook/config.yaml"), written).unwrap();
         let terminal = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
         let asked = Account::Configuration {
             product: "skyhook".parse().unwrap(),
+            workspace: None,
         };
         let composed = bounded(terminal.sessions.call(asked)).await.unwrap();
-        let Accounted::Configuration(composed) = composed else {
+        let Accounted::Configuration {
+            document: composed, ..
+        } = composed
+        else {
             panic!("the configuration is answered with itself: {composed:?}");
         };
         assert!(!composed.contains(marker), "{composed}");
         let composed: serde_json::Value = skyhook_config::yaml::from_str(&composed).unwrap();
         let providers = &composed["providers"];
-        assert_eq!(
-            (&providers["local"], &providers["shared"]),
-            (&json!(null), &json!(null))
+        let models = json!({"models": {"m": {"served": "x", "context": 128000, "images": true}}});
+        let models = json!({ "provider": models });
+        assert_eq!(providers["shared"], models);
+        assert!(
+            !composed.to_string().contains("127.0.0.1:1/shared"),
+            "{composed}"
         );
-        assert_eq!(providers["mine"]["api_key"], "own-key");
+        let text = serde_json::to_string(&composed).unwrap();
+        for value in ["own-key", "own-pass", "own-header", "ws-pass"] {
+            assert!(!text.contains(value), "{text}");
+        }
+        let kept = skyhook_base::decode::kept_secret();
+        assert_eq!(providers["mine"]["api_key"], kept);
+        assert_eq!(providers["mine"]["base_url"], "http://127.0.0.1:1/own");
         assert_eq!(composed["max_child_depth"], json!(null));
         assert!(
             composed["modes"]["general"]["capabilities"].is_array(),
             "{composed}"
         );
+        assert_eq!(composed["default_mode"], "look", "{composed}");
+        let look = &composed["modes"]["look"]["instructions"];
+        assert_eq!(look, "Look closely.", "{composed}");
+        let web = &composed["targets"]["web"];
+        assert_eq!(web["host"], "web.internal");
+        assert_eq!(web["transport"]["ssh"]["password"], kept);
     }
 
     /// A terminal is shown the skills the server holds for its account: the system's,

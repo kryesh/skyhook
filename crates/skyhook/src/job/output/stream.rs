@@ -97,7 +97,6 @@ impl Spliced {
             && (matches!(reading, Reading::Whole) || saved.readable(field).is_ok())
         {
             use crate::session::CaptureBytes;
-            use skyhook_tools::output::CaptureFile;
             let on_target = matches!(capture.bytes, CaptureBytes::Target(_));
             if matches!(reading, Reading::Whole) && on_target {
                 return Err(files::unavailable(field));
@@ -120,10 +119,10 @@ impl Spliced {
                     let ends = clips.is_some_and(|presented| presented.ends().contains(field));
                     let clipped = match &capture.bytes {
                         CaptureBytes::Target(kept) => ClippedText {
-                            extent: kept.file.extent(),
-                            end: match &kept.file {
-                                CaptureFile::Written(stream) if ends => stream.tail.clone(),
-                                _ => Vec::new(),
+                            extent: kept.file.extent,
+                            end: match ends {
+                                true => kept.file.tail.clone(),
+                                false => Vec::new(),
                             },
                         },
                         CaptureBytes::Rows | CaptureBytes::Spilled { .. } => ClippedText {
@@ -145,7 +144,7 @@ impl Spliced {
             self.parts.push_back(part);
             return Ok(());
         }
-        if !saved.fields.iter().any(|stored| field.contains(stored)) {
+        if !saved.fields().any(|stored| field.contains(&stored.pointer)) {
             serde_json::to_writer(&mut self.inline, value)?;
             return Ok(());
         }
@@ -405,17 +404,12 @@ pub(super) fn resolve(
     let value = document
         .as_ref()
         .and_then(|document| document.pointer(field.as_str()));
-    if saved.fields.contains(field)
-        && value.is_some_and(|value| value.is_object() || value.is_array())
-    {
-        let capture = saved
-            .referenced(field)
-            .ok_or_else(|| ToolError::failed("saved output field is missing"))?;
-        let source = saved.whole(capture)?;
-        return Resolved::json(JsonField::new(source, Clipped::new())).map(Some);
-    }
-    // Other captures, live or unfinished ones included, are their saved bytes.
     if let Some(capture) = saved.captures.get(field) {
+        if capture.referenced && value.is_some_and(|value| value.is_object() || value.is_array()) {
+            let source = saved.whole(capture)?;
+            return Resolved::json(JsonField::new(source, Clipped::new())).map(Some);
+        }
+        // Other captures, live or unfinished ones included, are their saved bytes.
         let bytes = TextField::Bytes(saved.bytes(capture)?);
         return Ok(Some(Resolved::Text(bytes)));
     }
@@ -435,8 +429,8 @@ pub(super) fn resolve(
     }
     let missing = || ToolError::invalid_arguments("field does not exist in this result");
     let ancestor = saved
-        .fields
-        .iter()
+        .fields()
+        .map(|capture| &capture.pointer)
         .find(|stored| stored.contains(field))
         .ok_or_else(missing)?;
     saved.readable(ancestor)?;

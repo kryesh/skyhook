@@ -164,8 +164,8 @@ impl ErrorCode for Code {
             Self::InvalidApiKey => ProviderErrorKind::Authentication,
             Self::InsufficientQuota => ProviderErrorKind::Billing,
             Self::RateLimitExceeded => ProviderErrorKind::RateLimited,
-            Self::InvalidRequest => ProviderErrorKind::InvalidRequest,
-            Self::ModelNotFound | Self::ServerError => return None,
+            Self::InvalidRequest | Self::ModelNotFound => ProviderErrorKind::InvalidRequest,
+            Self::ServerError => return None,
         })
     }
 }
@@ -335,6 +335,7 @@ mod tests {
                 ContextWindowExceeded,
             ),
             (json!({"type":"invalid_request_error"}), InvalidRequest),
+            (json!({"code":"model_not_found"}), InvalidRequest),
             (json!({"code":"insufficient_quota"}), Billing),
             (
                 json!({"error":{"message":"This model's maximum context length is 8192 tokens"}}),

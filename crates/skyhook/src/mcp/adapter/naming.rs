@@ -19,26 +19,15 @@ pub(super) fn tool_names(
     for name in &raw {
         *counts.entry(name.as_str()).or_insert(0_usize) += 1;
     }
-    let reserved: BTreeSet<_> = raw
-        .iter()
-        .filter(|name| safe(name))
-        .map(String::as_str)
-        .collect();
-    let mut order: Vec<_> = (0..catalog.len()).collect();
-    order.sort_by(|&left, &right| {
-        (&catalog[left].server, &catalog[left].tool.name)
-            .cmp(&(&catalog[right].server, &catalog[right].tool.name))
-    });
-    let mut names = vec![String::new(); catalog.len()];
-    let mut used = BTreeSet::new();
-    for index in order {
-        let name = &raw[index];
+    // The startup catalog is already ordered by (server, tool). Its raw
+    // names reserve every natural spelling, even before it is assigned.
+    let mut names = Vec::with_capacity(catalog.len());
+    let mut generated = BTreeSet::new();
+    for (item, name) in catalog.iter().zip(&raw) {
         if safe(name) && counts[name.as_str()] == 1 && !is_registered(name) {
-            names[index] = name.clone();
-            used.insert(name.clone());
+            names.push(name.clone());
             continue;
         }
-        let item = &catalog[index];
         let server = item.server.as_str();
         let tool = item.tool.name.as_ref();
         // Length-delimited originals distinguish identities such as a_b/c and
@@ -61,12 +50,11 @@ pub(super) fn tool_names(
             };
             let prefix = &readable[..readable.len().min(MAX_TOOL_NAME_BYTES - 1 - suffix.len())];
             let candidate = format!("{prefix}_{suffix}");
-            if !reserved.contains(candidate.as_str())
-                && !used.contains(&candidate)
+            if !counts.contains_key(candidate.as_str())
                 && !is_registered(&candidate)
+                && generated.insert(candidate.clone())
             {
-                used.insert(candidate.clone());
-                names[index] = candidate;
+                names.push(candidate);
                 break;
             }
         }

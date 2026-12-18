@@ -2,15 +2,16 @@
 //! target's OS has: POSIX sh, or Windows PowerShell 5.1 started from cmd.exe, Windows
 //! OpenSSH's default shell.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use skyhook_base::host::{Os, Platform};
 use skyhook_worker::{
     process::windows_command_line,
     protocol::{SELF_CHECK, SERVE},
-    target::{Os, Platform, ShimName},
+    target::ShimName,
 };
 
 use crate::remote::error::DeploymentError;
 
-/// What a start prints before its probe when no installed shim could start.
+/// Markers start on a fresh line even if a login banner ended without a newline.
 const PROBED: &str = "skyhook-probe";
 /// What an install prints once the uploaded shim is in place.
 pub(super) const INSTALLED: &str = "skyhook-installed";
@@ -35,7 +36,7 @@ pub(super) fn start(os: Os, installed: &[ShimName], root: &str) -> String {
                     format!("test -x \"{path}\" && \"{path}\" {SELF_CHECK} {hash} && {serve}; ")
                 })
                 .collect();
-            format!("{started}echo {PROBED}; uname -s; uname -m")
+            format!("{started}echo; echo {PROBED}; uname -s; uname -m")
         }
         Os::Windows => {
             let started: String = (installed.iter())
@@ -51,7 +52,9 @@ pub(super) fn start(os: Os, installed: &[ShimName], root: &str) -> String {
                     )
                 })
                 .collect();
-            powershell(&format!("{started}'{PROBED}'\n$env:PROCESSOR_ARCHITECTURE"))
+            powershell(&format!(
+                "{started}''\n'{PROBED}'\n$env:PROCESSOR_ARCHITECTURE"
+            ))
         }
     }
 }
@@ -103,7 +106,7 @@ pub(super) fn install(os: Os, shim: &ShimName, upload: &str) -> String {
     let hash = shim.digest();
     match os {
         Os::Linux => format!(
-            "umask 077; d=\"{SHIM_DIR}\"; t=\"$d/{upload}\"; mkdir -p \"$d\" && trap 'rm -f \"$t\"' EXIT HUP INT TERM && cat > \"$t\" && chmod 700 \"$t\" && \"$t\" {SELF_CHECK} {hash} && mv -f \"$t\" \"$d/{shim}\" && echo {INSTALLED}"
+            "umask 077; d=\"{SHIM_DIR}\"; t=\"$d/{upload}\"; mkdir -p \"$d\" && trap 'rm -f \"$t\"' EXIT HUP INT TERM && cat > \"$t\" && chmod 700 \"$t\" && \"$t\" {SELF_CHECK} {hash} && mv -f \"$t\" \"$d/{shim}\" && echo && echo {INSTALLED}"
         ),
         // [Console]::OpenStandardInput() stops reading part way through the pipe
         // Windows OpenSSH gives a command, so the upload reads the handle as a file.
@@ -121,6 +124,7 @@ pub(super) fn install(os: Os, shim: &ShimName, upload: &str) -> String {
              & $upload {SELF_CHECK} {hash}\n\
              if ($LASTEXITCODE -eq 0) {{\n\
              Move-Item -LiteralPath $upload -Destination (Join-Path $directory '{shim}') -Force\n\
+             ''\n\
              '{INSTALLED}'\n\
              }}\n\
              }} finally {{\n\

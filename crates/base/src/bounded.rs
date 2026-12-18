@@ -1,7 +1,7 @@
 //! Integers checked against a range their schema carries.
 
 /// An integer argument from `MIN` through `MAX`, a range its schema carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 #[serde(try_from = "u64", into = "u64")]
 pub struct Bounded<const MIN: u64, const MAX: u64>(u64);
 
@@ -35,6 +35,10 @@ impl<const MIN: u64, const MAX: u64> TryFrom<u64> for Bounded<MIN, MAX> {
 impl<const MIN: u64, const MAX: u64> crate::decode::Decode for Bounded<MIN, MAX> {
     fn decode(node: &crate::decode::Node, cx: &mut crate::decode::Context) -> Option<Self> {
         crate::decode::via::<u64, Self>(node, cx)
+    }
+
+    fn describe(_: crate::decode::Reach) -> crate::decode::Shape {
+        crate::decode::Shape::Integer { min: MIN, max: MAX }
     }
 }
 
@@ -94,7 +98,8 @@ impl From<TimeoutSecs> for std::time::Duration {
 mod tests {
     use super::*;
 
-    /// A timeout is a whole number of seconds from one through a day, as its schema says.
+    /// A timeout is a whole number of seconds from one through a day, as its schema and
+    /// its description say.
     #[test]
     fn timeouts_are_bounded_seconds() {
         let parse = |value| serde_json::from_value::<TimeoutSecs>(serde_json::json!(value));
@@ -112,5 +117,12 @@ mod tests {
             (schema.get("minimum"), schema.get("maximum")),
             (Some(&1.into()), Some(&86_400.into()))
         );
+        let described =
+            <TimeoutSecs as crate::decode::Decode>::describe(crate::decode::Reach::Process);
+        let range = crate::decode::Shape::Integer {
+            min: 1,
+            max: 86_400,
+        };
+        assert_eq!(described, range);
     }
 }

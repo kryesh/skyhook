@@ -1,0 +1,12 @@
+/* StatTile */
+.stat-tile {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 5px; padding: 8px 0 0;
+  border-top: 1px solid var(--sk-hairline); font-family: var(--sk-font-body); font-size: var(--sk-text-body);
+  line-height: var(--sk-leading-body); color: var(--sk-ink);
+}
+.stat-tile-head { display: flex; align-items: baseline; justify-content: space-between; gap: 5px; }
+.stat-tile-aside { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--sk-text-caption); color: var(--sk-ink-muted); }
+.stat-tile-mono { font-family: var(--sk-font-mono); }
+.stat-tile-figure { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
+.stat-tile-percent { font-family: var(--sk-font-display); font-size: var(--sk-text-display); font-weight: 600; line-height: 1.1; }
+.stat-tile-foot { font-size: var(--sk-text-caption); color: var(--sk-ink-muted); }

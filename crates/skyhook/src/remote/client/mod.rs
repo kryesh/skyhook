@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+use futures_util::future::{BoxFuture, FutureExt as _, WeakShared};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
     sync::{mpsc, oneshot},
@@ -12,18 +13,20 @@ use tokio::{
 
 use skyhook_root::{EventFrame, Outcome};
 
-use skyhook_worker::job::JobId;
+use skyhook_base::job::JobId;
 
 use crate::{
     job::CancellationToken,
     remote::error::{Carrier, RemoteError, RemoteFault, Unnamed},
 };
+use skyhook_base::failure::{Operation, Subject};
+use skyhook_base::path::Resolved;
+use skyhook_base::path::TargetPath;
 use skyhook_tools::diagnostic::{FailureSite, PartialContext, RequestEffects};
 use skyhook_tools::target::ExecutionLocation;
-use skyhook_worker::diagnostic::{Operation, Subject};
 use skyhook_worker::target::Facts;
 use skyhook_worker::{
-    op::{CHUNK_BYTES, Input, Open, Resolve, Resolved, Running, TargetPath, Workspace},
+    op::{CHUNK_BYTES, Input, Open, Resolve, Running, Workspace},
     origin::{Leg, transport::Transport},
     protocol::{
         CallId, CallIds, Calls, Carried, FrameReader, Outbox, PREAMBLE, Violation, Wire,
@@ -78,10 +81,7 @@ pub(in crate::remote) struct Taken {
 }
 
 impl Taken {
-    pub(in crate::remote) fn new(
-        told: tokio::sync::watch::Receiver<Option<super::Closing>>,
-        carrier: Carrier,
-    ) -> Self {
+    fn new(told: tokio::sync::watch::Receiver<Option<super::Closing>>, carrier: Carrier) -> Self {
         Self { told, carrier }
     }
 
@@ -166,8 +166,14 @@ struct ConnectionState {
     /// How much longer than the end grace the worker may take to acknowledge the
     /// connection's end, given the legs it has relayed.
     ending: std::time::Duration,
-    /// Each workspace a call named, as the worker resolved it.
-    workspaces: HashMap<Vec<TargetPath>, TargetPath>,
+    workspaces: HashMap<Vec<TargetPath>, WorkspaceState>,
+}
+
+/// Only the waiting calls own the resolution: dropping the last cancels the
+/// request on the worker. The connection keeps the answer on success.
+enum WorkspaceState {
+    Resolving(WeakShared<BoxFuture<'static, Result<TargetPath, RemoteError>>>),
+    Resolved(TargetPath),
 }
 
 /// A job's use of a connection, counted in its state for as long as this lives.
@@ -231,12 +237,35 @@ impl PooledConnection {
     /// the connection; one the worker cannot use is refused.
     pub(in crate::remote) async fn workspace(
         self: &Arc<Self>,
-        segments: &[TargetPath],
+        segments: Vec<TargetPath>,
     ) -> Result<TargetPath, RemoteError> {
-        if let Some(workspace) = lock(&self.state).workspaces.get(segments) {
-            return Ok(workspace.clone());
-        }
-        let segments = segments.to_vec();
+        let pending = {
+            let mut state = lock(&self.state);
+            match state.workspaces.get(&segments) {
+                Some(WorkspaceState::Resolved(path)) => return Ok(path.clone()),
+                Some(WorkspaceState::Resolving(weak)) if let Some(pending) = weak.upgrade() => {
+                    pending
+                }
+                _ => {
+                    let resolving = self.clone().resolve_workspace(segments.clone());
+                    let pending = resolving.boxed().shared();
+                    let weak = pending
+                        .downgrade()
+                        .expect("a new resolution has not finished");
+                    state
+                        .workspaces
+                        .insert(segments, WorkspaceState::Resolving(weak));
+                    pending
+                }
+            }
+        };
+        pending.await
+    }
+
+    async fn resolve_workspace(
+        self: Arc<Self>,
+        segments: Vec<TargetPath>,
+    ) -> Result<TargetPath, RemoteError> {
         let named = Workspace {
             segments: segments.clone(),
         };
@@ -244,13 +273,14 @@ impl PooledConnection {
             .end()
             .await?
             .map_err(|error| {
+                lock(&self.state).workspaces.remove(&segments);
                 let carrier = self.carrier.clone();
                 let error = Box::new(error);
                 RemoteError::from(RemoteFault::Refused { carrier, error }).not_started()
             })?;
         lock(&self.state)
             .workspaces
-            .insert(segments, workspace.clone());
+            .insert(segments, WorkspaceState::Resolved(workspace.clone()));
         Ok(workspace)
     }
 
@@ -281,27 +311,27 @@ impl PooledConnection {
         })
     }
 
-    /// Open a protocol session over `transport`, which `carrier` carries: the worker runs
-    /// at the target it names, reached along a route `admitted` at those target
-    /// revisions, over a stream its host takes back as `taken` says. Every failure of
-    /// the transport, as it opens and once it runs, names that target.
-    pub(in crate::remote) async fn from_transport(
-        transport: Transport,
+    /// Open a protocol session on the stream `carrier` carries. Where the stream
+    /// runs through an origin it inherits how that stream is taken back.
+    pub(in crate::remote) async fn handshake(
+        lent: super::Lent,
         carrier: Carrier,
         admitted: skyhook_config::target::Revisions,
         tasks: &tokio_util::task::TaskTracker,
         shutdown: CancellationToken,
-        taken: Taken,
+        inherited: Option<Taken>,
     ) -> Result<Self, RemoteError> {
+        let taken = inherited.unwrap_or_else(|| Taken::new(lent.closing, carrier.clone()));
         let Transport {
             mut input,
             mut output,
             owner,
-        } = transport;
+        } = lent.transport;
         let target = carrier.target().clone();
+        let received =
+            |error: Unnamed| transport_error(&target, error, Operation::Receive).not_started();
         let own = carrier.version();
-        let peer = (worker_version(&mut output).await)
-            .map_err(|error| transport_error(&target, error, Operation::Receive).not_started())?;
+        let peer = worker_version(&mut output).await.map_err(received)?;
         // A worker of another version is told this one's, and nothing more.
         let told = async {
             input.write_u32(own).await?;
@@ -310,29 +340,24 @@ impl PooledConnection {
         (told.await)
             .map_err(|error| transport_error(&target, error, Operation::Send).not_started())?;
         if peer != own {
-            let other = transport_error(
-                &target,
-                Violation::Version { peer, own },
-                Operation::Receive,
-            );
-            return Err(other.not_started());
+            return Err(received(Violation::Version { peer, own }.into()));
         }
         let ids = CallIds::default();
         let mut output = FrameReader::new(output, Calls::Own(ids.clone()));
-        let answer = (output.next::<WorkerFrame>().await)
-            .map_err(|error| transport_error(&target, error, Operation::Receive).not_started())?;
+        let answer = output
+            .next::<WorkerFrame>()
+            .await
+            .map_err(|error| received(error.into()))?;
         let facts = match answer {
             Some(WorkerFrame::Ready(facts)) => facts,
             Some(WorkerFrame::Refused(error)) => {
-                let error = Box::new(error);
-                let refused = RemoteFault::Refused { carrier, error };
+                let refused = RemoteFault::Refused {
+                    carrier,
+                    error: Box::new(error),
+                };
                 return Err(RemoteError::from(refused).not_started());
             }
-            _ => {
-                let invalid =
-                    transport_error(&target, Violation::InvalidHandshake, Operation::Receive);
-                return Err(invalid.not_started());
-            }
+            _ => return Err(received(Violation::InvalidHandshake.into())),
         };
         let location = ExecutionLocation {
             target,
@@ -475,25 +500,30 @@ impl PooledConnection {
             }
         }));
         let connection = self.clone();
+        // A call whose own input failed fails alone: only a connection that failed, or a
+        // worker's answer that breaks the protocol, is the connection's to answer for.
         let end = async move {
             let target = connection.carrier.target();
-            let outcome = ended.await.map_err(|_| {
+            let ended = ended.await.map_err(|_| {
                 transport_error(target, Violation::DispatcherStopped, Operation::Receive)
                     .or(PartialContext::default().request(RequestEffects::MayHaveExecuted))
-            })??;
+            });
+            let outcome = match ended.and_then(|done| done) {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    if connection.is_failed() {
+                        unreachable();
+                    }
+                    return Err(failure);
+                }
+            };
             let violation = match O::from_outcome(outcome) {
                 Some(Ok(end)) if !answers(&end) => Violation::UnfitAnswer,
                 Some(answer) => return Ok(answer),
                 None => Violation::ForeignAnswer,
             };
+            unreachable();
             Err(transport_error(target, violation, Operation::Receive))
-        };
-        let end = async move {
-            let answer = end.await;
-            if answer.is_err() {
-                unreachable();
-            }
-            answer
         };
         Ok((id, Running::new(received, end, (cancel, pump, forward))))
     }
@@ -651,10 +681,11 @@ mod tests {
     use crate::remote::manager::tests::{exchange_versions, facts, transport_failure};
     use crate::tests::bounded;
     use serde_json::json;
+    use skyhook_base::failure::Effects;
+    use skyhook_base::path::TargetPath;
     use skyhook_tools::diagnostic::Cause;
-    use skyhook_worker::diagnostic::Effects;
     use skyhook_worker::{
-        op::{Content, Read, ReadEnd, ReadEvent, ReadMode, Resolve, TargetPath, Write, Written},
+        op::{Content, Read, ReadEnd, ReadEvent, ReadMode, Resolve, Write, Written},
         origin::error::{TransportError, WinrmStreamError},
         protocol::{VERSION, flow::WINDOW, write_frame},
         secret::{ResolveError, SourceProblem},
@@ -698,16 +729,13 @@ mod tests {
             output: Box::new(output),
             owner,
         };
-        let connecting = PooledConnection::from_transport(
-            transport,
+        let connecting = PooledConnection::handshake(
+            transport.into(),
             carrier,
             Default::default(),
             tasks,
             CancellationToken::new(),
-            Taken::new(
-                tokio::sync::watch::channel(None).1,
-                Carrier::Connector(skyhook_config::target::TargetRef::Root.into()),
-            ),
+            None,
         );
         let handshake = async {
             let answered = exchange_versions(&mut frames, &mut sent, VERSION);
@@ -748,10 +776,26 @@ mod tests {
     /// A call dropped while its request still waits to be written, behind one the
     /// transport is slow to take, is taken back, nothing of it sent; one dropped once
     /// its request is written, here off any runtime, is cancelled where it runs.
-    /// Neither keeps its slot.
+    /// A workspace resolution stays on the wire as long as another caller awaits it.
     #[tokio::test]
     async fn dropped_calls_are_taken_back_or_cancelled() {
         let (connection, mut peer) = wired(1).await;
+        let prepare = || Box::pin(connection.workspace(vec!["build".into()]));
+        let mut first = prepare();
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let ClientFrame::Call { id, .. } = next(&mut peer).await else {
+            panic!("expected the workspace's resolution");
+        };
+        let mut joined = prepare();
+        assert!(futures_util::poll!(&mut joined).is_pending());
+        drop(first);
+        let path = TargetPath::new("/build");
+        let outcome = Workspace::outcome(Ok(path.clone())).into();
+        let done = WorkerFrame::Done { id, outcome };
+        write_frame(&mut peer.sent, &done).await.unwrap();
+        assert_eq!(bounded(joined).await.unwrap(), path);
+        assert_eq!(bounded(prepare()).await.unwrap(), path);
+
         let running = connection.run(resolve(), None, || {}).unwrap();
         drop(connection.run(resolve(), None, || {}).unwrap());
         let ClientFrame::Call { id, .. } = next(&mut peer).await else {
@@ -763,12 +807,15 @@ mod tests {
     }
 
     /// A call answered as another operation fails as its transport's failure, not as
-    /// its tool's own. A frame the protocol does not allow fails the connection, and
-    /// every call on it ends with that failure.
+    /// its tool's own, and tells its connection unreachable. A frame the protocol does not
+    /// allow fails the connection, and every call on it ends with that failure.
     #[tokio::test]
     async fn invalid_frames_fail_the_calls_on_their_connection() {
         let (connection, mut peer) = wired(4096).await;
-        let running = connection.run(resolve(), None, || {}).unwrap();
+        let unreachable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let told = unreachable.clone();
+        let tell = move || told.store(true, std::sync::atomic::Ordering::SeqCst);
+        let running = connection.run(resolve(), None, tell).unwrap();
         let ClientFrame::Call { id, .. } = next(&mut peer).await else {
             panic!("expected the call");
         };
@@ -780,6 +827,7 @@ mod tests {
             transport_failure(&foreign),
             Some(TransportError::Protocol(Violation::ForeignAnswer))
         );
+        assert!(unreachable.load(std::sync::atomic::Ordering::SeqCst));
         let foreign = crate::tool::ToolError::from(foreign).diagnostic();
         assert_eq!(foreign.context.operation, Operation::Receive);
         let protocol = skyhook_tools::diagnostic::ConnectionFault::Protocol;
@@ -853,16 +901,13 @@ mod tests {
             owner: Box::new(()),
         };
         let tasks = tokio_util::task::TaskTracker::new();
-        let opening = PooledConnection::from_transport(
-            transport,
+        let opening = PooledConnection::handshake(
+            transport.into(),
             carrier(),
             Default::default(),
             &tasks,
             CancellationToken::new(),
-            Taken::new(
-                tokio::sync::watch::channel(None).1,
-                Carrier::Connector(skyhook_config::target::TargetRef::Root.into()),
-            ),
+            None,
         );
         let failed = bounded(opening).await.err().unwrap();
         assert_matches!(
@@ -939,6 +984,7 @@ mod tests {
             path: TargetPath::new("/build/file"),
             content: Content::Streamed(Input::new(std::io::Cursor::new(bytes))),
             mode: None,
+            expected: None,
         };
         let running = connection.run(write, None, || {}).unwrap();
         let ClientFrame::Call { id, .. } = next(&mut peer).await else {
@@ -966,7 +1012,8 @@ mod tests {
     }
 
     /// Input whose reading fails part way fails its call with that failure and cancels
-    /// it where it runs, never ending the input as though it were complete.
+    /// it where it runs, never ending the input as though it were complete. The
+    /// connection is not the call's to answer for: it serves on, never told unreachable.
     #[tokio::test]
     async fn input_that_fails_to_read_fails_and_cancels_its_call() {
         let (connection, mut peer) = wired(64 * 1024).await;
@@ -978,17 +1025,23 @@ mod tests {
             path: TargetPath::new("/build/file"),
             content: Content::Streamed(Input::new(tokio_util::io::StreamReader::new(chunks))),
             mode: None,
+            expected: None,
         };
-        let running = connection.run(write, None, || {}).unwrap();
+        let unreachable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let told = unreachable.clone();
+        let running = connection.run(write, None, move || {
+            told.store(true, std::sync::atomic::Ordering::SeqCst)
+        });
         let ClientFrame::Call { id, .. } = next(&mut peer).await else {
             panic!("expected the call");
         };
         assert_matches!(next(&mut peer).await, ClientFrame::Input { .. });
         assert_matches!(next(&mut peer).await, ClientFrame::Cancel { id: cancelled } if cancelled == id);
-        let ended = bounded(running.end()).await.unwrap_err();
+        let ended = bounded(running.unwrap().end()).await.unwrap_err();
         assert_matches!(transport_failure(&ended), Some(TransportError::Io(failed))
             if failed.detail.as_deref() == Some("the source failed"));
         assert!(lock(&connection.state).calls.is_empty());
+        assert!(!connection.is_failed() && !unreachable.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// A failed write fails the calls waiting on it as ones that may have run,
@@ -1053,16 +1106,13 @@ mod tests {
             owner: Box::new(()),
         };
         let tasks = tokio_util::task::TaskTracker::new();
-        let connection = PooledConnection::from_transport(
-            transport,
+        let connection = PooledConnection::handshake(
+            transport.into(),
             carrier(),
             Default::default(),
             &tasks,
             CancellationToken::new(),
-            Taken::new(
-                tokio::sync::watch::channel(None).1,
-                Carrier::Connector(skyhook_config::target::TargetRef::Root.into()),
-            ),
+            None,
         );
         let connection = Arc::new(bounded(connection).await.unwrap());
         (connection, worker, tasks)
@@ -1156,6 +1206,35 @@ mod tests {
         assert_eq!(received, b"small");
     }
 
+    /// Retargeting a release symlink changes what a new connection resolves,
+    /// not the workspace already in use on a pooled connection.
+    #[tokio::test]
+    async fn a_pooled_workspace_stays_on_its_resolved_release() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().canonicalize().unwrap();
+        let link = directory.join("current");
+        let workspace = || vec![TargetPath::new(link.to_str().unwrap())];
+        for release in ["a", "b"] {
+            std::fs::create_dir(directory.join(release)).unwrap();
+        }
+        std::os::unix::fs::symlink("a", &link).unwrap();
+        for release in ["a", "b"] {
+            let (connection, worker, tasks) = served(directory.to_str().unwrap()).await;
+            let resolve = || bounded(connection.workspace(workspace()));
+            let expected = TargetPath::new(directory.join(release).to_str().unwrap());
+            assert_eq!(resolve().await.unwrap(), expected);
+            if release == "a" {
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink("b", &link).unwrap();
+                assert_eq!(resolve().await.unwrap(), expected);
+            }
+            drop(connection);
+            bounded(worker).await.unwrap().unwrap();
+            tasks.close();
+            bounded(tasks.wait()).await;
+        }
+    }
+
     /// Calls run on the machine a worker serves, their events crossing in more
     /// chunks than one credit window, and dropping the connection ends it.
     #[tokio::test]
@@ -1168,8 +1247,7 @@ mod tests {
         std::fs::write(root_path.join("file"), &bytes).unwrap();
         let text = root_path.to_str().unwrap().to_owned();
         let (connection, worker, tasks) = served(&text).await;
-        let segments = [TargetPath::new(&text)];
-        let workspace = connection.workspace(&segments);
+        let workspace = connection.workspace(vec![TargetPath::new(&text)]);
         assert_eq!(
             bounded(workspace).await.unwrap(),
             TargetPath::new(text.clone())

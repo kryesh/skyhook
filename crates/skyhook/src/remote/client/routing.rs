@@ -1,7 +1,6 @@
 //! Write a connection's frames, and route a worker's to the calls they answer,
 //! without blocking frame reads.
 use super::*;
-use futures_util::FutureExt as _;
 use tokio::sync::mpsc::error::TrySendError;
 
 /// Run the connection `carrier` carries: `writing` writes what `outbox` sends while the

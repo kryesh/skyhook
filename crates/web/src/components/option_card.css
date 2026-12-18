@@ -1,0 +1,14 @@
+/* OptionCard */
+.option-card {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; gap: 7px; padding: 8px; border: 1px solid var(--sk-hairline);
+  border-radius: var(--sk-radius-card); background: transparent; font-family: var(--sk-font-body); font-size: var(--sk-text-body);
+  line-height: var(--sk-leading-body); color: var(--sk-ink); cursor: pointer;
+}
+.option-card-compact { padding: 7px 8px; }
+.option-card-on { border-color: var(--sk-edge); background: var(--sk-panel); }
+.option-card-input { flex: none; display: flex; margin: 3px 0 0; }
+.option-card-words { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.option-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 5px; }
+.option-card-title { font-weight: 600; }
+.option-card-description { font-size: var(--sk-text-small); color: var(--sk-ink-muted); }
+.option-card-on .option-card-description { color: var(--sk-ink-2); }

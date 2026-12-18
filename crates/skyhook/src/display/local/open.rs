@@ -8,17 +8,17 @@
 //! where reasons compete the greatest stands whichever came first; its viewers and its
 //! keeper read that one value. Each live instance has one task, its keeper, which alone
 //! closes it and lets go of it.
-use super::{Host, Open, Viewer};
+use super::{Host, Open, Setup, Viewer};
 use crate::agent::SessionHandle;
-use crate::session::{Observation, SessionError};
+use crate::session::{CoreState, SessionError, SessionStore};
 use skyhook_display::identity::{HostName, SessionId};
-use skyhook_display::session::{ObservationSnapshot, ObservedActivity};
-use skyhook_display::{Closure, Entry, PlaceKind, Refusal};
+use skyhook_display::session::{RuntimeEvent, SessionSummary};
+use skyhook_display::{Closure, Entry, Held, PlaceKind, Refusal};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::hash_map::VacantEntry;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast::error::RecvError, watch};
+use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 
 /// The sessions open in this process for one host, which every [`Sessions`] made over
@@ -50,7 +50,9 @@ struct Here {
     /// Told as it is published, and as it is let go of with how shutting it down went.
     moved: watch::Sender<Moved>,
     stage: Stage,
-    viewers: usize,
+    /// Changed only by [`seat`](Self::seat), under the owner's lock, so viewers are told
+    /// each count in the order it was made.
+    viewers: u32,
 }
 
 type Moved = Option<Result<(), Refusal>>;
@@ -87,7 +89,7 @@ pub struct Deleting {
 
 enum Decision {
     Close,
-    /// Nobody views it and it may close once nothing of it runs: follow its work.
+    /// Nobody views it: follow changes until it can unload.
     Follow,
     Wait,
 }
@@ -121,6 +123,14 @@ impl Here {
     fn ending(&self) -> Option<Closure> {
         *self.ending.borrow()
     }
+
+    /// Count `viewers` of the live instance, telling them how many they are.
+    fn seat(&mut self, viewers: u32) {
+        self.viewers = viewers;
+        if let Stage::Live(open) = &self.stage {
+            (open.session.store()).post(RuntimeEvent::Viewers(viewers));
+        }
+    }
 }
 
 impl State {
@@ -153,7 +163,8 @@ impl OpenSessions {
             Occupied(mut here) => match (here.get().ending(), &here.get().stage) {
                 (None, Stage::Live(open)) => {
                     let open = open.clone();
-                    here.get_mut().viewers += 1;
+                    let viewers = here.get().viewers + 1;
+                    here.get_mut().seat(viewers);
                     Entered::Joined(Viewer::of(self.clone(), open, Entry::Joined))
                 }
                 _ => Entered::Busy(here.get().moved.subscribe()),
@@ -217,7 +228,7 @@ impl OpenSessions {
     }
 
     /// Whether the session `id` is open here, or being opened.
-    pub(super) fn holds(&self, id: SessionId) -> bool {
+    pub fn holds(&self, id: SessionId) -> bool {
         self.state().here.contains_key(&id)
     }
 
@@ -289,7 +300,7 @@ impl OpenSessions {
         let Some(here) = state.live(open) else {
             return;
         };
-        here.viewers -= 1;
+        here.seat(here.viewers - 1);
         if here.viewers == 0 {
             open.woken.notify_one();
         }
@@ -306,31 +317,37 @@ impl OpenSessions {
         }
     }
 
-    /// What `open`'s keeper does next, as the instance is and as `observed` shows its
-    /// work: committing it to closing once nobody views it and nothing of it runs.
-    fn decide(&self, open: &Arc<Open>, observed: Option<&ObservationSnapshot>) -> Decision {
+    /// Check for work only once the keeper follows changes, so a change that
+    /// lets the session unload always wakes it.
+    fn decide(&self, open: &Arc<Open>, following: bool) -> Decision {
         let mut state = self.state();
         let here = state
             .live(open)
             .expect("an instance's keeper alone lets go of it");
-        match (here.ending(), here.viewers, observed) {
-            (Some(_), ..) => Decision::Close,
-            (None, 1.., _) => Decision::Wait,
-            (None, 0, Some(observed)) if unloads(observed) || !open.session.phase().runs() => {
+        match (here.ending(), here.viewers) {
+            (Some(_), _) => Decision::Close,
+            (None, 1..) => Decision::Wait,
+            (None, 0) if following && open.session.store().read(CoreState::can_unload) => {
                 here.end(Closure::Stopped);
                 Decision::Close
             }
-            (None, 0, _) => Decision::Follow,
+            (None, 0) => Decision::Follow,
         }
     }
 
-    fn release(&self, open: &Arc<Open>, shut: Result<(), Refusal>) {
+    /// Let go of `open`, which shut down as `shut` says: its host is told it closed, then
+    /// how it is listed closed, before it can be opened here again, which an opening's
+    /// rows then follow.
+    async fn release(&self, open: &Arc<Open>, shut: Result<(), Refusal>) {
         let id = open.facts.id;
+        // Told as soon as it shut, as its journal's lock was let go: whoever saw that
+        // may at once reuse what hosted it.
         open.host
             .closed(id, &open.facts.catalog.profile.host, open.place);
+        let closed = open.closed().await;
+        open.host.listed(id, closed, Held::Free);
         let here = self.state().here.remove(&id);
         let here = here.expect("an instance's keeper alone lets go of it");
-        open.host.listed();
         here.moved.send_replace(Some(shut));
     }
 }
@@ -367,7 +384,40 @@ impl Claim {
             .expect("an opening's claim alone lets go of it")
     }
 
-    pub(super) fn publish(&self, open: Arc<Open>, viewed: bool) -> Result<Option<Viewer>, Closure> {
+    /// The host's answer, unless deleted. Only deletion can abandon a keep:
+    /// it removes both the record and the files. It can also win during the
+    /// host's last poll, before the first turn is handed to the root.
+    pub(super) async fn keep(
+        &self,
+        keep: impl Future<Output = Result<(), Refusal>>,
+    ) -> Option<Result<(), Refusal>> {
+        let mut ending = self.ending();
+        let deleted = |reason: &Option<Closure>| *reason == Some(Closure::Deleted);
+        tokio::select! {
+            biased;
+            _ = ending.wait_for(deleted) => None,
+            kept = keep => (!deleted(&self.ending.borrow())).then_some(kept),
+        }
+    }
+
+    /// An instance already ended is never published. Unless deleted, a creation
+    /// has been kept: give its opener the closed viewer rather than inviting it
+    /// to send the same first message again.
+    pub(super) async fn publish(
+        &self,
+        open: Arc<Open>,
+        viewed: bool,
+    ) -> Result<Option<Viewer>, Refusal> {
+        if let Err(closure) = self.install(&open, viewed) {
+            let _ = shut(&open.session).await;
+            if closure == Closure::Deleted || matches!(open.setup, Setup::Reopened) {
+                return Err(Refusal::Closed(closure));
+            }
+        }
+        Ok(viewed.then(|| Viewer::of(self.owner.clone(), open, Entry::Launched)))
+    }
+
+    fn install(&self, open: &Arc<Open>, viewed: bool) -> Result<(), Closure> {
         let owner = &self.owner;
         let mut state = owner.state();
         let here = state.opening(self);
@@ -376,12 +426,22 @@ impl Claim {
             return Err(closure);
         }
         here.stage = Stage::Live(open.clone());
-        here.viewers = usize::from(viewed);
+        here.seat(u32::from(viewed));
         here.moved.send_modify(|_| ());
-        drop(owner.0.tasks.spawn(keep(owner.clone(), open.clone())));
-        drop(state);
-        open.host.listed();
-        Ok(viewed.then(|| Viewer::of(owner.clone(), open, Entry::Launched)))
+        let keeper = keep(owner.clone(), open.clone(), open.session.store().listed());
+        drop(owner.0.tasks.spawn(keeper));
+        Ok(())
+    }
+}
+
+impl Open {
+    /// What it shows closed: as its journal leaves it, or, where that cannot be read, as
+    /// it stands, closed. Either reflects every change it made, whether or not its host
+    /// was told the change before.
+    async fn closed(&self) -> SessionSummary {
+        let (id, product) = (self.facts.id, &self.facts.catalog.profile.host);
+        let read = SessionStore::summary(&self.sessions, id, product, self.schema).await;
+        read.unwrap_or_else(|_| self.session.store().read(CoreState::summary).closed())
     }
 }
 
@@ -399,22 +459,38 @@ impl Drop for Claim {
     }
 }
 
-async fn keep(owner: OpenSessions, open: Arc<Open>) {
+/// Keep `open` until it closes, viewed or not, telling its host each of its rows in
+/// order: as it opened, each `listed` brings, and as it closed. Only this tells them, so
+/// none follows the row it closed with; a change not yet told as it closes is told by
+/// that row alone.
+async fn keep(owner: OpenSessions, open: Arc<Open>, mut listed: watch::Receiver<SessionSummary>) {
     let store = open.session.store().clone();
-    // The session's work, followed while nobody views it: it closes once nothing of it
-    // runs.
-    let mut followed: Option<Observation> = None;
-    let mut publishing = true;
-    // What a list row of it shows, told its host as it changes, viewed or not.
-    let mut listed = store.listed();
+    // Updates only wake the keeper. Read agent queues and the jobs' private
+    // mailboxes together from the core, even if the updates lag behind.
+    let mut followed = None;
     let mut listing = true;
+    let tell = |summary| (open.host).listed(open.facts.id, summary, Held::Here);
+    // The prompt is told as it first stands and as it changes; a change made just before
+    // the close is told once the loop ends.
+    let mut prompt = None;
+    let mut prompted = || {
+        let now = store.read(CoreState::prompt);
+        if now != prompt {
+            prompt.clone_from(&now);
+            if let Some(now) = now {
+                open.host.prompted(open.facts.id, now);
+            }
+        }
+    };
+    // Followed from before this is read, so no change after it goes untold.
+    tell(store.read(CoreState::summary));
+    prompted();
     loop {
         let woken = open.woken.notified();
-        match owner.decide(&open, followed.as_ref().map(|followed| &followed.snapshot)) {
+        match owner.decide(&open, followed.is_some()) {
             Decision::Close => break,
             Decision::Follow if followed.is_none() => {
-                followed = Some(store.observe());
-                publishing = true;
+                followed = Some(store.published());
                 continue;
             }
             Decision::Follow => {}
@@ -422,54 +498,49 @@ async fn keep(owner: OpenSessions, open: Arc<Open>) {
         }
         let following = async {
             match &mut followed {
-                Some(observed) if publishing => Some(observed.updates.recv().await),
+                Some(updates) => updates.recv().await,
                 _ => std::future::pending().await,
             }
         };
         tokio::select! {
             () = woken => {}
             changed = listed.changed(), if listing => match changed {
-                Ok(()) => open.host.listed(),
+                Ok(()) => {
+                    // Out of the watch before it is told: a host's telling holds no lock
+                    // the session's changes wait on.
+                    let row = listed.borrow_and_update().clone();
+                    tell(row);
+                    prompted();
+                }
                 Err(_) => listing = false,
             },
-            Some(update) = following => {
-                let observed = followed.as_mut().expect("followed while its updates are");
-                match update {
-                    Ok(update) => drop(observed.snapshot.apply(update)),
-                    Err(RecvError::Lagged(_)) => *observed = store.observe(),
-                    Err(RecvError::Closed) => publishing = false,
-                }
-            }
+            _ = following => {}
         }
     }
+    prompted();
     let shut = shut(&open.session).await;
-    owner.release(&open, shut);
-}
-
-/// Whether a session nobody views may be let go: nothing of it runs, and no stop
-/// holds prompts queued for its root, which would be lost with it.
-fn unloads(snapshot: &ObservationSnapshot) -> bool {
-    let holds = snapshot.activity.values().any(ObservedActivity::holds);
-    settled_work(snapshot) && !holds
-}
-
-fn settled_work(snapshot: &ObservationSnapshot) -> bool {
-    let busy = snapshot
-        .activity
-        .values()
-        .any(|activity| activity.state.is_busy());
-    !busy && !snapshot.open_jobs()
+    owner.release(&open, shut).await;
 }
 
 impl Viewer {
-    /// A viewer of `open`, already counted among its viewers.
+    /// A viewer of `open`, already counted if the instance is live.
     fn of(owner: OpenSessions, open: Arc<Open>, entry: Entry) -> Self {
-        Self(Arc::new(super::Seat { owner, open, entry }))
+        let saves = Default::default();
+        Self(Arc::new(super::Seat {
+            owner,
+            open,
+            entry,
+            saves,
+            editor: Default::default(),
+        }))
     }
 }
 
 impl Drop for super::Seat {
     fn drop(&mut self) {
+        if let Some(editor) = self.editor.take() {
+            self.open.session.leave_edits(editor);
+        }
         self.owner.leave(&self.open);
     }
 }
@@ -477,36 +548,44 @@ impl Drop for super::Seat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skyhook_display::session::{AgentActivity, ObservedActivity, TurnFailure};
 
-    /// A session nobody views is let go once nothing of it runs, its root's turn
-    /// included, unless a stop holds prompts queued for its root: those would be lost
-    /// with it.
+    /// A claim lets go only of its own opening: one whose opening went, as what it
+    /// published closed, leaves alone the opening another opener then claimed.
     #[test]
-    fn a_session_nobody_views_is_let_go_once_nothing_of_it_runs_or_is_held() {
-        let root = skyhook_display::identity::AgentId::root(SessionId::from_bytes([3; 16]));
-        let stopped = AgentActivity::Stopped(TurnFailure::Interrupted);
-        let unloads = |state, queued| {
-            let mut snapshot = ObservationSnapshot::default();
-            let activity = ObservedActivity {
-                state,
-                since: 0,
-                queued,
-                held: true,
-            };
-            snapshot.activity.insert(root.clone(), activity);
-            unloads(&snapshot)
+    fn an_old_claim_leaves_a_new_opening_alone() {
+        let open = OpenSessions::default();
+        let old = open.claim_new().unwrap();
+        let id = old.id();
+        // What the old claim published was let go of, as its keeper lets go of it.
+        open.state().here.remove(&id);
+        let Ok(Entered::Claimed(new)) = open.enter(id) else {
+            panic!("a session nothing holds here is claimed")
         };
-        let row = skyhook_display::session::QueuedRow {
-            id: skyhook_display::agent::RowId(1),
-            text: "held".into(),
-            attachments: 0,
-            model: None,
-            mode: None,
-            claimed: false,
+        drop(old);
+        assert!(open.state().opening(&new).is_some());
+    }
+
+    /// Its viewers are told how many the session has as each joins and leaves.
+    #[tokio::test]
+    async fn viewers_are_told_how_many_they_are() {
+        use crate::display::local::tests::{new, sessions};
+        use crate::display::ops::prompts::tests::next;
+        use skyhook_display::{Attendance::Attended, Opening};
+        let root = tempfile::tempdir().unwrap();
+        let sessions = sessions(root.path());
+        let first = new(&sessions).await;
+        let observed = first.observe().await.unwrap();
+        assert_eq!(observed.snapshot.views.viewers, 1);
+        let mut updates = observed.updates;
+        let joining = sessions.open(Opening::resume(first.facts().id, Attended));
+        let second = crate::tests::bounded(joining).await.unwrap();
+        let count = |event| match event {
+            RuntimeEvent::Viewers(viewers) => Some(viewers),
+            _ => None,
         };
-        assert!(!unloads(stopped.clone(), vec![row]));
-        assert!(!unloads(AgentActivity::Working, Vec::new()));
-        assert!(unloads(stopped, Vec::new()));
+        assert_eq!(next(&mut updates, count).await, 2);
+        drop(second);
+        assert_eq!(next(&mut updates, count).await, 1);
+        first.session().shutdown().await.unwrap();
     }
 }

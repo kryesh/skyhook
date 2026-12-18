@@ -1,0 +1,19 @@
+/* CodeEditor */
+.code-editor {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; border: 1px solid var(--sk-hairline);
+  border-radius: var(--sk-radius-control); overflow: hidden; font-family: var(--sk-font-body); font-size: var(--sk-text-body);
+  line-height: var(--sk-leading-body); color: var(--sk-ink); background: var(--sk-code);
+}
+.code-editor-path {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 3px 8px; border-bottom: 1px solid var(--sk-panel); font-size: var(--sk-text-caption);
+  color: var(--sk-ink-muted);
+}
+.code-editor-text { flex: 1; min-width: 0; max-height: 480px; overflow: auto; }
+.code-editor-status {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; padding: 2px 8px; background: var(--sk-panel);
+  border-top: 1px solid var(--sk-hairline); font-size: var(--sk-text-caption); color: var(--sk-ink-muted);
+}
+.code-editor-failed { border: 0; background: transparent; }
+.code-editor-failed > .code-editor-text { display: none; }
+.code-editor-path-name { font-family: var(--sk-font-mono); }
+.code-editor-spacer { flex: 1; }

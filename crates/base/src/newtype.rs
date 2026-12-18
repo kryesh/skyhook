@@ -87,6 +87,10 @@ macro_rules! string_newtype {
             ) -> ::std::option::Option<Self> {
                 $crate::decode::parse(node, cx)
             }
+
+            fn describe(_: $crate::decode::Reach) -> $crate::decode::Shape {
+                $crate::decode::Shape::Text
+            }
         }
 
         impl From<$name> for String {

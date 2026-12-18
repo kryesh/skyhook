@@ -1,0 +1,19 @@
+/* MachineWorkspaces */
+.machine-workspaces {
+  box-sizing: border-box; width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 13px;
+  font-family: var(--sk-font-body); font-size: var(--sk-text-body); line-height: var(--sk-leading-body);
+  color: var(--sk-ink); background: var(--sk-base);
+}
+.machine-workspaces-list { display: flex; flex-direction: column; gap: 8px; }
+.machine-workspaces-workspace { border-top: 1px solid var(--sk-hairline); border-bottom: 1px solid var(--sk-hairline); }
+.machine-workspaces-head {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; padding: 5px 5px 5px 9px; background: var(--sk-panel);
+}
+.machine-workspaces-path {
+  flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; font-family: var(--sk-font-mono); font-size: var(--sk-text-small);
+  font-weight: 500;
+}
+.machine-workspaces-another {
+  display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; padding-top: 10px; border-top: 1px solid var(--sk-hairline);
+}
+.machine-workspaces-field { flex: 999 1 280px; min-width: 0; }

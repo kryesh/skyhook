@@ -99,19 +99,6 @@ impl Question {
     }
 }
 
-#[cfg(test)]
-impl Question {
-    /// A question titled `header` without options.
-    pub fn test(header: &str) -> Self {
-        Self {
-            header: header.parse().unwrap(),
-            prompt: "Question?".parse().unwrap(),
-            options: Vec::new(),
-            multiple: false,
-        }
-    }
-}
-
 /// A suspended child's question batch, returned in its agent job's output.
 /// Presentation never shortens it
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq, Eq)]
@@ -137,7 +124,57 @@ pub enum QuestionAnswer {
     },
 }
 
+/// What a person's own words beside the options they picked are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    /// An answer of their own: in place of the option picked where the question takes one
+    /// answer, beside those picked where it takes several.
+    Answer,
+    /// A comment on what they picked.
+    Comment,
+}
+
 impl QuestionAnswer {
+    /// The answer a person gives `question` by picking the options at `picked` and writing
+    /// `written`, which `as_` says is an answer or a comment: the labels picked in the
+    /// question's order, the first alone where it takes one answer, and what was written as
+    /// it was written, which is an answer wherever nothing is picked; words that are all
+    /// space are none. None where nothing is picked or written.
+    pub fn chosen(
+        question: &Question,
+        picked: &[usize],
+        written: &str,
+        as_: Written,
+    ) -> Option<Self> {
+        let mut labels = (question.options.iter().enumerate())
+            .filter(|(at, _)| picked.contains(at))
+            .map(|(_, option)| option.label.to_string());
+        let written = (!written.trim().is_empty()).then(|| written.to_owned());
+        if !question.multiple {
+            return match (labels.next(), written, as_) {
+                (None, None, _) => None,
+                (Some(label), None, _) => Some(Self::Text(label)),
+                (None, Some(text), _) | (Some(_), Some(text), Written::Answer) => {
+                    Some(Self::Text(text))
+                }
+                (Some(answer), Some(comment), Written::Comment) => {
+                    Some(Self::Commented { answer, comment })
+                }
+            };
+        }
+        let mut answers: Vec<String> = labels.collect();
+        match (written, as_) {
+            (Some(comment), Written::Comment) if !answers.is_empty() => {
+                Some(Self::SelectedCommented { answers, comment })
+            }
+            (Some(text), _) => {
+                answers.push(text);
+                Some(Self::Selected(answers))
+            }
+            (None, _) => (!answers.is_empty()).then_some(Self::Selected(answers)),
+        }
+    }
+
     /// `value` as an answer to `question`, when its shape fits the question.
     pub fn parse(question: &Question, value: serde_json::Value) -> Option<Self> {
         let answer = serde_json::from_value::<Self>(value).ok()?;
@@ -152,6 +189,7 @@ pub type QuestionReply = HashMap<QuestionHeader, QuestionAnswer>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::tests::question;
     use serde_json::json;
 
     fn option(label: &str, recommended: bool) -> QuestionOption {
@@ -179,7 +217,7 @@ mod tests {
         let with = |multiple, options| Question {
             multiple,
             options,
-            ..Question::test("pick")
+            ..question("pick")
         };
         let both = || vec![option("a", true), option("b", true)];
         assert!(with(false, both()).refusal().is_some());
@@ -192,13 +230,93 @@ mod tests {
         );
     }
 
+    /// What a person picked and wrote answers in the question's order, what was written as
+    /// it was unless it is all space; a comment needs something picked to comment on, and
+    /// words written as an answer join the picks where the question takes several.
+    #[test]
+    fn what_a_person_chose_answers_in_the_questions_order() {
+        let options = vec![option("a", false), option("b", false)];
+        let one = Question {
+            options: options.clone(),
+            ..question("one")
+        };
+        let several = Question {
+            multiple: true,
+            options,
+            ..question("several")
+        };
+        let text = |text: &str| Some(QuestionAnswer::Text(text.into()));
+        let listed = |labels: &[&str]| labels.iter().map(|label| label.to_string()).collect();
+        let cases = [
+            (&one, vec![], "  ", Written::Comment, None),
+            (
+                &one,
+                vec![],
+                "  later  ",
+                Written::Comment,
+                text("  later  "),
+            ),
+            (&one, vec![1], "", Written::Comment, text("b")),
+            (
+                &one,
+                vec![1],
+                "why",
+                Written::Comment,
+                Some(QuestionAnswer::Commented {
+                    answer: "b".into(),
+                    comment: "why".into(),
+                }),
+            ),
+            (&one, vec![1], "mine", Written::Answer, text("mine")),
+            (&several, vec![], "", Written::Answer, None),
+            (
+                &several,
+                vec![1, 0],
+                "",
+                Written::Comment,
+                Some(QuestionAnswer::Selected(listed(&["a", "b"]))),
+            ),
+            (
+                &several,
+                vec![1, 0],
+                "why",
+                Written::Comment,
+                Some(QuestionAnswer::SelectedCommented {
+                    answers: listed(&["a", "b"]),
+                    comment: "why".into(),
+                }),
+            ),
+            (
+                &several,
+                vec![1],
+                "mine",
+                Written::Answer,
+                Some(QuestionAnswer::Selected(listed(&["b", "mine"]))),
+            ),
+            (
+                &several,
+                vec![],
+                "mine",
+                Written::Comment,
+                Some(QuestionAnswer::Selected(listed(&["mine"]))),
+            ),
+        ];
+        for (question, picked, written, as_, answer) in cases {
+            assert_eq!(
+                QuestionAnswer::chosen(question, &picked, written, as_),
+                answer,
+                "{picked:?} {written:?} {as_:?}"
+            );
+        }
+    }
+
     #[test]
     fn answers_take_the_shape_their_question_does() {
-        let one = Question::test("one");
+        let one = question("one");
         let several = Question {
             multiple: true,
             options: vec![option("a", false)],
-            ..Question::test("several")
+            ..question("several")
         };
         let commented = json!({"answer": "a", "comment": "why"});
         let listed = json!({"answers": ["a", "free"], "comment": "why"});

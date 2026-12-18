@@ -2,10 +2,9 @@ use super::changes::Changes;
 use super::entries::{Dep, History, Inputs};
 use super::live::{live_tail, live_tail_responses};
 use super::{Entry, EntryKey, EntryView, Tab};
+use skyhook_base::job::JobId;
 use skyhook_display::identity::AgentId;
 use skyhook_display::session::RequestSeq;
-use skyhook_display::session::RuntimeEvent;
-use skyhook_worker::job::JobId;
 use std::collections::HashSet;
 
 /// Retains rendered journal content across journal records and streaming events.
@@ -49,13 +48,6 @@ impl ContentCache {
     pub fn streamed(&mut self, agent: &AgentId, request: RequestSeq) {
         if (self.identity.as_ref()).is_some_and(|built| &built.agent == agent) {
             self.dirty_responses.insert(request);
-        }
-    }
-
-    /// Note the response `event` settles.
-    pub fn observe(&mut self, event: &RuntimeEvent) {
-        if let RuntimeEvent::ResponseSettled { agent, request, .. } = event {
-            self.streamed(agent, *request);
         }
     }
 
@@ -143,25 +135,23 @@ impl ContentCache {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{loaded, replay};
+    use super::super::tests::{job, loaded, replay};
     use super::super::{EntryKey, ResponseRef, Surface, Title};
     use super::*;
     use crate::tests::bounded;
+    use crate::tui::app::tests::{observe_seen_find, observe_seen_next, observe_seen_until, seen};
     use crate::tui::app::{
         App,
-        played::{
-            activity, ask, assistant, at, call, committed, completed, count, failing_call,
-            job_ended, job_events, job_of_call, latest_request, model_failed, observe_find,
-            observe_next, observe_record, observe_until, played_fixture, reached, recorded,
-            results, sleeping_script, status, stopped, streamed, tool_error,
-        },
         tests::{
-            execute, fixture, fresh, journal, record_status, unsaved_at, viewing, whole_entries,
+            activity, ask, assistant, at, call, cancel_job, committed, completed, count,
+            failing_call, job_events, job_of_call, latest_request, model_failed, observe_find,
+            observe_next, observe_record, played_fixture, reached, recorded, results,
+            sleeping_script, status, stopped, streamed, tool_error,
         },
+        tests::{fixture, fresh, journal, record_status, unsaved_at, viewing, whole_entries},
     };
     use crate::tui::format::{Clock, Timing};
     use serde_json::json;
-    use skyhook::display::Viewer;
     use skyhook_display::Update;
     use skyhook_display::job::JobTransition;
     use skyhook_display::provider::ProviderErrorKind;
@@ -169,25 +159,28 @@ mod tests {
         AssistantItem, BlockId, BlockRef, Completion, ItemId, ItemKind,
     };
     use skyhook_display::session::AgentActivity;
-    use skyhook_display::session::{AttemptFailure, SessionEvent};
+    use skyhook_display::session::{AttemptFailure, EventRecord, SessionEvent};
+    use std::sync::Arc;
 
     /// An app viewing one tab, and what a renderer following its cache's changes
     /// laid out of it.
     struct Fold {
-        _root: tempfile::TempDir,
         app: App,
         laid: Vec<Option<Entry>>,
     }
 
     impl Fold {
-        async fn new(viewer: &Viewer, tab: Tab) -> Self {
-            let (root, app) = viewing(viewer, tab).await;
+        fn new(app: App) -> Self {
             let laid = app.entries().iter().cloned().map(Some).collect();
-            Self {
-                _root: root,
-                app,
-                laid,
+            Self { app, laid }
+        }
+
+        async fn tabs(source: &App) -> Vec<Self> {
+            let mut tabs = Vec::new();
+            for tab in [Tab::Conversation, Tab::Requests, Tab::Jobs] {
+                tabs.push(Self::new(viewing(source, tab).await));
             }
+            tabs
         }
 
         /// Bring the app's entries up to date and check them: equal to a fresh build
@@ -243,12 +236,9 @@ mod tests {
     /// they took; a new local day dates earlier times.
     #[tokio::test]
     async fn entries_carry_timings_and_a_new_day_dates_them() {
-        let (_root, mut app, mut model, session) = played_fixture().await;
+        let (_root, mut app, mut model, _session) = played_fixture().await;
         let agent = app.root_agent().clone();
-        let mut folds = Vec::new();
-        for tab in [Tab::Conversation, Tab::Requests, Tab::Jobs] {
-            folds.push(Fold::new(app.viewer().unwrap(), tab).await);
-        }
+        let mut folds = Fold::tabs(&app).await;
         let asked = ask(app.viewer().unwrap(), "work");
         let turn = model.turn().await;
         let script = sleeping_script(app.viewer().unwrap());
@@ -274,22 +264,22 @@ mod tests {
             if tab == Tab::Conversation {
                 let working = fold.app.entries().last().unwrap();
                 assert_eq!(
-                    (working.text(), working.timing),
+                    (working.body(), working.timing),
                     ("Working", Timing::Since(since))
                 );
             }
         }
-        session.cancel_job(job).await.unwrap();
+        cancel_job(app.viewer().unwrap(), job).await.unwrap();
         let _ = bounded(script).await.unwrap();
         turn.answer("done");
         bounded(asked).await.unwrap().unwrap();
-        observe_until(&mut app, |app| {
+        observe_seen_until(&mut app, |app, seen| {
             activity(&app.snapshot, &agent) == Some(&AgentActivity::Idle)
-                && recorded(&app.journal, completed)
+                && recorded(seen, completed)
         })
         .await;
         // The day the session ran, which dates nothing it shows.
-        let last = app.journal.last().unwrap().timestamp_millis;
+        let last = seen(&app).await.last().unwrap().timestamp_millis;
         for fold in &mut folds {
             fold.app.clock = Clock::at(last);
             fold.catch_up(app.snapshot.revision).await;
@@ -311,77 +301,98 @@ mod tests {
     #[tokio::test]
     async fn synchronous_failure_refreshes_the_existing_call() {
         let (_root, app, mut model, _session) = played_fixture().await;
-        let mut fold = Fold::new(app.viewer().unwrap(), Tab::Conversation).await;
-        let _asked = ask(app.viewer().unwrap(), "test it");
+        let mut fold = Fold::new(app);
+        let asked = ask(fold.app.viewer().unwrap(), "test it");
+        // Reusing an admitted call's id on a later response does not reuse its job.
+        let admitted = call("call", "read", json!({"path": "."}), 0);
+        model.turn().await.end(vec![admitted]);
         model.turn().await.end(vec![failing_call("call")]);
-        observe_record(&mut fold.app, committed(assistant)).await;
+        observe_seen_until(&mut fold.app, |_, seen| {
+            count(seen, committed(assistant)) == 2
+        })
+        .await;
         fold.refresh();
         let tool = |entry: &Entry| entry.surface == Surface::Tool;
-        let card = fold.app.entries().iter().position(tool).unwrap();
+        let card = fold.app.entries().iter().rposition(tool).unwrap();
+        let tools = |app: &App| app.entries().iter().filter(|entry| tool(entry)).count();
         let key = fold.app.entries()[card].key().clone();
         // The results commit refreshes the card in place, as does expanding it, which
         // shows the error the collapsed card leaves out.
-        observe_record(&mut fold.app, committed(results)).await;
-        let error = tool_error(&fold.app.journal).to_owned();
+        let (job, error) = observe_seen_find(&mut fold.app, |_, seen| {
+            (count(seen, committed(results)) == 2).then(|| {
+                (
+                    job_of_call(seen, "call").unwrap(),
+                    tool_error(seen).to_owned(),
+                )
+            })
+        })
+        .await;
         assert_eq!(fold.refresh().dirty, [card]);
-        let cards = |app: &App| {
-            let entries = app.entries().iter();
-            entries
-                .filter(|entry| tool(entry))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let collapsed = cards(&fold.app);
-        assert_eq!(
-            (collapsed.len(), collapsed[0].key(), collapsed[0].job_id()),
-            (1, &key, None)
-        );
-        assert!(collapsed[0].text().contains("Failed") && collapsed[0].expandable());
-        assert!(!collapsed[0].text().contains(&error));
+        assert_eq!(tools(&fold.app), 2);
+        let collapsed = &fold.app.entries()[card];
+        assert_eq!((collapsed.key(), collapsed.job_id()), (&key, None));
+        assert!(collapsed.text().contains("Failed") && collapsed.expandable());
+        assert!(!collapsed.text().contains(&error));
         fold.app.view().set_expanded(key.clone(), true);
         fold.app.content_cache.invalidate_entry(key.clone());
         assert_eq!(fold.refresh().dirty, [card]);
-        let expanded = cards(&fold.app);
-        assert_eq!((expanded.len(), expanded[0].key()), (1, &key));
+        assert_eq!(tools(&fold.app), 2);
+        let expanded = &fold.app.entries()[card];
+        assert_eq!(expanded.key(), &key);
         for part in ["Arguments", "Output", error.as_str()] {
-            assert!(expanded[0].text().contains(part));
+            assert!(expanded.text().contains(part));
         }
-        assert!(expanded[0].document().is_some());
-        drop(app);
+        assert!(expanded.document().is_some());
+        model.turn().await.answer("done");
+        bounded(asked).await.unwrap().unwrap();
+        let replay = whole_entries(&mut fold.app, false).await;
+        let mut cards = replay.iter().filter(|entry| tool(entry));
+        let admitted = cards.next().unwrap();
+        let failed = cards.next().unwrap();
+        assert!(cards.next().is_none());
+        assert_eq!(admitted.job_id(), Some(job));
+        assert_ne!(admitted.key(), &key);
+        assert_eq!((failed.key(), failed.job_id()), (&key, None));
+        assert_eq!(failed.text(), "▸ × exec · Failed");
+        assert!(failed.expandable());
     }
 
     #[tokio::test]
     async fn content_cache_refreshes_only_invalidated_tool_output() {
-        let (_root, _app) = crate::tui::app::tests::approving_fixture().await;
-        let viewer = _app.viewer().unwrap().clone();
-        let mut fold = Fold::new(&viewer, Tab::Jobs).await;
+        use skyhook_display::job::{JobRole, JobState};
+        use skyhook_display::session::Page;
+        use skyhook_display::{Loaded, Read};
+
+        let (_root, app) = fixture().await;
+        let mut fold = Fold::new(viewing(&app, Tab::Jobs).await);
+        let page = Loaded {
+            read: Read::Roots(Page::First, None),
+            jobs: (1..=3)
+                .map(|id| job(id, JobRole::Tool, JobState::Completed))
+                .collect(),
+            children: Vec::new(),
+        };
+        let id = page.jobs[1].id;
+        let jobs = fold.app.window.as_mut().unwrap().add(page);
+        fold.app.projection.read(jobs);
         fold.app.details = true;
-        let script = "await tool.exec({command:['true']}); await tool.exec({command:['true']});";
-        execute(&viewer, script).await.unwrap();
-        observe_until(&mut fold.app, |app| count(&app.journal, job_ended) == 3).await;
         fold.refresh();
         assert_eq!(fold.app.entries().len(), 3);
-        let exec = |entry: &Entry| {
-            let tool = |job| &fold.app.snapshot.jobs[&job].spec.tool;
-            entry.job_id().is_some_and(|job| tool(job) == "exec")
-        };
-        let index = fold.app.entries().iter().position(exec).unwrap();
-        let job = fold.app.entries()[index].job_id().unwrap();
-        let output = serde_json::json!({"result": {"stdout": "new output"}});
-        loaded(&mut fold.app.outputs, job, output);
-        fold.app.content_cache.invalidate_job(job);
-        assert_eq!(fold.refresh().dirty, [index]);
-        assert!(fold.app.entries()[index].text().contains("new output"));
+        let output = json!({"result": {"stdout": "new output"}});
+        loaded(&mut fold.app.outputs, id, output);
+        fold.app.content_cache.invalidate_job(id);
+        assert_eq!(fold.refresh().dirty, [1]);
+        assert!(fold.app.entries()[1].text().contains("new output"));
     }
 
     #[tokio::test]
     async fn content_cache_reasoning_matches_uncached_across_shape_changes() {
         let (_root, app, mut model, _session) = played_fixture().await;
-        let mut fold = Fold::new(app.viewer().unwrap(), Tab::Conversation).await;
+        let mut fold = Fold::new(app);
         let agent = fold.app.root_agent().clone();
-        let _asked = ask(app.viewer().unwrap(), "think");
+        let _asked = ask(fold.app.viewer().unwrap(), "think");
         let turn = model.turn().await;
-        let request = observe_find(&mut fold.app, |app| latest_request(&app.journal)).await;
+        let request = observe_seen_find(&mut fold.app, |_, seen| latest_request(seen)).await;
         fold.refresh();
         for text in ["\n", "first", "\n", "second", "\r\n", "third", "\n\n"] {
             turn.delta("reasoning", ItemKind::Reasoning, text);
@@ -407,10 +418,10 @@ mod tests {
             .unwrap(),
         );
         // The reply's end shows as it streamed, unless its commit got there first.
-        observe_until(&mut fold.app, |app| {
+        observe_seen_until(&mut fold.app, |app, seen| {
             let live = app.snapshot.views.responses.get(&key);
             live.is_some_and(|response| response.blocks()[0].text == replacement)
-                || recorded(&app.journal, committed(assistant))
+                || recorded(seen, committed(assistant))
         })
         .await;
         fold.refresh();
@@ -451,12 +462,12 @@ mod tests {
     #[tokio::test]
     async fn retry_error_lifecycle_matches_fresh_rendering_and_replay() {
         let (_root, app, mut model, _session) = played_fixture().await;
-        let mut fold = Fold::new(app.viewer().unwrap(), Tab::Conversation).await;
+        let mut fold = Fold::new(app);
         // Details disclose the pending retry's whole card.
         fold.app.details = true;
-        let asked = ask(app.viewer().unwrap(), "question");
+        let asked = ask(fold.app.viewer().unwrap(), "question");
         let delay = std::time::Duration::from_millis(10);
-        let request = observe_find(&mut fold.app, |app| latest_request(&app.journal)).await;
+        let request = observe_seen_find(&mut fold.app, |_, seen| latest_request(seen)).await;
         let started = |event: &SessionEvent| matches!(event, SessionEvent::ModelAttemptStarted(_));
         let scheduled = |event: &SessionEvent| {
             matches!(
@@ -469,7 +480,7 @@ mod tests {
         };
         for attempt in 1..=2 {
             let turn = model.turn().await;
-            observe_until(&mut fold.app, |app| count(&app.journal, started) == attempt).await;
+            observe_seen_until(&mut fold.app, |_, seen| count(seen, started) == attempt).await;
             fold.refresh();
             assert!(replies(&fold.app).is_empty());
             for (index, suffix) in [format!("partial {attempt}"), " updated".into()]
@@ -492,16 +503,13 @@ mod tests {
             }
             let error = ProviderErrorKind::Unavailable.error("HTTP 503 [code=overloaded]");
             turn.fail(error.with_retry_after(Some(delay)));
-            observe_until(&mut fold.app, |app| {
-                count(&app.journal, scheduled) == attempt
-            })
-            .await;
+            let failed = observe_seen_find(&mut fold.app, |_, seen| at(seen, scheduled)).await;
             fold.refresh();
             let replies = replies(&fold.app);
             assert_eq!(replies.len(), 1);
             assert_eq!(replies[0].key(), &EntryKey::Retry(request));
             // The card counts down to the next attempt.
-            let due = Timing::Until(at(&fold.app.journal, scheduled, attempt - 1) + 10);
+            let due = Timing::Until(failed + 10);
             assert_eq!(replies[0].timing, due);
             let text = replies[0].text();
             assert!(text.contains("HTTP 503"), "{text}");
@@ -522,17 +530,16 @@ mod tests {
         );
         assert!(committed.footer.is_some());
         let _ = bounded(asked).await.unwrap();
-        observe_until(&mut fold.app, |app| count(&app.journal, model_failed) == 1).await;
+        observe_seen_until(&mut fold.app, |_, seen| {
+            recorded(seen, completed) && count(seen, model_failed) == 1
+        })
+        .await;
         fold.refresh();
         // Only its footer changes, now that the request has settled.
         let intact =
             |entry: &Entry| entry.key() == committed.key() && entry.text() == committed.text();
         assert!(fold.app.entries().iter().any(intact));
-        let failures: Vec<_> = (fold.app.entries().iter())
-            .filter(|card| card.key() == &EntryKey::Retry(request))
-            .map(Entry::text)
-            .collect();
-        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(replies(&fold.app).len(), 1);
         // What the store reads of the journal shows the same.
         let read = whole_entries(&mut fold.app, true).await;
         fold.refresh();
@@ -545,19 +552,18 @@ mod tests {
     async fn incremental_history_matches_a_fresh_build_update_by_update() {
         let (_root, mut app, mut model, session) = played_fixture().await;
         let agent = app.root_agent().clone();
-        let mut tabs = Vec::new();
-        for tab in [Tab::Conversation, Tab::Requests, Tab::Jobs] {
-            tabs.push(Fold::new(app.viewer().unwrap(), tab).await);
-        }
+        let mut tabs = Fold::tabs(&app).await;
         // Fold updates until `done`, checking every tab after each.
-        let mut advance = async |app: &mut App, done: &dyn Fn(&App) -> bool| {
-            while !done(app) {
-                observe_next(app).await;
-                for fold in &mut tabs {
-                    fold.catch_up(app.snapshot.revision).await;
+        let mut records = seen(&app).await;
+        let mut advance =
+            async |app: &mut App, done: &dyn Fn(&App, &[Arc<EventRecord>]) -> bool| {
+                while !done(app, &records) {
+                    observe_seen_next(app, &mut records).await;
+                    for fold in &mut tabs {
+                        fold.catch_up(app.snapshot.revision).await;
+                    }
                 }
-            }
-        };
+            };
         let asked = ask(app.viewer().unwrap(), "question");
         let turn = model.turn().await;
         turn.delta("text", ItemKind::Text, "partial");
@@ -569,18 +575,18 @@ mod tests {
         );
         let turn = model.turn().await;
         let script = |children: usize| {
-            let exec = "await tool.exec({command:['true']});";
-            json!({"source": exec.repeat(children)})
+            let read = "await tool.read({path:'.'});";
+            json!({"source": read.repeat(children)})
         };
         turn.end(vec![
             AssistantItem::text("text", 0, "working on it"),
-            call("admitted", "exec", json!({"command": ["true"]}), 1),
+            call("admitted", "read", json!({"path": "."}), 1),
             call("script", "script", script(2), 2),
             call("parallel", "script", script(1), 3),
             call(
                 "plain",
-                "exec",
-                json!({"command": ["sleep", "60"], "bg": true}),
+                "script",
+                json!({"source": "await sleep(60000);", "bg": true}),
                 4,
             ),
         ]);
@@ -593,18 +599,18 @@ mod tests {
         let plain = job_of_call(&journal(app.viewer().unwrap()).await, "plain").unwrap();
         session.cancel_job(plain).await.unwrap();
         let turn = model.turn().await;
-        let notified = |app: &App| recorded(&app.journal, committed(job_events));
+        let notified = |_: &App, seen: &[Arc<EventRecord>]| recorded(seen, committed(job_events));
         advance(&mut app, &notified).await;
         turn.delta("text", ItemKind::Text, "cut short");
-        advance(&mut app, &|app| streamed(&app.snapshot, "cut short")).await;
+        advance(&mut app, &|app, _| streamed(&app.snapshot, "cut short")).await;
         session.interrupt().await;
         let _ = bounded(asked).await.unwrap();
-        advance(&mut app, &|app| stopped(&app.snapshot, &agent)).await;
+        advance(&mut app, &|app, _| stopped(&app.snapshot, &agent)).await;
         session
             .record_status(agent.clone(), "done".into())
             .await
             .unwrap();
-        advance(&mut app, &|app| recorded(&app.journal, status)).await;
+        advance(&mut app, &|_, seen| recorded(seen, status)).await;
 
         // The scripts run in parallel, so their children may interleave in the
         // journal. Whatever order they landed in, each script's children sit
@@ -612,9 +618,9 @@ mod tests {
         // stay one tight block.
         let mut tree = Vec::new();
         for id in ["admitted", "script", "parallel", "plain"] {
-            let job = job_of_call(&app.journal, id).unwrap();
+            let job = job_of_call(&records, id).unwrap();
             tree.push((job, 0));
-            tree.extend(app.journal.iter().filter_map(|record| match &record.event {
+            tree.extend(records.iter().filter_map(|record| match &record.event {
                 SessionEvent::JobCreated { job: child, spec } if spec.parent == Some(job) => {
                     Some((*child, 2))
                 }
@@ -640,7 +646,7 @@ mod tests {
     async fn unsaved_statuses_keep_their_place_as_history_grows() {
         let (_root, app) = fixture().await;
         let viewer = app.viewer().unwrap().clone();
-        let mut fold = Fold::new(&viewer, Tab::Conversation).await;
+        let mut fold = Fold::new(app);
         let agent = fold.app.root_agent().clone();
         record_status(&viewer, agent.clone(), "saved".into())
             .await

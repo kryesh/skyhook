@@ -44,18 +44,11 @@ mod tests {
     use skyhook_display::tool::policy::CapabilitySet;
     use std::path::{Path, PathBuf};
 
-    async fn resolve_paths(
-        workspace: &Path,
-        explicit: Option<&Path>,
-        candidates: Vec<PathBuf>,
-    ) -> Result<ResolvedConfig<Config>, LayerResolutionError> {
-        let host = host(None);
-        host.resolve_paths(workspace, explicit, candidates).await
-    }
-
     /// `config.yaml` resolved from `f`'s candidates and workspace, for no product.
     async fn resolve(f: &Fixture) -> Result<ResolvedConfig<Config>, LayerResolutionError> {
-        resolve_paths(&f.workspace, None, f.candidates()).await
+        host(None)
+            .resolve_paths(&f.workspace, None, f.candidates())
+            .await
     }
 
     /// `config.yaml` as `explicit` alone holds it.
@@ -105,37 +98,27 @@ mod tests {
         assert_eq!(required.command.home, ConfigHome::File(path.clone()));
     }
 
-    /// A candidate the generic loader reads but `Config` refuses falls back like any
-    /// other refusal, and its diagnostic names the cause.
+    /// A user file the generic loader reads but `Config` refuses stops discovery.
     #[tokio::test]
-    async fn config_refusals_fall_back() {
+    async fn config_refusals_stop_discovery() {
         let f = Fixture::new(FILE);
         write(&f.home, CONFIG);
-        for (bytes, cause) in [
+        let cycle = targets(&[("a", Some("b")), ("b", Some("a"))]);
+        for (text, cause) in [
             ("unrecognized: 1", "unknown field"),
             (
                 "modes:\n  bad:\n    capabilities: [interactive]",
                 "interactive",
             ),
-            (
-                "targets:\n  a:\n    host: a\n    transport: {ssh: {}}\n    via: b\n  b:\n    host: b\n    transport: {ssh: {}}\n    via: a",
-                CYCLE,
-            ),
+            (cycle.as_str(), CYCLE),
+            ("{}", "empty"),
         ] {
-            write(&f.xdg, bytes);
-            let resolved = resolve(&f)
-                .await
-                .unwrap_or_else(|error| panic!("{bytes:?}: {error}"));
-            assert_eq!(resolved.report.sources, std::slice::from_ref(&f.home));
-            let diagnostics = &resolved.report.diagnostics;
-            assert!(!diagnostics.is_empty(), "{bytes:?}");
-            assert!(
-                diagnostics
-                    .iter()
-                    .all(|diagnostic| diagnostic.path == f.xdg)
-            );
-            let message = &diagnostics[0].message;
-            assert!(message.contains(cause), "{bytes:?}: {message}");
+            write(&f.xdg, text);
+            let error = resolve(&f).await.unwrap_err();
+            let report = error.report();
+            assert!(report.diagnostics.iter().all(|d| d.path == f.xdg));
+            let message = &report.diagnostics[0].message;
+            assert!(message.contains(cause), "{text:?}: {message}");
         }
     }
 
@@ -152,9 +135,8 @@ mod tests {
         write(&f.xdg, target("{password: ''}"));
         write(&f.home, target("{}"));
         write(&f.local, targets(&[("jump", None)]));
-        let resolved = resolve(&f).await.unwrap();
-        assert_eq!(resolved.report.sources, [f.home.clone(), f.local.clone()]);
-        let diagnostics = &resolved.report.diagnostics;
+        let error = resolve(&f).await.unwrap_err();
+        let diagnostics = &error.report().diagnostics;
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         assert_eq!(diagnostics[0].path, f.xdg);
         assert!(
@@ -187,24 +169,12 @@ mod tests {
         );
     }
 
+    /// Refusals in the workspace and explicit files are fatal.
     #[tokio::test]
-    async fn failed_candidates_are_reported_if_no_usable_config_exists() {
-        let f = Fixture::new(FILE);
-        write(&f.xdg, "max_child_depth: not-a-number");
-        write(&f.home, "[broken");
-        let error = resolve(&f).await.unwrap_err();
-        assert_matches!(error, LayerResolutionError::Resolution { .. });
-        assert_eq!(error.report().diagnostics.len(), 2);
-        let message = error.to_string();
-        assert!(message.contains(f.xdg.to_str().unwrap()));
-        assert!(message.contains(f.home.to_str().unwrap()));
-    }
-
-    #[tokio::test]
-    async fn invalid_workspace_is_always_fatal_and_retains_fallback_diagnostics() {
+    async fn required_files_never_fall_back() {
         let f = Fixture::new(FILE);
         write(&f.home, CONFIG);
-        let invalid: [&[u8]; 15] = [
+        let invalid: &[&[u8]] = &[
             b"[invalid",
             b"\xff",
             b"max_child_depth: wrong",
@@ -223,54 +193,42 @@ mod tests {
             b"scalar",
             b"[one, two]",
         ];
-        for bytes in invalid {
+        for &bytes in invalid {
             write(&f.local, bytes);
             let error = resolve(&f).await.unwrap_err();
-            assert_eq!(error.report().diagnostics.len(), 1, "{bytes:?}");
+            let paths = error.report().diagnostics.iter().map(|d| &d.path);
+            assert_eq!(Vec::from_iter(paths), [&f.local], "{bytes:?}");
             assert!(error.to_string().contains(f.local.to_str().unwrap()));
-        }
-        // An explicit file must be a nonempty mapping too.
-        for document in ["", "null", "scalar", "{}"] {
-            write(&f.local, document);
             assert!(explicit(&f.workspace, &f.local).await.is_err());
         }
-        // An empty mapping overlay is a no-op.
-        assert!(resolve(&f).await.is_ok());
-        // An empty user candidate configures nothing, so discovery moves on.
-        write(&f.xdg, "{}");
-        let resolved = resolve(&f).await.unwrap();
-        assert_eq!(resolved.report.sources[0], f.home);
+        // An empty mapping overlays nothing, but cannot stand alone.
+        write(&f.local, "{}");
+        assert!(explicit(&f.workspace, &f.local).await.is_err());
+        assert_eq!(resolve(&f).await.unwrap().config.models().count(), 1);
         std::fs::remove_file(&f.local).unwrap();
         std::fs::create_dir(&f.local).unwrap();
         assert!(resolve(&f).await.is_err());
     }
 
     #[tokio::test]
-    async fn explicit_file_is_isolated_even_from_nonexistent_workspace() {
+    async fn explicit_files_are_isolated_from_discovery_and_workspace_errors() {
         let f = Fixture::new(FILE);
-        write(&f.xdg, "[broken");
-        write(&f.local, "[broken");
-        write(&f.home, CONFIG);
-        let absent = f.workspace.join("does-not-exist");
-        let resolved = explicit(&absent, &f.home).await.unwrap();
-        assert_eq!(resolved.report.sources, std::slice::from_ref(&f.home));
-        assert!(resolved.report.diagnostics.is_empty());
-        assert_eq!(
-            normalized(&resolved.config)["providers"]["local"]["models"]
-                .as_object()
-                .unwrap()
-                .len(),
-            1
-        );
+        write(&f.xdg, "max_child_depth: not-a-number");
         write(&f.home, "[broken");
         let error = resolve(&f).await.unwrap_err();
-        assert!(error.to_string().contains(f.local.to_str().unwrap()));
-        let error = resolve_paths(&f.workspace, Some(&f.home), Vec::new())
-            .await
-            .unwrap_err();
+        assert_matches!(error, LayerResolutionError::Resolution { .. });
+        assert_eq!(error.report().diagnostics.len(), 1);
+        assert_eq!(error.report().diagnostics[0].path, f.xdg);
+        write(&f.local, "[broken");
+        let error = explicit(&f.workspace, &f.home).await.unwrap_err();
         assert_eq!(error.report().diagnostics.len(), 1);
         std::fs::remove_file(&f.home).unwrap();
         assert!(explicit(&f.workspace, &f.home).await.is_err());
+        write(&f.home, CONFIG);
+        let absent = f.workspace.join("does-not-exist");
+        let resolved = explicit(&absent, &f.home).await.unwrap();
+        assert_eq!(resolved.sources, [f.home]);
+        assert_eq!(resolved.config.models().count(), 1);
     }
 
     #[tokio::test]
@@ -288,8 +246,7 @@ mod tests {
             "providers:\n  local:\n    dialect: compatible\n    codec: chat_completions\n    base_url: https://other.example/v1\n  added:\n    dialect: codex\n    codec: responses\nmcp:\n  changed:\n    transport: stdio\n    start_command: [new]\n    cwd: workspace-work\n  workspace-default:\n    transport: stdio\n    start_command: [new]\ntargets:\n  remote:\n    host: host\n    transport:\n      ssh:\n        key: origin-key\n    workspace: remote-work\n  changed:\n    host: new\n    transport: {ssh: {}}\ndefault_mode: retained\nmodes:\n  changed:\n    capabilities: []\n",
         );
         let resolved = resolve(&f).await.unwrap();
-        assert_eq!(resolved.report.sources, [f.xdg.clone(), f.local.clone()]);
-        assert!(resolved.report.diagnostics.is_empty());
+        assert_eq!(resolved.sources, [f.xdg.clone(), f.local.clone()]);
         let config = &resolved.config;
         // A replaced entry keeps its place; one only the workspace names follows.
         let providers: Vec<_> = config.providers.keys().map(|name| name.as_str()).collect();
@@ -376,7 +333,6 @@ mod tests {
             ),
         );
         let mut resolved = resolve(&f).await.unwrap();
-        assert!(resolved.report.diagnostics.is_empty());
         let dump = resolved.config.to_yaml().unwrap();
         assert!(dump.contains("env: SKYHOOK_NONEXISTENT_TEST_RESOLUTION_KEY"));
         resolved.config.max_child_depth = 9;
@@ -416,7 +372,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["local/true", "local/42", "local/null"]
         );
-        assert_eq!(runtime.default_model().name().to_string(), "local/true");
+        assert_eq!(
+            runtime.default_choice().model().name().to_string(),
+            "local/true"
+        );
     }
 
     fn targets(entries: &[(&str, Option<&str>)]) -> String {
@@ -441,7 +400,6 @@ mod tests {
         write(&f.xdg, targets(&[("a", Some("b"))]));
         write(&f.local, targets(&[("b", Some("c")), ("c", None)]));
         let resolved = resolve(&f).await.unwrap();
-        assert!(resolved.report.diagnostics.is_empty());
         let targets = &resolved.config.targets.entries;
         let hops = targets
             .iter()
@@ -460,9 +418,7 @@ mod tests {
             let f = Fixture::new(FILE);
             write(&f.xdg, config);
             write(&f.home, CONFIG);
-            let error = resolve_paths(&f.workspace, Some(&f.xdg), Vec::new())
-                .await
-                .unwrap_err();
+            let error = explicit(&f.workspace, &f.xdg).await.unwrap_err();
             assert!(error.to_string().contains(CYCLE));
             let report = error.report();
             assert!(report.sources.is_empty() && !report.diagnostics.is_empty());

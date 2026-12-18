@@ -4,8 +4,8 @@
 //! compaction), and owned job creations, not assistant tool-call blocks (which miss
 //! calls launched inside scripts). Retained resumes keep the same agent identity.
 
+use skyhook_base::job::JobId;
 use skyhook_display::session::{StateJob, StateJobKind};
-use skyhook_worker::job::JobId;
 
 /// Children follow agent ownership, not job parentage: scripts may launch agent
 /// jobs on their owner's behalf. Only active agent jobs appear below the root list.
