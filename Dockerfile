@@ -101,6 +101,7 @@ PY
 # V8's GN build passes unstable flags to rustc, which a stable toolchain takes only under
 # RUSTC_BOOTSTRAP; it is set for this build alone. Nothing V8 builds uses glib; with use_glib, GN
 # asks pkg-config for one all the same. Only the archive and its bindings stay in the layer.
+# V8 158 omits four crates that Rust 1.100.1 still needs to link libstd into mksnapshot.
 RUN --network=none cd src \
     && target=$(uname -m)-unknown-linux-gnu \
     && V8_FROM_SOURCE=1 CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/v8/build RUSTC_BOOTSTRAP=1 \
@@ -109,6 +110,7 @@ RUN --network=none cd src \
             symbol_level=0 exclude_unwind_tables=true use_glib=false \
             clang_version=\"$(clang -dumpversion | cut -d. -f1)\" \
             rust_sysroot_absolute=\"$(rustc --print sysroot)\" \
+            added_rust_stdlib_libs=[\"addr2line\",\"adler2\",\"gimli\",\"miniz_oxide\"] \
             rustc_version=\"$(rustc -V | tr -c '[:alnum:].\n-' -)\" \
             rust_bindgen_root=\"/v8/bindgen\"" \
         cargo build --locked --release --lib --target "$target" \
