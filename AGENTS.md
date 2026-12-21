@@ -10,6 +10,12 @@ changes to what they describe.
 
 - Solve the problem requested. Do not invent requirements, anticipate hypothetical callers or
   expand the scope.
+- Understand the problem before accepting the proposed solution. Consider whether removing
+  or simplifying existing behaviour solves it.
+- Before editing, trace the current behaviour, find the code that owns it and look for
+  similar solutions.
+- Establish why something fails. Check that the explanation accounts for what you observed.
+  Fix the cause rather than hiding the symptoms.
 - A possible misuse or edge case is not itself a problem to solve. Do not introduce or
   recommend unrequested restrictions, limits, confirmations or refusals.
 - Challenge designs, including your own. Give honest recommendations based on practical
@@ -24,26 +30,37 @@ changes to what they describe.
 
 - Prefer less code through simpler structure, not denser expression. Question whether a
   mechanism is necessary before improving it.
+- Write the straightforward solution first. Extract abstractions from concrete uses rather
+  than designing them in anticipation.
 - Before adding a check, consider whether anything actually requires it. If so, prefer a
   structure that makes the condition impossible.
-- Put behaviour on the type that owns the data. A rule repeated at a second call site is in
-  the wrong place.
+- Give each rule one owner. Keep behaviour with the data it concerns. Distinguish duplicated
+  knowledge from coincidentally similar code.
 - Represent valid states directly with types. Parse external data at boundaries; keep strings,
   dynamic JSON and error-message interpretation out of domain logic.
-- Keep one representation of each fact. Prefer plain data and functions over layers of
-  abstraction.
+- Keep one source of truth for each fact. Derive other representations from it. Prefer plain
+  data and functions over layers of abstraction.
 - Reuse existing mechanisms rather than building parallel ones. Delete superseded code paths
   and everything that served only them, including styles, operations and documentation.
   Leave no compatibility paths or notes that only record removals.
 - Offer only what can be used rather than offering it and refusing it later.
 
-## Cost
+## Mechanical sympathy
 
-- Do only the work the caller needs. Remove redundant work rather than caching it.
-- Prefer keyed lookups, incremental updates and batch processing. Read, decode and hash the
+- Programs exist to make computers do things. Design for how computers actually work.
+- Start with the data: its size, lifetime, layout and access patterns. Design algorithms and
+  data structures together.
+- Think through what the machine actually does. Account for every allocation, copy,
+  indirection and computation, including those hidden behind abstractions.
+- Choose representations that eliminate work. Favour cache-friendly layouts,
+  predictable branches and SIMD-friendly operations.
+- Consider costs at the frequency and scale at which they occur. Small costs compound.
+- Do only the work the caller needs. Remove redundant work rather than caching it. Batch work
+  where it reduces overhead without compromising responsiveness. Read, decode and hash the
   same data once.
 - Count network round trips. Prefer async tasks on existing connections over new processes
   and connections.
+- Avoid waste by design. Measure uncertain trade-offs.
 
 ## Project conventions
 
@@ -55,7 +72,7 @@ changes to what they describe.
 - Protocol and format numbers move at most once per unmerged branch.
 - Model-facing text addresses the model, stays general and reflects its actual capabilities.
   Tool definitions and argument constraints belong in schemas.
-- Comments explain invariants, rationale and hazards. Do not restate names. Documentation
+- Comments explain invariants, rationale and hazards. Do not narrate the code. Documentation
   describes behaviour, not implementation mechanics.
 
 ## Front ends
@@ -75,9 +92,10 @@ changes to what they describe.
 
 ## Tests
 
-- Test distinct behaviour at its owner, once. Prefer extending an existing test.
-- Do not test compiler guarantees, implementation details, absence or code movement. Assert
-  formatting only when contractual.
+- Test each behaviour at its owner. Test interactions at their boundary. Prefer extending an
+  existing test over duplicating coverage.
+- Test observable behaviour and contractual guarantees, not implementation details, compiler
+  guarantees or the fact that code changed. Assert formatting only when contractual.
 - Keep tests in the owning module. No production hooks for tests, dedicated test files,
   binary-spawn tests or `git` calls.
 - Wait for observable state with bounded timeouts, never guessed delays. Investigate failures
@@ -89,22 +107,38 @@ changes to what they describe.
   cargo nextest run --workspace -E 'test(<name>)' --stress-count 200 --no-fail-fast
   ```
 
-## Git
+## Workflow
 
-- Prefer maintaining an up-to-date integration branch for ongoing work. Staging a squash
-  on `main` is also acceptable, but never commit to `main`.
-- For each unit of work, the parent agent creates a separate branch and worktree from the
-  chosen base (the integration branch or `main`). A child agent implements and commits the
-  unit there.
-- When the unit is ready, the parent rebases the working branch onto the latest base tip,
-  squash-merges it into the base and verifies the merged tree. Commit the verified squash
-  on the integration branch or leave it staged on `main`. Then remove the working branch
-  and worktree.
+- For each independent effort, the parent agent owns an integration branch and worktree.
+  Keep integrated work committed so children can build on it. Never commit to `main`. Stage
+  there only when asked.
+- Divide work by independently verifiable behaviour and ownership, not by file or
+  implementation step. Give children the context they need and let them choose how to
+  implement their units.
+- The parent coordinates shared decisions. Agree on shared contracts before parallelising.
+- For each unit, the parent creates a separate branch and worktree from the integration
+  branch so agents never share a working tree or index. A child agent implements, verifies
+  and commits the unit there.
+- The parent reviews the diff itself, not just the child's summary. Check it against the
+  request and the surrounding design. Look for unnecessary machinery.
+- Integrate one reviewed unit at a time. The parent rebases the unit branch onto the latest
+  integration tip, squash-merges it into the integration branch and verifies the integrated
+  tree. Commit the verified squash there, then remove the unit worktree and branch.
 - Each worktree uses its own `target/`. Build nothing under `/tmp`.
 - Commit unsigned, without attribution or session lines. No generated output or scratch
   files. Push only when asked.
 
 ## Verify
+
+Match verification to the change. For prose-only edits, check the diff and links. For
+published documentation, follow the
+[documentation checks](docs/src/development/documentation.md#build-and-preview).
+
+Children format the code they change and run focused checks, including affected tests.
+Stress new or changed coordinating tests as described above. Avoid duplicating checks
+across agents. Rerun affected checks when edits or integration may invalidate earlier results.
+
+For code changes, the parent runs full verification on the integrated tree:
 
 ```sh
 just fmt
@@ -113,4 +147,12 @@ just test
 ```
 
 Also run `just build-shims` and `just build-daemons` when their dependencies change. Use
-`--workspace --all-targets` for direct Cargo verification.
+`--workspace --all-targets` for direct Cargo equivalents of full verification.
+
+When failures can be isolated, one full run can cover several reviewed units. Use focused
+checks for earlier squashes and verify the combined changes in full before committing the
+last squash.
+
+Review the final diff against the request. Remove unrelated changes and temporary
+instrumentation. Briefly report what changed, which checks ran and what they showed, any
+assumptions and unresolved issues.
