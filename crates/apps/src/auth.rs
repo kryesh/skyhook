@@ -1,10 +1,10 @@
 //! The `auth` commands: sign a managed provider in and inspect its credentials, kept
-//! beside the configuration file that defines it, or by the server when tethered.
+//! beside the configuration file that defines it, or by the server when tethered or attached.
 
 use std::time::Duration;
 
 use crate::args::AuthCommand;
-use crate::tether::{self, Mode, TetherError, Tethering};
+use crate::tether::{self, Mode, Served, TetherError};
 use skyhook::display::Sessions;
 use skyhook::product::Product;
 use skyhook::provider::dialect::{
@@ -48,10 +48,9 @@ pub async fn run<P: Product>(
     mode: &Mode,
 ) -> Result<(), AuthError> {
     let profile = product.profile();
-    match mode {
-        Mode::Local => local(command, &profile).await,
-        Mode::Tethered(tethering) => tethered(command, &profile, tethering).await,
-        Mode::Attached(_) => Err(TetherError::SignsIn(format!("{} auth", profile.name())).into()),
+    match mode.served() {
+        None => local(command, &profile).await,
+        Some(server) => served(command, &profile, server).await,
     }
 }
 
@@ -88,19 +87,18 @@ fn flow(headless: bool) -> LoginFlow {
     }
 }
 
-/// The command on the server it is tethered to, over its display connection, of its
-/// account's own entry: a login signs in there, the browser flow's return caught here and
-/// handed over, and the server keeps the login, whose tokens never reach the command line.
-async fn tethered(
+/// The server signs in the entry the account uses and keeps its tokens. The browser
+/// flow's return is caught here and handed over on the same display connection.
+async fn served(
     command: AuthCommand,
     profile: &Profile,
-    tethering: &Tethering,
+    server: Served<'_>,
 ) -> Result<(), AuthError> {
     let (AuthCommand::Login { target, .. } | AuthCommand::Status { target, .. }) = &command;
     let provider = target.provider.clone();
     let workspace = &target.source.workspace;
     tether::through(
-        tether::Served::Tethered(tethering),
+        server,
         profile,
         workspace,
         async |sessions| match &command {

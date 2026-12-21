@@ -777,7 +777,8 @@ mod tests {
         },
         http::tests::{Answer, answered},
         sessions::tests::{
-            Hosted, Model, Reply, SPEAKS, chat, directory, prompt, provider, registered, tether,
+            Hosted, Model, Reply, SPEAKS, attach, chat, directory, owned, prompt, provider,
+            registered, tether,
         },
         tests::{bounded, until},
         turns::tests::holders,
@@ -880,6 +881,11 @@ mod tests {
                 usage,
                 _serving: AbortOnDropHandle::new(serving),
             }
+        }
+
+        /// A provider whose login and usage requests both reach this issuer.
+        fn checkable(&self) -> String {
+            format!("{}auth_url: {}\n", provider("codex", &self.root), self.root)
         }
 
         /// Answer the checks of a login from now on with `status`.
@@ -1100,24 +1106,21 @@ mod tests {
         assert!(own.asked.try_recv().is_err());
     }
 
-    /// A tethered command line signs its account's entry in through its display
-    /// connection, reading the sign-in under way and then the login it left; the
-    /// system's entry only an admin's signs in.
+    /// An attached command line signs in and checks its machine owner's provider.
+    /// Only an admin's command line signs in the system's entry.
     #[tokio::test]
-    async fn a_tethered_command_line_signs_in_and_reads_the_login_on_its_connection() {
+    async fn an_attached_command_line_signs_in_and_checks_its_owners_provider() {
         let hosted = Hosted::start().await;
         let issuer = Issuer::start().await;
-        let work = codex(&hosted.model, &issuer);
+        let work = issuer.checkable();
         hosted
             .put("alice", Layer::User, "providers", "work", &work)
             .await;
         hosted
             .put("root", Layer::System, "providers", "shared", &work)
             .await;
-        let identity = registered(&hosted, "alice").await;
-        let (_root, root) = directory();
-        let terminal = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
-        let sessions = terminal.sessions;
+        let bench = owned(&hosted, "alice", "bench").await;
+        let sessions = attach(&hosted, &bench).await.unwrap().sessions;
         let provider: ProviderName = "work".parse().unwrap();
         let code = bounded(sessions.call(Chore::LogIn {
             provider: provider.clone(),
@@ -1149,6 +1152,17 @@ mod tests {
         assert!(matches!(settled.kept, Kept::LoggedIn { .. }), "{settled:?}");
         assert_eq!(settled.attempt, None);
 
+        let checked = bounded(sessions.call(Chore::Check {
+            provider,
+            layer: Layer::User,
+        }))
+        .await
+        .unwrap();
+        assert!(
+            matches!(checked, Accounted::Checked(Checked::Accepted(_))),
+            "{checked:?}"
+        );
+
         let shared = Chore::LogIn {
             provider: "shared".parse().unwrap(),
             layer: Layer::User,
@@ -1163,6 +1177,7 @@ mod tests {
         );
         // An admin's terminal signs in the system's entry where its own layer has none of
         // the name.
+        let (_root, root) = directory();
         let identity = registered(&hosted, "root").await;
         let admin = tether(&hosted, &identity, &root, SPEAKS)
             .await
@@ -1583,11 +1598,7 @@ mod tests {
     async fn a_check_answers_what_the_service_made_of_the_login() {
         let hosted = Hosted::start().await;
         let issuer = Issuer::start().await;
-        let work = format!(
-            "{}auth_url: {}\n",
-            provider("codex", &issuer.root),
-            issuer.root
-        );
+        let work = issuer.checkable();
         hosted
             .put("alice", Layer::User, "providers", "work", &work)
             .await;
@@ -1619,17 +1630,14 @@ mod tests {
             .put("root", Layer::System, "providers", "work", &work)
             .await;
         account(&hosted.app.accounts, "carol", crate::account::Role::Admin).await;
+        let bench = owned(&hosted, "root", "bench").await;
+        let root = attach(&hosted, &bench).await.unwrap().sessions;
         let (_directory, directory) = directory();
-        let mut terminals = Vec::new();
-        for holder in ["root", "carol"] {
-            let identity = registered(&hosted, holder).await;
-            terminals.push(
-                tether(&hosted, &identity, &directory, SPEAKS)
-                    .await
-                    .unwrap(),
-            );
-        }
-        let (root, carol) = (&terminals[0].sessions, &terminals[1].sessions);
+        let identity = registered(&hosted, "carol").await;
+        let carol = tether(&hosted, &identity, &directory, SPEAKS)
+            .await
+            .unwrap()
+            .sessions;
         let provider: ProviderName = "work".parse().unwrap();
         let authorized = async || {
             let authorize = Chore::Authorize {

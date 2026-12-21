@@ -469,8 +469,9 @@ key is one peer of one kind and one owner until the peer is deleted: a machine's
 at a client's control endpoint and a client's at a machine's, a machine that presents another
 owner's token stays the machine it is, and a revoked key is refused whatever token comes with
 it. An account's own machine's key is also admitted at the display endpoint, for a command line
-[attached](tethering.md#attached-to-a-daemons-server) through it, which reaches that machine's
-sessions of the account alone; a system machine's key is not known there.
+[attached](tethering.md#attached-to-a-daemons-server) through it. It reaches only sessions on
+that machine and can manage [provider logins](#provider-logins) as the machine's owner.
+A system machine's key is not known there.
 
 A revoked peer can be deleted, by whoever may revoke it; an enrolled one is refused as
 `enrolled`, so revoke it first. Its key is forgotten: presented again with a current
@@ -1715,26 +1716,26 @@ login, so the system's login is never sent to an address the account chose. A se
 provider reads its login there and refreshes it there, and never reads the server user's own
 Skyhook directory or environment. A session on a provider with no login fails, saying who signs
 it in: ``"`work` is not logged in; sign it in on the server: `auth login work` from a tethered
-command line"`` for an account's own entry, and that an admin signs it in for the system's.
+or attached command line"`` for an account's own entry, and that an admin signs it in for the
+system's.
 
 The server signs an entry in itself and keeps the login in the entry's layer, with either of
 the provider's flows. In the device flow, whoever begins the sign-in is told where to go and
 the code to enter there, and the server waits for the service to accept the code. In the
-browser flow, begun from a [tethered command line](tethering.md#provider-logins), the server
-makes the authorization and the command line opens it in a browser and catches the browser's
-return on its own machine; the server accepts that return only if it is the return of the
-authorization it made, and then
-exchanges it with the service itself. A front end signed in at the [display
+browser flow, begun from a [tethered or attached command line](tethering.md#provider-logins),
+the server makes the authorization and the command line opens it in a browser and catches the
+browser's return on its own machine. The server checks the return against the authorization it
+made and exchanges it with the service itself. A front end signed in at the [display
 endpoint](#the-display-endpoint) is refused the browser flow, as the browser's return could
 never reach it, and signs in with the device flow, naming the layer whose entry it signs in: its
 account's own, or on an admin's sign-in the system's, even where its own layer has an entry of
-the name. A tethered command line signs in the entry its account's configuration uses for the
-name: its own, else the system's, which only an admin's command line signs in. Either way the
-tokens never leave the server. An admin
-signs in the system's entries, and the login then serves every account's sessions on that
-provider, which all spend the quota of the one service account that signed in. An account
-signs in its own entries. A sign-in is begun from a tethered command line with `auth login`,
-or through the API, with the device flow:
+the name.
+
+`auth login` signs in the entry the account uses: its own if present, otherwise the system's.
+The account is the registered client's owner when tethered or the machine's owner when
+attached. Only an admin can manage a system provider's login, which serves every account's
+sessions on that provider, all on one quota. Tokens never leave the server. To begin a
+sign-in through the API, with the device flow:
 
 ```sh
 curl -X POST https://skyhook.example/api/v1/config/user/providers/work/login \
@@ -1756,7 +1757,7 @@ changes, `"replaced"` where the answer is of one sign-in, named by its `attempt`
 sign-in of the entry has replaced, and `null` otherwise.
 
 A check presents the entry's login to its service, from the server, in a request that spends
-no quota, as an untethered `auth status --check` does, and answers what the service made of
+no quota, as `auth status --check` does, and answers what the service made of
 it: `{"accepted": {"plan", "windows": [{"used_percent", "length"}]}}` with what the service
 reported of the account, where it omits nothing; `{"required": "logged_out"}`,
 `"other_issuer"` or `"rejected"` when there is no login the service accepts; or
@@ -1789,8 +1790,8 @@ replaced, or ended so, whatever another sign-in did since. A sign-in, its code a
 among it, and its outcome are seen only by the account whose entry it is, and for a system
 entry by every admin. The login is kept only if whoever began the sign-in may still
 sign the entry in when the service accepts the code: a sign-in that has ended, an admin no
-longer one, or a revoked command line keeps nothing. The entry must be one the layer defines,
-of a dialect that signs in; any other is refused. The server talks to the entry's `auth_url`
+longer one, or a revoked client or machine keeps nothing. The layer must define the entry
+and its dialect must support sign-in. The server talks to the entry's `auth_url`
 from its own network, as its sessions talk to its `base_url`. The server logs each sign-in
 begun and how it ended, with the account's number, the layer and the provider, and never a
 token or a code.
@@ -1818,9 +1819,9 @@ product whose sessions it opens. It is the command line's one connection: it roo
 is offered its product on that machine, lists, resumes and drafts the product's sessions rooted
 there, its directory's among them by the list's filter, and opens new ones there; any other
 session is answered as one that is not the account's, any other machine as one the account may
-not use. Of the account it reads the configuration and the skills its sessions launch with,
-as a tethered command line reads them; logins, provider sign-ins, and subscriptions to
-accounts, the configuration and hosts are answered as a host that keeps no account answers. Each of its calls is admitted only while the machine is enrolled.
+not use. Like a tethered command line it reads the configuration and skills its sessions
+launch with and manages [provider logins](#provider-logins). It cannot subscribe to accounts,
+configuration or hosts. Each of its calls is admitted only while the machine is enrolled.
 Revoking the machine ends it once the sessions rooted there have ended, told the machine was
 revoked; the daemon stopping in order ends it alike, told the machine's daemon stopped; deleting
 the account drops it. Signing out everywhere or changing the account's password ends nothing of

@@ -668,8 +668,8 @@ connection's `Offer` shows them, every secret as where it comes from alone
 (`skyhook_config::shown::Shown`, made by `Shape::conceal_sources`), which the server keeps on
 the terminal's record while it is connected and carries in its client's rows of its own
 account (`display::Serving`).
-`auth`, `stats`, `dump config`, `dump skills` and `runs` are one display
-call each over a connection `tether::through` opens;
+`auth`, `stats`, `dump config`, `dump skills` and `runs` each use one display
+connection opened by `tether::through`;
 `dump skills` lays the workspace's own skills, discovered in the terminal, over the server's.
 A missing explicit file or a file that cannot be read or parsed stops discovery even for
 commands that do not load the rest of the configuration.
@@ -711,9 +711,10 @@ openings, quit, footer and session switcher read where its sessions are rooted
 leaves what it opened running (`crate::stops`, read by `leave` and `App::quit` alike), and the
 switcher lists the machine's sessions of that directory by the list's filter. A batch job still
 shuts down what it opened. `dump` reads what a tethered one reads, its configuration composed
-for the machine; `auth` acts as the account, and is refused attached. A display connection the
-server no longer holds, as one whose peer was revoked meanwhile, is answered with the refusal
-before any welcome (`Greeting::Refused`, `display::refuse`).
+for the machine. `auth` uses the same display calls as when tethered, on behalf of the
+machine's owner. A display connection the server no longer holds, as one whose peer was
+revoked meanwhile, is answered with the refusal before any welcome (`Greeting::Refused`,
+`display::refuse`).
 
 Configuration files are the applications' own (`skyhook_apps::config`): discovery of the user
 and workspace files or the one a command line names, reading them, and reporting the file
@@ -1436,9 +1437,9 @@ the state and the PKCE verifier, check a return against them and exchange its co
 authorization's own redirect address; `Loopback` on the front end's machine, which waits past
 any request but a return naming the state the server tells it (`Authorizing::state`) and hands
 that over (`Account::Returned`), where the server checks it again; both are refused on a
-signed-in front end's connection, where no loopback listens. The untethered command line
-runs both halves in one process. The task waits for the return only from the account that
-began the sign-in. A sign-in begun again for an entry replaces the one under
+signed-in front end's connection, where no loopback listens. A standalone command line
+runs both halves in one process. The server accepts a return from a command line that may
+sign in the same entry. A sign-in begun again for an entry replaces the one under
 way, dropping its task; one that ends leaves its failure, or nothing once its login is kept.
 After committing a change or deletion of a provider entry, `config::Configs` forgets its
 sign-in before the next turn begins. The turn that keeps a login checks,
@@ -1448,18 +1449,19 @@ the sign-in's read of it and its start gets no login from it. A wait for a sign-
 (`Account::Login` with `Settle::Settled`, which names the sign-in) follows that sign-in's own state, never a
 replacement's, and answers `Attempt::Replaced` when another took its place.
 The store a sign-in keeps its login through carries who asked (`account::Asker`, a sign-in's
-leave or an enrolled client, whose one `Asker::stands` says whether it still may ask and as
+leave or an enrolled peer, whose `Asker::stands` says whether it still may ask and as
 which account), and the turn that writes the login checks in the system store
 that the asker still stands, an admin for the system's layer, as every write an API caller asks
 for does; a session's refresh writes as the server. Signing an entry out forgets its login
 under the login's turn, so a refresh in flight cannot write it back, in a write that checks the
 caller's leave and forgets the entry's sign-in. A check is the library's `Login::check`, the
-one an untethered `auth status --check` runs, its outcome the typed `skyhook_display::Checked`. Both
-ways in reach the one implementation in `Logins`: routes beside the entry in the configuration API
-name the layer, and the display's account chores (`skyhook_display::Account`), which a host serves
-through `Host::account`, take the layer that defines the
-provider for the connection's account (the provider entry's own), and refuse the system's to an account
-that is not an admin. Both interfaces also support signing out.
+one a standalone `auth status --check` runs, its outcome the typed `skyhook_display::Checked`.
+The configuration API and display's account chores (`skyhook_display::Account`) both reach
+`Logins`, including for signing out. The API and a signed-in display name the layer. For every
+provider operation `Front::signs_in` checks the display's current authority. Tethered and
+attached command lines ask as the peer's owner (`Viewing::asker`): the user layer selects the
+account's entry if present and the system's otherwise. Only an admin may manage a system
+entry's login.
 
 A connection takes its account's entry in the server (its open sessions, and the token the
 account's deletion cancels) in a turn at the system store that finds its sign-in standing, or
@@ -1698,9 +1700,8 @@ needs no authority to write selections outside the commands on its viewers.
 
 An attached command line reads of its account what its sessions launch with, the
 configuration of its product, composed for its machine (`Viewing::rooted_on`), and the skills
-(`Account::Configuration`, `Account::Skills`). Logins and sign-ins, and subscriptions to
-accounts, the configuration and hosts, are answered as a host keeping no account answers
-them (`Viewing::holder`, which every sign-in reads through `Front::signs_in`).
+(`Account::Configuration`, `Account::Skills`). It manages provider logins as the machine's
+owner but cannot subscribe to accounts, configuration or hosts (`Viewing::subscriber`).
 The adapter between the WebSocket and `display::serve` is the
 link's `messages`, as on a tethered command line's display connection: binary messages each
 a frame, pieces within a link's message sent, a ping every 15 seconds, and 40 seconds of

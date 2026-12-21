@@ -19,8 +19,7 @@ use crate::{
 };
 
 /// A command line attached through the key of `machine`, one of `account`'s own: it
-/// opens, lists and resumes `product`'s sessions rooted on that machine, and reaches
-/// nothing else of the account.
+/// opens, lists and resumes only `product`'s sessions rooted on that machine.
 pub(crate) struct Attached {
     pub(crate) account: Account,
     pub(crate) machine: PeerId,
@@ -588,8 +587,8 @@ pub(super) mod tests {
     /// its account's, and of every other machine as of one its account may not use. Of
     /// its account it reads the configuration and the skills its sessions launch with, as
     /// a tethered command line of the account reads them, the configuration of its own
-    /// product alone, and is answered of every login, sign-in and subscription as a host
-    /// that keeps no account answers. The machine's row shows it while it is attached.
+    /// product alone. It cannot follow accounts, configuration or hosts. The machine's
+    /// row shows it while it is attached.
     #[tokio::test]
     async fn a_command_line_attached_through_its_machines_key_reaches_that_machines_sessions_alone()
     {
@@ -666,7 +665,7 @@ pub(super) mod tests {
             );
         }
         // It reads what its sessions launch with, as a tethered command line of the account
-        // reads it but with its machine's rows, and acts on nothing of the account.
+        // reads it but with its machine's rows.
         let identity = registered(&hosted, "alice").await;
         let (_root, root) = super::super::tests::directory();
         let terminal = tether(&hosted, &identity, &root, SPEAKS).await.unwrap();
@@ -708,33 +707,6 @@ pub(super) mod tests {
             assert_eq!(refused.err(), Some(Refusal::NoProduct(tools())));
         }
         assert!(bounded(alice.call(other())).await.is_ok());
-        let (provider, layer) = (|| "test".parse().unwrap(), crate::layer::Layer::User);
-        for chore in [
-            Chore::LogIn {
-                provider: provider(),
-                layer,
-            },
-            Chore::Login {
-                provider: provider(),
-                layer,
-                settle: skyhook_display::Settle::Now,
-            },
-            Chore::Check {
-                provider: provider(),
-                layer,
-            },
-            Chore::LogOut {
-                provider: provider(),
-                layer,
-            },
-            Chore::Cancel {
-                provider: provider(),
-                layer,
-            },
-        ] {
-            let answered = bounded(sessions.call(chore)).await;
-            assert_eq!(answered.err(), Some(Refusal::NoAccount));
-        }
         let (hosts, _) = bounded(sessions.subscribe_hosts()).await.unwrap();
         assert_eq!(hosts, Default::default());
         let Sessions::Remote(remote) = sessions else {

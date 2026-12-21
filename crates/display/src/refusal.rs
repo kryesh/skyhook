@@ -124,7 +124,7 @@ pub enum Refusal {
     KeyRevoked,
     #[error(
         "Sign `{0}` in here with a device code: a browser sign-in can only be started from a \
-         tethered CLI"
+         tethered or attached CLI"
     )]
     DeviceCodeOnly(ProviderName),
     /// The account's configuration does not decode: its diagnostics, one a line.
@@ -241,7 +241,7 @@ This session stopped: its command line was deleted; it can be read but not run a
 This session stopped: its machine was deleted; it can be read but not run again
 This session's account was deleted
 This session was deleted
-Sign `openai` in here with a device code: a browser sign-in can only be started from a tethered CLI
+Sign `openai` in here with a device code: a browser sign-in can only be started from a tethered or attached CLI
 The connection to the session's server ended
 The message is larger than the 16 MiB a connection carries: send fewer or smaller attachments
 The reply is larger than the 16 MiB a connection carries: ask for less of it at once

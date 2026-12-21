@@ -157,7 +157,8 @@ a replacement under the same name never receives them. Target `origin` names are
 ## A machine's key
 
 Held by a machine's daemon, and whoever can read its key: the daemon's user, root, and every
-session on that machine, unasked. Server settings: none.
+session on that machine, unasked. Server settings: an admin's own machine key can sign the
+system's providers in and out.
 
 Can
 - [download the daemon](../guide/server.md#downloading-the-daemon) for any platform while
@@ -170,12 +171,15 @@ Can
   attach a command line: view, prompt, answer, shut down and open the account's sessions there,
   list the machine's directory names, and read the configuration and skills a session of the
   product it attaches as launches with there, credentials withheld
+- through that attachment, manage [provider logins](../guide/server.md#provider-logins) as
+  the machine's owner: sign providers in and out, cancel sign-ins, read status and check
+  logins with the service. This includes system providers only while the owner is an admin
 - through that attachment, follow preferences for that product on that machine,
   follow recent choices across the account and change the terminal sidebar setting.
   Interactive submissions accepted there update those preferences and recent choices
 
-Cannot: reach the account's sessions elsewhere, change its configuration, or read its logins,
-peers or tokens. A system machine's key attaches no command line.
+Cannot: reach the account's sessions elsewhere, change its configuration, list its peers or
+read its tokens, including provider tokens. A system machine's key attaches no command line.
 
 Limits
 - A download proof can be replayed for the same path while the key remains enrolled and the

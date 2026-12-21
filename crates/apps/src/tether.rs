@@ -84,13 +84,6 @@ pub enum TetherError {
          `{PROVIDERS}` in its configuration"
     )]
     Daemons(String),
-    /// A command that signs providers in, which a command line attached to a machine
-    /// does not, as it does not act as its account.
-    #[error(
-        "{0} is not available when attached to a daemon's server: sign providers in from \
-         the server's web client or a registered command line"
-    )]
-    SignsIn(String),
     #[error("{command} needs a server: set `{SERVER}: <url>` in {file}")]
     Untethered { command: String, file: String },
     #[error("{0} needs a terminal to ask in")]

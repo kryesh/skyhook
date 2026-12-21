@@ -75,14 +75,6 @@ enum Viewing {
     Machine(Attached),
 }
 
-/// A connection that acts as its account: it signs its providers in and out and follows its
-/// accounts, configuration and hosts. Any but one attached through a machine's key, which reads
-/// of its account only what its sessions launch with, the configuration and the skills.
-enum Holder<'a> {
-    Signed(&'a Caller),
-    Tethered(&'a Tethered),
-}
-
 impl Viewing {
     fn account(&self) -> &Account {
         match self {
@@ -99,12 +91,11 @@ impl Viewing {
         }
     }
 
-    /// The connection as one that acts as its account: a command line attached through
-    /// a machine's key is answered as a host keeping no account answers.
-    fn holder(&self) -> Result<Holder<'_>, Refusal> {
+    /// Only signed-in and tethered connections follow the account's configuration,
+    /// accounts and hosts. An attached command line can still ask about a provider.
+    fn subscriber(&self) -> Result<Asker, Refusal> {
         match self {
-            Self::Signed(caller) => Ok(Holder::Signed(caller)),
-            Self::Tethered(tethered) => Ok(Holder::Tethered(tethered)),
+            Self::Signed(_) | Self::Tethered(_) => Ok(self.asker()),
             Self::Machine(_) => Err(Refusal::NoAccount),
         }
     }
@@ -968,8 +959,7 @@ impl local::Host for Front {
         theirs: TheirSkills,
     ) -> local::HostFuture<'_, local::ConfigurationListing> {
         Box::pin(async move {
-            self.viewing.holder()?;
-            let (asker, own) = (self.viewing.asker(), self.account().id);
+            let (asker, own) = (self.viewing.subscriber()?, self.account().id);
             let followed = self
                 .server
                 .configs
@@ -993,8 +983,7 @@ impl local::Host for Front {
 
     fn subscribe_accounts(&self) -> local::HostFuture<'_, local::AccountsListing> {
         Box::pin(async move {
-            self.viewing.holder()?;
-            let (asker, own) = (self.viewing.asker(), self.account().id);
+            let (asker, own) = (self.viewing.subscriber()?, self.account().id);
             let followed = self.server.accounts.follow(asker, own).await;
             let (accounts, following) = followed.map_err(failed)?.map_err(ended)?;
             let pushes = futures_util::stream::unfold(following, |mut following| async move {
@@ -1021,7 +1010,7 @@ impl local::Host for Front {
     /// then, where the changes are followed from, as a list is. A command line attached to
     /// a machine lists none, as a host keeping no account lists none.
     fn subscribe_hosts(&self) -> Option<local::HostFuture<'_, local::HostsListing>> {
-        self.viewing.holder().ok()?;
+        self.viewing.subscriber().ok()?;
         let (account, links) = (self.account().id, self.server.links.clone());
         Some(Box::pin(async move {
             let followed = {
@@ -1177,14 +1166,9 @@ impl local::Host for Front {
         tracing::info!(%account, %product, %place, %session, "closed a session");
     }
 
-    /// Provider sign-ins of the entry of the layer each names, by the browser flow on a
-    /// terminal's connection alone, of its own layer's entry; the
-    /// configuration as the account may read it, what the system layer defines by name
-    /// alone; the system's skills, and over them the account's own, each named by the
-    /// layer that holds it, so no path on the server reaches the account. Every connection
-    /// reads the configuration of each product it opens, and the skills; only one that acts
-    /// as its account signs a provider in or out, or reads or checks a login
-    /// (`Front::signs_in`).
+    /// Every connection manages provider logins (`Front::signs_in`), reads the
+    /// configuration of each product it opens and reads the skills, each named by
+    /// the layer that holds it so no path on the server reaches the account.
     fn account<'a>(
         &'a self,
         chore: Chore,
@@ -1196,7 +1180,7 @@ impl local::Host for Front {
                 // The browser returns to a loopback address on the machine of the front end
                 // that began it, which only a command line listens on.
                 Chore::Authorize { provider } | Chore::Returned { provider, .. }
-                    if matches!(self.viewing.holder(), Ok(Holder::Signed(_))) =>
+                    if self.viewing.signed().is_ok() =>
                 {
                     return Err(Refusal::DeviceCodeOnly(provider));
                 }
@@ -1320,7 +1304,7 @@ pub(crate) mod tests {
     use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
     use tokio_util::{bytes::Bytes, task::AbortOnDropHandle};
 
-    pub(crate) use super::machine::tests::system;
+    pub(crate) use super::machine::tests::{attach, system};
     pub(crate) use super::origins::tests::owned;
     pub(crate) use super::own::tests::{
         SPEAKS, directory, displayed, registered, tether, tether_showing,
@@ -2733,6 +2717,7 @@ pub(crate) mod tests {
             code: "granted".to_owned(),
             state: "state".to_owned(),
         };
+        let expected = Refusal::DeviceCodeOnly(provider.clone());
         let steps = [
             Chore::Authorize {
                 provider: provider.clone(),
@@ -2740,10 +2725,8 @@ pub(crate) mod tests {
             Chore::Returned { provider, returned },
         ];
         for step in steps {
-            let refused = bounded(alice.call(step)).await.err().unwrap();
-            let expected = "Sign `nowhere` in here with a device code: a browser sign-in can \
-                            only be started from a tethered CLI";
-            assert_eq!(refused.to_string(), expected);
+            let refused = bounded(alice.call(step)).await.unwrap_err();
+            assert_eq!(refused, expected);
         }
     }
 }

@@ -174,31 +174,29 @@ rooted there.
 
 ## Provider logins
 
-`auth login` and `auth status` work on the provider's login the server keeps, of the entry your
-account's configuration on the server uses for that name: your own entry if your layer defines
-one, otherwise the system's.
+Tethered or [attached](#attached-to-a-daemons-server), `auth login` and `auth status` work on
+the login the server keeps for the provider your account uses: your own entry if your layer
+defines one, otherwise the system's. When attached, the account is the machine's owner.
 
 ```sh
 skyhook auth login work
 skyhook auth status work --check
 ```
 
-`auth login` signs the entry in on the server with the same flows as untethered. Without
+`auth login` signs the entry in on the server with the same flows as a local login. Without
 `--headless` it opens the browser on this machine, or prints the address to open, and catches
-the browser's return here, as an untethered `auth login` does; it hands that return to the
-server, which checks it is this sign-in's and exchanges it with the service. With `--headless`
-it prints where to go and the code to enter there, as an untethered `auth login --headless`
-does, and waits while the server waits for the service to accept the code. Either way it then
+the browser's return here. The server checks the return against the sign-in and exchanges it
+with the service. With `--headless` the command prints where to go and the code to enter
+there, then waits for the service to accept the code. Either way it then
 says whether the server kept the login, and stops waiting if the server's sign-in ends first,
 at its time limit, because another sign-in replaced it, or because it was cancelled. Its tokens stay on the server and
 nothing is kept on this machine. Only an admin signs in a
 system entry, whose login every account's sessions on that provider then use; anyone else is
 told the provider is the system's, and may define an entry of their own of that name.
 
-`auth status` prints what the server keeps of the login, as an untethered one prints what the
-credentials file holds, and a sign-in under way or the last one's failure; `--check` has the
-server present the login to the service, in a request that spends no quota, and fails, as
-untethered, unless the service accepts it. Neither prints a token. A system entry's login is
+`auth status` reports the server's login and a sign-in under way or the last one's failure.
+`--check` has the server present the login to the service, in a request that spends no quota,
+and fails unless the service accepts it. Neither prints a token. A system entry's login is
 shown to admins alone. There is no command to sign an entry out; the server's
 [API](server.md#provider-logins) does that.
 
@@ -262,6 +260,8 @@ What it can do: open its product's sessions on that machine, list and resume the
 what they ask, interrupts), and read what opening one needs: the models, modes and
 delegations offered. It can also read your account's recent choices and change the
 terminal sidebar setting. Accepted messages and root continuations update your preferences.
+[Provider logins](#provider-logins) work as on a registered command line, including for
+system providers if the machine belongs to an admin.
 
 `stats` and `skyhook-security runs` read the product's sessions on the
 machine. `dump config` and `dump skills` print what a [tethered](#reports-and-inspection) one
@@ -272,11 +272,9 @@ credentials and each MCP server's `env` value as `{set: true}`, and the skills i
 
 What it cannot do: reach a session rooted anywhere else, on your account's other machines,
 in the scratch place or in a terminal's directory, which is answered as one that is not your
-account's; open a session on another machine; change your configuration, or read lists of
-accounts or machines, tokens or logins. `auth` is not available attached: sign providers in from
-the server's web client or a registered command line. `register` takes no `--attach`, and
-needs a `server` in the configuration, as without a daemon. A product's settings file stops
-it, as tethered.
+account's; open a session on another machine; change your configuration; list accounts or
+machines; or read tokens. `register` takes no `--attach`, and needs a `server` in
+the configuration, as without a daemon. A product's settings file stops it, as tethered.
 
 The daemon's machine lists each attached command line while it is connected. The key is the
 machine's: whoever can read it, a session running on that machine among them, can attach

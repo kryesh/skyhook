@@ -189,7 +189,7 @@ skyhook auth status codex --check
 ```
 
 The argument names a configured provider whose dialect Skyhook signs in to; currently that is any
-`codex` provider. The configuration is found as for a session: `--workspace PATH` selects the
+`codex` provider. When running locally, `--workspace PATH` selects the
 workspace whose `.skyhook/config.yaml` overlays the user file, and `--config path.yaml` loads only
 that file. It must load and define the provider. `auth login --headless` selects device
 authorization rather than a browser; it is separate from `skyhook batch`. Login signs in to the
@@ -198,15 +198,13 @@ contacting the service; `--check` also presents them to the service in a request
 quota, and fails unless the provider is logged in and the service accepts them. To sign out, delete the provider's credentials file.
 See [authentication](../configuration/authentication.md) for credential ownership and storage.
 
-On a command line [attached to a daemon's server](../guide/tethering.md#attached-to-a-daemons-server)
-neither command is available.
-
-On a [tethered command line](../guide/tethering.md#provider-logins) both commands work on the
-login the server keeps for the entry your account's configuration there defines: `auth login`
-signs it in on the server, the browser flow catching the browser's return on this machine and
-handing it to the server, `--headless` the device flow; `auth status` reports the server's
-login and its sign-in, `--check` presenting it to the service from the server. To sign a
-server's entry out, use its [API](../guide/server.md#provider-logins).
+When [tethered or attached](../guide/tethering.md#provider-logins), both commands use the
+server's login for your account's provider. When attached, the account is the machine's
+owner. If the account has no entry of that name, both commands select the system entry,
+which requires an admin. `auth login` catches the browser's return on this machine and hands
+it to the server, or uses the device flow with `--headless`. `auth status` reports the
+server's login and its sign-in; `--check` presents it to the service from the server. To
+sign a server's entry out, use its [API](../guide/server.md#provider-logins).
 
 ## Register
 

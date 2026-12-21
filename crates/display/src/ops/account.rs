@@ -11,8 +11,8 @@ use skyhook_base::decode::Layer;
 use skyhook_base::path::TargetPath;
 
 /// A chore for the front end's account, which its host performs where it keeps the
-/// account. A sign-in names the layer whose entry of the provider it is of: the front
-/// end's own, or the system's, which only a signed-in admin's connection signs in.
+/// account. Only an admin can manage a system entry's login. For command lines the
+/// user layer selects the account's own entry if present, otherwise the system's.
 #[derive(Serialize, Deserialize)]
 pub enum Account {
     /// Begin signing `layer`'s entry `provider` in with the device flow. One under way for
@@ -21,8 +21,8 @@ pub enum Account {
         provider: ProviderName,
         layer: Layer,
     },
-    /// Begin signing the front end's own entry `provider` in with the browser flow, whose
-    /// return its loopback address catches. One under way for the same entry is replaced.
+    /// Begin signing `provider` in with the browser flow. The command line catches the
+    /// return on loopback. One under way for the same entry is replaced.
     Authorize { provider: ProviderName },
     /// Hand the host what the browser returned for the front end's browser sign-in of
     /// `provider`, and read the login once that sign-in has ended.

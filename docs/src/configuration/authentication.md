@@ -109,7 +109,7 @@ fails startup without printing its contents.
 A `codex` provider uses **Skyhook-owned** OAuth credentials, one login per provider. Name the
 provider as it is configured: for a provider named `codex`, run `skyhook auth login codex` for browser
 authorization or `skyhook auth login codex --headless` for device authorization.
-`skyhook auth status codex` reports that provider's local login status without contacting the
+`skyhook auth status codex` reports that provider's login status without contacting the
 service, so it cannot tell whether the service still accepts the login. `skyhook auth status codex
 --check` also presents the credentials to the service with the provider's `headers`, refreshing
 them first if a request would, and reports the plan and rate-limit use it returns. It fails when
@@ -125,8 +125,11 @@ When the provider sets `auth_url`, login and token refresh use that issuer inste
 use HTTPS (HTTP only on a loopback host) and carry no credentials, query, or fragment; a path prefix
 is kept. Skyhook never imports, reads, or modifies the official Codex client's credential files.
 
-Credentials are kept in a `credentials/` directory next to the configuration file that defines the
-provider, as `<provider>.json`. For a provider in the user configuration that is
+When [tethered or attached](../guide/tethering.md#provider-logins), these commands use the
+login the server keeps. Provider tokens stay on the server.
+
+When running locally, Skyhook keeps credentials as `credentials/<provider>.json` next to the
+file that defines the provider. For a provider in the user configuration that is
 `~/.config/skyhook/credentials/` (or under `$XDG_CONFIG_HOME/skyhook`). For a provider the workspace
 configuration defines, it is `<workspace>/.skyhook/credentials/`; keep that directory out of version
 control. For `--config path.yaml`, it is beside that file. Skyhook creates the directory when you

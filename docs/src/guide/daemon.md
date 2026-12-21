@@ -118,7 +118,9 @@ sessions other accounts open there, until the machine is revoked. A copy of an a
 machine's key also [attaches](#attaching-a-command-line) a command line to that account's
 sessions on the machine, whether or not the daemon is connected: it views, prompts and answers
 them, and opens new ones there. It can also read the account's recent choices and update
-[personal preferences](server.md#personal-preferences). Grant a machine only to accounts
+[personal preferences](server.md#personal-preferences). It can manage the account's
+[provider logins](server.md#provider-logins), including system providers if the owner is an
+admin. Grant a machine only to accounts
 you would give a shell as the daemon's user. Withdrawing a grant does not
 take the copy away.
 

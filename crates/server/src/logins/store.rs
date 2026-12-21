@@ -237,7 +237,8 @@ impl LoginStore for Store {
         match self.layer {
             Layer::System => "it is the system's provider, which an admin signs in".to_owned(),
             Layer::User => format!(
-                "sign it in on the server: `auth login {provider}` from a tethered command line"
+                "sign it in on the server: `auth login {provider}` from a tethered or \
+                 attached command line"
             ),
         }
     }
