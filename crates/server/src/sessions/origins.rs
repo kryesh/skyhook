@@ -71,6 +71,7 @@ impl MachineHost for Usable {
 #[cfg(test)]
 pub(super) mod tests {
     use serde_json::{Value, json};
+    use skyhook_base::host::Platform;
     use skyhook_display::Attendance::Attended;
     use skyhook_display::Opening;
 
@@ -115,13 +116,14 @@ pub(super) mod tests {
         enrolled(hosted, &token.reveal(), name).await
     }
 
-    /// The targets but the root a session's model is told of in the `targets` call's
-    /// result `told`.
-    fn listed(told: &str) -> Vec<Value> {
+    fn result(told: &str) -> Value {
         let text: String = serde_json::from_str(told).unwrap();
-        let view: Value = serde_json::from_str(&text).unwrap();
-        let targets = view["result"].as_array().unwrap().iter().cloned();
-        targets.filter(|target| target["name"] != "root").collect()
+        let mut view: Value = serde_json::from_str(&text).unwrap();
+        view["result"].take()
+    }
+
+    fn root_only() -> Value {
+        json!({(Platform::current().os.as_str()): {"root": {}}})
     }
 
     /// Every machine an account may use, the system's granted to it and its own, is a
@@ -141,18 +143,32 @@ pub(super) mod tests {
         let alice = hosted.connect("alice").await;
         let viewer = open(&alice, on(rooted.id, &workspace), None).await.unwrap();
         let mut turn = begun(&mut hosted, &viewer).await;
-        let calls = [("targets", json!({})), ("exec", on_target("gpu"))];
-        let [targets, _] = turn.step(&mut hosted, &viewer, calls).await;
+        let calls = [
+            ("targets", json!({})),
+            ("targets", json!({"target":"gpu"})),
+            ("exec", on_target("gpu")),
+        ];
+        let [targets, gpu_view, _] = turn.step(&mut hosted, &viewer, calls).await;
         turn.done(&hosted).await;
-        let os = skyhook_base::host::Platform::current().os;
-        let daemon = |name: &str| json!({"name": name, "type": "daemon", "os": os, "source": "server", "workspace": "."});
-        assert_eq!(listed(&targets), [daemon("gpu"), daemon("mine")]);
+        let os = Platform::current().os;
+        assert_eq!(
+            result(&targets),
+            json!({(os.as_str()): {
+                "root": {}, "gpu": {"type":"daemon"}, "mine": {"type":"daemon"}
+            }})
+        );
+        assert_eq!(
+            result(&gpu_view),
+            json!({
+                "name":"gpu", "type":"daemon", "os":os, "source":"server", "workspace":"."
+            })
+        );
         started(&mut gpu).await;
 
         let bob = hosted.connect("bob").await;
         let viewer = open(&bob, on(rooted.id, &workspace), None).await.unwrap();
         let targets = called(&mut hosted, &viewer, "targets", json!({})).await;
-        assert_eq!(listed(&targets), Vec::<Value>::new());
+        assert_eq!(result(&targets), root_only());
     }
 
     /// What a session is told of its account's machines names each one machine: the
@@ -252,7 +268,7 @@ pub(super) mod tests {
         let alice = hosted.connect("alice").await;
         let viewer = open(&alice, on(rooted.id, &workspace), None).await.unwrap();
         let targets = called(&mut hosted, &viewer, "targets", json!({})).await;
-        assert_eq!(listed(&targets), Vec::<Value>::new());
+        assert_eq!(result(&targets), root_only());
     }
 
     /// A call on a machine's target whose daemon is offline fails at once, as does one on
@@ -336,7 +352,7 @@ pub(super) mod tests {
                 }
             };
             let targets = called(&mut hosted, &viewer, "targets", json!({})).await;
-            assert_eq!(listed(&targets), Vec::<Value>::new(), "{targets}");
+            assert_eq!(result(&targets), root_only(), "{targets}");
         };
         let then = [Then::Held, Then::Resumed, Then::Opened];
         futures_util::future::join_all(then.map(outdated)).await;
@@ -471,12 +487,12 @@ pub(super) mod tests {
         let alice = hosted.connect("alice").await;
         let viewer = open(&alice, on(rooted.id, &workspace), None).await.unwrap();
         let targets = called(&mut hosted, &viewer, "targets", json!({})).await;
-        let names = Vec::from_iter(
-            listed(&targets)
-                .into_iter()
-                .map(|target| target["name"].clone()),
-        );
-        assert_eq!(names, ["gateway", "jump", "other", "relay"]);
+        let mut expected = root_only();
+        expected["linux"]["gateway"] = json!({});
+        expected["linux"]["jump"] = json!({"origin": "gateway"});
+        expected["linux"]["other"] = json!({});
+        expected["windows"]["relay"] = json!({});
+        assert_eq!(result(&targets), expected);
     }
 
     /// A hidden machine is no target from the change on: a call running on it finishes
@@ -544,7 +560,7 @@ pub(super) mod tests {
             let alice = hosted.connect("alice").await;
             let viewer = open(&alice, on(rooted.id, &workspace), None).await.unwrap();
             let targets = called(&mut hosted, &viewer, "targets", json!({})).await;
-            assert_eq!(listed(&targets), Vec::<Value>::new());
+            assert_eq!(result(&targets), root_only());
             let written = hosted.written("alice", Layer::User, "targets", "again", &lab);
             assert!(matches!(written.await, Err(crate::Error::Refused(_))));
             open(&alice, on(gpu.id, &workspace), None).await.unwrap();

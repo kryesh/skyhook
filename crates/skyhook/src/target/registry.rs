@@ -227,9 +227,9 @@ impl TargetRegistry {
         self.changed = true;
     }
 
-    /// The named targets.
-    pub(crate) fn list(&self) -> Vec<TargetDefinition> {
-        self.entries.values().cloned().collect()
+    /// The usable named targets with their current routes.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &TargetDefinition> {
+        self.entries.values()
     }
 
     /// Only a committed replacement or reading of the configuration updates
@@ -581,6 +581,10 @@ mod tests {
     use std::assert_matches;
 
     impl TargetRegistry {
+        pub(crate) fn list(&self) -> Vec<TargetDefinition> {
+            self.iter().cloned().collect()
+        }
+
         /// The targets `definitions` make, if each the session takes is valid.
         pub(crate) fn from_definitions(
             definitions: impl IntoIterator<Item = TargetDefinition>,

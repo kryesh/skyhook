@@ -1262,8 +1262,8 @@ account's own rows as that account writes them, each secret as set, with nothing
 them (`Origin::Account`, one read of every account's layer of the document,
 `Rows::others`), which it changes none of; any other reads
 each system entry as `Config::shared` projects it from its own row decoded alone, by its
-name alone where that row does not decode by itself, a target as the `targets` tool shows
-it, reads a delegation as the models and delegations of the account's providers and
+name alone where that row does not decode by itself, a target as `targets` shows it on
+inspection, reads a delegation as the models and delegations of the account's providers and
 delegations laid over the system's offer it, with what that leaves out, and reads no system
 machine's rows nor any central server not granted to the account (`config::Reader`,
 `Rows::withheld`). One state of the system's layer, each row parsed and decoded once as it is
@@ -2214,7 +2214,10 @@ The executor coordinates host-owned jobs and their persistence. A job's lifecycl
 pending, running, waiting for input, finished), its startup lease and its single
 completion owner live in `job/lifecycle.rs` and `job/supervisor.rs`. A tool's placement says
 where its calls run. A host tool's calls run in the session's own process, on no machine: they
-name no paths to resolve. `targets` lists the registry without connecting, using the operating
+name no paths to resolve. `targets` groups the effective registry by operating system and
+then destination name. Each destination shows its resolved non-root origin and SSH jump when
+set, or identifies a server-linked machine. Passing `target` selects one target's detailed
+view and its result schema, not a machine to run on. Neither form connects. Both use the operating
 system the root reported when the tools were prepared. `target_add` checks the definition before
 approval and the route against the current registry when committing it. An MCP tool is a host
 tool: its call goes to the session's connection to its server, which runs on the root, or for a

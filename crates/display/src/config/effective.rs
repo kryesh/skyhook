@@ -157,7 +157,7 @@ impl ProductShared {
     }
 }
 
-/// A target as the `targets` tool shows it to a model: its kind and operating system,
+/// A target as `targets` shows it on inspection: its kind and operating system,
 /// host, user, port, workspace, via and origin, the kind of its authentication, whether it
 /// forwards an agent, the kind of its TLS trust, and its KDC; no credential, key path,
 /// SSH option, CA path or fingerprint.
@@ -166,7 +166,7 @@ impl ProductShared {
 pub struct SharedTarget(serde_json::Value);
 
 impl SharedTarget {
-    /// The view the `targets` tool makes of a target.
+    /// The single-target view from `targets`.
     pub fn shown(view: serde_json::Value) -> Self {
         Self(view)
     }

@@ -109,7 +109,7 @@ build the image makes.
 
 ## Common tasks
 
-Run these commands from the repository root:
+Run `just` from the repository root to list the available commands by group.
 
 | Command | Purpose |
 | --- | --- |
@@ -123,8 +123,8 @@ Run these commands from the repository root:
 | `just run [args]`, `just run-security [args]` | Run a debug application with your own configuration. |
 | `just run-server [args]` | Run a debug server on `http://127.0.0.1:8080` by default, with a first admin `admin` whose password is `admin`. Build missing web, shim and daemon artifacts first. |
 | `just run-daemon` | Connect a debug daemon to that server as a machine of its first admin's own. Enrol it on first use. |
-| `just run-tether [args]` | Connect the CLI to the debug server with its own `--config`. On first use, paste the printed enrolment token at the registration prompt. |
-| `just run-attach [args]` | Attach the CLI through the running debug daemon's own file with `--attach`. It reads no configuration and stops if that daemon isn't running. |
+| `just run-tether [args]`, `just run-security-tether [args]` | Connect either application to the debug server. They share a development configuration and registration. On first use, paste the printed enrolment token at the prompt. |
+| `just run-attach [args]`, `just run-security-attach [args]` | Attach either application through the debug daemon's own file with `--attach`. Neither reads user configuration or falls back to another daemon. |
 | `just build-release` | Release builds of everything: `build-cli-release`, `build-server-release`, `build-shims-release`, `build-daemons-release` and `build-web-release`. |
 | `just build-cli-release` | Release builds of both applications in `bin/`, embedding release shims; runs the image build. |
 | `just build-server-release` | A release build of the server in `bin/`, embedding the release web client; runs the image build. |
@@ -148,7 +148,7 @@ Run these commands from the repository root:
 to run locally. They use the usual user and workspace files or `--config`. None of the recipes
 configure providers for you.
 
-The server, daemon and tethered CLI keep their development state under
+The server, daemon and tethered applications keep their development state under
 `$XDG_STATE_HOME/skyhook-dev` (by default `~/.local/state/skyhook-dev`). Directories are
 private (`0700`), new configuration files are `0600`, and existing configurations are never
 replaced. State outlives `cargo clean`.
@@ -159,18 +159,20 @@ replaced. State outlives `cargo clean`.
   your own artifacts instead. After web UI changes, run `just build-web` in another
   terminal and refresh the browser. After worker changes, run `just build-shims` or
   `just build-daemons`, then restart the server.
-- Start the server first, then run `just run-daemon` or `just run-tether` in another terminal.
-  They use `SKYHOOK_SERVER` if set, otherwise the same [public URL](../guide/server.md#running-it)
-  as `just run-server` given the same environment. The daemon's `daemon/config.yaml` starts with
-  no targets. `just run-daemon` defaults `SKYHOOK_AUTO_UPDATE` to `false` to keep Cargo's debug
-  binary in place. `tether/config.yaml` names the server and keeps that URL until edited. Both
-  recipes respect `SKYHOOK_CONFIG` and never fall back to your user configuration.
-- The daemon keeps its key in `daemon/` and the tethered CLI in `tether/credentials/`. Until they
-  have keys, they fetch the debug admin's enrolment token unless `SKYHOOK_ENROLMENT_TOKEN` is set;
-  the CLI still prompts for the token. Delete the corresponding state directory to start afresh.
-  `just run-daemon` and `just run-attach` share `$XDG_RUNTIME_DIR` or, where unset, `runtime/`
-  under the development directory. Set `SKYHOOK_STATE_DIR` for both to use a different daemon key
-  directory.
+- Start the server first, then run `just run-daemon`, `just run-tether` or `just run-security-tether`
+  in another terminal. They use `SKYHOOK_SERVER` if set, otherwise the same
+  [public URL](../guide/server.md#running-it) as `just run-server` given the same environment.
+  The daemon's `daemon/config.yaml` starts with no targets. `just run-daemon` defaults
+  `SKYHOOK_AUTO_UPDATE` to `false` to keep Cargo's debug binary in place. Both tether recipes use
+  `tether/config.yaml`, which keeps the server URL until edited. All three respect `SKYHOOK_CONFIG`
+  and never fall back to your user configuration.
+- The daemon keeps its key in `daemon/`. Both tethered applications share the client key in
+  `tether/credentials/`. Until they have keys, they fetch the debug admin's enrolment token unless
+  `SKYHOOK_ENROLMENT_TOKEN` is set; the application still prompts for the token. Delete the
+  corresponding state directory to start afresh.
+- With `just run-daemon` running, use `just run-attach` or `just run-security-attach` in another
+  terminal. All three use `$XDG_RUNTIME_DIR` or, where unset, `runtime/` under the development
+  directory. To use a different daemon key directory, set `SKYHOOK_STATE_DIR` in both terminals.
 
 A plain `cargo build` builds the two applications; pass `-p skyhook-shim` to build the shim.
 Shims are only ever built by the shim recipes; an application built without them reports

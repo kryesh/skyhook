@@ -387,9 +387,30 @@ connection with OpenSSH's reason, such as `Host key verification failed.`:
 
 ## Using targets
 
-Use `targets` to list each target's type, `os` and workspace, and for an SSH or WinRM target its
-host, `via`, `origin` and how it authenticates, without connecting.
-Registering a target does not change the agent's location.
+`targets({})` lists each available target once, grouped by operating system and keyed by name.
+Empty OS groups are omitted. For example:
+
+```json
+{
+  "linux": {
+    "root": {},
+    "bastion": {},
+    "build": {"via": "bastion"},
+    "gateway": {"origin": "build"},
+    "database": {"origin": "build", "via": "gateway"}
+  },
+  "windows": {"workstation": {"type": "daemon"}}
+}
+```
+
+Read each entry as a destination. Here, `build` starts the SSH connection to `database`
+through `gateway` (`via`). An omitted `origin` defaults to `root`, which is always listed.
+`root` and targets reached directly from it have empty entries. A [server-linked machine](#machines)
+is marked `{"type":"daemon"}`.
+
+Use `targets({target:"database"})` to inspect just that target's type, operating system and
+workspace and, for SSH or WinRM, its host, routing and authentication method. You can also
+inspect `root`. Neither call connects. Registering a target does not change the agent's location.
 
 With the `targets` capability, `read`, `glob`, `search`, `write`, `replace`, `remove`, `exec`,
 `fetch` and `agent` accept an optional `target`:

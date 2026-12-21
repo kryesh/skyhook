@@ -158,7 +158,7 @@ rooted there.
   - a `mode` as its `capabilities`, `hint` and `description`;
   - a `delegation` as its `model` and the `children` it offers, with their hints;
   - an `mcp` server as the capabilities it `requires` and whether it starts by `default`;
-  - a `target` as the `targets` tool shows it: its host, port, user and operating system; its
+  - a `target` as `targets` shows it on inspection: its host, port, user and operating system; its
     workspace, origin and via; the kind of its authentication and whether it forwards an
     agent; the kind of its TLS trust; and its KDC. No credential, key path, SSH option, CA
     path or fingerprint is among them.

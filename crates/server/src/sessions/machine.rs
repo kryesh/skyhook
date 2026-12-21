@@ -465,8 +465,8 @@ pub(super) mod tests {
         let viewer = bounded(alice.open(start)).await.unwrap();
         bounded(viewer.call(Begin { choice: None })).await.unwrap();
         assert_eq!(root_runs(&viewer).await.1.as_str(), "look");
-        let targets = called(&mut hosted, &viewer, "targets", json!({})).await;
-        assert!(targets.contains("web.internal"), "{targets}");
+        let web = called(&mut hosted, &viewer, "targets", json!({"target":"web"})).await;
+        assert!(web.contains("web.internal"), "{web}");
         // The machine got the workspace's server, but the opening blocked MCP.
         let servers = bounded(viewer.observe()).await.unwrap().snapshot.mcp;
         assert!(matches!(

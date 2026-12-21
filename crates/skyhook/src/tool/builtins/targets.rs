@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -5,27 +7,69 @@ use crate::target::{Source, TargetDefinition, TargetError, TargetRegistry};
 use crate::tool::catalog::{Admitted, RegistryError, ToolOptions, serialized};
 use crate::{
     target::TargetRouter,
-    tool::{ToolRegistryBuilder, catalog::Invocation},
+    tool::{ToolError, ToolRegistryBuilder, catalog::Invocation},
 };
 use skyhook_base::failure::Effects;
 use skyhook_base::host::Os;
-use skyhook_config::target::TargetRef;
 use skyhook_config::target::{
-    Connection, ConnectionKind, Endpoint, Password, SshAuthKind, TargetConfig,
+    Connection, ConnectionKind, Endpoint, Password, SshAuthKind, TargetConfig, TargetName,
+    TargetRef,
 };
 use skyhook_display::tool::policy::{Capability, PermissionUse, ResourceId};
-use skyhook_tools::error::AdmissionError;
+use skyhook_tools::{error::AdmissionError, schema::result_schema};
 use skyhook_worker::origin::winrm::{AuthKind, TlsKind};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct TargetsArgs {}
+struct TargetsArgs {
+    /// Return only this target's details, including type, workspace, host and authentication method. May be `root`
+    target: Option<TargetRef>,
+}
+
+type Discovery<'a> = BTreeMap<Os, BTreeMap<&'a str, Destination<'a>>>;
+
+#[serde_with::skip_serializing_none]
+#[derive(Serialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Destination<'a> {
+    Daemon,
+    #[serde(untagged)]
+    Route {
+        origin: Option<&'a str>,
+        via: Option<&'a str>,
+    },
+}
+
+fn discover(targets: &TargetRegistry, root_os: Os) -> Discovery<'_> {
+    let mut groups = Discovery::new();
+    groups.entry(root_os).or_default().insert(
+        TargetName::RESERVED,
+        Destination::Route {
+            origin: None,
+            via: None,
+        },
+    );
+    for target in targets.iter() {
+        let destination = match &target.endpoint {
+            Endpoint::Daemon(_) => Destination::Daemon,
+            Endpoint::Remote(remote) => Destination::Route {
+                origin: remote.origin.target().map(TargetName::as_str),
+                via: remote.via.as_ref().map(TargetName::as_str),
+            },
+        };
+        groups
+            .entry(target.os)
+            .or_default()
+            .insert(target.name.as_str(), destination);
+    }
+    groups
+}
 
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TargetAddArgs {
     /// Session-wide name; root is reserved
-    name: skyhook_config::target::TargetName,
+    name: TargetName,
     #[serde(flatten)]
     config: TargetConfig,
 }
@@ -186,8 +230,7 @@ impl TargetView {
     }
 }
 
-/// `target` as the `targets` tool shows it, which is what an account reads of a target of a
-/// layer more trusted than its own.
+/// The single-target view an account also reads for a target of a more trusted layer.
 pub(crate) fn shown(target: TargetDefinition) -> serde_json::Value {
     serde_json::to_value(TargetView::from(target)).expect("a target's view serializes")
 }
@@ -246,20 +289,27 @@ pub(super) fn register(
     let listed = router.clone();
     builder.register(
         "targets",
-        "List available execution targets without connecting",
+        "List execution targets by OS and name or inspect one, without connecting. For each destination, `origin` starts the connection (default `root`), `via` is the SSH jump and `daemon` marks a server-linked machine",
         ToolOptions::default()
             .requires(Capability::Targets)
-            .result::<Vec<TargetView>>(),
-        move |_: TargetsArgs| {
+            .result::<Discovery>(),
+        move |args: TargetsArgs| {
             let router = listed.clone();
-            Ok(Admitted::host(Invocation::new(move |_| async move {
-                let targets = router.targets(TargetRegistry::list).into_iter();
-                serialized(
-                    std::iter::once(TargetView::root(root_os))
-                        .chain(targets.map(TargetView::from))
-                        .collect::<Vec<_>>(),
-                )
-            })))
+            let Some(target) = args.target else {
+                return Ok(Admitted::host(Invocation::new(move |_| async move {
+                    router.targets(|targets| serialized(discover(targets, root_os)))
+                })));
+            };
+            let inspect = Invocation::new(move |_| async move {
+                let view = match target {
+                    TargetRef::Root => TargetView::root(root_os),
+                    TargetRef::Named(name) => router.targets(|targets| targets.get(&name))
+                        .map_err(|error| ToolError::from(error).effects(Effects::Unchanged))?
+                        .into(),
+                };
+                serialized(view)
+            });
+            Ok(Admitted::host(inspect).with_result_schema(result_schema::<TargetView>()))
         },
     )?;
     builder.register(
@@ -327,8 +377,8 @@ mod tests {
         let executor = runtime
             .routed_executor(builder, router.clone())
             .with_capabilities(privileged.clone());
-        // The definition alone rules out a jump through root. Unknown names,
-        // below, can only be refused against the registry at commit.
+        // The definition alone rules out a jump through root. Unknown names
+        // below are refused against the registry when the tool runs.
         let invalid =
             serde_json::json!({"name":"db", "host":"db", "transport":{"ssh":{}}, "via":"root"});
         let error = executor
@@ -343,18 +393,25 @@ mod tests {
         assert!(runtime.jobs.list(&runtime.agent).await.unwrap().is_empty());
         let mut reduced = privileged;
         reduced.remove(&Capability::Targets);
-        for (arguments, field) in [
+        for (tool, arguments, field) in [
             (
+                "targets",
+                serde_json::json!({"target":"private-requested"}),
+                "target",
+            ),
+            (
+                "target_add",
                 serde_json::json!({"name":"private-requested","host":"host","transport":{"ssh":{}},"via":"private-jump"}),
                 "via",
             ),
             (
+                "target_add",
                 serde_json::json!({"name":"private-requested","host":"host","transport":{"ssh":{}},"origin":"private-origin"}),
                 "origin",
             ),
         ] {
             let result = executor
-                .run_model(&runtime.agent, "target_add", arguments)
+                .run_model(&runtime.agent, tool, arguments)
                 .await
                 .unwrap();
             assert!(result.is_error);
@@ -422,7 +479,7 @@ mod tests {
         router.shutdown().await;
     }
 
-    /// Listing uses the root's startup facts even while the root can't answer.
+    /// Both views use the root's startup facts even while the root can't answer.
     #[tokio::test]
     async fn targets_list_the_sealed_root_without_connecting() {
         use crate::{
@@ -447,10 +504,81 @@ mod tests {
         let listed = bounded(listing).await.unwrap();
         assert_eq!(
             listed.output.value,
-            serde_json::json!([{
+            serde_json::json!({"windows":{"root":{}}})
+        );
+        let inspect = executor.run_host(
+            &runtime.agent,
+            "targets",
+            serde_json::json!({"target":"root"}),
+        );
+        assert_eq!(
+            bounded(inspect).await.unwrap().output.value,
+            serde_json::json!({
                 "name":"root", "type":"local", "os":"windows", "source":"builtin", "host":"localhost",
                 "workspace":".", "auth":"local", "forward_agent":false
-            }])
+            })
+        );
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn targets_group_destinations_by_os_and_inspect_one_at_a_time() {
+        use crate::{
+            target::tests::{daemon, definition, remote_mut, winrm},
+            tests::TestRuntime,
+            tool::policy::AllowAll,
+        };
+        use serde_json::json;
+        use skyhook_config::target::Origin;
+        use skyhook_display::tool::policy::CapabilitySet;
+
+        let runtime = TestRuntime::new().await;
+        let mut gateway = definition("gateway", ".", None);
+        let mut database = definition("database", "/srv", Some("gateway"));
+        for target in [&mut gateway, &mut database] {
+            remote_mut(target).origin = Origin::Target("build".parse().unwrap());
+        }
+        let mut workstation = daemon("workstation", 1);
+        workstation.os = Os::Windows;
+        let targets = [
+            definition("bastion", ".", None),
+            definition("build", ".", Some("bastion")),
+            gateway,
+            database,
+            workstation,
+            winrm("reports", Some("database")),
+        ];
+        let router = TargetRouter::test(&runtime, targets, std::sync::Arc::new(AllowAll)).await;
+        let mut builder = ToolRegistryBuilder::default();
+        register(&mut builder, router.clone(), Os::Linux).unwrap();
+        let executor = runtime
+            .routed_executor(builder, router.clone())
+            .with_capabilities(CapabilitySet::from_iter([Capability::Targets]));
+        let call = async |args| {
+            executor
+                .run_host(&runtime.agent, "targets", args)
+                .await
+                .unwrap()
+                .output
+                .value
+        };
+        assert_eq!(
+            call(json!({})).await,
+            json!({
+                "linux": {
+                    "root": {}, "bastion": {}, "build": {"via":"bastion"},
+                    "gateway": {"origin":"build"}, "database": {"origin":"build","via":"gateway"}
+                },
+                "windows": {"workstation": {"type":"daemon"}, "reports": {"origin":"database"}}
+            })
+        );
+        assert_eq!(
+            call(json!({"target":"database"})).await,
+            json!({
+                "name":"database", "type":"ssh", "os":"linux", "source":"config",
+                "host":"database.example.com", "workspace":"/srv", "origin":"build", "via":"gateway",
+                "auth":"agent", "forward_agent":false
+            })
         );
         router.shutdown().await;
     }

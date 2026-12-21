@@ -42,7 +42,9 @@ is `unlisted`, `unopened` or `unread` for a read failure, or `binary` when searc
 A binary file is skipped in full, even if named directly or if a match preceded the NUL. Other
 files' matches stay, but `matches` is then incomplete.
 
-`targets` returns each target's routing and authentication metadata; fields a target does not set are absent.
+`targets({})` lists targets by operating system and name. `targets({target:"database"})` returns
+only that target's details. Unset fields are absent. See
+[Using targets](../guide/execution-targets.md#using-targets) for an example.
 `target_add` completes without a result.
 All defaulted input fields are optional in tool schemas.
 

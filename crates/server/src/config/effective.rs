@@ -1215,7 +1215,7 @@ mod tests {
     /// set, and of the system's entries only what its sessions run with: a provider's
     /// models, a mode's capabilities, hint and description, a delegation's model and the
     /// children it offers with what is left out of them, an MCP server's needs and whether it
-    /// starts, a target as the `targets` tool shows it, and a product's entry as the product
+    /// starts, a target as `targets` shows it on inspection, and a product's entry as the product
     /// declares; a value of the system's, and a product's entry it declares nothing of, by
     /// its name alone. No address, dialect, reply limit, credential or mode
     /// instruction of the system's reaches it, nor anything of a central server it is not

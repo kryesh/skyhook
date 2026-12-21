@@ -5,7 +5,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::enums::NamedEnum;
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, Hash, NamedEnum, schemars::JsonSchema)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    NamedEnum,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Os {
     Linux,

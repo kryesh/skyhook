@@ -317,8 +317,8 @@ pub(super) mod tests {
             "look"
         );
         let called = crate::sessions::machine::tests::called;
-        let listed = called(&mut hosted, &viewer, "targets", json!({})).await;
-        assert!(listed.contains("web.internal"), "{listed}");
+        let web = called(&mut hosted, &viewer, "targets", json!({"target":"web"})).await;
+        assert!(web.contains("web.internal"), "{web}");
         let servers = bounded(viewer.observe()).await.unwrap().snapshot.mcp;
         assert!(servers.contains_key("docs"), "{servers:?}");
     }
