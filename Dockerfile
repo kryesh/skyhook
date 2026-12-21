@@ -20,7 +20,7 @@ RUN apt-get update \
     && rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt \
     && rustup default "$RUST_TOOLCHAIN" \
     && llvm=$(rustc -vV | sed -n 's/^LLVM version: \([0-9]*\).*/\1/p') \
-    && curl -fsS https://apt.llvm.org/llvm-snapshot.gpg.key -o /usr/share/keyrings/llvm.asc \
+    && curl -fsS https://apt.llvm.org/llvm-snapshot.gpg.key > /usr/share/keyrings/llvm.asc \
     && echo "deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/trixie/ llvm-toolchain-trixie-$llvm main" \
         > /etc/apt/sources.list.d/llvm.list \
     && apt-get update \
