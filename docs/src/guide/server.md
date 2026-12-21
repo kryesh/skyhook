@@ -848,13 +848,18 @@ since you started editing. To use a different name, change it and choose **Save*
 
 Some products build a delegation from child assignments in their own settings. They use the
 shared assignments by default. In **Settings → Configuration → Delegations**, choose **All**
-to see shared entries or **Mine** for just your own. To make your own, choose **Add personal**
-for the product, **Add a child**, then **Save**. Each assignment replaces only the shared one
-for the same model. **Delete** on your delegation removes your assignments and restores the
-shared ones. If the server refuses the deletion, you can retry or cancel without losing
-unsaved edits. If an assignment changed, **Overwrite** deletes the assignments you
-confirmed, not any added since. An admin can use **Add shared** under **All** to set the
-first shared assignment.
+to see shared entries or **Mine** for just your own. To make your own, choose **Add a
+delegation**, select the product under **Kind**, then choose **Add a child** and **Save**.
+To set the first shared assignment, an admin starts under **All**, chooses **Add a
+delegation**, then selects **Shared** under **Owner** before choosing the product.
+
+**Kind** offers a product only if the selected owner has no assignments for it yet.
+**Kind** and **Owner** each appear only when there is a choice.
+
+Each assignment replaces only the shared one for the same model. **Delete** on your
+delegation removes your assignments and restores the shared ones. If the server refuses
+the deletion, you can retry or cancel without losing unsaved edits. If an assignment
+changed, **Overwrite** deletes the assignments you confirmed, not any added since.
 
 ### What each layer may hold
 

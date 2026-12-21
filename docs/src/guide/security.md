@@ -30,9 +30,8 @@ configuration order, each described by its roles and its assignment's `hint`
 (`Roles: explorer. Prefer for focused code exploration.`). These are model-selection hints rather
 than mandatory bindings: orchestrators choose appropriate models when delegating, and models
 holding no role are not offered as explicit delegation choices. The roles are `orchestrator`,
-`explorer`, `validator`, `environment`, `poc`, and `reporter`; a role is not a mode name. A
-session that starts with no role hints configured reports it as a diagnostic, and its agents are
-offered no model.
+`explorer`, `validator`, `environment`, `poc`, and `reporter`; a role is not a mode name. With
+no role hints configured, agents are offered no model.
 
 ```yaml
 # Replace these names with entries in your ordinary config.yaml.
@@ -441,48 +440,79 @@ no instructions the session starts with "Analyze the workspace." Once the run ha
 panel stays in view, frozen; a session that fails to start leaves it editable for the next try.
 A reopened session shows the original values in the frozen panel.
 
-The Research tab (`]` from Jobs, or click its header) takes the whole screen below the tab
-strip and views the root agent again, so the status beside it is the session's own. The
-dashboard shows the run's threshold and workers and when this window opened the session
-(reopening resets the clock). The **plan** describes recorded work. It is complete only
-when nothing is owed, running or exhausted, no question is waiting for you and no interface
-is uncovered. An empty queue alone does not mean completion.
+In the terminal, open the Research tab with `]` from Jobs or click its header. It fills the
+screen below the tab strip and returns to the root agent, so the status beside it is the
+session's own. The dashboard shows the run's threshold and workers and when this window
+opened the session (reopening resets the clock).
 
-The pipeline shows the target and each phase (probes with sweeps). A stage is active while
-work runs, waiting when work is queued but none runs, and marked incomplete (`!` in the
-terminal) when only exhausted work or uncovered interfaces remain. Otherwise a check mark
-means done and a dot means not reached. The dashboard also has
-panels for coverage (states, paths swept and unswept, uncovered interfaces, paths outside the
-scope, components in scope reached or mapped only,
-premises undecided, asked and disputed, flaws by status), candidates by status, and the tasks
-running and exhausted in each phase. Below it, sections list the candidates, findings, paths,
-running tasks, task history, flaws, premises, components and states, each most relevant first: candidates by standing
-(demonstrated, validated, shortlisted, unproven, unassessed, then the rest); findings by their best
-score; paths unswept first; flaws confirmed first; premises awaiting your answer first; states
-checked across calls (instance and handed) first. Within each group, rows with work running come
-first, then work owed, then work exhausted, then none; candidates and flaws then by score. Each
-path, state, premise, flaw and
-candidate shows what it owes and its last task, and opens to its latest tasks. Running tasks
-(their agent's job still live) and the task history (jobs that ended) are listed apart, each newest
-first, with their phase, state (as their agent's job stands), when they began or ended, subjects
-and the first line of their brief; a task opens to its whole brief, its agent's reply and the
-records the agent wrote. Click a section's header, or choose it with `↑`/`↓` and
-press `Enter`, to open it; a record opens the same way to its detail, a candidate to its whole
-scenario: actions, chain, premises, assessment, verdict, tests and evidence, with an assessment
-or verdict that no longer stands marked stale. A candidate whose assessment or verdict no longer
-stands keeps the group it last reached, marked stale (shortlisted (stale), say), until it is
-assessed or reviewed again. A candidate another one takes precedence over shows whom it waits
-behind as `↑` and that candidate's id: `noted ↑545` when a demonstrated member of its root group
-reports the root, `test ↑545` under what it owes while its group's test, or the test of a premise
-blocking it, goes to the more severe one first; its detail lists its root group and what it waits
-on. A candidate whose demonstration is under way shows as proving, and as test abandoned once the agent running it ended without recording an
-outcome. An open section lists its first 50 records, most relevant first; its last row loads 50
-more. The page scrolls as one, updates while agents work, and keeps what you opened. While
-agents run, they stay in view beside the page on a wide terminal, or below it on a narrow one;
-click one to open its conversation.
+The pipeline shows the target and each phase (probes with sweeps). Inventory counts paths in
+scope, and sweep shows how many of those paths are swept. A stage is active while work runs,
+waiting when work is owed but none runs, and marked incomplete (`!` in the terminal) when only
+exhausted work or uncovered interfaces remain. Otherwise a check mark means done and a dot
+means not reached. Three panels follow the pipeline:
+
+- **Plan** is complete only when nothing is owed, running or exhausted, no question is waiting
+  for you and no interface is uncovered. Each work total counts subjects, with a breakdown by
+  phase where nonzero. A bundle of four paths counts as four subjects here and one task in the
+  Tasks section below. **Asked** counts deployment premises awaiting your answer.
+  **Uncovered interfaces** counts distinct interfaces, even if several paths wait on one.
+- **Coverage** shows one progress bar per group, beside the completed count. Components in
+  scope are reached by a path or mapped only. Paths in scope are swept or unswept; those
+  waiting on interfaces are part of the unswept count. Paths outside scope are counted
+  separately. States count recorded instance and handed states accessed by an in-scope path.
+  Only current checks count as checked; a stale check or an attempt without a result leaves
+  the state unchecked. Premises are decided (hold or fail) or undecided. Disputes are counted
+  separately and can overlap either group.
+- **Results** shows each flaw and candidate status as a share of its group. Proving, test
+  abandoned and outside scope overlap candidate statuses, so they have no bars. **Findings**
+  counts all current findings. The unproven count shows how many of those findings report only
+  unproven scenarios.
+
+A bar is empty when its group total is zero.
+
+A task is live while its agent's job is live. Live tasks always appear above ended tasks,
+with the newest tasks (highest IDs) first in each group by default. On the web, click **id**,
+**status** or **when** to sort within both groups. **When** shows the start time for a live
+task and the end time for an ended task. Each row also shows the phase, subjects and first
+line of the brief. Open a task for all its subjects, the full brief, the agent's reply and
+the records it wrote.
+
+Each section header counts its records and, for kinds that owe work, how many owe a phase
+that may still start. On the web, click **owes** to show those records first, then those
+with only exhausted work, then those owing nothing. Click **status** to sort alphabetically
+by status name, ignoring annotations, or **last task** to sort by task ID, with missing tasks
+first. Click a column heading again to reverse the order.
+
+Click a section header to open it or a row to see its details. In
+the terminal you can also select either with `↑`/`↓` and press `Enter`. Sections load 50 records
+at a time. The web app loads more as you scroll near the end of a section. In the terminal,
+select the **more** row at the end of the section to load the next 50.
+
+The other sections list the most relevant records first by default. Findings rank by their
+best score and components by how many paths reach them, with retracted components last.
+Candidates are grouped by standing (demonstrated, validated, conditional, shortlisted,
+unproven, unassessed, then the rest). The remaining sections put unswept paths, confirmed
+flaws, premises awaiting your answer and states checked across calls (instance and handed)
+first. Within these groups, rows with work running come first, then work owed, then work
+exhausted, then none; candidates and flaws then sort by score. Each path, state, premise,
+flaw and candidate shows what it owes and its last task, and opens to its latest tasks.
+
+Open a candidate for its whole scenario: actions, chain, premises, assessment, verdict, tests
+and evidence. An assessment or verdict that no longer stands is marked stale. The candidate
+stays in its last group, also marked stale (for example, shortlisted (stale)), until it is
+assessed or reviewed again. If another candidate takes precedence, `↑` points to its ID:
+`noted ↑545` when a demonstrated member of the root group reports the root, or `test ↑545`
+under work owed when a more severe candidate goes first for the group's test or the test of
+a blocking premise. The details list the root group and what the candidate waits on. A
+candidate shows as proving while its demonstration is under way, or as test abandoned if
+the agent finishes without recording an outcome.
+
+The page updates while agents work and keeps what you opened. In the terminal, the page
+scrolls as one. Running agents stay in view beside it on a wide terminal or below it on a
+narrow one; click one to open its conversation.
 
 The orchestrator receives the run's state with each request: run, workers, the
-plan's line (such as "owed: 4 sweep, 2 settle; 3 running; exhausted: 1 chain; asked: 1;
+plan's line (such as "owed: 4 sweep, 2 settle; running: 3; exhausted: 1 chain; asked: 1;
 uncovered: 1"), and the
 artifacts directory. The agents it starts receive no run state; their briefs name the IDs of
 their work, and each agent that runs or builds anything gets a working directory of its own

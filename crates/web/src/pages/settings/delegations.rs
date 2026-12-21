@@ -1,5 +1,6 @@
 //! Regular delegations are entries. A product's own delegation is a table of children
-//! in its settings, listed once per owner with rows in that table.
+//! in its settings, listed once per owner with rows in that table. A new delegation is
+//! either, as its kind is chosen.
 
 use leptos::prelude::*;
 use serde_json::{Map, Value};
@@ -13,7 +14,8 @@ use super::super::shell::Held;
 use crate::{
     api,
     components::{
-        Glyph, ListItem, OnEdit, Plus, SettingRows, SettingsListPane, SettingsPaneHeader,
+        ChoiceRow, Glyph, ListItem, OnEdit, OwnerChoice, Segment, SettingRows, SettingsListPane,
+        SettingsPaneHeader,
     },
     editor::{Configured, Editor, ValueEditor},
     entries::{self, DelegationTable, Owner, Shows},
@@ -108,25 +110,6 @@ fn Listed(
         }
         rows
     });
-    let create = Signal::derive(move || {
-        let mut buttons = Vec::new();
-        for product in &*owns.read_value() {
-            for &layer in &product.table.read().adds {
-                let host = product.host.clone();
-                let scope = match layer {
-                    Layer::User => "personal",
-                    Layer::System => "shared",
-                };
-                buttons.push(Plus {
-                    label: format!("Add {scope} {}", product.declared.name),
-                    on_add: Callback::new(move |()| {
-                        own.set(Some((host.clone(), Owner::in_layer(layer))));
-                    }),
-                });
-            }
-        }
-        buttons
-    });
     let failure = Signal::derive(move || {
         owns.read_value().iter().find_map(|own| {
             own.followed
@@ -134,13 +117,83 @@ fn Listed(
                 .with(|refused| refused.as_ref().map(ToString::to_string))
         })
     });
+    let making = Making {
+        editor,
+        owns,
+        shown: own,
+    };
     let pane = move || {
         let (product, owner) = own.get_untracked()?;
         let product =
             owns.with_value(|owns| owns.iter().find(|own| own.host == product).cloned())?;
-        Some(view! { <OwnPane own=product owner selected=own/> })
+        Some(view! { <OwnPane own=product owner making/> })
     };
-    view! { <SettingsListPane editor after=rows more=create extra=own pane failure/> }
+    let choice = ViewFn::from(move || {
+        move || {
+            let (_, layer) = editor.owners()?;
+            Some(view! { <KindChoice making layer value=None/> })
+        }
+    });
+    view! { <SettingsListPane editor choice=Some(choice) after=rows extra=own pane failure/> }
+}
+
+/// Where a new delegation is made: the list's editor, of a regular entry, and the product
+/// delegation shown, of a product's own.
+#[derive(Clone, Copy)]
+struct Making {
+    editor: Editor,
+    owns: StoredValue<Vec<Own>>,
+    shown: RwSignal<Option<(HostName, Owner)>>,
+}
+
+impl Making {
+    /// What a new delegation of `layer`'s may be: a regular entry, which the list adds in
+    /// every layer a product adds in, and each product's own that `layer` has none of yet:
+    /// tracked.
+    fn kinds(self, layer: Layer) -> Vec<Segment<Option<HostName>>> {
+        let mut kinds = vec![Segment::new(None, "Delegation")];
+        for own in &*self.owns.read_value() {
+            if own.table.read().adds.contains(&layer) {
+                let name = own.declared.name.as_str();
+                kinds.push(Segment::new(Some(own.host.clone()), name));
+            }
+        }
+        kinds
+    }
+
+    /// Show a new delegation of `kind`, of `layer`'s, in place of the new one shown.
+    fn make(self, kind: Option<HostName>, layer: Layer) {
+        match kind {
+            Some(host) => {
+                // Where no product's is shown, the editor's draft is the new one replaced.
+                if self.shown.get_untracked().is_none() {
+                    self.editor.revert();
+                }
+                self.shown.set(Some((host, Owner::in_layer(layer))));
+            }
+            None => {
+                self.shown.set(None);
+                self.editor.add();
+                self.editor.reown(layer);
+            }
+        }
+    }
+}
+
+/// What kind of delegation a new one of `layer`'s is, `value` the product whose own it is.
+#[component]
+fn KindChoice(making: Making, layer: Layer, value: Option<HostName>) -> impl IntoView {
+    // The kind shown, chosen again, keeps its draft.
+    let shown = value.clone();
+    let on_change = Callback::new(move |kind| {
+        if kind != shown {
+            making.make(kind, layer);
+        }
+    });
+    move || {
+        let value = value.clone();
+        view! { <ChoiceRow label="Kind" options=making.kinds(layer) value on_change/> }
+    }
 }
 
 /// A product's delegation as `owner` writes its table: its name, the model it starts on and
@@ -148,7 +201,7 @@ fn Listed(
 /// account's own, the deletion that leaves it to the system's. A save changes the rows
 /// changed alone, each over its row as first changed.
 #[component]
-fn OwnPane(own: Own, owner: Owner, selected: RwSignal<Option<(HostName, Owner)>>) -> impl IntoView {
+fn OwnPane(own: Own, owner: Owner, making: Making) -> impl IntoView {
     let configured = expect_context::<Configured>();
     let admin = configured.admin.get_untracked();
     let writes = owner.writes(admin);
@@ -186,7 +239,9 @@ fn OwnPane(own: Own, owner: Owner, selected: RwSignal<Option<(HostName, Owner)>>
         let present = saved.get();
         if before == Some(true) && !present {
             let shared = own.table.read_untracked().rows.contains_key(&Owner::Shared);
-            selected.set(shared.then(|| (product.clone(), Owner::Shared)));
+            making
+                .shown
+                .set(shared.then(|| (product.clone(), Owner::Shared)));
         }
         present
     });
@@ -293,6 +348,20 @@ fn OwnPane(own: Own, owner: Owner, selected: RwSignal<Option<(HostName, Owner)>>
             .or_else(|| editor.refused())
             .map(|said| (Glyph::Failed, said))
     });
+    // While it is new, what it is and whose: each choice shows another new one.
+    let table = own.table;
+    let host = own.host.clone();
+    let choices = move || {
+        if saved.get() {
+            return None;
+        }
+        let adds = table.read().adds.clone();
+        let host = host.clone();
+        Some(view! {
+            <KindChoice making layer value=Some(host.clone())/>
+            <OwnerChoice choices=adds value=layer on_change=move |next| making.make(Some(host.clone()), next)/>
+        })
+    };
     let title = name.clone();
     let header = move || {
         let saved = saved.get();
@@ -322,6 +391,7 @@ fn OwnPane(own: Own, owner: Owner, selected: RwSignal<Option<(HostName, Owner)>>
             {header}
             {editor.stale()}
             <div class="settings-pane-rows">
+                {choices}
                 <SettingRows key=name.clone() rows=editor.rows notes=notes read_only=!writes on_edit=on_edit/>
             </div>
         </section>

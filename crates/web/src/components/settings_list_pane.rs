@@ -1,5 +1,5 @@
 //! A list of entries beside the picked draft. A section may also show rows
-//! before or after the entries, with a pane and creation choices of its own.
+//! before or after the entries, with a pane of its own.
 
 use leptos::prelude::*;
 
@@ -36,9 +36,9 @@ enum Pick<K> {
 pub fn SettingsListPane<K>(
     editor: Editor,
     #[prop(optional_no_strip)] beneath: Option<ViewFn>,
+    #[prop(optional_no_strip)] choice: Option<ViewFn>,
     #[prop(optional)] before: Signal<Vec<ListItem<K>>>,
     #[prop(optional)] after: Signal<Vec<ListItem<K>>>,
-    #[prop(optional)] more: Signal<Vec<Plus>>,
     #[prop(optional)] failure: Signal<Option<String>>,
     #[prop(optional)] extra: RwSignal<Option<K>>,
     #[prop(optional, into)] pane: ViewFn,
@@ -84,7 +84,7 @@ where
     };
     let list = move || {
         view! {
-            <SettingsList placeholder=editor.placeholder() rows plus more selected on_pick=pick/>
+            <SettingsList placeholder=editor.placeholder() rows plus selected on_pick=pick/>
         }
     };
     // Ordinary entries redraw only when a draft begins, not on each edit or
@@ -98,7 +98,7 @@ where
                     if special.with(Option::is_some) {
                         return pane.run();
                     }
-                    begun.get().map(|_| view! { <SettingsPane editor beneath=beneath.clone()/> }).into_any()
+                    begun.get().map(|_| view! { <SettingsPane editor beneath=beneath.clone() choice=choice.clone()/> }).into_any()
                 }}
             </div>
         </ListBeside>

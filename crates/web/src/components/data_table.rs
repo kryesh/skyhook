@@ -24,9 +24,9 @@ use leptos::{
 };
 
 use super::{
-    Action, Badge, Check, CheckKind, CodeBlock, CodeLine, Glyph, Icon, IconName, KeyValue,
-    LoadMore, Meter, MeterSize, MoreVariant, Pair, ProductBadge, Readout, SectionLabel, Size, Span,
-    Spans, StateGlyph, Tag, TagTone, Tone, observe_width,
+    Action, Badge, Check, CheckKind, CodeBlock, CodeLine, Glyph, Icon, IconName, KeyValue, Meter,
+    MeterSize, Pair, ProductBadge, Readout, ScrollMore, SectionLabel, Size, Span, Spans,
+    StateGlyph, Tag, TagTone, Tone, observe_width,
 };
 
 /// A column's width in pixels, or a share of the remaining space.
@@ -235,11 +235,16 @@ pub enum Detail {
     /// A view of the caller's, such as output it follows while the row is open: one
     /// drawing for as long as the row stays open.
     View(Arc<ViewFn>),
+    /// Bound to the row key. The marker can outlive the owner that made this row when
+    /// its cells change but its detail stays the same.
+    More(Arc<dyn Fn() + Send + Sync>),
 }
 
 /// Facts and code compare by what they show, a caller's view as the drawing it is;
 /// actions, which hold handlers, never compare equal, so an open row holding them draws its
-/// detail again each time its rows are given.
+/// detail again each time its rows are given. Any two asks for more compare equal: the
+/// detail is drawn again, with a fresh marker, only once what it shows changes, so a
+/// marker still in view asks again for each page it is given and never twice for one.
 impl PartialEq for Detail {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -263,6 +268,7 @@ impl PartialEq for Detail {
                 },
             ) => (lines, plain) == (other_lines, other_plain),
             (Self::View(view), Self::View(other)) => Arc::ptr_eq(view, other),
+            (Self::More(_), Self::More(_)) => true,
             _ => false,
         }
     }
@@ -367,7 +373,8 @@ pub struct Sorted<C> {
     pub direction: Direction,
 }
 
-/// What asks the source for more of a paged table.
+/// What asks the source for more of a paged table, as its end scrolls near. Asking has no
+/// failure of its own: a source that fails shows that in place of its rows.
 #[derive(Clone)]
 pub struct More {
     pub shown: u64,
@@ -581,6 +588,20 @@ where
         </For>
     };
 
+    // A fresh marker for each page shown, so a table that still fits asks for the next.
+    let asked = Memo::new(move |_| {
+        more.with(|more| {
+            (more.as_ref())
+                .filter(|more| more.shown < more.total)
+                .map(|more| more.shown)
+        })
+    });
+    let ask = Callback::new(move |()| {
+        if let Some(more) = more.get_untracked() {
+            more.on_more.run(());
+        }
+    });
+
     let class = match frame {
         Frame::Box => "data-table data-table-box",
         Frame::Flush => "data-table data-table-flush",
@@ -618,8 +639,8 @@ where
                     </div>
                 })}
                 <div role="rowgroup" class="data-table-rows">{body}</div>
-                {move || more.get().map(|more| view! {
-                    <LoadMore shown=more.shown total=more.total variant=MoreVariant::Bar on_more=more.on_more/>
+                {move || asked.get().map(|_| view! {
+                    <ScrollMore label="Show more" failed=false on_more=ask/>
                 })}
             </div>
             {footer.as_ref().map(ViewFn::run)}
@@ -1020,5 +1041,9 @@ fn draw_detail(detail: Detail) -> AnyView {
         }
         .into_any(),
         Detail::View(view) => view.run(),
+        Detail::More(on_more) => {
+            view! { <ScrollMore label="Show more" failed=false on_more=move |()| on_more()/> }
+                .into_any()
+        }
     }
 }

@@ -3,7 +3,9 @@
 
 use leptos::{either::Either, prelude::*};
 
-use super::{Badge, Button, ChangeMark, Icon, IconName, Mark, ProductBadge, Size, Tone, Variant};
+use super::{
+    Badge, Button, ChangeMark, Icon, IconName, Mark, ProductBadge, Size, Span, Spans, Tone, Variant,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TabVariant {
@@ -13,9 +15,9 @@ pub enum TabVariant {
 }
 
 /// What a tab shows after its label: a short note, or the mark of a warning.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TabAside {
-    Words(String),
+    Words(Span),
     Warn,
 }
 
@@ -98,7 +100,7 @@ pub fn Tabs<K: Clone + Eq + Send + Sync + 'static>(
                     {badge.map(|badge| view! { <ProductBadge badge/> })}
                     {note.map(|note| match note {
                         TabAside::Warn => Either::Left(view! { <Icon icon=IconName::Diamond size=8 tone=Tone::Warn/> }),
-                        TabAside::Words(text) => Either::Right(view! { <span class="tabs-note">{text}</span> }),
+                        TabAside::Words(words) => Either::Right(view! { <span class="tabs-note"><Spans spans=vec![words]/></span> }),
                     })}
                     {mark.map(|mark| view! { <ChangeMark mark/> })}
                 };

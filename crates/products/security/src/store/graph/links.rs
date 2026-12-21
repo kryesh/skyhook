@@ -1007,7 +1007,8 @@ mod tests {
         let counts = || {
             let coverage = store.coverage().unwrap();
             let unreached = store.synthesis(&[]).unwrap().unreached;
-            let counts = (coverage.states, coverage.paths, coverage.components);
+            let states = store.shelf_total(NodeKind::State).unwrap();
+            let counts = (states, coverage.paths, coverage.components);
             (counts, coverage.unreached, unreached)
         };
         assert_eq!(counts(), ((4, 4, 2), 0, vec![]));

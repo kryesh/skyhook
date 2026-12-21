@@ -482,7 +482,12 @@ mod tests {
         let [window, session] =
             [NewState::Instance, NewState::Stored].map(|scope| state(&store, &actor, scope));
         let owed = || store.run_facts().unwrap().summary.owed(Phase::Check);
+        let coverage = || {
+            let counts = store.coverage().unwrap();
+            (counts.checked, counts.unchecked)
+        };
         assert_eq!(owed(), 0, "no access yet");
+        assert_eq!(coverage(), (0, 0));
         let at = |line| location("decoder/lib.c", line);
         let write =
             |line| [window, session].map(|state| access(stream, state, Access::Write, at(line)));
@@ -502,6 +507,7 @@ mod tests {
             "an exhausted accessor, and a path not accessing it unswept"
         );
         let (checker, job, _) = begun(&store, &Begin::Check(Listed::of([window])));
+        assert_eq!(coverage(), (0, 1), "a running check is not a result");
         store.relink(&checker, &write(4), &[]).unwrap();
         let basis = premise(&store, &checker, PremiseScope::Code);
         let checked = StateMark::Checked {
@@ -517,6 +523,7 @@ mod tests {
             .unwrap();
         end_job(&store, job);
         assert!(check().is_empty(), "its own check's accesses");
+        assert_eq!(coverage(), (1, 0));
         let restated = StatusChange::State(StateMark::Recorded { id: window });
         store
             .set_status(&actor, restated, &text("as it was"))
@@ -525,10 +532,13 @@ mod tests {
         let read = access(later, window, Access::Read, at(5));
         store.relink(&actor, &[read], &[]).unwrap();
         assert_eq!(owed(), 1, "a later access");
+        assert_eq!(coverage(), (0, 1), "the previous check is stale");
         assert!(check().is_empty(), "its accessor's sweep comes first");
         sweep(&store, later);
         assert_eq!(check(), [NodeId::from(window)]);
         assert!(queued(&store, Phase::Sweep).contains(&NodeId::from(apart)));
+        exhaust(&store, &Begin::Check(Listed::of([window])));
+        assert_eq!(coverage(), (0, 1), "exhaustion does not settle the check");
     }
 
     /// A check rests on the premises its mark names: the check is owed again once one is decided

@@ -140,7 +140,7 @@ pub use kept::Kept;
 pub use key_value::{KeyValue, Pair};
 pub use list_beside::{ListBeside, ListLayout};
 pub use list_row::{ListRow, RowControl};
-pub use load_more::{LoadMore, MoreVariant, ScrollMore};
+pub use load_more::{LoadMore, ScrollMore};
 pub use machine_health::{MachineHealth, Samples};
 pub use machine_workspaces::{MachineWorkspaces, Workspace};
 pub use main_header::MainHeader;
@@ -171,7 +171,7 @@ pub use tool_calls::{CallPages, MoreCalls, ToolCalls};
 pub use tool_data::{ToolArguments, ToolSection, output_part};
 pub use transcript::{Opened, Standing, Transcript};
 
-pub use owner_choice::OwnerChoice;
+pub use owner_choice::{ChoiceRow, OwnerChoice};
 pub use session_row::{Density, Meta, SessionRow, glyph as session_glyph};
 pub use session_section::SessionSection;
 pub use session_table::SessionTable;

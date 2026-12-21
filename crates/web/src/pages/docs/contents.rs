@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use leptos::{html, prelude::*};
 
 use crate::{
-    components::{Field, LoadMore, MoreVariant, SectionLabel, Size, TreeRow},
+    components::{Field, LoadMore, SectionLabel, Size, TreeRow},
     docs::{
         Contents, Place,
         search::{Piece, Results},
@@ -163,7 +163,7 @@ pub fn DocsContents(
                                 0 => view! { <span class="docs-empty">"No results"</span> }.into_any(),
                                 _ => view! {
                                     <span class="docs-more">
-                                        <LoadMore shown total variant=MoreVariant::Link on_more/>
+                                        <LoadMore shown total on_more/>
                                     </span>
                                 }
                                 .into_any(),

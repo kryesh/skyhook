@@ -179,14 +179,6 @@ impl Keyed for Task {
     }
 }
 
-/// Which part of the task log a listing reads: tasks whose job is live, or those whose job
-/// ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Liveness {
-    Live,
-    Ended,
-}
-
 /// A listed task with the brief its job was launched with.
 #[derive(Clone, Debug)]
 pub(crate) struct ListedTask {
@@ -210,12 +202,17 @@ pub(crate) struct TaskDetail {
     pub(crate) more: bool,
 }
 
-/// Tasks read as `t`, decoded by [`task_row`] without their subjects, then their jobs; a
-/// condition follows.
+/// Tasks decoded by [`task_row`] without their subjects, followed by their job ids.
 macro_rules! task_select {
-    () => {
-        "SELECT t.id,j.state,e.at,j.ended_millis,t.phase,t.job FROM task t JOIN job_status j ON \
-         j.job=t.job JOIN event e ON e.id=t.began WHERE "
+    (order $by:literal) => {
+        task_select!(concat!("ORDER BY j.terminal,", $by))
+    };
+    ($clause:expr) => {
+        concat!(
+            "SELECT t.id,j.state,e.at,j.ended_millis,t.phase,t.job FROM task t JOIN job_status j \
+             ON j.job=t.job JOIN event e ON e.id=t.began ",
+            $clause
+        )
     };
 }
 
@@ -228,6 +225,10 @@ fn task_row(row: &Row) -> Result<Task> {
         began: time(row.get(2)?)?,
         ended: row.get::<Option<i64>>(3)?.map(time).transpose()?,
     })
+}
+
+fn task_with_job(row: &Row) -> Result<(Task, i64)> {
+    Ok((task_row(row)?, row.get(5)?))
 }
 
 /// Each subject of a live task, a merged one as the node it was merged into, as `task`, `phase`,
@@ -463,33 +464,33 @@ impl Store {
         })
     }
 
-    /// The first `limit` tasks of `liveness` in `order`, the newest first where it names
-    /// none, each with the brief its job was launched with.
+    /// The first `limit` tasks, those whose job is live before those whose job ended, each
+    /// part in `order`, the newest first where it names none, each with the brief its job was
+    /// launched with.
     pub(crate) fn tasks(
         &self,
-        liveness: Liveness,
         order: Option<(TaskOrder, Direction)>,
         limit: usize,
     ) -> Result<Vec<ListedTask>> {
         let listed = self.read(|db| {
-            let filter = match liveness {
-                Liveness::Live => "NOT j.terminal",
-                Liveness::Ended => "j.terminal",
+            let sql = match order.unwrap_or((TaskOrder::Id, Direction::Descending)) {
+                (TaskOrder::Id, Direction::Ascending) => task_select!(order "t.id"),
+                (TaskOrder::Id, Direction::Descending) => task_select!(order "t.id DESC"),
+                (TaskOrder::Status, Direction::Ascending) => task_select!(order "j.state,t.id"),
+                (TaskOrder::Status, Direction::Descending) => {
+                    task_select!(order "j.state DESC,t.id DESC")
+                }
+                (TaskOrder::When, Direction::Ascending) => {
+                    task_select!(order "coalesce(j.ended_millis,e.at),t.id")
+                }
+                (TaskOrder::When, Direction::Descending) => {
+                    task_select!(order "coalesce(j.ended_millis,e.at) DESC,t.id DESC")
+                }
             };
-            let (column, direction) = match order.unwrap_or((TaskOrder::Id, Direction::Descending))
-            {
-                (TaskOrder::Id, direction) => ("t.id", direction),
-                (TaskOrder::Began, direction) => ("t.began", direction),
-            };
-            let direction = match direction {
-                Direction::Ascending => "",
-                Direction::Descending => " DESC",
-            };
-            let sql = format!("{}{filter} ORDER BY {column}{direction}", task_select!());
-            let row = |row: &Row| Ok((task_row(row)?, row.get::<i64>(5)?));
-            let (tasks, jobs): (Vec<_>, Vec<_>) = first_rows(db, sql, Vec::new(), limit, row)?
-                .into_iter()
-                .unzip();
+            let (tasks, jobs): (Vec<_>, Vec<_>) =
+                first_rows(db, sql, Vec::new(), limit, task_with_job)?
+                    .into_iter()
+                    .unzip();
             Ok(with_subjects(db, tasks)?.into_iter().zip(jobs))
         })?;
         let brief = |job| Ok::<_, Error>(self.0.agent_job_brief(journal_job(job)?)?);
@@ -508,7 +509,7 @@ impl Store {
         self.read(|db| {
             let tasks = first_rows(
                 db,
-                concat!(task_select!(), "t.id>?1 ORDER BY t.id"),
+                task_select!("WHERE t.id>?1 ORDER BY t.id"),
                 params![page.after],
                 page.limit(),
                 task_row,
@@ -517,31 +518,21 @@ impl Store {
         })
     }
 
-    pub(crate) fn task_count(&self, liveness: Liveness) -> Result<u64> {
-        let sql = match liveness {
-            Liveness::Live => {
-                "SELECT count(*) FROM task t JOIN job_status j ON j.job=t.job WHERE NOT j.terminal"
-            }
-            Liveness::Ended => {
-                "SELECT count(*) FROM task t JOIN job_status j ON j.job=t.job WHERE j.terminal"
-            }
-        };
-        self.read(|db| count(db, sql, Vec::new()))
-    }
-
     /// The task with its brief, its child's reply, and the first `limit` events its child
     /// recorded.
     pub(crate) fn task(&self, id: TaskId, limit: usize) -> Result<TaskDetail> {
         let session = self.id();
         let (task, job, mut events) = self.read(|db| {
-            let (task, job) =
-                optional(db, concat!(task_select!(), "t.id=?1"), params![id], |row| {
-                    Ok((task_row(row)?, row.get::<i64>(5)?))
-                })?
-                .ok_or(Error::NotFound {
-                    record: Record::Task,
-                    id: Some(id.0),
-                })?;
+            let (task, job) = optional(
+                db,
+                task_select!("WHERE t.id=?1"),
+                params![id],
+                task_with_job,
+            )?
+            .ok_or(Error::NotFound {
+                record: Record::Task,
+                id: Some(id.0),
+            })?;
             let task = with_subjects(db, vec![task])?.remove(0);
             let events =
                 crate::store::ledger::events::of_job(db, session, job, limit.saturating_add(1))?;
@@ -587,7 +578,9 @@ impl Store {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskOrder {
     Id,
-    Began,
+    Status,
+    /// When a live task began, or an ended one ended.
+    When,
 }
 
 /// Where the tasks' jobs stand, which moves only as a task's job ends or its live state changes,
@@ -659,7 +652,7 @@ mod tests {
         assert_eq!(bases, [(second.candidate.into(), merged)]);
         assert!(created < merged);
 
-        let tasks = store.tasks(Liveness::Live, None, 10).unwrap();
+        let tasks = store.tasks(None, 10).unwrap();
         assert_eq!(tasks[0].brief.as_deref(), Some("brief"));
         let task0 = &tasks[0].task;
         assert_eq!(
@@ -828,7 +821,7 @@ mod tests {
                 status: PremiseStatus::Holds,
             };
             store.set_status(settler, holds, &text("traced")).unwrap();
-            store.tasks(Liveness::Live, None, 1).unwrap()[0].task.id
+            store.tasks(None, 1).unwrap()[0].task.id
         });
         let support = NewEvidence {
             location: None,

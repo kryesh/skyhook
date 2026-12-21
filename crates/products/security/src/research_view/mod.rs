@@ -1,12 +1,15 @@
 //! The run as the Research tab sees it.
+use std::collections::BTreeMap;
 use std::fmt::Display;
+
+use skyhook_base::enums::NamedEnum;
 
 use skyhook_display::product::page::{
     Block, Cell, Disclosed, Fact, FactValue, Meter, Moment, Page, Panel, PanelRow, Stage,
     StageState, Tone,
 };
 
-use crate::store::{FlawStatus, Phase, PremiseStatus, RunState, Status, Store, Summary};
+use crate::store::{FlawStatus, Phase, RunState, Status, Store, Summary};
 
 mod sections;
 use sections::sections;
@@ -57,12 +60,7 @@ impl RunState {
             label: "opened".to_owned(),
             value: FactValue::Since(at),
         }));
-        let plan = Fact {
-            label: "plan".to_owned(),
-            value: summary.plan().into(),
-        };
         let began = |phase| coverage.tasks.get(&phase).is_some_and(|count| *count > 0);
-        let structure = [Phase::Sweep, Phase::Probe, Phase::Check];
         let owing = |phase: Phase| {
             stage(
                 &words(phase),
@@ -98,165 +96,89 @@ impl RunState {
                     0 => coverage.findings.to_string(),
                     unproven => format!("{} + {unproven} unproven", coverage.findings),
                 },
-                summary.stage_state(&[Phase::Report], coverage.findings + coverage.unproven > 0),
+                summary.stage_state(&[Phase::Report], coverage.current_findings() > 0),
             ),
         ];
-        let count = |value: u64| Cell::from(value.to_string());
-        let flagged = |value: u64| {
-            Cell::new(
-                value.to_string(),
-                if value > 0 {
-                    Tone::Warning
-                } else {
-                    Tone::Muted
-                },
-            )
-        };
-        let premises =
-            |status: PremiseStatus| coverage.premises.get(&status).copied().unwrap_or_default();
-        let flaws = |status: FlawStatus| coverage.flaws.get(&status).copied().unwrap_or_default();
-        // A row under another is metered only where it counts a part of what that row
-        // counts: exhausted work and uncovered interfaces are not paths, and the premises
-        // asked or disputed and the flaws of another status are not of the status above.
-        let (paths, components) = (coverage.paths, coverage.components);
-        let part = |value: u64, of: u64| Some(Meter { value, total: of });
-        let unswept = paths - coverage.swept;
-        let coverage_panel = Panel {
-            title: "Coverage".to_owned(),
-            total: None,
-            columns: Vec::new(),
-            rows: vec![
-                row(0, "states", count(coverage.states), None),
-                row(0, "paths", count(paths), None),
-                row(
-                    1,
-                    "swept",
-                    count(coverage.swept),
-                    part(coverage.swept, paths),
-                ),
-                row(1, "unswept", flagged(unswept), part(unswept, paths)),
-                row(
-                    1,
-                    "exhausted",
-                    flagged(
-                        structure
-                            .iter()
-                            .map(|phase| summary.exhausted(*phase))
-                            .sum(),
-                    ),
-                    None,
-                ),
-                row(1, "uncovered interfaces", flagged(summary.uncovered), None),
-                row(
-                    1,
-                    "outside scope",
-                    count(coverage.outside.paths),
-                    part(coverage.outside.paths, paths),
-                ),
-                row(0, "components in scope", count(components), None),
-                row(
-                    1,
-                    "reached",
-                    count(components - coverage.unreached),
-                    part(components - coverage.unreached, components),
-                ),
-                row(
-                    1,
-                    "mapped only",
-                    flagged(coverage.unreached),
-                    part(coverage.unreached, components),
-                ),
-                row(
-                    0,
-                    "premises undecided",
-                    count(premises(PremiseStatus::Undecided)),
-                    None,
-                ),
-                row(1, "asked", flagged(summary.asked.len() as u64), None),
-                row(1, "disputed", flagged(coverage.disputed), None),
-                row(
-                    0,
-                    "flaws suspected",
-                    count(flaws(FlawStatus::Suspected)),
-                    None,
-                ),
-                row(1, "confirmed", count(flaws(FlawStatus::Confirmed)), None),
-                row(1, "refuted", count(flaws(FlawStatus::Refuted)), None),
-            ],
-        };
-        let candidates = |status: Status| {
-            coverage
-                .candidates
-                .get(&status)
-                .copied()
-                .unwrap_or_default()
-        };
-        let shown = || (Status::ALL.into_iter()).filter(|status| *status != Status::Merged);
-        let total: u64 = shown().map(candidates).sum();
-        let mut rows: Vec<PanelRow> = shown()
-            .map(|status| {
-                let value = candidates(status);
-                row(0, &words(status), count(value), part(value, total))
-            })
-            .collect();
-        let abandoned = self.open_tests.iter().filter(|open| !open.live).count() as u64;
-        rows.push(row(
-            0,
-            "proving",
-            count(self.open_tests.len() as u64 - abandoned),
-            None,
-        ));
-        if abandoned > 0 {
-            rows.push(row(0, "test abandoned", flagged(abandoned), None));
-        }
-        if coverage.outside.candidates > 0 {
-            rows.push(row(
-                0,
-                "outside scope",
-                count(coverage.outside.candidates),
-                None,
-            ));
-        }
-        let funnel = Panel {
-            title: "Candidates".to_owned(),
-            total: Some(total),
-            columns: Vec::new(),
-            rows,
-        };
         let mut blocks = vec![
             Block::Facts(header),
-            Block::Facts(vec![plan]),
             Block::Pipeline(pipeline),
-            Block::Panels(vec![coverage_panel, funnel, tasks_panel(summary)]),
+            Block::Panels(vec![
+                summary.plan_panel(),
+                self.coverage_panel(),
+                self.results_panel(),
+            ]),
         ];
         blocks.extend(sections(store, self, disclosed, previous)?);
         Ok(Page { blocks })
     }
-}
 
-/// Each task phase's running tasks and exhausted subjects.
-fn tasks_panel(summary: &Summary) -> Panel {
-    Panel {
-        title: "Tasks".to_owned(),
-        total: None,
-        columns: vec!["running".to_owned(), "exhausted".to_owned()],
-        rows: (Phase::ALL.into_iter())
-            .map(|phase| {
-                let cell = |count: u64, tone| match count {
-                    0 => Cell::new("0", Tone::Muted),
-                    count => Cell::new(count.to_string(), tone),
-                };
-                PanelRow {
-                    label: words(phase),
-                    depth: 0,
-                    values: vec![
-                        cell(summary.running(phase), Tone::Accent),
-                        cell(summary.exhausted(phase), Tone::Warning),
-                    ],
-                    meter: None,
-                }
-            })
-            .collect(),
+    fn coverage_panel(&self) -> Panel {
+        let coverage = &self.coverage;
+        let mut rows = Vec::new();
+        rows.extend(progress(
+            "Components in scope",
+            coverage.components,
+            coverage.components - coverage.unreached,
+            ["reached", "mapped only"],
+        ));
+        rows.extend(progress(
+            "Paths in scope",
+            coverage.paths,
+            coverage.swept,
+            ["swept", "unswept"],
+        ));
+        rows.push(item(
+            "waiting on interfaces",
+            self.facts.summary.waiting,
+            Tone::Warning,
+        ));
+        rows.push(row(
+            "Paths outside scope",
+            0,
+            count(coverage.outside.paths, Tone::Normal),
+        ));
+        rows.extend(progress(
+            "States",
+            coverage.checked + coverage.unchecked,
+            coverage.checked,
+            ["checked", "unchecked"],
+        ));
+        rows.extend(progress(
+            "Premises",
+            coverage.premises,
+            coverage.premises - coverage.undecided,
+            ["decided", "undecided"],
+        ));
+        rows.push(item("disputed", coverage.disputed, Tone::Warning));
+        panel("Coverage", rows)
+    }
+
+    fn results_panel(&self) -> Panel {
+        let coverage = &self.coverage;
+        let mut rows = Vec::new();
+        distribution(&mut rows, "Flaws", &coverage.flaws, FlawStatus::ALL);
+        distribution(
+            &mut rows,
+            "Candidates",
+            &coverage.candidates,
+            Status::ALL
+                .into_iter()
+                .filter(|status| *status != Status::Merged),
+        );
+        // Open tests and scope cut across statuses, so they don't add to the total.
+        let abandoned = self.open_tests.iter().filter(|open| !open.live).count() as u64;
+        let proving = self.open_tests.len() as u64 - abandoned;
+        rows.push(item("proving", proving, Tone::Normal));
+        if abandoned > 0 {
+            rows.push(item("test abandoned", abandoned, Tone::Warning));
+        }
+        let outside = coverage.outside.candidates;
+        if outside > 0 {
+            rows.push(item("outside scope", outside, Tone::Normal));
+        }
+        rows.push(group("Findings", coverage.current_findings(), Tone::Normal));
+        rows.push(item("unproven", coverage.unproven, Tone::Normal));
+        panel("Results", rows)
     }
 }
 
@@ -271,16 +193,97 @@ fn fact(label: &str, value: String) -> Fact {
     }
 }
 
-fn row(depth: u8, label: &str, value: Cell, meter: Option<Meter>) -> PanelRow {
-    PanelRow {
-        label: label.to_owned(),
-        depth,
-        values: vec![value],
-        meter,
+fn count(value: u64, tone: Tone) -> Cell {
+    Cell::new(
+        value.to_string(),
+        if value == 0 { Tone::Normal } else { tone },
+    )
+}
+
+fn panel(title: &str, rows: Vec<PanelRow>) -> Panel {
+    Panel {
+        title: title.to_owned(),
+        total: None,
+        columns: Vec::new(),
+        rows,
     }
 }
 
+fn row(label: impl Into<String>, depth: u8, value: Cell) -> PanelRow {
+    PanelRow {
+        label: label.into(),
+        depth,
+        values: vec![value],
+        meter: None,
+    }
+}
+
+fn group(label: &str, total: u64, tone: Tone) -> PanelRow {
+    row(label, 0, count(total, tone).strong())
+}
+
+fn item(label: impl Into<String>, value: u64, tone: Tone) -> PanelRow {
+    row(label, 1, count(value, tone))
+}
+
+fn share(label: impl Into<String>, value: u64, total: u64) -> PanelRow {
+    PanelRow {
+        meter: Some(Meter { value, total }),
+        ..item(label, value, Tone::Normal)
+    }
+}
+
+fn progress(label: &str, total: u64, value: u64, [done, remaining]: [&str; 2]) -> [PanelRow; 3] {
+    [
+        group(label, total, Tone::Normal),
+        share(done, value, total),
+        item(remaining, total - value, Tone::Normal),
+    ]
+}
+
+fn distribution<S: NamedEnum + Ord>(
+    rows: &mut Vec<PanelRow>,
+    label: &str,
+    counts: &BTreeMap<S, u64>,
+    statuses: impl IntoIterator<Item = S>,
+) {
+    let total = counts.values().sum();
+    rows.push(group(label, total, Tone::Normal));
+    rows.extend(statuses.into_iter().map(|status| {
+        let value = counts.get(&status).copied().unwrap_or_default();
+        share(words(status.as_str()), value, total)
+    }));
+}
+
 impl Summary {
+    fn plan_panel(&self) -> Panel {
+        let mut rows = vec![row("Status", 0, self.plan())];
+        let mut subjects = |label, tone, count: fn(&Self, Phase) -> u64| {
+            let phases = Phase::ALL.map(|phase| (phase, count(self, phase)));
+            let total = phases.iter().map(|(_, value)| value).sum();
+            rows.push(group(label, total, tone));
+            for (phase, value) in phases {
+                if value > 0 {
+                    rows.push(item(words(phase), value, tone));
+                }
+            }
+        };
+        subjects("Owed", Tone::Normal, Self::owed);
+        subjects("Running", Tone::Accent, Self::running);
+        subjects("Exhausted", Tone::Warning, Self::exhausted);
+        rows.push(row(
+            "Asked",
+            0,
+            count(self.asked.len() as u64, Tone::Warning),
+        ));
+        rows.push(row(
+            "Uncovered interfaces",
+            0,
+            count(self.uncovered, Tone::Warning),
+        ));
+        panel("Plan", rows)
+    }
+
     fn plan(&self) -> Cell {
         if self.complete() {
             return Cell::new("complete", Tone::Success);
@@ -289,7 +292,7 @@ impl Summary {
             .into_iter()
             .any(|phase| self.running(phase) > 0 || self.owed(phase) > 0);
         Cell::new(
-            format!("incomplete · {}", self.line_with_empty_queue("none queued")),
+            "incomplete",
             if pending { Tone::Accent } else { Tone::Warning },
         )
     }
@@ -323,81 +326,146 @@ fn stage(label: &str, value: impl Display, state: StageState) -> Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::tests::{HIGH, assess, fixture, path, scenario, sweep};
+    use crate::store::{
+        Begin, Edge, Listed, PremiseScope, PremiseStatus, Verdict,
+        tests::{
+            HIGH, begun, component, decide, edit, end_job, fixture, operation, path, path_from,
+            premise, review_at, scenario, sweep, text, validated,
+        },
+    };
 
-    /// A metered row is a share of the row it sits under, whose count is its total, and
-    /// the candidates' statuses are shares of them all, which their panel totals.
+    fn entry<'a>(panel: &'a Panel, label: &str) -> &'a PanelRow {
+        panel.rows.iter().find(|row| row.label == label).unwrap()
+    }
+
+    /// Two paths wait on one interface. Only completed coverage and result distributions
+    /// have bars; overlapping counts like proving and unproven don't add to their totals.
     #[test]
     fn meters_are_shares_of_their_group() {
         let (_session, store, actor) = fixture();
-        let [first, _] = ["decoder", "parser"].map(|name| scenario(&store, &actor, name));
+        let first = scenario(&store, &actor, "decoder");
         sweep(&store, first.path);
-        // Three paths over two components, so no row can meter against the wrong group.
-        path(&store, &actor, "stream", &[first.component]);
-        assess(&store, first.candidate, HIGH);
+        for name in ["upload", "download"] {
+            path_from(
+                &store,
+                &actor,
+                name,
+                &[first.component],
+                operation("decoder-api"),
+            );
+        }
+        let code = premise(&store, &actor, PremiseScope::Code);
+        decide(&store, code, PremiseStatus::Holds);
+        let rests = Edge::FlawPremise {
+            flaw: first.flaw,
+            premise: premise(&store, &actor, PremiseScope::Deployment),
+        };
+        store.relink(&actor, &[rests], &[]).unwrap();
+        review_at(&store, first.candidate, HIGH, Verdict::Unproven);
+        let second = validated(&store, &actor, "parser");
+        for root in [first.flaw, second.flaw] {
+            store
+                .report(&actor, root, &text("overflow"), &text("report"))
+                .unwrap();
+        }
+        let outside = scenario(&store, &actor, "harness");
+        sweep(&store, outside.path);
+        edit(
+            &store,
+            &actor,
+            outside.component,
+            serde_json::json!({"in_scope": false}),
+        )
+        .unwrap();
+        begun(&store, &Begin::Test(Listed::of([second.candidate])));
         let page = (store.run_state().unwrap())
             .page(&store, &Disclosed::default(), None)
             .unwrap();
-        let panels: Vec<&Panel> = (page.blocks.iter())
-            .filter_map(|block| match block {
-                Block::Panels(panels) => Some(panels),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        let count = |row: &PanelRow| row.values[0].text.parse::<u64>().unwrap();
-        let mut metered = 0;
-        for panel in &panels {
-            for (index, row) in panel.rows.iter().enumerate() {
-                let Some(meter) = row.meter else { continue };
-                assert_eq!(meter.value, count(row), "{}", row.label);
-                let whole = match row.depth {
-                    0 => panel.total.unwrap(),
-                    depth => count(
-                        (panel.rows[..index].iter().rev())
-                            .find(|above| above.depth < depth)
-                            .unwrap(),
-                    ),
-                };
-                assert_eq!(meter.total, whole, "{}", row.label);
-                metered += 1;
-            }
-        }
-        assert!(metered > 0);
-        let funnel = panels
-            .iter()
-            .find(|panel| panel.title == "Candidates")
-            .unwrap();
-        let statuses: u64 = (funnel.rows.iter())
-            .filter(|row| row.meter.is_some())
-            .map(count)
-            .sum();
-        assert_eq!(funnel.total, Some(statuses));
-        assert_eq!(statuses, 2);
+        let [
+            Block::Facts(_),
+            Block::Pipeline(stages),
+            Block::Panels(panels),
+            ..,
+        ] = page.blocks.as_slice()
+        else {
+            panic!("run header, pipeline and dashboard");
+        };
+        let [plan, coverage, results] = panels.as_slice() else {
+            panic!("three panels")
+        };
+        assert_eq!(
+            [plan, coverage, results].map(|p| p.title.as_str()),
+            ["Plan", "Coverage", "Results"]
+        );
+        let stage = |label: &str| stages.iter().find(|stage| stage.label == label).unwrap();
+        assert_eq!(stage("inventory").value, "4");
+        assert_eq!(stage("sweep").value, "1/4");
+
+        let raw = |panel: &Panel, label: &str, cell: Cell| {
+            let row = entry(panel, label);
+            assert_eq!(row.values, [cell], "{label}");
+            assert_eq!(row.meter, None, "{label}");
+        };
+        let metered = |panel: &Panel, label: &str, value: u64, total| {
+            let row = entry(panel, label);
+            assert_eq!(row.values, [Cell::from(value.to_string())], "{label}");
+            assert_eq!(row.meter, Some(Meter { value, total }), "{label}");
+            assert_eq!(row.depth, 1, "{label}");
+        };
+        raw(plan, "Status", Cell::new("incomplete", Tone::Accent));
+        raw(plan, "Running", Cell::new("1", Tone::Accent).strong());
+        raw(plan, "test", Cell::new("1", Tone::Accent));
+        raw(plan, "Asked", Cell::new("1", Tone::Warning));
+        raw(plan, "Uncovered interfaces", Cell::new("1", Tone::Warning));
+
+        metered(coverage, "reached", 2, 2);
+        raw(coverage, "Paths in scope", Cell::from("4").strong());
+        metered(coverage, "swept", 1, 4);
+        raw(coverage, "unswept", Cell::from("3"));
+        raw(
+            coverage,
+            "waiting on interfaces",
+            Cell::new("2", Tone::Warning),
+        );
+        raw(coverage, "Paths outside scope", Cell::from("1"));
+        metered(coverage, "checked", 0, 0);
+        metered(coverage, "decided", 1, 2);
+        raw(coverage, "undecided", Cell::from("1"));
+
+        metered(results, "suspected", 3, 3);
+        raw(results, "Candidates", Cell::from("3").strong());
+        metered(results, "validated", 1, 3);
+        metered(results, "unproven", 1, 3);
+        raw(results, "proving", Cell::from("1"));
+        raw(results, "outside scope", Cell::from("1"));
+        raw(results, "Findings", Cell::from("2").strong());
+        let subset = results.rows.last().unwrap();
+        assert_eq!(subset.label, "unproven");
+        assert_eq!(subset.values, [Cell::from("1")]);
+        assert_eq!(subset.meter, None);
     }
 
     /// A finished path doesn't make the whole stage complete if another path is exhausted
     /// or waiting on an uncovered interface.
     #[test]
     fn a_stage_is_not_done_when_its_last_subject_is_exhausted() {
-        use crate::store::{
-            Begin, Listed,
-            tests::{begun, component, end_job, operation, path_from},
-        };
-
         let (_session, store, actor) = fixture();
         let decoder = component(&store, &actor, "decoder");
         let status = || {
             let run = store.run_state().unwrap();
             let page = run.page(&store, &Disclosed::default(), None).unwrap();
-            let stage = page.blocks.iter().find_map(|block| match block {
-                Block::Pipeline(stages) => stages.iter().find(|stage| stage.label == "sweep"),
-                _ => None,
-            });
-            (stage.unwrap().state, run.facts.summary.plan())
+            let [_, Block::Pipeline(stages), Block::Panels(panels), ..] = page.blocks.as_slice()
+            else {
+                panic!("pipeline and dashboard");
+            };
+            let stage = stages.iter().find(|stage| stage.label == "sweep").unwrap();
+            (stage.state, panels[0].clone(), run.facts.summary.parts())
         };
         assert_eq!(status().0, StageState::Pending);
         let [first, second] = ["stream", "file"].map(|name| path(&store, &actor, name, &[decoder]));
+        let (_, plan, _) = status();
+        assert_eq!(entry(&plan, "Owed").values, [Cell::from("2").strong()]);
+        assert_eq!(entry(&plan, "sweep").values, [Cell::from("2")]);
         sweep(&store, first);
         let work = Begin::Sweep(Listed::of([second]));
         for _ in 0..2 {
@@ -406,18 +474,40 @@ mod tests {
             assert_eq!(status().0, StageState::Active);
             end_job(&store, job);
         }
-        let (stage, plan) = status();
+        let (stage, plan, parts) = status();
         assert_eq!(stage, StageState::Incomplete);
-        assert_eq!(plan.tone, Tone::Warning);
-        assert!(plan.text.contains("incomplete") && plan.text.contains("exhausted"));
+        assert_eq!(
+            entry(&plan, "Status").values,
+            [Cell::new("incomplete", Tone::Warning)]
+        );
+        assert_eq!(
+            entry(&plan, "Exhausted").values,
+            [Cell::new("1", Tone::Warning).strong()]
+        );
+        assert_eq!(
+            entry(&plan, "sweep").values,
+            [Cell::new("1", Tone::Warning)]
+        );
+        assert_eq!(parts, [("exhausted", "1 sweep".to_owned())]);
         sweep(&store, second);
-        let (stage, plan) = status();
+        let (stage, plan, parts) = status();
         assert_eq!(stage, StageState::Done);
-        assert_eq!(plan.tone, Tone::Success);
+        assert_eq!(
+            entry(&plan, "Status").values,
+            [Cell::new("complete", Tone::Success)]
+        );
+        assert_eq!(plan.rows.len(), 6);
+        for label in ["Owed", "Running", "Exhausted"] {
+            assert_eq!(entry(&plan, label).values, [Cell::from("0").strong()]);
+        }
+        for label in ["Asked", "Uncovered interfaces"] {
+            assert_eq!(entry(&plan, label).values, [Cell::from("0")]);
+        }
+        assert!(parts.is_empty());
 
         path_from(&store, &actor, "api", &[decoder], operation("decoder-api"));
-        let (stage, plan) = status();
+        let (stage, _, parts) = status();
         assert_eq!(stage, StageState::Incomplete);
-        assert!(plan.text.contains("uncovered"));
+        assert_eq!(parts, [("uncovered", "1".to_owned())]);
     }
 }

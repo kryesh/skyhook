@@ -102,6 +102,21 @@ pub struct Panel {
     pub rows: Vec<PanelRow>,
 }
 
+impl Panel {
+    /// Whether the panel has a column for bars.
+    pub fn metered(&self) -> bool {
+        self.rows.iter().any(|row| row.meter.is_some())
+    }
+
+    /// Enough value columns for both the headers and the widest row.
+    pub fn value_columns(&self) -> usize {
+        self.rows
+            .iter()
+            .map(|row| row.values.len())
+            .fold(self.columns.len(), usize::max)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelRow {
     pub label: String,
@@ -187,6 +202,26 @@ impl From<Vec<Detail>> for RecordDetail {
 pub struct Detail {
     pub label: Option<String>,
     pub cells: Vec<Cell>,
+}
+
+impl Detail {
+    /// The rows the line is drawn as, each of pieces of text in the tone and weight of the
+    /// cell they are from: its cells a space apart, each line break in a cell starting a row.
+    pub fn rows(&self) -> Vec<Vec<(&Cell, &str)>> {
+        let mut rows = vec![Vec::new()];
+        for (at, cell) in self.cells.iter().enumerate() {
+            if at > 0 {
+                rows.last_mut().expect("a row").push((cell, " "));
+            }
+            for (part, text) in cell.text.split('\n').enumerate() {
+                if part > 0 {
+                    rows.push(Vec::new());
+                }
+                rows.last_mut().expect("a row").push((cell, text));
+            }
+        }
+        rows
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,6 +469,36 @@ mod tests {
         let at = at.timestamp_millis();
         let now = at + 5 * 60_000;
         assert_eq!(Moment(at).told(now, &zone), "14:02 (5m ago)");
+    }
+
+    /// A detail line's cells are a space apart, and a line break in a cell starts a row.
+    #[test]
+    fn a_detail_line_spaces_its_cells_and_breaks_at_newlines() {
+        let line = Detail {
+            label: None,
+            cells: vec![
+                Cell::from("active"),
+                Cell::new("in scope\nsince", Tone::Muted),
+            ],
+        };
+        let rows: Vec<Vec<_>> = (line.rows().into_iter())
+            .map(|row| {
+                row.into_iter()
+                    .map(|(cell, text)| (cell.tone, text))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                vec![
+                    (Tone::Normal, "active"),
+                    (Tone::Muted, " "),
+                    (Tone::Muted, "in scope")
+                ],
+                vec![(Tone::Muted, "since")],
+            ]
+        );
     }
 
     /// A record opens only within its open section, and closing the section closes it; its

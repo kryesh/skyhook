@@ -105,7 +105,7 @@ impl Product for Security {
         let factory = ResearchFactory(options);
         settings.apply(config)?;
         Ok(Configured {
-            warnings: settings.warnings(),
+            warnings: Vec::new(),
             factory: Arc::new(factory),
         })
     }

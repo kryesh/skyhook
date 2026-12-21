@@ -1,7 +1,10 @@
 //! The run as the orchestrator's host state and the Research page read it: its facts, what it
 //! holds and its open tests.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use skyhook::db::Db;
 
@@ -21,6 +24,8 @@ pub(crate) struct Summary {
     pub(crate) asked: Vec<Asked>,
     /// Interfaces unswept paths wait on.
     pub(crate) uncovered: u64,
+    /// Unswept paths waiting on one of those interfaces.
+    pub(crate) waiting: u64,
 }
 
 impl Summary {
@@ -93,55 +98,74 @@ impl Summary {
             && self.uncovered == 0
     }
 
-    /// The summary in one line, e.g. `owed: 3 sweep, 2 settle; 4 running; exhausted: 1 chain;
-    /// asked: 2; uncovered: 1`.
-    pub(crate) fn line(&self) -> String {
-        self.line_with_empty_queue("nothing owed")
+    /// Distinct `kind` nodes owing some phase that may still start, or `None` for a kind
+    /// no phase owes work on.
+    pub(crate) fn owing(&self, kind: NodeKind) -> Option<u64> {
+        let mut phases = (Phase::ALL.into_iter())
+            .filter(|phase| phase.subject() == kind)
+            .peekable();
+        phases.peek()?;
+        let owed = phases.filter_map(|phase| self.owed.get(&phase)).flatten();
+        let nodes = owed
+            .filter(|(_, exhausted)| !exhausted)
+            .map(|(node, _)| node);
+        Some(nodes.collect::<BTreeSet<_>>().len() as u64)
     }
 
-    pub(crate) fn line_with_empty_queue(&self, empty: &str) -> String {
-        let counts = |count: fn(&Self, Phase) -> u64| -> Vec<String> {
-            (self.owed.keys())
+    /// Where the work stands, part by part, each left out while it is empty, e.g.
+    /// `[("owed", "3 sweep, 2 settle"), ("running", "4"), ("exhausted", "1 chain")]`.
+    pub(crate) fn parts(&self) -> Vec<(&'static str, String)> {
+        let phases = |count: fn(&Self, Phase) -> u64| {
+            let counts = (self.owed.keys())
                 .map(|phase| (phase, count(self, *phase)))
                 .filter(|(_, count)| *count > 0)
-                .map(|(phase, count)| format!("{count} {phase}"))
-                .collect()
+                .map(|(phase, count)| format!("{count} {phase}"));
+            counts.collect::<Vec<_>>().join(", ")
         };
-        let owed = counts(Self::owed);
-        let running: usize = self.running.values().map(Vec::len).sum();
-        let exhausted = counts(Self::exhausted);
-        let mut parts = vec![match owed.is_empty() {
-            true => empty.to_owned(),
-            false => format!("owed: {}", owed.join(", ")),
-        }];
-        if running > 0 {
-            parts.push(format!("{running} running"));
+        let running = self.running.values().map(Vec::len).sum::<usize>() as u64;
+        let number = |count: u64| match count {
+            0 => String::new(),
+            count => count.to_string(),
+        };
+        let parts = [
+            ("owed", phases(Self::owed)),
+            ("running", number(running)),
+            ("exhausted", phases(Self::exhausted)),
+            ("asked", number(self.asked.len() as u64)),
+            ("uncovered", number(self.uncovered)),
+        ];
+        Vec::from_iter(parts.into_iter().filter(|(_, value)| !value.is_empty()))
+    }
+
+    /// The parts in one line, e.g. `owed: 3 sweep, 2 settle; running: 4; exhausted: 1 chain`.
+    pub(crate) fn line(&self) -> String {
+        let parts = self.parts();
+        if parts.is_empty() {
+            return "nothing owed".to_owned();
         }
-        if !exhausted.is_empty() {
-            parts.push(format!("exhausted: {}", exhausted.join(", ")));
-        }
-        if !self.asked.is_empty() {
-            parts.push(format!("asked: {}", self.asked.len()));
-        }
-        if self.uncovered > 0 {
-            parts.push(format!("uncovered: {}", self.uncovered));
-        }
-        parts.join("; ")
+        let parts = parts
+            .iter()
+            .map(|(label, value)| format!("{label}: {value}"));
+        parts.collect::<Vec<_>>().join("; ")
     }
 }
 
 /// What the run holds, by kind and standing, merged and retracted nodes aside.
 #[derive(Clone, Debug)]
 pub(crate) struct Coverage {
-    pub(crate) states: u64,
+    /// States subject to checking, with or without a current check.
+    pub(crate) checked: u64,
+    pub(crate) unchecked: u64,
+    /// Paths in scope and the swept subset.
     pub(crate) paths: u64,
     pub(crate) swept: u64,
     /// Components in scope.
     pub(crate) components: u64,
     /// Components in scope no path steps through.
     pub(crate) unreached: u64,
-    /// Live premises by status.
-    pub(crate) premises: BTreeMap<PremiseStatus, u64>,
+    /// Live premises and the undecided subset.
+    pub(crate) premises: u64,
+    pub(crate) undecided: u64,
     /// Live premises disputed: a proposal disagrees with their standing, or contradicting
     /// evidence came after it.
     pub(crate) disputed: u64,
@@ -158,19 +182,50 @@ pub(crate) struct Coverage {
     pub(crate) outside: Outside,
 }
 
+impl Coverage {
+    pub(crate) fn current_findings(&self) -> u64 {
+        self.findings + self.unproven
+    }
+}
+
 fn coverage(db: &Db) -> Result<Coverage> {
-    let (states, paths, swept, components) = stored(
+    // The recorded check debt includes stale checks, live tasks and exhausted work.
+    // A check can also outlive its state's last access in scope.
+    let (checked, unchecked, paths, swept, components) = stored(
         db,
         concat!(
-            "SELECT (SELECT count(*) FROM state s JOIN node n ON n.id=s.node WHERE n.merged_into \
-             IS NULL AND s.status='recorded'),count(*),count(*) FILTER (WHERE p.status='swept'),\
-             (SELECT count(*)",
+            "WITH scoped AS NOT MATERIALIZED (SELECT p.node,p.status FROM path p JOIN node n ON \
+             n.id=p.node WHERE n.merged_into IS NULL AND p.status!='retracted' AND NOT EXISTS \
+             (SELECT 1 FROM node_fact f WHERE f.fact='outside' AND f.node=p.node)) \
+             SELECT (SELECT count(*) FROM state_check c JOIN state s ON s.node=c.state WHERE \
+             s.status='recorded' AND NOT ",
+            queues::owing!("check", "c.state"),
+            " AND EXISTS (SELECT 1 FROM path_state a JOIN scoped p ON p.node=a.path WHERE \
+             a.state=c.state)),(SELECT count(*) FROM work_owed WHERE phase='check'),\
+             count(*),count(*) FILTER (WHERE status='swept'),(SELECT count(*)",
             scope::scoped_components!(),
-            ") FROM path p JOIN node n ON n.id=p.node WHERE n.merged_into IS NULL AND \
-             p.status!='retracted'"
+            ") FROM scoped"
         ),
         Vec::new(),
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    let (premises, undecided, disputed) = stored(
+        db,
+        concat!(
+            "SELECT count(*),count(*) FILTER (WHERE p.status='undecided'),count(*) FILTER (WHERE ",
+            crate::store::ledger::standing::disputed!("p", "decided"),
+            ") FROM premise_standing p JOIN node n ON n.id=p.node WHERE n.merged_into IS NULL"
+        ),
+        Vec::new(),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let (current, findings) = stored(
         db,
@@ -183,7 +238,8 @@ fn coverage(db: &Db) -> Result<Coverage> {
         |row| Ok((row.get::<u64>(0)?, row.get(1)?)),
     )?;
     Ok(Coverage {
-        states,
+        checked,
+        unchecked,
         paths,
         swept,
         components,
@@ -192,20 +248,9 @@ fn coverage(db: &Db) -> Result<Coverage> {
             concat!("SELECT count(*) FROM (", unreached!(), ")"),
             Vec::new(),
         )?,
-        premises: counts(
-            db,
-            "SELECT p.status,count(*) FROM premise_held p JOIN node n ON n.id=p.premise WHERE \
-             n.merged_into IS NULL GROUP BY p.status",
-        )?,
-        disputed: count(
-            db,
-            concat!(
-                "SELECT count(*) FROM premise_standing p JOIN node n ON n.id=p.node WHERE \
-                 n.merged_into IS NULL AND ",
-                crate::store::ledger::standing::disputed!("p", "decided")
-            ),
-            Vec::new(),
-        )?,
+        premises,
+        undecided,
+        disputed,
         flaws: counts(
             db,
             "SELECT f.status,count(*) FROM flaw_held f JOIN node n ON n.id=f.flaw WHERE \

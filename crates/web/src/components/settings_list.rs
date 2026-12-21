@@ -87,9 +87,6 @@ pub fn SettingsList<K>(
     /// The plus, where the list takes a new entry.
     #[prop(optional, into)]
     plus: Signal<Option<Plus>>,
-    /// Additional kinds of entry the list can create.
-    #[prop(optional, into)]
-    more: Signal<Vec<Plus>>,
     #[prop(into)] selected: Signal<Option<K>>,
     #[prop(into)] on_pick: Callback<K>,
 ) -> impl IntoView
@@ -127,11 +124,11 @@ where
     };
     view! {
         <nav class="settings-list">
-            {move || plus.get().into_iter().chain(more.get()).map(|Plus { label, on_add }| view! {
+            {move || plus.get().map(|Plus { label, on_add }| view! {
                 <span class="settings-list-plus">
                     <Button label=label variant=Variant::Text size=Size::Row icon=IconName::Plus on_press=on_add/>
                 </span>
-            }).collect_view()}
+            })}
             {drawn}
         </nav>
     }

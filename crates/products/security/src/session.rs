@@ -1019,7 +1019,6 @@ mod tests {
                 .find(|line| line.starts_with("plan: "));
             line.unwrap().to_owned()
         };
-        // The Tasks panel's running sweeps.
         let running = async || {
             let open = Disclosed::default();
             let page = host
@@ -1032,14 +1031,14 @@ mod tests {
                 .page(&store, &open, Some(host.opened))
                 .unwrap();
             assert_eq!(*page, fresh);
-            let tasks = (page.blocks.iter())
+            let plan = (page.blocks.iter())
                 .find_map(|block| match block {
-                    Block::Panels(panels) => panels.iter().find(|panel| panel.title == "Tasks"),
+                    Block::Panels(panels) => panels.iter().find(|panel| panel.title == "Plan"),
                     _ => None,
                 })
                 .unwrap();
-            let sweep = tasks.rows.iter().find(|row| row.label == "sweep").unwrap();
-            sweep.values[0].text.clone()
+            let running = plan.rows.iter().find(|row| row.label == "Running").unwrap();
+            running.values[0].text.clone()
         };
         let mark = async || {
             host.project(store.clone(), |_, mark, _| Ok(mark))
@@ -1064,7 +1063,7 @@ mod tests {
                 .unwrap();
             let sweep = crate::store::Begin::Sweep(Listed::of([stream]));
             store.begin(&root.child(index), &sweep).unwrap();
-            assert_eq!(plan().await, "plan: nothing owed; 1 running");
+            assert_eq!(plan().await, "plan: running: 1");
             assert_eq!(running().await, "1");
             provider.gate.close();
             store.generation()

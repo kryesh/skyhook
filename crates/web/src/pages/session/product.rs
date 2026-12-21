@@ -3,6 +3,8 @@
 //! sections, one strip of tabs over the open section's records, which its product pages and
 //! sorts. Everything shown is the page's own: nothing here knows any product.
 
+use std::sync::Arc;
+
 use leptos::prelude::*;
 use skyhook_display::Supplied;
 use skyhook_display::product::page::{
@@ -12,7 +14,7 @@ use skyhook_display::product::page::{
 
 use crate::components::{
     Cell, Column, DataTable, Detail, Frame, Glyph, KeyValue, Meter, More, Notice, NoticeTone, Pair,
-    Readout, Row, SectionLabel, Sorted, Span, StateGlyph, Tab, TabAside, Tabs, Tone, Width,
+    Readout, Row, SectionLabel, Sorted, Span, StateGlyph, Tab, TabAside, Tabs, Tone, Width, by_key,
 };
 use crate::workbench::product::{self, Part};
 
@@ -29,10 +31,15 @@ pub fn ProductPage(view: usize, opened: Opened) -> impl IntoView {
     let open = Memo::new(move |_| {
         opened.with(|opened| opened.get(&view).cloned().unwrap_or_else(Disclosed::first))
     });
+    // The page still answers the previous subscription until the new one supplies it.
+    let delivered = RwSignal::new(Disclosed::default());
     // Only a reader's toggle or a new viewer asks for a subscription. Reflecting the
     // section the subscription already opened must not ask for the page a second time.
     let toggled = Trigger::new();
     let toggle = move |toggle: Toggle| {
+        if !product::ready(&delivered.read_untracked(), &open.read_untracked(), &toggle) {
+            return;
+        }
         opened.update(|opened| opened.entry(view).or_default().apply(&toggle));
         toggled.notify();
     };
@@ -46,7 +53,7 @@ pub fn ProductPage(view: usize, opened: Opened) -> impl IntoView {
         };
         let disclosed = open.get_untracked();
         tasks.spawn(async move {
-            let mut first = disclosed == Disclosed::first();
+            let mut first = Some(disclosed.clone());
             let (mut supplied, mut subscription) =
                 match viewer.subscribe_page(view, disclosed).await {
                     Ok(followed) => followed,
@@ -58,13 +65,15 @@ pub fn ProductPage(view: usize, opened: Opened) -> impl IntoView {
             loop {
                 let answer = match supplied {
                     Supplied::Page(page) => {
-                        if first {
-                            opened.try_update(|opened| {
-                                opened
-                                    .entry(view)
-                                    .or_insert_with(|| Disclosed::first().settled(&page));
-                            });
-                            first = false;
+                        if let Some(requested) = first.take() {
+                            let initial = requested == Disclosed::first();
+                            let settled = requested.settled(&page);
+                            if initial {
+                                opened.try_update(|opened| {
+                                    opened.entry(view).or_insert_with(|| settled.clone());
+                                });
+                            }
+                            delivered.try_set(settled);
                         }
                         Ok(page)
                     }
@@ -109,7 +118,7 @@ pub fn ProductPage(view: usize, opened: Opened) -> impl IntoView {
                             Some(Owned::Sections(sections)) => sections,
                             _ => Vec::new(),
                         });
-                        view! { <Sections sections=sections open=open toggle=toggle/> }.into_any()
+                        view! { <Sections sections open delivered toggle/> }.into_any()
                     } else {
                         (move || part.get().map(|part| part.view(now))).into_any()
                     }
@@ -172,10 +181,22 @@ impl Owned {
             }
             .into_any(),
             Self::Pipeline(stages) => pipeline(&stages).into_any(),
-            Self::Panels(panels) => view! {
-                <div class="product-panels">{panels.iter().map(panel).collect_view()}</div>
+            Self::Panels(panels) => {
+                // Reserve the widest monospaced value beside every bar, even across panels.
+                let chars = panels.iter()
+                    .filter(|panel| panel.metered())
+                    .flat_map(|panel| &panel.rows)
+                    .flat_map(|row| &row.values)
+                    .map(|value| value.text.chars().count())
+                    .max()
+                    .unwrap_or_default();
+                view! {
+                    <div class="product-panels" style:--meter-value-width=format!("{chars}ch")>
+                        {panels.iter().map(panel).collect_view()}
+                    </div>
+                }
+                .into_any()
             }
-            .into_any(),
             Self::Sections(_) => ().into_any(),
         }
     }
@@ -183,7 +204,12 @@ impl Owned {
 
 /// A cell's words in its tone and weight.
 fn span(cell: &PageCell) -> Span {
-    let span = Span::new(cell.text.clone()).tone(tone(cell.tone));
+    toned(cell, &cell.text)
+}
+
+/// `text` in `cell`'s tone and weight.
+fn toned(cell: &PageCell, text: &str) -> Span {
+    let span = Span::new(text).tone(tone(cell.tone));
     match cell.weight {
         Weight::Strong => span.strong(),
         Weight::Regular => span,
@@ -227,25 +253,19 @@ fn pipeline(stages: &[Stage]) -> impl IntoView + use<> {
 
 fn panel(panel: &Panel) -> impl IntoView + use<> {
     let id = format!("panel-{}", crate::components::slug(&panel.title));
-    let metered = panel.rows.iter().any(|row| row.meter.is_some());
-    let values = (panel.rows.iter().map(|row| row.values.len()))
-        .chain([panel.columns.len(), 1])
-        .max()
-        .unwrap_or(1);
+    let metered = panel.metered();
+    let values = panel.value_columns().max(1);
     let value_width = if panel.columns.is_empty() {
         "30px"
     } else {
         "76px"
     };
-    let mut tracks = vec!["minmax(0, 1fr)".to_owned()];
-    if metered {
-        tracks.push("84px".to_owned());
-    }
-    tracks.extend(std::iter::repeat_n(value_width.to_owned(), values));
-    if metered {
-        tracks.push("38px".to_owned());
-    }
-    let grid = tracks.join(" ");
+    let content = if metered {
+        "minmax(0, min(44%, 152px)) minmax(32px, 1fr)"
+    } else {
+        "minmax(0, 1fr)"
+    };
+    let grid = format!("{content} repeat({values}, minmax({value_width}, max-content))");
     let total = panel
         .total
         .map(|total| view! { <span class="product-panel-total">{total}</span> });
@@ -260,7 +280,7 @@ fn panel(panel: &Panel) -> impl IntoView + use<> {
         false => {
             let span = if metered { 2 } else { 1 };
             view! {
-                <div class="product-panel-heads" style:grid-template-columns=grid.clone()>
+                <div class="product-panel-heads">
                     <span class="product-panel-title" style:grid-column=format!("span {span}")>
                         <SectionLabel text=panel.title.clone() id=id.clone()/>
                         {total}
@@ -273,12 +293,10 @@ fn panel(panel: &Panel) -> impl IntoView + use<> {
             .into_any()
         }
     };
-    let rows = (panel.rows.iter().enumerate())
-        .map(|(at, row)| {
-            let closes = product::closes(at.checked_sub(1).map(|before| &panel.rows[before]), row);
-            let share = row.meter.and_then(|meter| skyhook_display::words::percent(meter.value, meter.total));
+    let rows = (panel.rows.iter())
+        .map(|row| {
             view! {
-                <div class="product-panel-row" class:product-panel-closes=closes style:grid-template-columns=grid.clone()>
+                <div class="product-panel-row">
                     <span class="product-panel-label" style:padding-left=format!("{}px", u32::from(row.depth) * 14)>{row.label.clone()}</span>
                     {metered.then(|| view! {
                         <span class="product-panel-meter">
@@ -290,15 +308,12 @@ fn panel(panel: &Panel) -> impl IntoView + use<> {
                     {row.values.iter().map(|value| view! {
                         <span class="product-panel-value" class:product-panel-strong=value.weight == Weight::Strong style:color=tone(value.tone).ink()>{value.text.clone()}</span>
                     }).collect_view()}
-                    {metered.then(|| view! {
-                        <span class="product-panel-share">{share.map(|share| format!("{share}%"))}</span>
-                    })}
                 </div>
             }
         })
         .collect_view();
     view! {
-        <section aria-labelledby=id class="product-panel">
+        <section aria-labelledby=id class="product-panel" style:grid-template-columns=grid>
             {head}
             {rows}
         </section>
@@ -310,6 +325,7 @@ fn panel(panel: &Panel) -> impl IntoView + use<> {
 #[component]
 fn Sections(
     #[prop(into)] sections: Signal<Vec<Section>>,
+    delivered: RwSignal<Disclosed>,
     open: Memo<Disclosed>,
     toggle: impl Fn(Toggle) + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
@@ -328,10 +344,7 @@ fn Sections(
             (sections.iter())
                 .map(|section| Tab {
                     count: Some(section.total),
-                    note: (section.summary.as_ref()).map(|note| match note.tone {
-                        page::Tone::Warning => TabAside::Warn,
-                        _ => TabAside::Words(note.text.clone()),
-                    }),
+                    note: (section.summary.as_ref()).map(|note| TabAside::Words(span(note))),
                     ..Tab::new(section.key.clone(), section.title.clone())
                 })
                 .collect::<Vec<_>>()
@@ -349,8 +362,10 @@ fn Sections(
     };
     let current = Memo::new(move |_| {
         let key = active.get()?;
-        sections.with(|sections| sections.iter().find(|section| section.key == key).cloned())
+        sections.with(|sections| product::table(sections, &key, &delivered.read()).cloned())
     });
+    // Only a change of section mounts a table, not new rows or detail in the same one.
+    let table = Memo::new(move |_| current.read().as_ref().map(|section| section.key.clone()));
     view! {
         <section class="product-sections">
             <Tabs
@@ -358,7 +373,7 @@ fn Sections(
                 active=active
                 on_pick=pick
             />
-            {move || active.get().map(|key| records(key, current, open, toggle))}
+            {move || table.get().map(|key| records(key, current, open, toggle))}
         </section>
     }
 }
@@ -394,13 +409,16 @@ fn records(
     });
     let rows = {
         let key = key.clone();
-        Signal::derive(move || {
-            current.with(|section| {
-                (section.iter().flat_map(|section| section.records.iter()))
-                    .map(|record| record_row(&key, record, toggle))
-                    .collect::<Vec<_>>()
-            })
-        })
+        by_key(
+            move || {
+                current
+                    .read()
+                    .as_ref()
+                    .map_or_else(Vec::new, |section| section.records.clone())
+            },
+            |record| record.key.0.clone(),
+            move |record| record_row(&key, record, toggle),
+        )
     };
     let sort = {
         let key = key.clone();
@@ -414,16 +432,15 @@ fn records(
         move |sorted: Sorted<usize>| toggle(Toggle::Sort(key.clone(), sorted.column))
     };
     let table = key.0.to_string();
+    let none = Memo::new(move |_| {
+        current.with(|section| section.as_ref().is_some_and(|section| section.total == 0))
+    });
+    let on_more = Callback::new(move |()| toggle(Toggle::More(key.clone())));
     let more = Signal::derive(move || {
-        let (shown, total) = current.with(|section| {
-            let section = section.as_ref()?;
-            Some((section.records.len() as u64, section.total))
-        })?;
-        let key = key.clone();
-        Some(More {
-            shown,
-            total,
-            on_more: Callback::new(move |()| toggle(Toggle::More(key.clone()))),
+        current.read().as_ref().map(|section| More {
+            shown: section.records.len() as u64,
+            total: section.total,
+            on_more,
         })
     });
     view! {
@@ -437,11 +454,15 @@ fn records(
             sort=sort
             on_sort=on_sort
             more=more
+            footer=move || view! {
+                {move || none.get().then(|| view! { <p class="product-none">"none"</p> })}
+            }
         />
     }
 }
 
-/// A record's row, opening onto its detail once its product supplies it.
+/// A record's row, opening onto its detail once its product supplies it, which asks for
+/// more of its entries as its end scrolls near.
 fn record_row(
     section: &SectionKey,
     record: &page::Record,
@@ -450,19 +471,21 @@ fn record_row(
     let cells = (record.cells.iter())
         .map(|cell| Cell::text([span(cell)]))
         .collect();
-    let detail = (record.detail.iter())
-        .map(|detail| Detail::Facts {
-            rows: (detail.lines.iter())
-                .map(|line| {
-                    let label = line.label.clone().unwrap_or_default();
-                    Pair::new(label, line.cells.iter().map(span))
-                })
-                .collect(),
+    let (section, key) = (section.clone(), record.key.clone());
+    let mut detail = Vec::new();
+    if let Some(shown) = &record.detail {
+        detail.push(Detail::Facts {
+            rows: shown.lines.iter().flat_map(detail_rows).collect(),
             inline: false,
             label_width: 96,
-        })
-        .collect();
-    let (section, key) = (section.clone(), record.key.clone());
+        });
+        if shown.more {
+            let (section, key) = (section.clone(), key.clone());
+            detail.push(Detail::More(Arc::new(move || {
+                toggle(Toggle::MoreDetail(section.clone(), key.clone()));
+            })));
+        }
+    }
     Row {
         opens: true,
         open: record.detail.is_some(),
@@ -472,4 +495,15 @@ fn record_row(
         })),
         ..Row::new(record.key.0.clone(), cells)
     }
+}
+
+/// A detail line's rows, the first under its label.
+fn detail_rows(line: &page::Detail) -> Vec<Pair> {
+    let mut label = line.label.clone().unwrap_or_default();
+    (line.rows().into_iter())
+        .map(|row| {
+            let spans = row.into_iter().map(|(cell, text)| toned(cell, text));
+            Pair::new(std::mem::take(&mut label), spans)
+        })
+        .collect()
 }

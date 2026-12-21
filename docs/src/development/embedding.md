@@ -428,7 +428,8 @@ stays the same as time passes), a `Pipeline` of stages, `Panels` of labelled
 values and meters, and `Section`s, collapsible tables of records that each open to their detail,
 each column keeping its cells to the side its `Align` names (`Right` for numbers). A panel row's
 `depth` places it under the nearest shallower row above it, and its meter is its share of the
-whole it is part of: that row's count, or the panel's `total` for a row at the top. A section's
+whole it is part of: that row's count, or the panel's `total` for a row at the top. Front ends
+draw each meter as a bar beside the row's values, empty when the total is zero. A section's
 `summary` is a cell of its own, toned where it needs the person. A column with a `sort`
 (`Text`, `Number` or `Time`) is one the product orders its records by, as `Disclosed::sort`
 asks: ascending at its first `Toggle::Sort`, then the other way at each. Cells

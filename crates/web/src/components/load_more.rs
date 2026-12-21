@@ -1,41 +1,15 @@
 //! Asking for the next page, explicitly or by scrolling to the end of a list.
 
-use leptos::{either::Either, html, prelude::*};
+use leptos::{html, prelude::*};
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{IntersectionObserver, IntersectionObserverEntry, IntersectionObserverInit};
 
 use super::{Button, Size, Variant};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MoreVariant {
-    Bar,
-    Link,
-}
-
 #[component]
-pub fn LoadMore(
-    shown: u64,
-    total: u64,
-    variant: MoreVariant,
-    #[prop(into)] on_more: Callback<()>,
-) -> impl IntoView {
-    if shown >= total {
-        return None;
-    }
-    Some(match variant {
-        MoreVariant::Bar => Either::Left(view! {
-            <button
-                type="button"
-                data-sk-hover="true"
-                class="load-more-bar"
-                on:click=move |_| on_more.run(())
-            >
-                "Show more"
-            </button>
-        }),
-        MoreVariant::Link => Either::Right(view! {
-            <Button label="Show more" variant=Variant::Text size=Size::Row on_press=on_more/>
-        }),
+pub fn LoadMore(shown: u64, total: u64, #[prop(into)] on_more: Callback<()>) -> impl IntoView {
+    (shown < total).then(|| {
+        view! { <Button label="Show more" variant=Variant::Text size=Size::Row on_press=on_more/> }
     })
 }
 
@@ -50,7 +24,7 @@ pub fn ScrollMore(
     let visible = RwSignal::new(false);
     Effect::new(move |_| {
         if visible.get() && !failed.get() {
-            on_more.run(());
+            untrack(|| on_more.run(()));
         }
     });
     let place = NodeRef::<html::Div>::new();
@@ -68,10 +42,15 @@ pub fn ScrollMore(
             IntersectionObserver::new_with_options(seen.as_ref().unchecked_ref(), &near)
         {
             observer.observe(&element);
-            // The callback lives as long as the observer that calls it, which the place's
-            // end disconnects.
+            // Disconnecting stops new observations, but queued entries can still call
+            // the closure. Discard them before its owner drops it.
             let held = StoredValue::new_local((observer, seen));
-            on_cleanup(move || held.with_value(|(observer, _)| observer.disconnect()));
+            on_cleanup(move || {
+                held.with_value(|(observer, _)| {
+                    observer.disconnect();
+                    let _ = observer.take_records();
+                });
+            });
         } else {
             unsupported.set(true);
         }

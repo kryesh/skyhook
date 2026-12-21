@@ -503,15 +503,13 @@ impl Editor {
         });
     }
 
-    /// Whose the new entry shown may be, and whose it is, where the account chooses: an
-    /// admin's own or the system's.
+    /// Whose the new entry shown may be, and whose it is: tracked.
     pub fn owners(self) -> Option<(Vec<Layer>, Layer)> {
-        let adds = self.adds();
         let open = self.drafts.with(|drafts| match drafts.opened() {
             Some(Key::New(_, layer)) => Some(*layer),
             _ => None,
         })?;
-        (adds.len() > 1).then_some((adds, open))
+        Some((self.adds(), open))
     }
 
     /// Make the new entry shown one of `layer`'s.

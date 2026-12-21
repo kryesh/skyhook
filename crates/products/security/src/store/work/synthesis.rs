@@ -191,12 +191,12 @@ macro_rules! unreached {
 }
 pub(in crate::store) use unreached;
 
-/// The interfaces unswept probed paths within the scope read recorded caller-supplied states on
-/// and wait for, as `xi.interface`, with how many paths wait.
-macro_rules! uncovered_interfaces {
+/// Each unswept probed path within the scope, as `w.node`, waiting on an interface, as
+/// `xi.interface`, whose recorded caller-supplied states it reads.
+macro_rules! waiting_on_uncovered {
     () => {
         concat!(
-            "SELECT xi.interface,count(DISTINCT w.node) FROM node_fact w CROSS JOIN ",
+            " FROM node_fact w CROSS JOIN ",
             crate::store::ledger::facts::driven_reads!("xs", "w.node"),
             " JOIN interface_location xi ON xi.location=xs.location WHERE w.fact='waiting' AND ",
             queues::probed!("w.node"),
@@ -204,21 +204,26 @@ macro_rules! uncovered_interfaces {
             queues::served!("xi.interface"),
             " AND NOT ",
             scope::unscoped!("w.node"),
-            " GROUP BY xi.interface"
         )
     };
 }
 
 pub(in crate::store) fn summary(db: &Db) -> Result<Summary> {
+    let (uncovered, waiting) = stored(
+        db,
+        concat!(
+            "SELECT count(DISTINCT xi.interface),count(DISTINCT w.node)",
+            waiting_on_uncovered!()
+        ),
+        Vec::new(),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     Ok(Summary {
         owed: by_phase(db, |phase| queues::summary(db, phase))?,
         running: Summary::running_subjects(db)?,
         asked: asked(db)?,
-        uncovered: count(
-            db,
-            concat!("SELECT count(*) FROM (", uncovered_interfaces!(), ")"),
-            Vec::new(),
-        )?,
+        uncovered,
+        waiting,
     })
 }
 
@@ -262,7 +267,11 @@ fn synthesis(db: &Db, spent: &queues::Spent) -> Result<(Synthesis, Vec<Option<Jo
         )?,
         uncovered: rows(
             db,
-            concat!(uncovered_interfaces!(), " ORDER BY xi.interface"),
+            concat!(
+                "SELECT xi.interface,count(DISTINCT w.node)",
+                waiting_on_uncovered!(),
+                " GROUP BY xi.interface ORDER BY xi.interface"
+            ),
             Vec::new(),
             |row| {
                 Ok(Uncovered {
@@ -306,8 +315,8 @@ impl Store {
 mod tests {
     use super::*;
     use crate::store::tests::{
-        HIGH, begun, component, end_job, fixture, operation, path_from, premise, review_at,
-        scenario, sweep, text,
+        HIGH, access, begun, component, end_job, fixture, location, operation, path_from, premise,
+        review_at, scenario, state, sweep, text,
     };
     use crate::store::work::queues::tests::queued;
 
@@ -438,8 +447,8 @@ mod tests {
 
     /// A retracted input state is read in no path's work and counts nowhere: a path reading only
     /// it owes no sweep or probe, and an interface only it is read on waits on nothing. A
-    /// retracted component is neither counted nor unreached. Restored, an input state is read
-    /// on its paths again.
+    /// retracted instance state leaves check coverage, and a retracted component is neither
+    /// counted nor unreached. Restoring them brings their work back.
     #[test]
     fn retracted_states_and_components_count_nowhere() {
         let (_session, store, actor) = fixture();
@@ -453,16 +462,25 @@ mod tests {
             };
             view.states[0].id
         });
+        let window = state(&store, &actor, NewState::Instance);
+        let write = access(
+            decoder.path,
+            window,
+            Access::Write,
+            location("decoder/lib.c", 3),
+        );
+        store.relink(&actor, &[write], &[]).unwrap();
         let read = || {
             let (coverage, synthesis) = (store.coverage().unwrap(), store.synthesis(&[]).unwrap());
-            let counts = (coverage.states, coverage.components, coverage.unreached);
+            let counts = (coverage.unchecked, coverage.components, coverage.unreached);
             let uncovered = synthesis.uncovered.len();
             let structure = [Phase::Sweep, Phase::Probe].map(|phase| queued(&store, phase));
             (counts, synthesis.unreached, uncovered, structure.concat())
         };
         let swept = vec![NodeId::from(decoder.path)];
-        assert_eq!(read(), ((2, 3, 1), vec![idle], 1, swept.clone()));
+        assert_eq!(read(), ((1, 3, 1), vec![idle], 1, swept.clone()));
         let mark = |change| store.set_status(&actor, change, &text("in error")).unwrap();
+        mark(StatusChange::State(StateMark::Retracted { id: window }));
         mark(StatusChange::State(StateMark::Retracted { id: code }));
         mark(StatusChange::State(StateMark::Retracted { id: interface }));
         mark(StatusChange::Component {
@@ -470,6 +488,7 @@ mod tests {
             status: ComponentMark::Retracted,
         });
         assert_eq!(read(), ((0, 2, 0), vec![], 0, vec![]));
+        mark(StatusChange::State(StateMark::Recorded { id: window }));
         mark(StatusChange::State(StateMark::Recorded { id: code }));
         assert_eq!(read(), ((1, 2, 0), vec![], 0, swept));
     }

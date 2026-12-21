@@ -178,13 +178,6 @@ impl SecurityConfig {
         }
     }
 
-    /// What the settings leave for the host to tell the user.
-    pub(crate) fn warnings(&self) -> Vec<String> {
-        let unassigned = (self.models.values()).all(|assignment| assignment.roles.is_empty());
-        let warning = "no model role hints configured; every agent runs on the default model (see security.example.yaml)";
-        Vec::from_iter(unassigned.then(|| warning.to_owned()))
-    }
-
     /// Replace ordinary modes with the security modes, merge MCP servers, and make the
     /// model assignments the run's one delegation. Nothing changes when an assigned model
     /// is not configured.

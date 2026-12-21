@@ -7,7 +7,7 @@
 
 use leptos::prelude::*;
 
-use super::{Button, Confirm, Glyph, Size, StateGlyph, Tab, TabAside, Tabs, Tag, Variant};
+use super::{Button, Confirm, Glyph, Size, Span, StateGlyph, Tab, TabAside, Tabs, Tag, Variant};
 
 /// What a tab of the pane says beside its label.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,7 +103,9 @@ pub fn SettingsPaneHeader(
                 let (count, note) = match tab.note {
                     Some(TabNote::Count(count)) => (Some(count), None),
                     Some(TabNote::Set(0)) | None => (None, None),
-                    Some(TabNote::Set(set)) => (None, Some(TabAside::Words(format!("{set} set")))),
+                    Some(TabNote::Set(set)) => {
+                        (None, Some(TabAside::Words(Span::new(format!("{set} set")))))
+                    }
                     Some(TabNote::Warn) => (None, Some(TabAside::Warn)),
                 };
                 Tab {

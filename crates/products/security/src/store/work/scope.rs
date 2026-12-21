@@ -303,7 +303,9 @@ mod tests {
             candidates: 1,
         };
         assert_eq!(store.synthesis(&[]).unwrap().outside, counted);
-        assert_eq!(store.coverage().unwrap().outside, counted);
+        let coverage = store.coverage().unwrap();
+        assert_eq!(coverage.outside, counted);
+        assert_eq!((coverage.checked, coverage.unchecked), (0, 1));
 
         let performing = CandidateEdit {
             id: decoder.candidate,

@@ -14,9 +14,9 @@ use super::words;
 use crate::cvss::Severity;
 use crate::store::{
     Assessed, Behind, CandidateView, ConfidenceTier, Currency, EvidenceView, FlawStatus,
-    GroupMember, LastTask, ListedTask, LiveInput, Liveness, NodeId, NodeKind, NodeOrder,
-    NodeStatus, NodeView, OpenTest, Owing, PathStatus, Phase, PremiseRef, PremiseStatus, Proposal,
-    RecordStatus, RunState, ShelfRow, StateScoped, Status, Store, TaskDetail, TaskId, TaskOrder,
+    GroupMember, LastTask, ListedTask, LiveInput, NodeId, NodeKind, NodeOrder, NodeStatus,
+    NodeView, OpenTest, Owing, PathStatus, PremiseRef, PremiseStatus, Proposal, RecordStatus,
+    RunState, ShelfRow, StateScoped, Status, Store, TaskDetail, TaskId, TaskOrder,
 };
 
 type Result<T> = std::result::Result<T, crate::store::Error>;
@@ -24,11 +24,12 @@ type Result<T> = std::result::Result<T, crate::store::Error>;
 #[derive(Clone, Copy)]
 enum ShelfKind {
     Nodes(NodeKind),
-    Tasks(Liveness),
+    Tasks,
 }
 
 /// The kinds of record the tab lists, in reading order, with their sections' keys and titles.
-const SHELVES: [(ShelfKind, &str, &str); 9] = [
+const SHELVES: [(ShelfKind, &str, &str); 8] = [
+    (ShelfKind::Tasks, "tasks", "Tasks"),
     (
         ShelfKind::Nodes(NodeKind::Candidate),
         "candidates",
@@ -36,8 +37,6 @@ const SHELVES: [(ShelfKind, &str, &str); 9] = [
     ),
     (ShelfKind::Nodes(NodeKind::Finding), "findings", "Findings"),
     (ShelfKind::Nodes(NodeKind::Path), "paths", "Paths"),
-    (ShelfKind::Tasks(Liveness::Live), "running", "Running tasks"),
-    (ShelfKind::Tasks(Liveness::Ended), "history", "Task history"),
     (ShelfKind::Nodes(NodeKind::Flaw), "flaws", "Flaws"),
     (ShelfKind::Nodes(NodeKind::Premise), "premises", "Premises"),
     (
@@ -51,7 +50,7 @@ const SHELVES: [(ShelfKind, &str, &str); 9] = [
 impl ShelfKind {
     fn columns(self) -> Vec<Column> {
         match self {
-            Self::Tasks(liveness) => headings(task_fields(liveness)),
+            Self::Tasks => headings(TASK_FIELDS),
             Self::Nodes(kind) => headings(node_fields(kind)),
         }
     }
@@ -61,7 +60,7 @@ impl ShelfKind {
     fn detail(self, store: &Store, key: &RecordKey, limit: usize) -> Result<RecordDetail> {
         let id: i64 = key.0.parse().expect("record keys are decimal row ids");
         match self {
-            Self::Tasks(_) => task_detail(store, TaskId::try_from(id)?, limit),
+            Self::Tasks => task_detail(store, TaskId::try_from(id)?, limit),
             Self::Nodes(kind) => {
                 let node = NodeId::try_from(id)?;
                 let behind = match kind {
@@ -87,8 +86,8 @@ trait Order: Copy {
 impl Order for NodeOrder {
     fn kind(self) -> SortKind {
         match self {
-            Self::Id | Self::Score => SortKind::Number,
-            Self::Title => SortKind::Text,
+            Self::Id | Self::Score | Self::Owes | Self::LastTask => SortKind::Number,
+            Self::Title | Self::Status => SortKind::Text,
         }
     }
 }
@@ -97,7 +96,8 @@ impl Order for TaskOrder {
     fn kind(self) -> SortKind {
         match self {
             Self::Id => SortKind::Number,
-            Self::Began => SortKind::Time,
+            Self::Status => SortKind::Text,
+            Self::When => SortKind::Time,
         }
     }
 }
@@ -130,59 +130,42 @@ fn order<R, O: Order>(
 type TaskColumn = ColumnOf<ListedTask, TaskOrder>;
 type NodeColumn = ColumnOf<NodeRow, NodeOrder>;
 
-const TASK_ID: TaskColumn = ("id", 0, Some(TaskOrder::Id), |listed| id(listed.task.id));
-const TASK_PHASE: TaskColumn = ("phase", 0, None, |listed| words(listed.task.phase).into());
-const TASK_STATE: TaskColumn = ("state", 0, None, |listed| job_state(listed.task.state));
-/// The first few subjects and how many more there are: the opened record lists them all, and a
-/// cell as long as a bundle's list would cost every row its column.
-const TASK_SUBJECTS: TaskColumn = ("subjects", 3, None, |listed| {
-    let subjects = &listed.task.subjects;
-    let shown = ids(subjects.iter().take(3));
-    match subjects.len().saturating_sub(3) {
-        0 => shown.into(),
-        more => format!("{shown} +{more}").into(),
-    }
-});
-/// The brief's first line; the brief runs long, so it comes last, where the row's remaining
-/// width clips it.
-const TASK_BRIEF: TaskColumn = ("brief", 0, None, |listed| {
-    let first = |brief: &String| {
-        brief
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .map(str::to_owned)
-    };
-    listed
-        .brief
-        .as_ref()
-        .and_then(first)
-        .map_or_else(dash, Cell::from)
-});
-
-fn task_fields(liveness: Liveness) -> &'static [TaskColumn] {
-    match liveness {
-        Liveness::Live => &[
-            TASK_ID,
-            TASK_PHASE,
-            TASK_STATE,
-            ("began", 1, Some(TaskOrder::Began), |listed| {
-                at(listed.task.began)
-            }),
-            TASK_SUBJECTS,
-            TASK_BRIEF,
-        ],
-        Liveness::Ended => &[
-            TASK_ID,
-            TASK_PHASE,
-            TASK_STATE,
-            ("ended", 1, None, |listed| {
-                listed.task.ended.map_or_else(dash, at)
-            }),
-            TASK_SUBJECTS,
-            TASK_BRIEF,
-        ],
-    }
-}
+/// A task's columns; a live task's are pinned above those that ended, whatever the order.
+const TASK_FIELDS: &[TaskColumn] = &[
+    ("id", 0, Some(TaskOrder::Id), |listed| id(listed.task.id)),
+    ("phase", 0, None, |listed| words(listed.task.phase).into()),
+    ("status", 0, Some(TaskOrder::Status), |listed| {
+        job_state(listed.task.state)
+    }),
+    ("when", 1, Some(TaskOrder::When), |listed| {
+        at(listed.task.ended.unwrap_or(listed.task.began))
+    }),
+    // The first few subjects and how many more there are: the opened record lists them all,
+    // and a cell as long as a bundle's list would cost every row its column.
+    ("subjects", 3, None, |listed| {
+        let subjects = &listed.task.subjects;
+        let shown = ids(subjects.iter().take(3));
+        match subjects.len().saturating_sub(3) {
+            0 => shown.into(),
+            more => format!("{shown} +{more}").into(),
+        }
+    }),
+    // The brief's first line; the brief runs long, so it comes last, where the row's remaining
+    // width clips it.
+    ("brief", 0, None, |listed| {
+        let first = |brief: &String| {
+            brief
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .map(str::to_owned)
+        };
+        listed
+            .brief
+            .as_ref()
+            .and_then(first)
+            .map_or_else(dash, Cell::from)
+    }),
+];
 
 /// A node's row, with the open test, the assessment and what a candidate waits behind.
 struct NodeRow {
@@ -193,7 +176,7 @@ struct NodeRow {
 }
 
 const NODE_ID: NodeColumn = ("id", 0, Some(NodeOrder::Id), |node| id(node.row.node.id));
-const NODE_STATUS: NodeColumn = ("status", 0, None, |node| {
+const NODE_STATUS: NodeColumn = ("status", 0, Some(NodeOrder::Status), |node| {
     let currency = node
         .assessed
         .map_or(Currency::Current, |assessed| assessed.currency);
@@ -204,7 +187,7 @@ const NODE_STATUS: NodeColumn = ("status", 0, None, |node| {
         _ => cell,
     }
 });
-const NODE_OWES: NodeColumn = ("owes", 1, None, |node| {
+const NODE_OWES: NodeColumn = ("owes", 1, Some(NodeOrder::Owes), |node| {
     let cell = owing(&node.row.owing);
     let lead = match node.behind {
         Some(Behind::Test { lead } | Behind::PremiseTest { lead, .. }) => lead,
@@ -216,7 +199,9 @@ const NODE_OWES: NodeColumn = ("owes", 1, None, |node| {
         false => Cell::new(format!("{}, {waiting}", cell.text), cell.tone),
     }
 });
-const NODE_LAST: NodeColumn = ("last task", 2, None, |node| last_task(node.row.last));
+const NODE_LAST: NodeColumn = ("last task", 2, Some(NodeOrder::LastTask), |node| {
+    last_task(node.row.last)
+});
 const NODE_TITLE: NodeColumn = ("title", 0, Some(NodeOrder::Title), |node| {
     node.row.node.title.clone().into()
 });
@@ -268,8 +253,6 @@ pub(crate) fn sections(
     previous: Option<(&Disclosed, &Page)>,
 ) -> Result<Vec<Block>> {
     let work = &state.facts.summary;
-    let coverage = &state.coverage;
-    let candidates: u64 = coverage.candidates.values().sum();
     let mut blocks = Vec::with_capacity(SHELVES.len());
     for (shelf, key, title) in SHELVES {
         let key = SectionKey::new(key);
@@ -295,35 +278,16 @@ pub(crate) fn sections(
             blocks.push(Block::Section(section));
             continue;
         }
-        let note = |text: String| Some(Cell::new(text, Tone::Muted));
         let summary = match shelf {
-            ShelfKind::Nodes(NodeKind::Candidate) => note(format!(
-                "{candidates} total · {} proving",
-                state.open_tests.iter().filter(|test| test.live).count()
-            )),
-            ShelfKind::Nodes(NodeKind::Path) => note(format!(
-                "{} swept · {} unswept",
-                coverage.swept,
-                coverage.paths - coverage.swept
-            )),
-            // Exhausted work starts again only once the person steps in.
-            ShelfKind::Tasks(Liveness::Live) => {
-                let exhausted = (Phase::ALL.iter())
-                    .map(|phase| work.exhausted(*phase))
-                    .sum::<u64>();
-                let tone = match exhausted {
-                    0 => Tone::Muted,
-                    _ => Tone::Warning,
-                };
-                Some(Cell::new(format!("{exhausted} exhausted"), tone))
-            }
-            _ => None,
+            ShelfKind::Nodes(kind) => work.owing(kind),
+            ShelfKind::Tasks => None,
         };
+        let summary = summary.map(|owed| Cell::new(format!("{owed} owed"), Tone::Muted));
         let (total, records) = match (shelf, open.limit(&key)) {
-            (ShelfKind::Tasks(liveness), limit) => (
-                store.task_count(liveness)?,
+            (ShelfKind::Tasks, limit) => (
+                state.coverage.tasks.values().sum(),
                 limit
-                    .map(|limit| tasks(store, (&key, liveness), limit, open))
+                    .map(|limit| tasks(store, &key, limit, open))
                     .transpose()?,
             ),
             (ShelfKind::Nodes(kind), Some(limit)) => {
@@ -411,15 +375,15 @@ fn node_record_detail(
 
 fn tasks(
     store: &Store,
-    (section, liveness): (&SectionKey, Liveness),
+    section: &SectionKey,
     limit: usize,
     open: &Disclosed,
 ) -> Result<Vec<Record>> {
-    let order = order(task_fields(liveness), open, section);
-    (store.tasks(liveness, order, limit)?.into_iter())
+    let order = order(TASK_FIELDS, open, section);
+    (store.tasks(order, limit)?.into_iter())
         .map(|listed| {
             let task = listed.task.id;
-            let cells = cells(task_fields(liveness), &listed);
+            let cells = cells(TASK_FIELDS, &listed);
             record(section, task, cells, open, |events| {
                 task_detail(store, task, events)
             })
@@ -1009,18 +973,17 @@ mod tests {
             listed.blocks
         );
         let blocks = page.blocks;
-        let keys: Vec<Vec<&str>> = (blocks.iter())
-            .map(|block| match block {
-                Block::Section(section) => {
-                    section.records.iter().map(|r| r.key.0.as_str()).collect()
-                }
-                _ => panic!("only sections"),
-            })
-            .collect();
-        let (first_key, second_key) = (first.candidate.to_string(), second.candidate.to_string());
-        assert_eq!(keys[0], [second_key.as_str(), first_key.as_str()]);
-        assert!(keys[1..].iter().all(Vec::is_empty));
         let section_of_candidates = section(&blocks, "candidates");
+        let keys = (section_of_candidates.records.iter()).map(|record| record.key.0.clone());
+        assert_eq!(
+            Vec::from_iter(keys),
+            [second.candidate, first.candidate].map(|id| id.to_string())
+        );
+        let listing = blocks.iter().filter(|block| match block {
+            Block::Section(section) => !section.records.is_empty(),
+            _ => true,
+        });
+        assert_eq!(listing.count(), 1, "only the open section lists records");
         assert_eq!(section_of_candidates.columns[1].title, "cvss");
         let records = &section_of_candidates.records;
         let scores: Vec<&Cell> = records.iter().map(|record| &record.cells[1]).collect();
@@ -1064,8 +1027,8 @@ mod tests {
         assert_eq!(flaws.total, 2);
     }
 
-    /// Every section's records show one cell per column, a component's and a state's title
-    /// under its title, and the coverage panel counts undecided premises of both scopes.
+    /// Open and closed sections count the same records. Every record has one cell per
+    /// column, with component and state titles under the title heading.
     #[test]
     fn records_fill_their_sections_columns() {
         let (_session, store, actor) = fixture();
@@ -1082,9 +1045,13 @@ mod tests {
         for (_, key, _) in SHELVES {
             open.apply(&Toggle::Section(SectionKey::new(key)));
         }
+        let closed = opened(&store, &Disclosed::default());
         let blocks = opened(&store, &open);
         for (_, key, title) in SHELVES {
+            let total = section(&closed, key).total;
             let section = section(&blocks, key);
+            assert_eq!(section.total, total, "{title}");
+            assert_eq!(section.records.len() as u64, total, "{title}");
             let widths: Vec<usize> = (section.records.iter())
                 .map(|record| record.cells.len())
                 .collect();
@@ -1100,18 +1067,6 @@ mod tests {
                 .unwrap();
             assert_eq!(section.records[0].cells[title].text, "decoder");
         }
-        let page = (store.run_state().unwrap())
-            .page(&store, &Disclosed::default(), None)
-            .unwrap();
-        let undecided = (page.blocks.iter())
-            .find_map(|block| match block {
-                Block::Panels(panels) => (panels.iter())
-                    .flat_map(|panel| &panel.rows)
-                    .find(|row| row.label == "premises undecided"),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(undecided.values[0].text, "2");
     }
 
     /// A sortable column orders its open section's records in place of their relevance: the
@@ -1160,7 +1115,8 @@ mod tests {
         assert!(shows("outside scope"));
     }
 
-    /// Paths list unswept first, each with the work it owes and its latest task.
+    /// Paths list unswept first, each with the work it owes and its latest task; the section
+    /// counts those owing work no task of it runs.
     #[test]
     fn paths_list_unswept_first_with_their_work() {
         let (_session, store, actor) = fixture();
@@ -1172,7 +1128,9 @@ mod tests {
         let mut open = Disclosed::default();
         open.apply(&Toggle::Section(SectionKey::new("paths")));
         let blocks = opened(&store, &open);
-        let rows: Vec<Vec<String>> = (section(&blocks, "paths").records.iter())
+        let paths = section(&blocks, "paths");
+        assert_eq!(paths.summary, Some(Cell::new("1 owed", Tone::Muted)));
+        let rows: Vec<Vec<String>> = (paths.records.iter())
             .map(|record| record.cells.iter().map(|cell| cell.text.clone()).collect())
             .collect();
         assert_eq!(
@@ -1201,49 +1159,101 @@ mod tests {
                 ],
             ]
         );
+
+        for (title, kind, [a, b, c]) in [
+            // Only the path counted as owed leads, not the one with a sweep in progress.
+            ("owes", SortKind::Number, [third, first, second]),
+            ("status", SortKind::Text, [first, second, third]),
+            ("last task", SortKind::Number, [first, third, second]),
+        ] {
+            let column = paths
+                .columns
+                .iter()
+                .position(|column| column.title == title)
+                .unwrap();
+            assert_eq!(paths.columns[column].sort, Some(kind));
+            let sort = Toggle::Sort(paths.key.clone(), column);
+            for expected in [[a, b, c], [c, b, a]] {
+                open.apply(&sort);
+                let blocks = opened(&store, &open);
+                let keys: Vec<_> = section(&blocks, "paths")
+                    .records
+                    .iter()
+                    .map(|record| record.key.0.clone())
+                    .collect();
+                assert_eq!(keys, expected.map(|id| id.to_string()), "{title}");
+            }
+        }
     }
 
-    /// Live and ended tasks list apart, each newest first, and an open one shows its subjects
-    /// in full, its brief, its reply and what its child recorded.
+    /// Live tasks stay above ended ones when sorted. Each group defaults to newest first.
+    /// An open task shows its subjects in full, its brief, its reply and what its child recorded.
     #[test]
-    fn running_and_ended_tasks_list_apart_newest_first() {
+    fn live_tasks_list_above_ended_ones_newest_first() {
         let (_session, store, actor) = fixture();
         let decoder = component(&store, &actor, "decoder");
         let stream = path(&store, &actor, "stream", &[decoder]);
-        let work = Begin::Sweep(Listed::of([stream]));
-        let (_, job, failed) = begun(&store, &work);
-        set_job(&store, job, JobState::Failed);
-        let (_, job, cancelled) = begun(&store, &work);
-        set_job(&store, job, JobState::Cancelled);
         let more = ["open", "read", "close"].map(|title| path(&store, &actor, title, &[decoder]));
         let bundle = Begin::Sweep(Listed::of([stream, more[0], more[1], more[2]]));
+        let work = Begin::Sweep(Listed::of([path(&store, &actor, "lone", &[decoder])]));
+        let (_, job, failed) = begun(&store, &work);
+        set_job(&store, job, JobState::Failed);
         let (_, _, running) = begun(&store, &bundle);
-        let (live, ended) = ("running", "history");
+        let (_, job, cancelled) = begun(&store, &work);
+        set_job(&store, job, JobState::Cancelled);
+        let key = SectionKey::new("tasks");
         let mut open = Disclosed::default();
-        open.apply(&Toggle::Section(SectionKey::new(live)));
-        open.apply(&Toggle::Section(SectionKey::new(ended)));
-        open.apply(&Toggle::Record(
-            SectionKey::new(ended),
-            RecordKey(failed.to_string()),
-        ));
+        open.apply(&Toggle::Section(key.clone()));
+        open.apply(&Toggle::Record(key.clone(), RecordKey(failed.to_string())));
         let blocks = opened(&store, &open);
-        let keys = |shelf| -> Vec<String> {
-            (section(&blocks, shelf).records.iter())
+        let tasks = section(&blocks, "tasks");
+        let keys = |tasks: &Section| {
+            (tasks.records.iter())
                 .map(|record| record.key.0.clone())
-                .collect()
+                .collect::<Vec<_>>()
         };
-        assert_eq!(keys(live), [running.to_string()]);
-        let subjects = &section(&blocks, live).records[0].cells[4].text;
+        let newest = [running, cancelled, failed].map(|task| task.to_string());
+        let oldest = [running, failed, cancelled].map(|task| task.to_string());
+        assert_eq!(keys(tasks), newest);
+        let subjects = &tasks.records[0].cells[4].text;
         let [first, second, _] = more;
         assert_eq!(*subjects, format!("#{stream} #{first} #{second} +1"));
-        assert_eq!(
-            keys(ended),
-            [cancelled, failed].map(|task| task.to_string())
-        );
-        let detail = section(&blocks, ended).records[1].detail.as_ref().unwrap();
+        assert_eq!(tasks.total, 3);
+        let detail = tasks.records[2].detail.as_ref().unwrap();
         let labels: Vec<_> = (detail.lines.iter())
             .filter_map(|line| line.label.as_deref())
             .collect();
         assert_eq!(labels, ["subjects", "brief", "reply", "records"]);
+
+        // Both jobs ended at the same instant, so task ids break the tie in either direction.
+        for kind in [SortKind::Number, SortKind::Time] {
+            let column = tasks
+                .columns
+                .iter()
+                .position(|column| column.sort == Some(kind))
+                .unwrap();
+            let sort = Toggle::Sort(key.clone(), column);
+            open.apply(&sort);
+            assert_eq!(keys(section(&opened(&store, &open), "tasks")), oldest);
+            open.apply(&sort);
+            assert_eq!(keys(section(&opened(&store, &open), "tasks")), newest);
+        }
+
+        // Status sorts within each group before the page is cut, with task IDs breaking ties.
+        let (_, job, retry) = begun(&store, &work);
+        set_job(&store, job, JobState::Failed);
+        let status = tasks
+            .columns
+            .iter()
+            .position(|column| column.title == "status")
+            .unwrap();
+        assert_eq!(tasks.columns[status].sort, Some(SortKind::Text));
+        let sort = Toggle::Sort(key.clone(), status);
+        for expected in [[running, cancelled, failed], [running, retry, failed]] {
+            open.apply(&sort);
+            let records = super::tasks(&store, &key, 3, &open).unwrap();
+            let ids: Vec<_> = records.into_iter().map(|record| record.key.0).collect();
+            assert_eq!(ids, expected.map(|id| id.to_string()));
+        }
     }
 }

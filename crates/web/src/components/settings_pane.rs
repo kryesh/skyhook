@@ -25,6 +25,9 @@ pub fn SettingsPane(
     /// What the pane shows beneath the entry's settings, which its kind adds to them.
     #[prop(optional_no_strip)]
     beneath: Option<ViewFn>,
+    /// What a new entry of the kind chooses before its owner.
+    #[prop(optional_no_strip)]
+    choice: Option<ViewFn>,
 ) -> impl IntoView {
     let title = Signal::derive(move || editor.title());
     let form = Memo::new(move |_| editor.form().unwrap_or_default());
@@ -177,6 +180,7 @@ pub fn SettingsPane(
                 <StaleNotice said=said on_overwrite=move |()| editor.overwrite() on_reload=move |()| editor.reload()/>
             })}
             <div class="settings-pane-rows">
+                {choice.as_ref().map(ViewFn::run)}
                 {move || editor.owners().map(|(choices, layer)| view! {
                     <OwnerChoice choices=choices value=layer on_change=move |next| editor.reown(next)/>
                 })}

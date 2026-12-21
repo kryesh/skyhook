@@ -39,8 +39,23 @@ pub(crate) struct ShelfRow {
 pub(crate) enum NodeOrder {
     Id,
     Title,
+    Status,
+    Owes,
+    LastTask,
     /// The score of a candidate's standing assessment; an unassessed one is the lowest.
     Score,
+}
+
+impl NodeStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Record(status) => status.as_str(),
+            Self::Path(status) => status.as_str(),
+            Self::Premise(status) => status.as_str(),
+            Self::Flaw(status) => status.as_str(),
+            Self::Candidate(status) => status.as_str(),
+        }
+    }
 }
 
 /// The first rows of a kind, and how many live nodes it has, with the assessments of the
@@ -121,12 +136,26 @@ fn shelf(
     } else {
         shelf_total(db, kind)?
     };
-    // Sort by column before reading tasks for just the visible prefix. A score sort needs
-    // all assessments, but only once.
+    // Defer work that doesn't affect the order until the visible rows are known.
+    let rank_work = order.is_none() && !matches!(kind, NodeKind::Component | NodeKind::Finding);
+    let rank_tasks = rank_work || matches!(order, Some((NodeOrder::LastTask, _)));
+    let rank_owing = rank_work || matches!(order, Some((NodeOrder::Owes, _)));
+    if rank_owing {
+        summary.fill_owing(kind, &mut rows);
+    }
+    if rank_tasks {
+        last_tasks(db, &mut rows)?;
+    }
     let mut assessed = None;
     if let Some((order, direction)) = order {
         match order {
             NodeOrder::Id => {}
+            NodeOrder::Status => rows
+                .sort_by_cached_key(|row| (row.node.status.map(NodeStatus::as_str), row.node.id)),
+            NodeOrder::LastTask => {
+                rows.sort_by_cached_key(|row| (row.last.map(|task| task.id), row.node.id))
+            }
+            NodeOrder::Owes => rows.sort_by_cached_key(|row| (row.owing_rank(), row.node.id)),
             NodeOrder::Title => {
                 rows.sort_by_cached_key(|row| (row.node.title.to_lowercase(), row.node.id))
             }
@@ -143,25 +172,16 @@ fn shelf(
         if order != NodeOrder::Id && direction == Direction::Descending {
             rows.reverse();
         }
-        rows.truncate(limit);
-    }
-    // Components and findings rank independently of work, so only the visible rows
-    // need their tasks and obligations.
-    let fill = |rows: &mut [ShelfRow]| {
-        summary.fill_owing(kind, rows);
-        last_tasks(db, rows)
-    };
-    let rank_work = order.is_none() && !matches!(kind, NodeKind::Component | NodeKind::Finding);
-    if rank_work {
-        fill(&mut rows)?;
-    }
-    if order.is_none() {
+    } else {
         let facts = Facts::read(db, kind)?;
         rows.sort_by_cached_key(|row| facts.rank(kind, row));
-        rows.truncate(limit);
     }
-    if !rank_work {
-        fill(&mut rows)?;
+    rows.truncate(limit);
+    if !rank_owing {
+        summary.fill_owing(kind, &mut rows);
+    }
+    if !rank_tasks {
+        last_tasks(db, &mut rows)?;
     }
     let assessed = match (assessed, kind) {
         (Some(assessed), _) => assessed,
@@ -283,7 +303,11 @@ impl Facts {
         // Higher scores first; none after every score.
         let score = self.scores.get(&id).map_or(i64::MAX, |tenths| -tenths);
         let paths = -self.paths.get(&id).copied().unwrap_or_default();
-        let work = work(row) as i64;
+        let work = if row.last.is_some_and(|task| !task.state.is_terminal()) {
+            RowWork::Running
+        } else {
+            row.owing_rank()
+        } as i64;
         match (kind, row.node.status) {
             (NodeKind::Candidate, Some(NodeStatus::Candidate(status))) => {
                 let standing = match status {
@@ -348,7 +372,7 @@ impl Facts {
 }
 
 /// What work a row's node has: a live task, work owed, work owed but exhausted, or none.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum RowWork {
     Running = 0,
     Owed = 1,
@@ -356,15 +380,15 @@ enum RowWork {
     None = 3,
 }
 
-fn work(row: &ShelfRow) -> RowWork {
-    if row.last.is_some_and(|task| !task.state.is_terminal()) {
-        RowWork::Running
-    } else if row.owing.iter().any(|owing| !owing.exhausted) {
-        RowWork::Owed
-    } else if row.owing.is_empty() {
-        RowWork::None
-    } else {
-        RowWork::Exhausted
+impl ShelfRow {
+    fn owing_rank(&self) -> RowWork {
+        if self.owing.iter().any(|owing| !owing.exhausted) {
+            RowWork::Owed
+        } else if self.owing.is_empty() {
+            RowWork::None
+        } else {
+            RowWork::Exhausted
+        }
     }
 }
 
@@ -509,22 +533,30 @@ mod tests {
     fn rows_owing_work_lead_their_group_exhausted_before_none() {
         let (_session, store, actor) = fixture();
         let decoder = scenario(&store, &actor, "decoder");
-        let [exhausted, owed, idle] = [(); 3].map(|_| premise(&store, &actor, PremiseScope::Code));
+        let [exhausted, idle, owed] = [(); 3].map(|_| premise(&store, &actor, PremiseScope::Code));
         let links = [exhausted, owed].map(|premise| Edge::FlawPremise {
             flaw: decoder.flaw,
             premise,
         });
         store.relink(&actor, &links, &[]).unwrap();
         crate::store::work::queues::tests::exhaust(&store, &Begin::Settle(Listed::of([exhausted])));
-        let order: Vec<NodeId> = (first(&store, NodeKind::Premise).rows.iter())
-            .map(|row| row.node.id)
-            .collect();
-        assert_eq!(order, [owed, exhausted, idle].map(NodeId::from));
+        let summary = store.run_facts().unwrap().summary;
+        let ids = |order, limit| {
+            let shelf = store
+                .shelf(&summary, (NodeKind::Premise, order), limit)
+                .unwrap();
+            shelf.rows.iter().map(|row| row.node.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(None, 3), [owed, exhausted, idle].map(NodeId::from));
+        for (direction, first) in [(Direction::Ascending, owed), (Direction::Descending, idle)] {
+            let order = Some((NodeOrder::Owes, direction));
+            assert_eq!(ids(order, 2), [first, exhausted].map(NodeId::from));
+        }
     }
 
-    /// Both ends of an id-ordered shelf count the same live nodes, including those off the page.
+    /// Each order selects from all live nodes before limiting the page.
     #[test]
-    fn id_order_starts_at_either_end_of_the_live_nodes() {
+    fn shelf_pages_start_at_either_end_of_the_order() {
         let (_session, store, actor) = fixture();
         let [old, merged, middle, new] =
             [(); 4].map(|_| premise(&store, &actor, PremiseScope::Code));
@@ -534,15 +566,23 @@ mod tests {
             note: text("same"),
         };
         store.merge(&actor, &merge).unwrap();
+        decide(&store, new, PremiseStatus::Fails);
+        decide(&store, old, PremiseStatus::Holds);
         let summary = store.run_facts().unwrap().summary;
-        for (direction, first) in [(Direction::Ascending, old), (Direction::Descending, new)] {
-            let order = Some((NodeOrder::Id, direction));
-            let shelf = store
-                .shelf(&summary, (NodeKind::Premise, order), 2)
-                .unwrap();
-            assert_eq!(shelf.total, 3);
-            let ids: Vec<_> = shelf.rows.iter().map(|row| row.node.id).collect();
-            assert_eq!(ids, [first, middle].map(NodeId::from));
+        for (column, [a, b, c]) in [
+            (NodeOrder::Id, [old, middle, new]),
+            (NodeOrder::Status, [new, old, middle]),
+            (NodeOrder::LastTask, [middle, new, old]),
+        ] {
+            for (direction, first) in [(Direction::Ascending, a), (Direction::Descending, c)] {
+                let order = Some((column, direction));
+                let shelf = store
+                    .shelf(&summary, (NodeKind::Premise, order), 2)
+                    .unwrap();
+                assert_eq!(shelf.total, 3);
+                let ids: Vec<_> = shelf.rows.iter().map(|row| row.node.id).collect();
+                assert_eq!(ids, [first, b].map(NodeId::from), "{column:?}");
+            }
         }
     }
 

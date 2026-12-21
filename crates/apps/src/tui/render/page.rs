@@ -237,28 +237,24 @@ fn flow(
 
 /// Each value column's width over a panel's header and rows.
 fn value_widths(panel: &Panel) -> Vec<usize> {
-    let columns = (panel.rows.iter().map(|row| row.values.len()))
-        .chain([panel.columns.len()])
-        .max()
-        .unwrap_or_default();
-    Vec::from_fn(columns, |column| {
+    Vec::from_fn(panel.value_columns(), |column| {
         let header = panel.columns.get(column).map_or(0, |title| title.width());
         (panel.rows.iter())
             .filter_map(|row| row.values.get(column))
             .map(|cell| cell.text.width())
-            .chain([header])
-            .max()
-            .unwrap_or_default()
+            .fold(header, usize::max)
     })
 }
 
-/// A panel row's label as it is drawn: indented by its depth.
-fn label(row: &PanelRow) -> String {
-    format!(
-        "{}{}",
-        " ".repeat(DEPTH_INDENT * usize::from(row.depth)),
-        row.label
-    )
+fn label_indent(row: &PanelRow) -> usize {
+    DEPTH_INDENT * usize::from(row.depth)
+}
+
+fn label_width(panel: &Panel) -> usize {
+    (panel.rows.iter())
+        .map(|row| label_indent(row) + row.label.width())
+        .max()
+        .unwrap_or_default()
 }
 
 /// A panel's title, and the total its rows are shares of after it.
@@ -274,16 +270,9 @@ fn title(panel: &Panel) -> Line<'static> {
 /// Border, padding and content: the narrowest box that shows a panel whole.
 fn panel_width(panel: &Panel) -> usize {
     let values = joined_width(&value_widths(panel), "  ");
-    let rows = panel.rows.iter().map(|row| {
-        let meter = if row.meter.is_some() {
-            METER_MIN + 1
-        } else {
-            0
-        };
-        label(row).width() + 2 + meter + values
-    });
-    let title = title(panel).width() + 4;
-    rows.chain([title, values]).max().unwrap_or_default() + 4
+    let meter = if panel.metered() { METER_MIN } else { 0 };
+    let rows = label_width(panel) + 2 + meter + values;
+    4 + rows.max(title(panel).width() + 1)
 }
 
 fn panel_rows(panels: &[Panel], width: usize) -> Vec<PageLine> {
@@ -342,11 +331,8 @@ fn panel_box(panel: &Panel, width: usize) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(4);
     let widths = value_widths(panel);
     let values_width = joined_width(&widths, "  ");
-    let title = clipped(title(panel), width.saturating_sub(5));
-    let rule = muted(format!(
-        " {}╮",
-        "─".repeat(width.saturating_sub(4 + title.width()))
-    ));
+    let title = clipped(title(panel), inner.saturating_sub(1));
+    let rule = muted(format!(" {}╮", "─".repeat(inner - title.width())));
     let mut top = vec![muted("╭ ")];
     top.extend(title.spans);
     top.push(rule);
@@ -357,33 +343,24 @@ fn panel_box(panel: &Panel, width: usize) -> Vec<Line<'static>> {
                 right_aligned(panel.columns.get(column).map_or("", String::as_str), *width)
             })
             .collect();
-        let header = format!(
-            "{}{}",
-            " ".repeat(inner.saturating_sub(values_width)),
-            headers.join("  ")
-        );
+        let header = right_aligned(&headers.join("  "), inner);
         lines.push(boxed(Line::from(muted(header)), width));
     }
     // Labels share a column; bars end beside the values.
-    let labels = (panel.rows.iter().map(|row| label(row).width()))
-        .max()
-        .unwrap_or_default();
+    let labels = label_width(panel);
+    let gap = inner.saturating_sub(labels + values_width).max(1);
     for row in &panel.rows {
-        let label = label(row);
+        let label = " ".repeat(label_indent(row)) + &row.label;
         let pad = " ".repeat(labels - label.width());
         let mut spans = vec![Span::raw(label + &pad)];
-        // The label column, a space, the bar or blank room, a space, then the values.
-        let room = inner.saturating_sub(labels + values_width + 1);
         match row.meter {
-            Some(meter) if room >= 2 => {
+            Some(meter) if gap > 2 => {
+                let fill = bar(meter.value, meter.total, gap - 2);
                 spans.push(Span::raw(" "));
-                spans.push(Span::styled(
-                    bar(meter.value, meter.total, room - 1),
-                    style(Tone::Accent),
-                ));
+                spans.push(Span::styled(fill, style(Tone::Accent)));
                 spans.push(Span::raw(" "));
             }
-            _ => spans.push(Span::raw(" ".repeat(room + 1))),
+            _ => spans.push(Span::raw(" ".repeat(gap))),
         }
         for (column, width) in widths.iter().enumerate() {
             if column > 0 {
@@ -399,16 +376,14 @@ fn panel_box(panel: &Panel, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// `value` of `total` as a bar of `width` cells ending at the right edge, beside the value.
-/// The leading partial cell has only right-hand eighth and half blocks, and an eighth is too
-/// thin to see, so any non-zero value fills at least half a cell.
+/// Bars grow left from the value. The right-hand eighth block is too thin to see,
+/// so even the smallest non-zero share gets a half block.
 fn bar(value: u64, total: u64, width: usize) -> String {
     let eighths = if total == 0 {
         0
     } else {
         (value.min(total) as u128 * width as u128 * 8).div_ceil(total as u128) as usize
     };
-    let eighths = if value > 0 { eighths.max(4) } else { eighths };
     let (full, part) = (eighths / 8, eighths % 8);
     let lead = match part {
         0 => "",
@@ -416,7 +391,7 @@ fn bar(value: u64, total: u64, width: usize) -> String {
         _ => "█",
     };
     let used = full + usize::from(part > 0);
-    " ".repeat(width.saturating_sub(used)) + lead + &"█".repeat(full)
+    " ".repeat(width - used) + lead + &"█".repeat(full)
 }
 
 fn record_row(
@@ -578,7 +553,13 @@ fn detail_rows(detail: &[Detail], width: usize, record: &Toggle) -> Vec<PageLine
             lines.push(row(Line::from(muted(lead))));
             lead = " ".repeat(indent);
         }
-        let wrapped = (hard_rows(&line.cells).into_iter())
+        let wrapped = (line.rows().into_iter())
+            .map(|row| {
+                let spans = row
+                    .into_iter()
+                    .map(|(cell, text)| Span::styled(format::clean(text), cell_style(cell)));
+                Line::from(spans.collect::<Vec<_>>())
+            })
             .flat_map(|hard| wrap_words(hard, width.saturating_sub(indent).max(1)));
         for (index, mut part) in wrapped.enumerate() {
             // A wrapped row keeps the space it broke at, which would overflow the width.
@@ -594,24 +575,6 @@ fn detail_rows(detail: &[Detail], width: usize, record: &Toggle) -> Vec<PageLine
         }
     }
     lines
-}
-
-/// A detail's cells, a space apart, as the rows their hard line breaks start.
-fn hard_rows(cells: &[Cell]) -> Vec<Line<'static>> {
-    let mut rows = vec![Line::default()];
-    for (index, cell) in cells.iter().enumerate() {
-        if index > 0 {
-            rows.last_mut().expect("a row").spans.push(Span::raw(" "));
-        }
-        for (part, text) in cell.text.split('\n').enumerate() {
-            if part > 0 {
-                rows.push(Line::default());
-            }
-            let text = Span::styled(format::clean(text), cell_style(cell));
-            rows.last_mut().expect("a row").spans.push(text);
-        }
-    }
-    rows
 }
 
 /// The shown page's rows as last laid out, the view, disclosure and width they were
@@ -823,26 +786,30 @@ mod tests {
     use skyhook_display::product::page::{Column, Meter, Record, RecordKey, SectionKey};
 
     fn panel(title: &str) -> Panel {
+        let row = |label: &str, meter| PanelRow {
+            label: label.to_owned(),
+            depth: 0,
+            values: vec!["12".into(), "12".into()],
+            meter,
+        };
         Panel {
             title: title.to_owned(),
             total: None,
             columns: vec!["pass".to_owned(), "run".to_owned()],
-            rows: vec![PanelRow {
-                label: "owed".to_owned(),
-                depth: 0,
-                values: vec!["12".into(), "12".into()],
-                meter: Some(Meter { value: 3, total: 4 }),
-            }],
+            rows: vec![
+                row("pending", None),
+                row("owed", Some(Meter { value: 3, total: 4 })),
+            ],
         }
     }
 
-    /// Bars grow leftwards from the value; a sliver of a non-zero share still shows.
     #[test]
     fn bars_end_beside_their_value() {
         assert_eq!(bar(1, 4, 8), "      ██");
         assert_eq!(bar(1, 100, 4), "   ▐");
         assert_eq!(bar(3, 3, 4), "████");
         assert_eq!(bar(0, 4, 4), "    ");
+        assert_eq!(bar(0, 0, 4), "    ");
     }
 
     fn text(page: &Page, width: usize, lines: &[PageLine]) -> Vec<String> {
@@ -866,9 +833,10 @@ mod tests {
                 .filter(|count| *count > 0)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(tops(110), [3]);
-        assert_eq!(tops(70), [2, 1]);
-        assert_eq!(tops(30), [1, 1, 1]);
+        assert_eq!(tops(92), [3]);
+        // The longer, unmetered label still sets the start of the bar.
+        assert_eq!(tops(61), [2, 1]);
+        assert_eq!(tops(60), [1, 1, 1]);
 
         const KEY: SectionKey = SectionKey::new("s");
         let column = |title: &str, priority| Column {

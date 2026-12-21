@@ -1,23 +1,27 @@
 /* DataTable */
 .data-table {
-  box-sizing: border-box; width: 100%; min-width: 0; overflow-x: auto; border-top: 1px solid var(--sk-hairline);
+  box-sizing: border-box; width: 100%; min-width: 0; overflow-x: auto; isolation: isolate; border-top: 1px solid var(--sk-hairline);
   border-bottom: 1px solid var(--sk-hairline); font-family: var(--sk-font-body); font-size: var(--sk-text-small);
   line-height: var(--sk-leading-body); color: var(--sk-ink);
   --table-row: var(--sk-h-table); --table-head: var(--sk-input); --table-rule: 1px solid var(--sk-hairline);
+  /* A scrolling holder clips the viewport's margin: ask for more while the last rows show. */
+  --scroll-more-start: -400px;
 }
 .data-table-flush { border-bottom: 0; }
-.data-table-list { --table-head: transparent; }
+.data-table-list { --table-head: var(--table-surface, transparent); }
 .data-table-dense { --table-row: var(--sk-h-table-dense); }
 .data-table-dense .data-table-row { padding-block: 2px; }
 /* A compact list of records uses the active row and its inset detail rather than a grid of lines. */
 .data-table-dense:not(.data-table-box) {
-  border: 0; --table-head: transparent; --table-rule: 0; --spans-mono: var(--sk-text-caption);
+  border: 0; --table-head: var(--table-surface, transparent); --table-rule: 0; --spans-mono: var(--sk-text-caption);
 }
 .data-table-dense:not(.data-table-box) > .data-table-table > .data-table-head { box-shadow: inset 0 -1px var(--sk-hairline); }
 .data-table-table { display: flex; flex-direction: column; min-width: var(--table-min); }
 .data-table-head, .data-table-row { grid-template-columns: var(--table-grid); }
+/* Pinned while the table scrolls itself; a head with no fill of its own takes the
+   --table-surface its holder sets. */
 .data-table-head {
-  display: grid; align-items: center; column-gap: var(--table-gap); min-height: var(--table-row); padding: 0 var(--table-inset);
+  position: sticky; top: 0; z-index: 2; display: grid; align-items: center; column-gap: var(--table-gap); min-height: var(--table-row); padding: 0 var(--table-inset);
   background: var(--table-head);
 }
 .data-table-head-cell { min-width: 0; display: flex; justify-content: flex-start; color: var(--sk-ink-muted); }
